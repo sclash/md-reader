@@ -1,0 +1,94 @@
+{
+  description = "mdr: a native GPU Markdown reader (Zig 0.17, SDL3/SDL_GPU)";
+
+  # nixos-26.05 has no zig_0_17 (only up to zig_0_16), so we track unstable; flake.lock pins the revision.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      system = "x86_64-linux";
+      pkgs = nixpkgs.legacyPackages.${system};
+      lib = pkgs.lib;
+
+      # Pinned font set. Goldens must never depend on the host's fonts, so FONTCONFIG_FILE points
+      # at a fonts.conf that only knows these directories. GitHub's stacks resolve on Linux to
+      # Noto Sans (body), Liberation Mono (code) and Noto Color Emoji; CJK and math fonts are added.
+      fonts = with pkgs; [
+        noto-fonts
+        noto-fonts-cjk-sans
+        noto-fonts-color-emoji
+        liberation_ttf
+        lmmath
+      ];
+      fontsConf = pkgs.makeFontsConf { fontDirectories = fonts; };
+
+      # Test grammars for M6, laid out as <dir>/<lang>/{parser,queries/highlights.scm}.
+      # Shipped binaries never hardcode this path: it is passed via MDR_GRAMMAR_DIR (see §11).
+      grammarLangs = [
+        "zig" "c" "rust" "python" "javascript" "typescript" "bash"
+        "json" "yaml" "toml" "lua" "go" "diff"
+      ];
+      grammars = pkgs.linkFarm "mdr-test-grammars" (
+        map (l: {
+          name = l;
+          path = pkgs.tree-sitter-grammars."tree-sitter-${l}";
+        }) grammarLangs
+      );
+
+      # Libraries SDL3 dlopen()s at runtime (Vulkan loader, Wayland client, xkbcommon, libdecor).
+      runtimeLibs = with pkgs; [
+        vulkan-loader
+        wayland
+        libxkbcommon
+        libdecor
+      ];
+
+      devShell = pkgs.mkShell {
+        name = "mdr";
+        # Tools (run at build time).
+        nativeBuildInputs = with pkgs; [
+          zig_0_17
+          pkg-config
+          glslang # glslangValidator: GLSL 450 → SPIR-V
+          vulkan-tools # vulkaninfo, for debugging the lavapipe setup
+          hyperfine
+          gdb
+          valgrind
+        ];
+        # Libraries we link (pkg-config's setup hook puts their .pc files on PKG_CONFIG_PATH).
+        buildInputs = with pkgs; [
+          sdl3
+          harfbuzz
+          freetype
+          fontconfig
+          libunibreak
+          vulkan-loader
+          vulkan-headers
+        ];
+
+        FONTCONFIG_FILE = fontsConf;
+        MDR_GRAMMAR_DIR = grammars;
+        # Software Vulkan for headless tests. `zig build golden` sets VK_DRIVER_FILES to this for its
+        # own runs only, so `zig build run` still uses the real GPU driver from /run/opengl-driver.
+        MDR_LAVAPIPE_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+        VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
+        LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
+
+        shellHook = ''
+          echo "mdr dev shell: $(zig version), fonts pinned via FONTCONFIG_FILE"
+        '';
+      };
+    in
+    {
+      devShells.${system} = {
+        default = devShell;
+        # Reference-render tools (dev-only, heavy: pulls in a headless Chromium). Used from M8 on.
+        refs = pkgs.mkShell {
+          inputsFrom = [ devShell ];
+          inherit (devShell) FONTCONFIG_FILE MDR_GRAMMAR_DIR MDR_LAVAPIPE_ICD VK_LAYER_PATH LD_LIBRARY_PATH;
+          packages = [ pkgs.mermaid-cli ];
+        };
+      };
+    };
+}
