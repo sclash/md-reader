@@ -1,0 +1,59 @@
+//! Every capacity limit in mdr, as comptime constants (DESIGN §3). Starting values: tune them
+//! with measurements, and record the reason in DESIGN §3 when you change one.
+//!
+//! Hitting a limit is an explicit, user-visible error (banner/toast), never silent growth.
+//! Nothing else in the program may hardcode a capacity: import it from here.
+const std = @import("std");
+
+const KiB: u64 = 1024;
+const MiB: u64 = 1024 * KiB;
+
+// Documents, windows, tabs.
+pub const docs_max: u32 = 64;
+pub const windows_max: u32 = 16;
+pub const tabs_per_window_max: u32 = 64;
+/// Larger files are refused with a message.
+pub const doc_bytes_max: u64 = 32 * MiB;
+
+// Live update.
+pub const ipc_clients_max: u32 = 16;
+/// Ring capacities must be powers of two (index = position & mask).
+pub const job_ring_capacity: u32 = 256;
+pub const result_ring_capacity: u32 = 256;
+
+// Text.
+/// Side of each square glyph atlas: R8 (masks) and RGBA8 (colour emoji). No growth, LRU eviction.
+pub const glyph_atlas_px: u32 = 2048;
+pub const shape_cache_entries: u32 = 65_536;
+
+// Images.
+pub const image_cache_bytes: u64 = 256 * MiB;
+pub const gpu_texture_bytes: u64 = 256 * MiB;
+pub const image_encoded_bytes_max: u64 = 32 * MiB;
+/// Larger images are downscaled on decode.
+pub const image_pixels_max: u64 = 64_000_000;
+
+// Rendering.
+pub const draw_instances_max: u32 = 262_144;
+
+// Syntax highlighting.
+pub const grammars_max: u32 = 64;
+
+// Diagnostics.
+/// Spans kept per trace ring (one ring per thread). Oldest spans are overwritten.
+pub const trace_spans_max: u32 = 4096;
+
+comptime {
+    for (.{ job_ring_capacity, result_ring_capacity, trace_spans_max }) |capacity| {
+        std.debug.assert(std.math.isPowerOfTwo(capacity));
+    }
+    std.debug.assert(windows_max <= docs_max);
+    std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);
+    // A full atlas pair: 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB).
+    std.debug.assert(@as(u64, glyph_atlas_px) * glyph_atlas_px * (1 + 4) == 20 * MiB);
+}
+
+test "limits are internally consistent" {
+    // The comptime block above is the real check; this test makes `zig build test` analyse it.
+    try std.testing.expect(doc_bytes_max > 0);
+}

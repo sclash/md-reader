@@ -1,0 +1,167 @@
+//! mdr build graph. Commands: see AGENTS.md "Commands".
+//!
+//! Module layout: each subsystem is a *named* module with explicit imports, so the dependency
+//! direction (data plane never imports the control plane) is enforced by the compiler, not by
+//! review. Each C library goes through exactly one translate-c module `c_<lib>` built from one
+//! header in `src/c/`, and is imported by exactly one Zig wrapper module.
+const std = @import("std");
+const Translator = @import("translate_c").Translator;
+
+/// Every module of the program, built for one (target, optimize) pair.
+const Modules = struct {
+    limits: *std.Build.Module,
+    core: *std.Build.Module,
+    c_sdl: *std.Build.Module,
+    /// The only importer of `c_*` modules (SDL now; inotify, IPC, fontconfig later).
+    platform: *std.Build.Module,
+    /// Root of the executable (`src/main.zig`). Deliberately has no `c_*` import.
+    main: *std.Build.Module,
+};
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const mods = createModules(b, target, optimize, null);
+    const exe = b.addExecutable(.{ .name = "mdr", .root_module = mods.main });
+    b.installArtifact(exe);
+
+    // zig build run -- <args>
+    const run_cmd = b.addRunArtifact(exe);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+    b.step("run", "Run mdr").dependOn(&run_cmd.step);
+
+    // zig build test: one test binary per module root, so a module's tests compile against
+    // only what that module imports (a missing import is a compile error, not a silent pass).
+    const test_step = b.step("test", "Run all unit and snapshot tests");
+    const test_filters = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this") orelse &.{};
+    const test_roots = [_]struct { []const u8, *std.Build.Module }{
+        .{ "limits", mods.limits },
+        .{ "core", mods.core },
+        .{ "platform", mods.platform },
+        .{ "main", mods.main },
+    };
+    for (test_roots) |root| {
+        const t = b.addTest(.{ .name = root[0], .root_module = root[1], .filters = test_filters });
+        test_step.dependOn(&b.addRunArtifact(t).step);
+    }
+
+    // zig build golden [-- --update]: headless renders of tests/fixtures/*.md vs tests/golden/*.png.
+    const golden_tool = addTool(b, "golden", "tools/golden.zig", .ReleaseSafe, &.{});
+    const golden_run = b.addRunArtifact(golden_tool);
+    golden_run.addArtifactArg(exe);
+    golden_run.addArgs(&.{ "tests/fixtures", "tests/golden" });
+    golden_run.addPassthruArgs();
+    golden_run.setCwd(b.path("."));
+    golden_run.has_side_effects = true;
+    b.step("golden", "Render fixtures headless and diff against goldens").dependOn(&golden_run.step);
+
+    // zig build bench: always ReleaseFast, regardless of -Doptimize, so numbers are comparable.
+    const fast = createModules(b, target, .ReleaseFast, null);
+    const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
+        .{ .name = "core", .module = fast.core },
+        .{ .name = "limits", .module = fast.limits },
+    });
+    const bench_run = b.addRunArtifact(bench_tool);
+    bench_run.has_side_effects = true;
+    b.step("bench", "Run benchmarks against the AGENTS.md budgets").dependOn(&bench_run.step);
+
+    // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
+    const small = createModules(b, target, .ReleaseSmall, true);
+    const exe_small = b.addExecutable(.{ .name = "mdr", .root_module = small.main });
+    const size_tool = addTool(b, "size", "tools/size.zig", .ReleaseSafe, &.{});
+    const size_run = b.addRunArtifact(size_tool);
+    size_run.addArtifactArg(exe_small);
+    size_run.has_side_effects = true;
+    b.step("size", "Build ReleaseSmall + stripped and print the binary size").dependOn(&size_run.step);
+}
+
+fn createModules(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
+) Modules {
+    const limits = b.createModule(.{
+        .root_source_file = b.path("src/limits.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    const core = b.createModule(.{
+        .root_source_file = b.path("src/core/core.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "limits", .module = limits }},
+    });
+    const c_sdl = translateC(b, target, optimize, "src/c/sdl.h", "sdl3");
+    const platform = b.createModule(.{
+        .root_source_file = b.path("src/platform/platform.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "c_sdl", .module = c_sdl },
+        },
+    });
+    const main = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "platform", .module = platform },
+        },
+    });
+    return .{ .limits = limits, .core = core, .c_sdl = c_sdl, .platform = platform, .main = main };
+}
+
+/// One C header → one Zig module, linked through pkg-config (the Nix dev shell provides the
+/// `.pc` files; their `-Wl,-rpath,…` becomes the binary's RPATH). Not `.force`: Zig rejects
+/// nixpkgs' extra `-Wl,--enable-new-dtags` under `.force`, and ignores it under `.yes`. A missing
+/// `.pc` still fails, at link time, because the fallback `-l<pkg-config name>` doesn't exist.
+fn translateC(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    header: []const u8,
+    pkg_config_name: []const u8,
+) *std.Build.Module {
+    const translator: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path(header),
+        .target = target,
+        .optimize = optimize,
+        .link_system_libs = &.{.{
+            .name = pkg_config_name,
+            .options = .{ .use_pkg_config = .yes },
+        }},
+    });
+    return translator.mod;
+}
+
+/// Dev-only host tool under tools/ (never installed, never shipped).
+fn addTool(
+    b: *std.Build,
+    name: []const u8,
+    root: []const u8,
+    optimize: std.builtin.OptimizeMode,
+    imports: []const std.Build.Module.Import,
+) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path(root),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = imports,
+        }),
+    });
+}

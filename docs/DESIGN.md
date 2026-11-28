@@ -40,6 +40,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 012 | Bounded arenas on reserved virtual memory | static-allocation discipline with variable document sizes | address space reserved at startup, physical pages committed on touch, hard cap |
 | 013 | SVG renderer: **TBD in M5** (lunasvg built with `zig c++` vs plutosvg) | shields.io badges contain `<text>` | never link nixpkgs' libstdc++ `lunasvg` into our libc++ binary |
 | 014 | Greedy line breaking (like browsers), not Knuth–Plass | match GitHub's look, cheaper | — |
+| 015 | Each subsystem is a **named Zig module** with explicit imports in `build.zig` (M0) | the compiler enforces the dependency direction: data plane can't import `app`, and only `platform` (or the one wrapper module) can import a `c_*` translate-c module | one test binary per module root (each module's tests compile against only its own imports). Adding a subsystem means adding a module + its imports + a test root in `build.zig` |
 
 ---
 
@@ -88,11 +89,20 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
 | `draw_instances_max` | 262 144 per frame | ≈ 12–16 MiB instance buffer |
 | `grammars_max` | 64 | resident tree-sitter languages |
+| `trace_spans_max` | 4096 | per-thread trace ring; oldest spans overwritten and counted as dropped |
 
 **Bounded arena (`core/BoundedArena`).** At init, reserve `cap` bytes of address space (`mmap` with
-`MAP_NORESERVE`). Allocation bumps a pointer. Physical pages are committed when first touched. `reset()`
-rewinds; it can `madvise(MADV_DONTNEED)` above a high-water mark. Overflow returns `error.ArenaCapacity`.
-No per-allocation free.
+`MAP_NORESERVE`, rounded up to pages). Allocation bumps a pointer. Physical pages are committed when first
+touched. `reset(retain_bytes)` rewinds and keeps touched pages below `retain_bytes` (so a re-parse doesn't
+fault again), and `madvise(MADV_DONTNEED)`s the touched pages above it. Overflow returns `error.ArenaCapacity`
+and leaves the arena unchanged. No per-allocation free. `allocator()` gives a `std.mem.Allocator` view for
+std containers (free is a no-op, resize only shrinks, capacity errors surface as `OutOfMemory`).
+`alloc` aligns the *address*, so every power-of-two alignment works. For alignments up to the page size,
+where the page-aligned base makes the two agree, it aligns the offset instead: that keeps the dependency
+chain between consecutive allocations at two instructions. Measured 0.9 ns against 2.7 ns for always aligning
+the address. The capacity check is a checked add (`std.math.add`) followed by `end > len`, so no `size_bytes`
+can wrap. The path for alignments above the page size also rounds with a checked add, so no alignment can wrap
+on any platform. The single write to `used_bytes` comes after every check.
 
 **Per document:** two source buffers (current, incoming), two IR arenas (front = shown, back = being built,
 swapped on the UI thread when a parse result arrives), and a layout-cache region.

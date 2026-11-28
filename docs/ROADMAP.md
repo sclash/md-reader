@@ -3,8 +3,10 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M0, first task (`flake.nix` dev shell). *Update this line at the end of every session,
-so the next fresh session knows where to resume and what's half-done.*
+**Next up:** M0 task 4 (SDL3 window + SDL_GPU swapchain). Tasks 1–3 are done and green.
+Half-done: `tools/golden.zig` only discovers fixtures (rendering + diff come with task 6), and
+`src/main.zig` prints a placeholder line until task 4.
+*Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
 
@@ -25,19 +27,28 @@ so the next fresh session knows where to resume and what's half-done.*
 ---
 
 ## M0: Foundation
-- [ ] `flake.nix` dev shell. Check every attribute with the nixos MCP tool first. Already confirmed:
+- [x] `flake.nix` dev shell. Check every attribute with the nixos MCP tool first. Already confirmed:
       `zig_0_17`, `sdl3`, `libunibreak`, `lunasvg`. Still to check: harfbuzz, freetype, fontconfig, vulkan-loader,
       vulkan-headers, vulkan-validation-layers, glslang, mesa (lavapipe ICD), pkg-config, noto-fonts,
       noto-fonts-color-emoji, liberation_ttf, lmmath, hyperfine, gdb, mermaid-cli (dev-only), tree-sitter grammars.
       Set `FONTCONFIG_FILE` to a pinned font set for reproducible goldens.
-- [ ] `build.zig` + `build.zig.zon`: translate-c dependency (`docs/zig-0.17.md`), one header per C lib in `src/c/`,
+      *Done: pins nixos-unstable (26.05 has no `zig_0_17`). Pinned fonts include noto-fonts-cjk-sans.
+      `MDR_GRAMMAR_DIR` points to the 13 M6 grammars, `MDR_LAVAPIPE_ICD` to `lvp_icd.x86_64.json`.
+      mermaid-cli lives in `nix develop .#refs` (it pulls in Chromium). lunasvg is left out (ADR-013).*
+- [x] `build.zig` + `build.zig.zon`: translate-c dependency (`docs/zig-0.17.md`), one header per C lib in `src/c/`,
       steps `run`, `test`, `golden`, `bench`, `size`. Record the answer to the pkg-config question in zig-0.17.md.
-- [ ] `src/limits.zig`. `src/core/`: assertions, `BoundedArena` (mmap reserve), fixed SPSC/MPSC rings, tracing
+      *Done: subsystems are named modules (ADR-015). Only `src/c/sdl.h` exists so far; M1 adds the text libs.
+      `-Dtest-filter=` is supported. `golden` only discovers fixtures until task 6.*
+- [x] `src/limits.zig`. `src/core/`: assertions, `BoundedArena` (mmap reserve), fixed SPSC/MPSC rings, tracing
       timestamps. Each with tests.
       **User contribution:** write the rest of `bounded_arena.zig` and its tests, but leave the body of
       `pub fn alloc(self: *BoundedArena, size_bytes: usize, alignment: std.mem.Alignment) error{ArenaCapacity}![]u8`
       as a `TODO(user)`. Stop and ask the user to implement it (~8 lines: align forward, overflow-safe capacity
       check, bump, return slice), then run the tests on their version.
+      *Done: the user chose the design step by step (aligning the address vs the offset, a checked add, one
+      write, an alignment assert), and Claude wrote it at their request. A benchmark showed the pure address
+      method cost 2.7 ns, so they switched to the hybrid in DESIGN §3 (0.9 ns). 24 tests, including one that
+      places the base so aligning the offset would fail on every run. Bench: SPSC 1.4 ns, MPSC 12.9 ns, arena 0.9 ns.*
 - [ ] SDL3 window on Wayland, SDL_GPU device + swapchain, clear to the theme's canvas colour, `SDL_WaitEvent`
       loop (idle = 0 % CPU), HiDPI / fractional scale handling.
 - [ ] System theme: `SDL_GetSystemTheme` + `SDL_EVENT_SYSTEM_THEME_CHANGED`. Confirm it follows the portal on Hyprland.

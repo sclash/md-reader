@@ -19,8 +19,8 @@ Must-haves (from `PROMPT.md`, do not drop any):
 4. **Dark / light** themes, toggleable at runtime. The **default follows the system**.
 
 ## Current status
-Nothing is built yet. **Start at the "Next up" line / first unchecked task in `docs/ROADMAP.md` (M0).**
-Every command below is created in M0; until then none of them exist.
+M0 in progress: dev shell, build graph and `src/core/` exist. **Start at the "Next up" line in
+`docs/ROADMAP.md`.** All commands below exist; `golden` only discovers fixtures until M0 task 6.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
@@ -71,6 +71,8 @@ nix develop                          # dev shell: zig, SDL3, harfbuzz, freetype,
 zig build                            # debug build → zig-out/bin/mdr
 zig build run -- README.md           # run
 zig build test                       # all unit + snapshot tests (must stay green)
+zig build test -Dtest-filter=Ring    # only tests whose name contains "Ring" (repeatable)
+nix develop .#refs                   # dev shell + mermaid-cli (heavy, for reference renders)
 zig build golden                     # render tests/fixtures/*.md headless, diff against tests/golden/*.png
 zig build golden -- --update         # rewrite goldens (only after LOOKING at the new PNGs)
 zig build bench                      # throughput + latency benchmarks vs budgets below
