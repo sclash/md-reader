@@ -1,0 +1,194 @@
+# AGENTS.md — `mdr`, a native GPU Markdown reader in Zig
+
+This is the working contract for every agent that builds this project. Read it fully at the
+start of each session. The *what* and *why* live in `docs/DESIGN.md`, the *order of work* in
+`docs/ROADMAP.md`, and verified Zig 0.17 API facts in `docs/zig-0.17.md`.
+
+## Mission
+A Markdown **reader** (not an editor) that renders documents **like GitHub / Gist**: GFM, tables,
+task lists, footnotes, alerts, syntax-highlighted code, LaTeX math, Mermaid diagrams and images.
+It draws everything itself on the GPU, with no browser engine. The goal is the fastest possible
+render and the smallest possible binary.
+
+Must-haves (from `PROMPT.md`, do not drop any):
+1. **Live**: every change to an open file is re-rendered automatically and continuously
+   (inotify on save + Neovim plugin streaming the unsaved buffer on every keystroke).
+2. **Vim everywhere**: scrolling, searching, following links, *selecting and yanking text*, all
+   through vim motions and modes. The mouse is optional.
+3. **Multiple documents** in one process: tabs and OS windows.
+4. **Dark / light** themes, toggleable at runtime. The **default follows the system**.
+
+## Current status
+Nothing is built yet. **Start at the "Next up" line / first unchecked task in `docs/ROADMAP.md` (M0).**
+Every command below is created in M0; until then none of them exist.
+
+## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
+| Area | Decision |
+|---|---|
+| Language | Zig **0.17.1** (nixpkgs `zig_0_17`) |
+| Engine | Own layout + GPU renderer. **No webview, no Electron, no JS/Rust at runtime** |
+| Window/input/GPU | SDL3 + SDL_GPU (Vulkan on Linux), GLSL → SPIR-V at build time (`glslang`) |
+| Text | fontconfig + HarfBuzz + FreeType + libunibreak (system libs, dynamically linked) |
+| Markdown parse | vendored `cmark-gfm` (GitHub's parser) → converted at once into **our flat IR** |
+| Math | own Zig TeX engine using the OpenType MATH table via `hb_ot_math_*` |
+| Diagrams | own Zig Mermaid parsers (flowchart, sequence, pie, class, state, ER, gantt) + Zig port of dagre layout |
+| Code highlight | vendored tree-sitter runtime; grammars `.so` + `highlights.scm` **loaded at runtime** |
+| Images | vendored `stb_image`; SVG via vendored lunasvg (built with `zig c++`) or plutosvg (M5 spike) |
+| Remote images | fetched by default (bounded pool, disk cache), `:set remoteimages=off` |
+| Live update | inotify watcher + Unix socket IPC (`$XDG_RUNTIME_DIR/mdr.sock`) + Neovim Lua plugin |
+| Process model | single instance; `mdr file.md` hands the file to the running instance |
+| Platform | Linux / Wayland (Hyprland) first; keep platform code behind `src/platform/` |
+
+## Repo map (target layout, created incrementally)
+```
+AGENTS.md  CLAUDE.md  PROMPT.md  flake.nix  build.zig  build.zig.zon
+docs/        DESIGN.md (architecture + ADRs) · ROADMAP.md · zig-0.17.md
+src/main.zig       CLI, single-instance hand-off, starts App
+src/limits.zig     every capacity limit, as comptime constants
+src/core/          bounded arenas, rings, pools, LRU, hashing, asserts, tracing
+src/c/             one tiny .h per C library, fed to translate-c (nothing else lives here)
+src/platform/      SDL3 window/input/clipboard/theme, inotify, IPC socket, fontconfig, xdg-open
+src/md/            cmark-gfm bridge, math/alert/emoji/slug passes, HTML-subset tokenizer, IR
+src/text/          font fallback, HarfBuzz shaping + shape cache, line breaking, glyph atlas
+src/style/         GitHub light/dark tokens, typography metrics, prettylights syntax palette
+src/layout/        layoutBlock(), tables, lists, hit-testing, selection geometry
+src/render/        draw list, SDL_GPU backend, headless PNG output
+src/vim/           pure key→command state machine, command-line parser
+src/app/           control plane: docs, views, tabs, windows, command executor, scheduler
+src/highlight/     tree-sitter loader, query → token spans
+src/math/          TeX parser → math list → layout → glyphs + rules
+src/diagram/       mermaid parsers, layered graph layout, scene → primitives
+src/image/         decode, SVG raster, remote fetch + disk cache
+shaders/           GLSL sources
+editors/nvim/      Lua plugin (lua/mdr/init.lua)
+tests/             fixtures/*.md · golden/*.png · math/ · mermaid/
+tools/             gh-reference.sh, bench helpers (dev-only, never shipped)
+```
+
+## Commands (created in M0)
+```sh
+nix develop                          # dev shell: zig, SDL3, harfbuzz, freetype, fontconfig, glslang, lavapipe, fonts
+zig build                            # debug build → zig-out/bin/mdr
+zig build run -- README.md           # run
+zig build test                       # all unit + snapshot tests (must stay green)
+zig build golden                     # render tests/fixtures/*.md headless, diff against tests/golden/*.png
+zig build golden -- --update         # rewrite goldens (only after LOOKING at the new PNGs)
+zig build bench                      # throughput + latency benchmarks vs budgets below
+zig build size                       # ReleaseSmall + strip, print binary size
+zig-out/bin/mdr --render-png out.png --width 900 file.md   # headless render (Vulkan via lavapipe ok)
+tools/gh-reference.sh file.md        # GitHub's own HTML for side-by-side comparison
+```
+
+## Workflow for every task
+1. Pick the first unchecked task in `docs/ROADMAP.md`. Read the matching `docs/DESIGN.md` section.
+2. If you touch a hot path, write a **back-of-envelope estimate** first (in a comment or the commit
+   message): bytes, counts, expected µs. Use the 4 resources × 2 textures framing (CPU / memory /
+   storage / network × sequential / concurrent).
+3. Implement in small steps; run `zig build test` after each one. Keep `-fincremental --watch` running.
+4. For anything visible, run `--render-png` and **look at the PNG** (open it with your image-reading
+   tool). Compare with the GitHub reference render for the same fixture.
+5. Run `zig build bench` when you touch parse, layout, text, render or live-update code.
+   A regression past a budget is a failing test.
+6. Update the docs as part of the task: tick the ROADMAP box, update DESIGN.md (add an ADR if a
+   decision changed), add newly verified APIs to `docs/zig-0.17.md`.
+7. Commit only when the user or session allows it. One task per commit, message says what and why.
+
+## Sessions, context and subagents
+The repo files are the memory: this file, `docs/ROADMAP.md` (ticks + "Next up"), `docs/zig-0.17.md`,
+`docs/DESIGN.md` and the commit messages. Nothing from an earlier chat should be needed.
+- **One milestone per session** by default. Start each session fresh and read the files above.
+  If the context gets heavy or a compaction happens: finish the current task, commit, update the
+  "Next up" line in ROADMAP, and tell the user to start a fresh session.
+- **The main implementer works natively and sequentially** (strongest available model). A milestone
+  usually revolves around shared files such as `build.zig`. Parallel writers there cost more than they save.
+- **Use subagents to keep noise out of the main context, not to split the work:**
+  - Zig std/build API lookups → read-only search subagent, cheaper model, low effort. Brief:
+    "return the exact signature, quoted verbatim with file:line". The main agent then records it in
+    `docs/zig-0.17.md`. Raw std source should never land in the main context.
+  - Mechanical checks (nixpkgs attributes, running size/bench, summarising long logs) → cheapest model.
+  - **Milestone review** → a fresh-context reviewer (strongest model, high effort, or `/code-review`)
+    checks the diff against the Definition of Done and the milestone's exit criteria. The implementer
+    never grades its own work. Fix the findings before ticking the milestone.
+- **Keep the context lean:** truncate build output (`zig build … 2>&1 | head -60`), read files by
+  line range, and don't paste large generated files.
+- **Parallel agents (separate git worktrees, one per module) only once interfaces are frozen.**
+  After M2 fixes the IR and layout-fragment types, M6, M7 and M8 can run in parallel. A multi-agent
+  workflow needs the user's explicit opt-in and a cost estimate first.
+
+## Zig 0.17 rules (critical, because your memory of Zig is out of date)
+- **Never write std or build-system calls from memory.** Find the signature in the local std source
+  (`zig env | grep std_dir`, then grep) or `docs/zig-0.17.md`. Add what you verified to that file.
+- `@cImport` is **removed**. C headers go through the **translate-c package** (`Translator.init`,
+  import `translator.mod`). One header per library in `src/c/`. See `docs/zig-0.17.md`.
+- Entry point is `pub fn main(init: std.process.Init) !void`. All I/O takes an **`io: std.Io`**.
+  Pass `io` and allocators explicitly. No global mutable state.
+- `std.Thread.Pool` no longer exists, and mutex/condition/event now live in `std.Io`.
+  Workers are our own fixed threads (`std.Thread.spawn`).
+- `std.ArrayList` is unmanaged (it takes the allocator per call). `@bitCast` semantics changed
+  (logical bits). `void{}` and `errdefer |err|` are gone.
+- ZLS doesn't support 0.17 yet, so compiler errors are your feedback loop. Build often.
+
+## Engineering rules (TigerStyle, from the high-perf-systems skill)
+- **Limits are explicit.** Every capacity is a comptime constant in `src/limits.zig`. Hitting a
+  limit is an explicit, user-visible error, never silent growth. Every queue has a size, a
+  backpressure strategy and a shed policy.
+- **Allocate at startup.** Pools, rings, atlases and caches are sized at init. Per-document memory
+  comes from **bounded arenas on reserved virtual memory** (reset per re-render, double-buffered).
+  **Zero allocations** in the frame loop, in input handling, and when re-rendering unchanged blocks.
+  Any other allocation must be visible, intentional and commented. Known, flagged exceptions:
+  internal mallocs of C libraries, and image decoding.
+- **Control plane / data plane.** `src/app/` decides (scheduling, policy, commands);
+  `src/{md,text,layout,render,math,diagram}` do the work as pure functions over explicit inputs.
+  Never let policy leak into the data plane.
+- **Logical interfaces at every boundary.** Each C library is wrapped by exactly one Zig module.
+  No C types leak past it. Fault models are written down (what happens on bad input or failure).
+- **Assertions are documentation that runs.** Assert preconditions, postconditions and invariants
+  (aim for ~2 per function). Don't write `catch unreachable` unless an invariant is proven and the
+  reason is in a comment.
+- **Units in names**, qualifier last: `width_px`, `latency_ns_max`, `size_bytes`. Functions ≤ ~70
+  lines; explicit error sets at module boundaries.
+- **Batch and stay sequential.** SoA (`std.MultiArrayList`) for the IR and draw lists, indices
+  instead of pointers, prefix sums instead of linked walks.
+- **Don't initialise lazily** except where an ADR documents it (e.g. a tree-sitter grammar is
+  loaded on the first code block of that language).
+
+## Performance budgets (enforced by `zig build bench`; tune only with an ADR)
+| Metric | Budget |
+|---|---|
+| Cold start → first frame, 50 KB README | ≤ 100 ms |
+| Open in running instance (IPC) → first frame | ≤ 30 ms |
+| Edit-to-photon, 200 KB doc, one paragraph changed | p50 ≤ 8 ms, p99 ≤ 16 ms (excl. vsync wait) |
+| Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations |
+| Idle CPU | 0 % (no timers unless animating) |
+| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB |
+| RSS, 50 KB README open | ≤ 60 MB (excluding GPU driver) |
+
+## Verification loop
+- **Unit / snapshot tests** next to the code (`test` blocks) and in `tests/`. Snapshot dumps (IR,
+  layout boxes, math boxes, diagram layouts) are text, so diffs are reviewable.
+- **Golden images**: `tests/fixtures/*.md` → `tests/golden/*.png`, compared with a small tolerance.
+  Fonts are pinned by the Nix dev shell so renders are reproducible.
+- **GitHub reference**: `tools/gh-reference.sh` gets GitHub's HTML (`gh api markdown`) and wraps it
+  with the pinned github-markdown-css. Screenshot it (Playwright MCP) and compare side by side with
+  our PNG. GitHub's rendering is the spec. Mermaid references come from mermaid-cli (dev-only).
+- **Fuzzing**: parsers (cmark bridge, HTML tokenizer, TeX parser, Mermaid parsers, IPC frames) must
+  never crash or exceed their limits on arbitrary input.
+- **Manual**: run under Hyprland at fractional scale; check light/dark/system switching.
+
+## Definition of done (per task)
+Builds in Debug and ReleaseSmall · `zig build test` green · goldens updated *and inspected* ·
+bench within budget · no new allocation in hot paths · docs updated (ROADMAP tick, DESIGN/ADR,
+zig-0.17 notes).
+
+## Never
+- Add a browser engine, a JS engine, or a Rust/C++ toolchain requirement at runtime.
+- Add a new system dependency without an ADR (vendored C/C++ built by `zig build` is preferred).
+- Execute code from documents, or load grammars/plugins from paths relative to a document.
+- Let a queue, cache or arena grow without a cap.
+- Rewrite goldens without looking at them.
+- Use the network for anything except opt-out remote images (no telemetry, ever).
+
+## User-owned decisions
+`docs/DESIGN.md` §17 holds the UX choices the user made: `y` = rendered text / `Y` = Markdown source,
+theme cycle on `<leader>t`, hint alphabet `fjdkslaghrueiwoqp`, smooth scroll 120 ms, leader `<Space>`.
+Don't change them. If a new taste question comes up, add it to §17 as `TODO` and ask the user.

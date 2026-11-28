@@ -1,0 +1,149 @@
+# mdr: Roadmap
+
+Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
+Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
+
+**Next up:** M0, first task (`flake.nix` dev shell). *Update this line at the end of every session,
+so the next fresh session knows where to resume and what's half-done.*
+
+## Traceability: `PROMPT.md` → milestones
+
+| Requirement | Milestone(s) | Proven by |
+|---|---|---|
+| Renders like a GitHub gist (GFM, tables) | M2 | goldens reviewed side by side with GitHub reference renders |
+| Code blocks, syntax highlighting | M2 (blocks), M6 (colours) | golden fixtures per language |
+| Math | M7 | math gallery vs GitHub/MathJax reference; box-tree snapshots |
+| Graphs / diagrams | M8 | Mermaid corpus vs mermaid-cli references |
+| "Eventually interacted with" | M4 (hints), M5 (`<details>`), M8 (diagram pan/zoom) | keymap tests + manual checklist |
+| Render as fast as possible | M1–M3 budgets, then every milestone | `zig build bench` within the AGENTS.md budgets |
+| Binary as small as possible | M0 `size` step, then every milestone | `zig build size` ≤ 3 MB |
+| Continuous live rendering while editing | M3 | edit-to-photon bench + nvim live-typing check |
+| Vim motions: scrolling, selecting, etc. | M1 (scroll), M4 (everything) | table-driven Machine tests + manual checklist |
+| Multiple documents at once | M4 | tabs + windows checklist |
+| Dark/light switch, default = system | M0 (detect), M2 (themes), M4 (toggle key) | live portal switch on Hyprland; goldens in both themes |
+
+---
+
+## M0: Foundation
+- [ ] `flake.nix` dev shell. Check every attribute with the nixos MCP tool first. Already confirmed:
+      `zig_0_17`, `sdl3`, `libunibreak`, `lunasvg`. Still to check: harfbuzz, freetype, fontconfig, vulkan-loader,
+      vulkan-headers, vulkan-validation-layers, glslang, mesa (lavapipe ICD), pkg-config, noto-fonts,
+      noto-fonts-color-emoji, liberation_ttf, lmmath, hyperfine, gdb, mermaid-cli (dev-only), tree-sitter grammars.
+      Set `FONTCONFIG_FILE` to a pinned font set for reproducible goldens.
+- [ ] `build.zig` + `build.zig.zon`: translate-c dependency (`docs/zig-0.17.md`), one header per C lib in `src/c/`,
+      steps `run`, `test`, `golden`, `bench`, `size`. Record the answer to the pkg-config question in zig-0.17.md.
+- [ ] `src/limits.zig`. `src/core/`: assertions, `BoundedArena` (mmap reserve), fixed SPSC/MPSC rings, tracing
+      timestamps. Each with tests.
+      **User contribution:** write the rest of `bounded_arena.zig` and its tests, but leave the body of
+      `pub fn alloc(self: *BoundedArena, size_bytes: usize, alignment: std.mem.Alignment) error{ArenaCapacity}![]u8`
+      as a `TODO(user)`. Stop and ask the user to implement it (~8 lines: align forward, overflow-safe capacity
+      check, bump, return slice), then run the tests on their version.
+- [ ] SDL3 window on Wayland, SDL_GPU device + swapchain, clear to the theme's canvas colour, `SDL_WaitEvent`
+      loop (idle = 0 % CPU), HiDPI / fractional scale handling.
+- [ ] System theme: `SDL_GetSystemTheme` + `SDL_EVENT_SYSTEM_THEME_CHANGED`. Confirm it follows the portal on Hyprland.
+- [ ] Headless `--render-png` (offscreen texture → readback → `stb_image_write`) working under lavapipe.
+- [ ] `zig build size` prints the stripped ReleaseSmall size.
+
+**Exit:** the window opens and follows a live system theme switch · `--render-png` writes a PNG filled with the
+canvas colour · idle CPU is 0 % · `zig build test` is green · size step reports.
+
+## M1: Text pipeline
+- [ ] fontconfig wrapper: GitHub body/mono stacks, emoji and math fonts, fixed codepoint→font fallback table.
+- [ ] HarfBuzz shaping + `ShapeCache` (LRU, fixed entries).
+- [ ] FreeType rasterisation + R8/RGBA atlases (shelf packer, LRU frame stamps, never grows).
+- [ ] libunibreak line breaking + greedy wrap; one paragraph laid out at a given width.
+- [ ] `quad` shader pipeline (rect SDF + glyph + image); draw paragraphs; temporary `j k gg G` scrolling.
+- [ ] Benches: shaping MB/s, glyph upload, cold start to first frame.
+
+**Exit:** a paragraph mixing Latin, emoji ZWJ sequences and CJK renders crisply at 1×, 1.25× and 2× (goldens,
+inspected) · frame building does zero allocations (asserted) · cold-start number recorded against its budget.
+
+## M2: Markdown core + GitHub look
+- [ ] Vendor cmark-gfm through `build.zig.zon` and compile it with zig. `cmark_mem` → arena. Extensions:
+      table, strikethrough, autolink, tasklist.
+- [ ] Bridge → SoA IR (§4.4) with block keys (§4.5). IR text dump + debug-HTML printer.
+- [ ] Passes: alerts, footnotes, task items, heading slugs, emoji shortcodes (comptime gemoji table).
+- [ ] Style tokens from the pinned github-markdown-css (light + dark), with the version recorded.
+- [ ] Layout: headings, paragraphs, inline styles (bold, italic, strike, code, links, kbd, sup, sub),
+      nested/ordered/task lists (tight and loose), blockquotes, alerts with octicons (vendored SVG paths →
+      `path` primitive), code blocks (monospace, h-scroll), hr, tables (auto layout + h-scroll),
+      footnotes section, line breaks.
+- [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
+- [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh`. Fill DESIGN §18.
+
+**Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
+in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.
+
+## M3: Live update
+- [ ] Worker threads + job/result rings + scheduler with coalescing (≤ 1 in flight + 1 pending per doc).
+- [ ] inotify watcher on parent dirs (in-place, rename and delete patterns).
+- [ ] Layout memoisation by block key; scroll anchoring (§8).
+- [ ] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser.
+- [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn).
+- [ ] Per-stage tracing + edit-to-photon benchmark.
+
+**Exit:** p50 ≤ 8 ms / p99 ≤ 16 ms edit-to-photon on the 200 KB fixture · nvim `:w` works with the default
+`backupcopy` and with `backupcopy=yes` · typing in nvim updates the render without saving · cursor sync keeps the
+edited block visible · deleting the file shows the "deleted" state.
+
+## M4: Vim and multiple documents
+- [ ] `src/vim/machine.zig` (pure) + table-driven tests. `cmdline.zig` parser.
+- [ ] Full normal mode (§9), incremental smart-case search with highlights.
+- [ ] Hint mode (links, anchors, footnotes, code copy, `<details>`, wide tables/code).
+- [ ] Caret mode, charwise/linewise visual, yank (per DESIGN §17), clipboard + primary selection.
+- [ ] Doc/View/Tab/Window model. `gt gT :e :tabnew :win :b :bn :bp :ls :q :qa`. Tab bar, status line.
+- [ ] Links: anchors + jumplist, local `.md` (same view / `F` new tab), external links via xdg-open.
+- [ ] Marks, `gO` outline, zoom, `za`, theme toggle key (DESIGN §17).
+
+**Exit:** Machine tests green · input handling does zero allocations (asserted) · manual checklist passes: open 3 docs
+in tabs and 2 windows, follow links in both directions, select a paragraph across lines and paste it elsewhere,
+search wraps around, theme toggle cycles through all three modes.
+
+## M5: Images and the HTML subset
+- [ ] Image workers: stb_image decode, texture upload, decoded/texture LRU caches, reserved boxes, placeholders.
+- [ ] **SVG spike** → write ADR-013 (lunasvg built with `zig c++` vs plutosvg; shields.io badge corpus must render
+      its text).
+- [ ] Remote fetch (std.http.Client, CA bundle, caps, timeouts, disk cache), `:set remoteimages`.
+- [ ] HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary`, `p/div align`, `kbd`,
+      `sup/sub`, `br`, HTML tables). Fuzz it.
+- [ ] `#gh-dark-mode-only` / `#gh-light-mode-only`. Watch local images for changes.
+
+**Exit:** a corpus of ~30 real READMEs renders with no missing supported content · fuzzing is clean · M3 budgets
+still hold with images present.
+
+## M6: Syntax highlighting
+- [ ] Vendor the tree-sitter runtime with a bounded allocator. Grammar discovery + ABI check (§11).
+- [ ] highlights.scm → capture → prettylights mapping (light/dark). `diff` line backgrounds. Alias table.
+- [ ] Highlighting on workers, cached by (lang, hash). Dev shell provides grammars for the tests.
+
+**Exit:** goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go and diff are
+reviewed against GitHub · a missing grammar degrades to plain monospace · binary size budget still met.
+
+## M7: Math
+- [ ] **7a:** tokenizer, parser, atoms, Appendix-G layout with `hb_ot_math_*`, inline + display integration,
+      error rendering, box-tree snapshots, fuzzing.
+- [ ] **7b:** environments and extras (DESIGN §12).
+
+**Exit:** the `tests/fixtures/math.md` gallery is reviewed against the GitHub reference · fuzzing is clean ·
+editing inline math stays within the edit-to-photon budget.
+
+## M8: Mermaid
+- [ ] **8a:** Scene infrastructure + flowchart parser + layered layout (dagre port, §13 steps 1–7) + themes.
+- [ ] **8b:** sequence + pie.
+- [ ] **8c:** class, state (v2), ER.
+- [ ] **8d:** gantt, subgraphs (compound layout), wider `classDef`/`style` coverage.
+- [ ] Diagram pan/zoom mode (from hint mode).
+
+**Exit (per sub-milestone):** the `tests/mermaid/` corpus is reviewed against mermaid-cli references · a 50-node
+flowchart lays out in ≤ 5 ms · fuzzing is clean · unsupported types fall back to source.
+
+## M9: Polish and packaging
+- [ ] Config file `~/.config/mdr/config` (same syntax as `:set` lines) + keymap overrides.
+- [ ] Viewport-first layout for documents ≥ 1 MB (estimated heights, refined in the background).
+- [ ] Nix package (flake output) with a wrapper that sets the grammar dir; desktop entry; `mdr --version`.
+- [ ] Finish DESIGN §18 (known differences from GitHub).
+
+## Later (not scheduled)
+Write-back interactions (toggle a task checkbox at its sourcepos: through nvim when attached, otherwise a file
+write) · bidi/RTL · macOS port · animated GIF · WebP/AVIF · ```` ```geojson ````/```` ```stl ```` · a pure-Zig GFM
+parser replacing cmark-gfm.

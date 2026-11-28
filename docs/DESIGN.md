@@ -1,0 +1,507 @@
+# mdr: Design
+
+Status: agreed design, nothing implemented yet. Build order is in `ROADMAP.md`. Agent rules are in `../AGENTS.md`.
+Numbers marked *(verify)* come from memory or estimates. Confirm them against the source or by measurement
+when you implement, then remove the marker.
+
+---
+
+## 0. Scope
+
+**Goals (v1).** A read-only viewer that renders GitHub-flavoured Markdown to look like github.com / Gist:
+CommonMark + GFM (tables, task lists, strikethrough, autolinks, footnotes), GitHub alerts, emoji shortcodes,
+heading anchors, syntax-highlighted code, LaTeX math, Mermaid (core types), images (local, remote, SVG),
+and GitHub's allowlisted inline HTML. It updates live while you edit, is driven entirely by vim keys,
+holds many documents at once, and has dark/light/system themes.
+
+**Non-goals (v1).** Editing. Bidi/RTL layout. Printing/export. macOS/Windows builds (the design stays portable).
+GitHub repo context (`#123`, `@user`, commit SHAs). GeoJSON/TopoJSON/STL blocks. Mermaid types outside the core set
+(rendered as source with a note). Animated GIF (first frame only). WebP/AVIF (placeholder). CSS in documents.
+
+---
+
+## 1. Architecture decision records (ADRs)
+
+Change a decision by adding a new ADR that supersedes the old one. Never edit history silently.
+
+| # | Decision | Why | Consequences |
+|---|---|---|---|
+| 001 | Own layout + GPU renderer, no webview | max speed, small binary, full control | we own text layout, selection, tables. Fidelity is measured against GitHub reference renders |
+| 002 | Zig 0.17.1 | small binaries, explicit allocators, C interop | the std API changes between releases → `docs/zig-0.17.md` is mandatory reading. Pin the version in the flake |
+| 003 | Vendored `cmark-gfm` → our flat IR | it is GitHub's own parser, so parsing matches from day one | C AST lives only inside `src/md/cmark.zig`. A pure-Zig parser can replace it later without touching layout |
+| 004 | SDL3 + SDL_GPU (Vulkan) | windows, input, clipboard, HiDPI, system theme, one GPU API that also covers macOS later | SPIR-V shaders built with `glslang`. Headless rendering through lavapipe |
+| 005 | fontconfig + HarfBuzz + FreeType + libunibreak, dynamically linked | standard on Linux, high quality, `hb_ot_math_*` for math | system dependencies. Their internal mallocs are an accepted, flagged exception |
+| 006 | Single-instance process, tabs and OS windows | instant open of a second doc, shared GPU device and caches | IPC socket doubles as the single-instance lock |
+| 007 | inotify + Unix-socket IPC + Neovim plugin | works with any editor on save, and with nvim per keystroke + cursor sync | wire protocol v1 (§8) |
+| 008 | Own TeX math engine in Zig | pure Zig; emits glyphs + rules into the text pipeline | ~4–6k LOC, M7 |
+| 009 | Mermaid core types in Zig + port of dagre's layered layout | same algorithm Mermaid uses → looks like GitHub | M8, broken into stages. Other types fall back to source |
+| 010 | tree-sitter runtime vendored, grammars loaded at runtime | tiny binary, any language | **documented lazy-init exception**: a grammar loads on the first block of its language |
+| 011 | Remote images fetched by default | badges and screenshots look like GitHub | bounded pool, caps, disk cache, `:set remoteimages=off` |
+| 012 | Bounded arenas on reserved virtual memory | static-allocation discipline with variable document sizes | address space reserved at startup, physical pages committed on touch, hard cap |
+| 013 | SVG renderer: **TBD in M5** (lunasvg built with `zig c++` vs plutosvg) | shields.io badges contain `<text>` | never link nixpkgs' libstdc++ `lunasvg` into our libc++ binary |
+| 014 | Greedy line breaking (like browsers), not Knuth–Plass | match GitHub's look, cheaper | — |
+
+---
+
+## 2. System overview
+
+```
+                 ┌──────────────────── UI thread: control plane + frame ───────────────────┐
+  SDL events ───►│ vim.Machine.feed(key) → Command → app.Executor → View state               │
+                 │ app.Scheduler: dirty docs → jobs        layout.layoutBlock(dirty blocks)  │──► SDL_GPU present
+                 │ results ◄─ result ring ◄─┐              render.DrawList(viewport only)    │    (only when dirty)
+                 └──────────────────────────┼───────────────────────────────────────────────┘
+  watcher thread (inotify) ─────────────────┤  per-doc atomic dirty flag + SDL_PushEvent
+  IPC thread (unix socket) ─────────────────┤  per-doc "incoming" buffer slot (latest wins) + SDL_PushEvent
+  workers ×N (fixed) ───────────────────────┘  parse→IR · highlight · math · diagram layout · image decode/fetch
+```
+
+- **Threads are fixed at startup.** N workers = min(4, cores − 1) *(tune)*. Image fetches use a separate
+  bounded set of fetch workers (4), so slow networks never block parsing.
+- **Queues.** Job ring and result ring are fixed-capacity MPSC/SPSC rings. Coalescing allows ≤ 1 job in flight
+  and ≤ 1 pending *per document* (latest bytes win), so a fast typist cannot grow a queue. Shed policy: a job
+  whose document epoch is stale is dropped when dequeued. Asset jobs for blocks far outside every viewport are
+  deprioritised, and dropped when the ring is full.
+- **Wakeups.** Worker/watcher/IPC → UI via `SDL_PushEvent` (thread-safe). UI → workers via `io.futexWait` /
+  `std.Io.Event`.
+- **Control plane** (`src/app/`): scheduling, priorities (focused doc > visible docs > background), commands, config.
+  **Data plane** (`md`, `text`, `layout`, `render`, `math`, `diagram`, `highlight`, `image`): pure functions over
+  explicit inputs. They take no policy decisions.
+
+---
+
+## 3. Limits and memory model
+
+All limits are comptime constants in `src/limits.zig`. Hitting one produces an explicit user-visible error
+(banner/toast), never silent growth. Starting values *(tune with measurements)*:
+
+| Limit | Value | Note |
+|---|---|---|
+| `docs_max` | 64 | open documents |
+| `windows_max` / `tabs_per_window_max` | 16 / 64 | |
+| `doc_bytes_max` | 32 MiB | larger files are refused with a message |
+| `ipc_clients_max` | 16 | |
+| `job_ring_capacity` / `result_ring_capacity` | 256 / 256 | |
+| `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction |
+| `shape_cache_entries` | 65 536 | LRU |
+| `image_cache_bytes` / `gpu_texture_bytes` | 256 MiB / 256 MiB | LRU |
+| `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
+| `draw_instances_max` | 262 144 per frame | ≈ 12–16 MiB instance buffer |
+| `grammars_max` | 64 | resident tree-sitter languages |
+
+**Bounded arena (`core/BoundedArena`).** At init, reserve `cap` bytes of address space (`mmap` with
+`MAP_NORESERVE`). Allocation bumps a pointer. Physical pages are committed when first touched. `reset()`
+rewinds; it can `madvise(MADV_DONTNEED)` above a high-water mark. Overflow returns `error.ArenaCapacity`.
+No per-allocation free.
+
+**Per document:** two source buffers (current, incoming), two IR arenas (front = shown, back = being built,
+swapped on the UI thread when a parse result arrives), and a layout-cache region.
+**Shared:** atlases, shape cache, image cache, grammar table, all allocated at startup.
+
+**C libraries:** `cmark-gfm` uses `cmark_mem` → the per-parse arena (free is a no-op). tree-sitter uses
+`ts_set_allocator` → a bounded per-worker allocator. HarfBuzz, FreeType, fontconfig and SDL malloc internally:
+this is the accepted, flagged exception.
+
+**Hot paths that must not allocate:** frame building, input handling, re-layout of unchanged blocks,
+watcher/IPC loops (they write into preallocated slots).
+
+---
+
+## 4. Document pipeline
+
+### 4.1 Getting the source
+Disk: `readPositional` of the whole file into the doc's incoming buffer (size checked with `length` first;
+over `doc_bytes_max` → error). IPC: a `BUFFER` frame is copied straight into the incoming slot. Both mark the
+doc dirty. The scheduler dispatches a parse job.
+
+### 4.2 Parse (cmark-gfm)
+Options: `CMARK_OPT_SOURCEPOS | CMARK_OPT_FOOTNOTES | CMARK_OPT_VALIDATE_UTF8` *(verify names)*.
+Extensions: `table`, `strikethrough`, `autolink`, `tasklist`, plus ours: **`mdr_math`** (inline extension written
+in Zig with `export fn` callbacks, §12). We never use cmark's HTML renderer, so `tagfilter` and `unsafe` don't
+matter. Raw HTML nodes go to our HTML-subset tokenizer (§14). Only block-level sourcepos is relied on
+(cmark-gfm's inline positions are unreliable).
+
+### 4.3 Passes (on our IR)
+- **Alerts:** a blockquote whose first line is exactly `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or
+  `[!CAUTION]` (case-insensitive) → `alert` block with that kind.
+- **Footnotes:** numbered in order of first reference. Back-references are kept.
+- **Heading slugs**, GitHub algorithm: lowercase; drop characters that are not letters, numbers, spaces,
+  `-` or `_`; spaces → `-`; duplicates get `-1`, `-2`, …
+- **Emoji shortcodes** `:rocket:` → a table generated at comptime from vendored gemoji JSON (MIT).
+- **Task items**: checked/unchecked state. Read-only in v1.
+
+### 4.4 IR schema (data-oriented, indices not pointers)
+```
+Doc
+  source: []const u8                       // the doc's current source buffer; text slices point into it
+  blocks: MultiArrayList(Block)            // pre-order; children are contiguous after their parent
+    kind: BlockKind (u8)                   // paragraph heading list item quote alert code math diagram table row
+                                           // cell hr html details summary footnote_def image_block
+    parent, first_child, next_sibling: u32 // NONE = maxInt(u32)
+    src_start, src_end: u32                // byte range in source (block sourcepos)
+    run_start, run_len: u32                // into runs (leaf text blocks only)
+    attr: u32                              // index into the kind-specific side table
+    key: u64                               // memo key (top-level blocks; 0 otherwise)
+  runs: MultiArrayList(Run)                // flattened inline content; nesting → style bits
+    kind: text | soft_break | hard_break | math_inline | image | footnote_ref | checkbox | emoji
+    text_start, text_len: u32              // into source (zero-copy) or the strings arena (flag bit)
+    style: StyleBits (u16)                 // bold italic strike code sup sub mark kbd underline link
+    link: u32                              // index into links (NONE if not a link)
+  strings: arena bytes                     // unescaped entities, emoji, generated text
+  links:    { href, title, kind: external | anchor | local_md | local_file }
+  headings: { level, slug, block }         // outline, ]] [[, gO, anchors
+  assets:   { kind: image | math | diagram | highlight, content_hash: u64, block, state }
+  side tables: heading, list(start, tight, marker, depth), code(lang, info), table(aligns), alert(kind), html(tag, attrs)
+```
+Flattening inline nesting into style bits plus a link index makes shaping one linear pass over `runs`.
+
+### 4.5 Memo keys and incremental updates
+`key = xxh3(kind ‖ block source bytes ‖ list context (ordinal start, tight, depth) ‖ theme bit if
+theme-conditional ‖ defs_hash if the block uses reference links or footnotes)`.
+`defs_hash` = hash of all link reference definitions + footnote ordering, so editing one definition invalidates
+only the blocks that depend on definitions.
+On each new IR: for each top-level block, look up `LayoutCache[(key, content_width_px, scale)]`. Misses are laid
+out; hits are reused. Y offsets are recomputed as a prefix sum (O(blocks), trivial). Asset results (highlight,
+math, diagrams, images) are cached by content hash, so moving a block never recomputes them.
+
+---
+
+## 5. Text pipeline
+
+**Font stacks** (GitHub CSS → fontconfig):
+- body: `-apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif` → on Linux: Noto Sans
+- mono: `ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace` → Liberation Mono
+- emoji: Noto Color Emoji (CBDT/COLR → RGBA atlas). Math: `:lang=und-zmth` → Latin Modern Math, STIX Two Math as fallback
+- Mermaid: `"trebuchet ms", verdana, arial, sans-serif` (Mermaid's default) → whatever fontconfig resolves
+
+**Fallback:** per-codepoint coverage via FcCharSet down the chain, memoised in a fixed codepoint→font table.
+Grapheme clusters with emoji presentation (VS16, ZWJ sequences, flags, skin tones) go to the emoji font as a whole.
+
+**Itemisation → shaping:** split runs by (font, style, script). HarfBuzz shapes each item. `ShapeCache` key =
+(font_id, size_26_6, features, xxh3(text)) → glyph ids, advances, clusters. Shaping does not depend on width,
+so resizing only re-breaks lines.
+
+**Line breaking:** libunibreak break opportunities → greedy fill (ADR-014). Like GitHub's `word-wrap: break-word`,
+an overlong word breaks at grapheme boundaries. No hyphenation.
+
+**Rasterisation:** FreeType grayscale AA with light hinting *(match GitHub's Chrome-on-Linux look by
+comparison)*. Subpixel x positioning in 4 bins at scale < 2, 1 bin at ≥ 2. Linear-light blending with
+gamma-correct coverage.
+
+**Atlas:** shelf packer with an LRU frame stamp per glyph. When full, evict the oldest shelves. If a single frame
+needs more than fits, draw the rest next frame. The atlas never grows past its cap.
+
+---
+
+## 6. Layout
+
+**Style tokens** are transcribed from a **pinned github-markdown-css** release (vendored, with its version
+recorded). Starting metrics *(verify against the pinned CSS)*:
+- content max-width 980 px, padding 45 px (window ≥ 768 px) / 15 px; base 16 px, line-height 1.5
+- h1 2em / h2 1.5em with padding-bottom .3em + 1 px bottom border; h3 1.25em; h4 1em; h5 .875em; h6 .85em (muted);
+  headings weight 600, line-height 1.25, margin 24 px top / 16 px bottom
+- p, blockquote, ul, ol, dl, table, pre, details: margin-bottom 16 px; first/last child margins zeroed
+- inline code 85 %, padding .2em .4em, radius 6 px, muted background; pre padding 16 px, 85 %, line-height 1.45, radius 6 px
+- blockquote: padding 0 1em, .25em left border, muted fg; alerts: .25em colored left border + octicon title row
+- lists: padding-left 2em, `li + li` margin-top .25em; tables: cell padding 6 px 13 px, 1 px borders, zebra rows
+- hr: height .25em filled with the border color; images: max-width 100 %
+
+**Box model:** vertical stacking with simplified CSS margin collapsing (adjacent siblings → max).
+
+**`layoutBlock(ir, block, content_width_px, scale, style, caches) → LayoutBlock`** is pure, deterministic and
+thread-safe. Output: `height_px`, lines, fragments (glyph runs, rects, images, paths, math boxes), and a hit index.
+Layout never reads colours, so a theme change only redraws (§10).
+
+**Tables:** approximates CSS auto layout. Compute per-column min-content and max-content widths. If Σmax fits,
+use max. Otherwise distribute the spare space proportionally above min. If Σmin overflows, the table keeps Σmin
+and scrolls horizontally, with a per-view offset (GitHub uses `overflow: auto`).
+**Code blocks:** no wrapping; horizontal scroll per block (`:set wrap` soft-wraps them).
+**Images:** the box is reserved from `width`/`height` attributes, or from the intrinsic size once known;
+until then a placeholder shows the alt text.
+**Viewport:** first visible block found by binary search on the prefix-summed y offsets. Visible blocks
+± one screen are drawn.
+**Text positions:** `TextPos { block, byte }` in each block's *rendered text*. Layout maps TextPos ↔ (line, x)
+for hit testing. Caret, selection, search and hints all use it.
+**Huge documents (M9):** lay out the viewport first, estimate the height of off-screen blocks, and refine in the
+background. The scroll anchor keeps the view stable while refining.
+
+---
+
+## 7. Rendering
+
+- One SDL_GPU device shared by all windows, a swapchain per window. VSYNC present (MAILBOX when available).
+- **Primitives** (one instance format, ~48–64 B): `rect` (SDF rounded rect + border), `glyph` (R8 mask or RGBA
+  color page), `image` (texture slot + uv). Plus `path`: pre-tessellated triangles with per-vertex coverage for AA,
+  used for diagram edges/shapes and octicons.
+- **Shaders:** `shaders/quad.{vert,frag}` (one shader that branches on kind) and `shaders/path.{vert,frag}`.
+  GLSL 450 → SPIR-V via `glslang` in a build step, embedded in the binary.
+- **Frame:** only when dirty (input, animation, new layout, asset ready). Build the draw list from visible
+  LayoutBlocks + overlays (selection, search hits, hint labels, caret, tab bar, status line, command line,
+  outline), upload through a preallocated transfer buffer, run one render pass. Overlays use the same primitives.
+- **Animation:** smooth scroll (see §17) requests frames until it settles, then the loop goes back to blocking
+  in `SDL_WaitEvent`.
+- **Headless:** `--render-png out.png --width N` renders the whole document height to an offscreen texture
+  (tiled past the max texture size), reads it back, and writes a PNG (vendored `stb_image_write`).
+  Goldens and agents depend on this.
+- **Chrome:** tab bar (only with > 1 tab), status line (mode · doc · position % · live/stale/deleted indicator),
+  command line, hint labels, outline overlay, toasts. All themed.
+
+---
+
+## 8. Live update and IPC
+
+**Watcher.** One inotify fd. For every open doc, watch its *parent directory* with
+`IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF`.
+A fixed table maps (wd, name) → doc ids. This catches in-place writes (`CLOSE_WRITE`), atomic rename saves
+(`MOVED_TO`) and vim's rename-original-then-create pattern. A deleted file keeps its last render and the
+status line shows "deleted". A 0-byte read of a previously non-empty file with no `CLOSE_WRITE` yet → wait
+for the next event. Local images referenced by the doc are watched too (M5).
+
+**Single instance.** Socket at `$XDG_RUNTIME_DIR/mdr.sock` (fallback `/tmp/mdr-$UID.sock`), mode 0600.
+`mdr file.md` connects → sends `OPEN` → exits 0. If the connection fails with `ECONNREFUSED`, the socket is stale:
+unlink it, bind, and become the instance. `mdr --daemon` starts without a window (used by the nvim plugin).
+
+**Wire protocol v1.** Frame = `u32 LE length (type + payload) | u8 type | payload`. Max frame =
+`doc_bytes_max + 4 KiB`. Paths are absolute UTF-8.
+| type | name | payload |
+|---|---|---|
+| 0x01 | HELLO | u16 protocol version, u8 client kind (cli=0, nvim=1) |
+| 0x02 | OPEN | u8 flags (bit0 new window, bit1 focus) ‖ path |
+| 0x03 | BUFFER | path ‖ 0x00 ‖ u32 changedtick ‖ full buffer text |
+| 0x04 | CURSOR | path ‖ 0x00 ‖ u32 line (1-based) ‖ u32 col |
+| 0x05 | CLOSE | path. The buffer was detached, so revert to the disk contents |
+| 0x06 | FOCUS | path |
+| 0x7F | ERROR | (server → client) UTF-8 message |
+An unknown type or an oversize frame → `ERROR`, then close the connection. The frame parser is fuzzed.
+
+**Source of truth.** While an nvim client streams `BUFFER` for a doc, its contents win. A later disk event is
+applied only if its content hash differs from the last buffer. `CLOSE` reverts to disk.
+
+**Scroll anchoring.** Before swapping in a new layout, record (top-visible block key, offset inside it). After,
+restore it, falling back to the nearest block by source offset. With CURSOR sync: line → block via binary search
+over `src_start`, then scroll just enough to keep that block visible.
+
+**Neovim plugin** (`editors/nvim/lua/mdr/init.lua`): `require("mdr").setup{ auto = true }`. Commands `:MdrOpen`,
+`:MdrClose`, `:MdrToggleSync`. On markdown buffers: `TextChanged`/`TextChangedI` → `BUFFER`, throttled to one
+per 16 ms with a trailing-edge `vim.uv` timer. `CursorMoved`/`CursorMovedI` → `CURSOR` (throttled).
+`BufWritePost` → final `BUFFER`. `BufUnload` → `CLOSE`. Transport: `vim.uv.new_pipe()`; if the socket is missing,
+spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`.
+
+---
+
+## 9. Interaction (vim)
+
+**Object model.** `Doc` (content, shared) ← `View` (per tab: scroll, caret, selection, details open state,
+per-table/code h-scroll, marks, jumplist) ← `Tab` ← `Window` (SDL window, tab list, active tab).
+One doc can be shown in several views.
+
+**Machine** (`src/vim/machine.zig`): pure. Input `Key { code, mods, text }`. State: mode, count, pending prefix
+(`g z [ ] " m ' y`), register. Output `?Command`. The command line (`:`) is parsed by `src/vim/cmdline.zig`.
+Both are covered by exhaustive table-driven tests and never allocate.
+
+**Normal mode (moves the viewport):**
+| keys | action |
+|---|---|
+| `j` `k` / `C-e` `C-y` | scroll one line (count) |
+| `C-d` `C-u` | half page · `C-f` `C-b`: page (`Space` is the leader, so it does not page) |
+| `gg` `G` `{n}%` | top · bottom · percent |
+| `{` `}` | previous / next block · `[[` `]]`: previous / next heading |
+| `/` `?` `n` `N` | incremental smart-case search over rendered text, all matches highlighted |
+| `f` · `F` · `yf` | hint: activate · activate in a new tab · yank the target (URL / code text) |
+| `v` | caret mode at the first visible word |
+| `gt` `gT` `{n}gt` | tabs |
+| `gO` | outline overlay (fuzzy-filter headings) |
+| `C-o` `C-i` · `m{a-z}` `'{a-z}` | jumplist · marks |
+| `za` | toggle the `<details>` under the caret / top of viewport |
+| `C-+` `C--` `C-0` | zoom |
+| `r` | reload from disk · `q`: close view · `Esc`: clear highlights / leave mode |
+| `<leader>t` (`Space t`) | cycle theme: system → dark → light → system (§17) |
+
+**Caret mode:** `h j k l w b e W B E 0 ^ $ gg G { }` move the caret over rendered text; the viewport follows.
+`zz zt zb` position it. `v` starts charwise visual, `V` linewise visual (a line is a *rendered* line).
+`o` swaps the selection ends. `y` yanks the **rendered text** of the selection, `Y` yanks the **Markdown
+source** span behind it (union of the source ranges of the selected blocks/runs). Both go to the clipboard and
+the primary selection (§17).
+`Esc` returns to normal mode.
+
+**Hint mode:** labels from the hint alphabet (§17) go on visible actionables: links, anchors, footnote
+refs/backrefs, code blocks (copy), images (zoom view), diagrams (pan/zoom mode: `hjkl` pan, `+`/`-` zoom,
+`0` reset), `<details>` (toggle), wide tables/code (h-scroll mode). Checkboxes are read-only in v1.
+Typing narrows the labels; a unique match activates.
+
+**Command line:** `:e {path}` (relative to the doc's dir, tab completion) · `:tabnew {path}` · `:win {path}`
+(new OS window) · `:b {n|name}` `:bn` `:bp` `:ls` · `:q` `:qa` · `:reload` ·
+`:set bg=dark|light|system` · `:set remoteimages=on|off` · `:set wrap` · `:set zoom=1.25`.
+
+**Links:** `#anchor` → jump (pushes the jumplist). A relative `.md` → opens in the same view with a jumplist push
+(like `gf`; `C-o` goes back); `F` opens it in a new tab. Other local files and `http(s)`/`mailto` →
+`xdg-open` via `std.process.spawn`, only on an explicit keypress.
+
+**Clipboard:** `SDL_SetClipboardText`; `SDL_SetPrimarySelectionText` on visual selection.
+
+---
+
+## 10. Theme
+
+Modes: `system` (default), `light`, `dark`. At startup, `SDL_GetSystemTheme()`; afterwards
+`SDL_EVENT_SYSTEM_THEME_CHANGED`. On Linux SDL reads the xdg-desktop-portal `org.freedesktop.appearance
+color-scheme` *(verify in M0; the portal on the dev machine answers 1 = dark)*. If SDL reports unknown → light.
+Tokens (`src/style/theme.zig`): canvas default/subtle, fg default/muted, border default/muted, accent,
+neutral muted, the 5 alert colours, and the prettylights syntax palette, for both light and dark, transcribed
+from the pinned github-markdown-css. Colours are applied at draw time only.
+Theme-conditional content (`#gh-dark-mode-only`, `#gh-light-mode-only`,
+`<picture><source media="(prefers-color-scheme: dark)">`) is resolved during layout; those blocks include the
+theme bit in their key.
+
+---
+
+## 11. Syntax highlighting
+
+- Vendored tree-sitter runtime (`lib/src/lib.c`, a single translation unit); `ts_set_allocator` → bounded allocator.
+- **Grammar discovery**, first match wins: `$MDR_GRAMMAR_PATH` (colon-separated) → `$XDG_DATA_HOME/mdr/grammars`
+  → the directory injected by the Nix package wrapper → nvim-treesitter's parser/queries dirs, only if
+  `:set nvimgrammars`. Layout: `<dir>/<lang>.so` (or `libtree-sitter-<lang>.so`) +
+  `<dir>/queries/<lang>/highlights.scm`. Never relative to a document.
+- **ABI check:** grammars with a language ABI version outside the runtime's supported range are skipped,
+  logged once.
+- **Aliases:** `js→javascript`, `ts→typescript`, `sh|shell|zsh|console→bash`, `py→python`, `rs→rust`,
+  `yml→yaml`, `md→markdown`, `c++|cxx→cpp`, `h→c`, `patch→diff`, …
+- **Captures → GitHub prettylights classes** (keyword, string, comment, constant, entity/function, variable,
+  tag, attribute, operator, …) via a mapping table, light and dark. `diff` blocks also get GitHub's
+  inserted/deleted line backgrounds.
+- **Query predicates:** `#eq?` and `#any-of?` in v1. `#match?` needs a small regex subset; until that exists,
+  ignore it and note the result.
+- Runs on workers, cached by (lang, content hash) → spans (byte range, class). A missing grammar falls back to
+  plain monospace with no error.
+
+---
+
+## 12. Math engine
+
+**Syntax (GitHub):** inline `$…$` (the opening `$` is not followed by whitespace; the closing `$` is not preceded
+by whitespace and not followed by a digit) and `` $`…`$ ``. Display `$$…$$`. Fenced ```` ```math ```` blocks.
+`\$` is a literal dollar. Implemented as a cmark-gfm inline extension, so emphasis never sees `_` or `*`
+inside math.
+
+**Pipeline:** tokenize → parse (target = KaTeX's supported-functions list; macro table; environments) →
+math list (ord, op, bin, rel, open, close, punct, inner; fractions, radicals, scripts, accents, over/under,
+delimiters, spacing; styles D/T/S/SS, cramped) → TeX Appendix G layout with constants from the OpenType MATH
+table:
+- `hb_ot_math_get_constant` (AxisHeight, FractionRuleThickness, numerator/denominator shifts and gaps,
+  sub/superscript shifts, ScriptPercentScaleDown, RadicalVerticalGap, …)
+- `hb_ot_math_get_glyph_italics_correction`, `…_top_accent_attachment`, `…_kerning`
+- `hb_ot_math_get_glyph_variants` + `hb_ot_math_get_glyph_assembly` for stretchy delimiters and radicals
+
+Output: `MathBox { width, height, depth, items: [glyph | rule] }`. Inline boxes sit on the text baseline.
+Display boxes are centred, and scroll horizontally if wider than the column.
+
+**Font:** fontconfig `:lang=und-zmth` (Latin Modern Math, then STIX Two Math). Inline size = surrounding text;
+display ≈ 1.2× *(verify against GitHub/MathJax references)*.
+**Errors:** never crash. Show the TeX source in the caution colour; the status line shows the parse error
+when the caret or a hint is on it.
+**Tests:** `tests/math/*.tex` → box-tree snapshots (`.box.txt`), `tests/fixtures/math.md` golden gallery,
+parser fuzzing.
+**7a (core):** ord/op/bin/rel spacing, `\frac`, `\sqrt[n]`, `^ _`, `\left…\right`, Greek, `\mathbf \mathrm
+\mathit \mathbb \mathcal` (Unicode math alphanumerics), accents (`\hat \bar \vec \tilde \dot`), big operators
+with limits, `\text`, spacing, `\operatorname`.
+**7b:** matrix/pmatrix/bmatrix/vmatrix, cases, aligned/align*, gathered, array, `\overbrace`/`\underbrace`,
+`\stackrel`, `\color`, `\boxed`, `\newcommand`.
+
+---
+
+## 13. Mermaid
+
+**Dispatch:** a fenced block with info `mermaid`. Its header keyword picks the diagram type. Unsupported → shown
+as a code block with a small "unsupported diagram type: X" note.
+**Shared infra:** lexer helpers; `Scene { nodes (shape, bounds, label), edges (spline, markers, label),
+clusters, decorations }` → path/rect/glyph primitives. Colours and fonts come from Mermaid's `default` (light)
+and `dark` themes, which is what GitHub shows. Text is measured with our own shaper, which is exact.
+
+**Layered layout** (`src/diagram/layered.zig`, a port of dagre):
+1. acyclic: greedy feedback-arc-set → reverse those edges
+2. rank: network simplex (longest-path init → feasible tight tree → cut values → exchange)
+3. normalize: dummy nodes on edges that span more than one rank
+4. order: DFS init, barycenter sweeps down/up + transpose, stop after 4 sweeps with no improvement
+5. position: Brandes–Köpf (4 alignments, balanced)
+6. route: points through the dummy nodes → `curveBasis` cubic B-spline (as Mermaid does)
+7. `rankdir` TB/BT/LR/RL by coordinate transform
+8. compound graphs (subgraphs) via dagre's nesting-graph approach (M8d)
+
+**Order of diagram types:** flowchart/graph (all common node shapes; `-->`, `---`, `-.->`, `==>`, labels, `o`/`x`
+heads; `classDef`/`style`/`class`/`linkStyle` subset) → sequence (participants/actors, all arrow kinds,
+activations, notes, loop/alt/opt/par, autonumber; own layout) → pie → class → state (v2) → ER → gantt
+(dateFormat subset, sections, tasks; timeline layout) → subgraphs.
+**Performance:** runs on workers, cached by (content hash, font scale). ≤ 5 ms for a 50-node flowchart.
+The previous render stays visible while a re-layout runs.
+**References:** `tools/mermaid-ref.sh` (dev-only, mermaid-cli from the dev shell) renders `tests/mermaid/*.mmd`
+for side-by-side review.
+
+---
+
+## 14. Images, HTML subset, network
+
+**Sources:** local paths (relative to the doc's directory, or `file:`), `https:`, `data:` (base64 PNG/JPEG/SVG).
+`http:` only with `:set insecureimages`.
+**Decoding:** `stb_image` (PNG, JPEG, GIF first frame, BMP) on workers. SVG via the ADR-013 winner.
+Downscale at decode when over `image_pixels_max`.
+**Remote fetch:** `std.http.Client` with the system CA bundle (`Certificate.Bundle.rescan`), 4 fetch workers,
+10 s timeout, ≤ 5 redirects, ≤ `image_encoded_bytes_max`. Disk cache at
+`$XDG_CACHE_HOME/mdr/img/<xxh3(url)>`, capped at 512 MiB with LRU by mtime (ETag revalidation later).
+User-Agent `mdr/<version>` only. `:set remoteimages=off` disables it completely; placeholders then show the alt
+text and host.
+**HTML subset:** a tolerant tokenizer (tags, attributes, entities; comments dropped). The allowlist mirrors
+GitHub's sanitizer:
+`a b blockquote br code dd del details div dl dt em h1–h6 hr i img ins kbd li ol p picture pre q rp rt ruby s
+samp source strike strong sub summary sup table tbody td tfoot th thead tr tt ul var`. Attributes:
+`align alt height href name open src srcset media title width colspan rowspan`. Unknown tags are dropped and their
+text kept. `<details>` is collapsed unless it has `open`. `<p align="center">` / `<div align="center">` → a
+centred block (very common in READMEs).
+
+---
+
+## 15. Security model
+
+- Documents are untrusted. Nothing in them can execute. Every parser is bounded and fuzzed.
+- Only these leave the process: `xdg-open` (only on an explicit keypress), remote image GETs (opt-out), and
+  clipboard writes. No telemetry.
+- Grammars are native code: loaded only from the configured grammar dirs, never from document-relative paths.
+- The IPC socket is 0600 in the user's runtime dir. Frames are length-capped and paths must be absolute.
+
+---
+
+## 16. Testing strategy
+
+- **Unit and snapshot tests** next to the code. Text snapshots: IR dumps, layout box dumps, math box trees,
+  diagram layouts.
+- **Spec structure tests:** CommonMark + GFM spec examples. Compare cmark-gfm's own HTML renderer with
+  `IR → debug-HTML printer` to prove the bridge loses nothing.
+- **Goldens:** `tests/fixtures/` holds commonmark, gfm, tables, alerts, footnotes, code, math, mermaid-*,
+  images, html, a set of real-world READMEs (license-compatible), and a generated 1 MB `huge.md` for benches.
+  Fonts are pinned by the Nix shell (`FONTCONFIG_FILE`) so renders are reproducible.
+- **GitHub references:** `tools/gh-reference.sh` → `gh api markdown -f mode=gfm` → wrapped in the pinned CSS →
+  screenshot via Playwright MCP. Differences we accept are listed in §18.
+- **Benchmarks:** parse MB/s, IR build, shaping MB/s, layout µs per block, frame CPU, cold start
+  (`--first-frame-and-exit`), edit-to-photon (inject `BUFFER`, timestamp → present), binary size, RSS.
+- **Fuzzing:** cmark bridge, HTML tokenizer, TeX parser, Mermaid parsers, IPC frame parser.
+- **Allocation audits:** tests run the frame/input paths with a counting allocator and assert zero allocations.
+
+---
+
+## 17. User-owned decisions (decided by the user, 2026-11-28)
+
+UX choices that depend on personal taste. Agents must not change them. If a new taste question comes up,
+add it here as `TODO` and ask the user.
+
+```text
+yank_semantics:  both: y = rendered text, Y = Markdown source span
+theme_toggle:    "<leader>t", cycles system → dark → light → system
+hint_alphabet:   "fjdkslaghrueiwoqp" (Vimium default)
+smooth_scroll:   on, 120 ms for C-d/C-u/C-f/C-b/gg/G (configurable; 0 = off)
+leader:          "<Space>" (so Space/S-Space are not page keys)
+```
+
+---
+
+## 18. Known differences from GitHub (filled in during M2+)
+
+*(empty until there are reference comparisons)*
