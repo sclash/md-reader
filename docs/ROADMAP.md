@@ -3,9 +3,9 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M0 task 4 (SDL3 window + SDL_GPU swapchain). Tasks 1–3 are done and green.
-Half-done: `tools/golden.zig` only discovers fixtures (rendering + diff come with task 6), and
-`src/main.zig` prints a placeholder line until task 4.
+**Next up:** finish M0. All seven tasks are ticked; tasks 4–7 still need the user's go-ahead to commit. Then the
+M0 milestone review (fresh-context reviewer against the DoD and the exit criteria), fix its findings, tick M0.
+After that, M1.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -49,11 +49,30 @@ Half-done: `tools/golden.zig` only discovers fixtures (rendering + diff come wit
       write, an alignment assert), and Claude wrote it at their request. A benchmark showed the pure address
       method cost 2.7 ns, so they switched to the hybrid in DESIGN §3 (0.9 ns). 24 tests, including one that
       places the base so aligning the offset would fail on every run. Bench: SPSC 1.4 ns, MPSC 12.9 ns, arena 0.9 ns.*
-- [ ] SDL3 window on Wayland, SDL_GPU device + swapchain, clear to the theme's canvas colour, `SDL_WaitEvent`
+- [x] SDL3 window on Wayland, SDL_GPU device + swapchain, clear to the theme's canvas colour, `SDL_WaitEvent`
       loop (idle = 0 % CPU), HiDPI / fractional scale handling.
-- [ ] System theme: `SDL_GetSystemTheme` + `SDL_EVENT_SYSTEM_THEME_CHANGED`. Confirm it follows the portal on Hyprland.
-- [ ] Headless `--render-png` (offscreen texture → readback → `stb_image_write`) working under lavapipe.
-- [ ] `zig build size` prints the stripped ReleaseSmall size.
+      *Code done and green: `platform/{sdl,gpu}.zig` (a `Window` is an SDL window ID, not a pointer),
+      `app/frame_state.zig` (the pure event policy, written by Claude at the user's request; it redraws only
+      on a real change), the drain-then-draw loop. Measured: Wayland + Vulkan + MAILBOX + sRGB target, idle 0 CPU
+      ticks in 5 s, clean exit on SIGTERM. Cold start was 102–114 ms, so the user chose ADR-016 (45–75 ms).
+      Desktop check (Hyprland 0.57, unlocked, run by Claude at the user's request): a focused window reads exactly
+      `0d 11 17` on screen (grim, 1 px; sample ≥ 0.3 s after focusing, because Hyprland fades opacity from 0.7);
+      tiling resizes redraw at Hyprland's size; HDMI-A-1 at 1.25× gives scale 1.25 and 940×500 px for a
+      752×400 window (one `now` line per change), and back to 1; Hyprland's close dispatcher (the Super+Shift+C
+      bind) exits 0.*
+- [x] System theme: `SDL_GetSystemTheme` + `SDL_EVENT_SYSTEM_THEME_CHANGED`. Confirm it follows the portal on Hyprland.
+      *The startup value matches the portal. Live: `gsettings … color-scheme prefer-light` → portal reads 2,
+      mdr logs `now … light` and reads `ff ff ff` on screen; `prefer-dark` → back to dark. A second window
+      with `--theme light` logged nothing and stayed `ff ff ff` while the desktop was dark.*
+- [x] Headless `--render-png` (offscreen texture → readback → PNG) working under lavapipe.
+      *Done: an `R8G8B8A8_UNORM_SRGB` offscreen texture, a download transfer buffer and a fence, with SDL's
+      `offscreen` video driver (works with no display). The PNG encoder is pure Zig (ADR-017, user's choice).
+      All 360 000 pixels are exact in both themes, and lavapipe and Intel give byte-identical files.
+      `zig build golden` renders each fixture × {light, dark} into zig-out/golden/ and diffs it (tolerance
+      2/255 per channel). Swapping the two goldens fails with 1 080 000 differing values.
+      Fixture `empty.md`, goldens inspected.*
+- [x] `zig build size` prints the stripped ReleaseSmall size.
+      *Done since task 2: 186 656 bytes now (6 % of the budget). The PNG path costs 28 KB of it.*
 
 **Exit:** the window opens and follows a live system theme switch · `--render-png` writes a PNG filled with the
 canvas colour · idle CPU is 0 % · `zig build test` is green · size step reports.

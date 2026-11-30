@@ -1,9 +1,16 @@
-//! SDL3 wrapper: the only file that imports `c_sdl`. No SDL type, constant or pointer leaves it.
+//! SDL3 wrapper for windows, events and the system theme. This file and gpu.zig are the only ones
+//! that import `c_sdl`. No SDL type, constant or pointer leaves the platform module. That's why a
+//! `Window` is an SDL window *ID*, not a pointer: IDs are plain integers, events carry them, and
+//! a stale ID resolves to null instead of a dangling pointer.
 //!
 //! Fault model: SDL reports failure through return values plus `SDL_GetError()`. Every call site
 //! here turns that into a Zig error from an explicit error set, and logs the SDL message once.
+//! Thread model: SDL video and events belong to the main thread (SDL_INIT_VIDEO docs), so every
+//! function here must be called from it.
 const std = @import("std");
 const c = @import("c_sdl");
+
+const log = std.log.scoped(.sdl);
 
 pub const Version = struct {
     major: u32,
@@ -34,6 +41,193 @@ fn decodeVersion(number: u32) Version {
     return version;
 }
 
+/// Logs the pending SDL error for `what` (the failing SDL call).
+pub fn logError(comptime what: []const u8) void {
+    log.err(what ++ ": {s}", .{std.mem.span(c.SDL_GetError())});
+}
+
+/// Starts SDL's video (and event) subsystem. Call once, from the main thread, before anything else.
+pub fn init() error{SdlInit}!void {
+    // The identifier becomes the Wayland app_id, which Hyprland window rules match on.
+    // Failing to set metadata only loses that name, so it's logged and not fatal.
+    if (!c.SDL_SetAppMetadata("mdr", "0.0.0", "mdr")) logError("SDL_SetAppMetadata");
+    if (!c.SDL_Init(c.SDL_INIT_VIDEO)) {
+        logError("SDL_Init");
+        return error.SdlInit;
+    }
+}
+
+/// Starts SDL for headless rendering with the offscreen video driver. No compositor or portal
+/// is involved, so a render doesn't depend on the desktop and works without a display.
+pub fn initHeadless() error{SdlInit}!void {
+    if (!c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "offscreen")) logError("SDL_SetHint");
+    try init();
+}
+
+pub fn deinit() void {
+    c.SDL_Quit();
+}
+
+/// Name of the video backend SDL picked ("wayland", "x11", …).
+pub fn videoDriver() []const u8 {
+    const name: ?[*:0]const u8 = c.SDL_GetCurrentVideoDriver();
+    return if (name) |n| std.mem.span(n) else "none";
+}
+
+pub const SizePx = struct {
+    width_px: u32,
+    height_px: u32,
+
+    pub fn isEmpty(size: SizePx) bool {
+        return size.width_px == 0 or size.height_px == 0;
+    }
+};
+
+/// A window, by SDL window ID. Copy it freely: it is just the ID.
+pub const Window = struct {
+    id: u32,
+
+    /// Logical size of a new window, in desktop units (SDL scales it by the display scale).
+    pub const size_default: struct { width: u32, height: u32 } = .{ .width = 1000, .height = 1100 };
+    const size_max = 16_384;
+
+    /// Creates a resizable window. `HIGH_PIXEL_DENSITY` asks for a back buffer at the display's
+    /// real resolution, so a 1.25 fractional scale gives 1250 px for 1000 units instead of a
+    /// blurry upscale by the compositor.
+    pub fn create(title: [:0]const u8, width: u32, height: u32) error{WindowCreate}!Window {
+        std.debug.assert(width > 0 and width <= size_max);
+        std.debug.assert(height > 0 and height <= size_max);
+        const flags: c.SDL_WindowFlags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        const handle = c.SDL_CreateWindow(title.ptr, @intCast(width), @intCast(height), flags) orelse {
+            logError("SDL_CreateWindow");
+            return error.WindowCreate;
+        };
+        const id: u32 = c.SDL_GetWindowID(handle);
+        std.debug.assert(id != 0);
+        return .{ .id = id };
+    }
+
+    pub fn destroy(window: Window) void {
+        c.SDL_DestroyWindow(handleOf(window));
+    }
+
+    /// Size of the drawable area in physical pixels (what the swapchain image will be).
+    pub fn sizePx(window: Window) error{WindowQuery}!SizePx {
+        var width: c_int = 0;
+        var height: c_int = 0;
+        if (!c.SDL_GetWindowSizeInPixels(handleOf(window), &width, &height)) {
+            logError("SDL_GetWindowSizeInPixels");
+            return error.WindowQuery;
+        }
+        return .{ .width_px = clampToU32(width), .height_px = clampToU32(height) };
+    }
+
+    /// Content scale: physical pixels per CSS pixel (1.0, 1.25, 2.0, …). Includes fractional scale.
+    pub fn displayScale(window: Window) f32 {
+        return displayScaleOf(handleOf(window));
+    }
+};
+
+/// The live SDL window behind an ID. Asserts the window still exists: callers only hold IDs of
+/// windows they haven't destroyed yet.
+fn handleOf(window: Window) *c.SDL_Window {
+    const handle: ?*c.SDL_Window = c.SDL_GetWindowFromID(window.id);
+    std.debug.assert(handle != null);
+    return handle.?;
+}
+
+fn displayScaleOf(handle: *c.SDL_Window) f32 {
+    const scale = c.SDL_GetWindowDisplayScale(handle);
+    // 0 means SDL failed to answer. 1.0 is the safe default; it only costs sharpness.
+    if (scale <= 0) {
+        logError("SDL_GetWindowDisplayScale");
+        return 1.0;
+    }
+    return scale;
+}
+
+fn clampToU32(value: c_int) u32 {
+    return @intCast(@max(value, 0));
+}
+
+pub const SystemTheme = enum { unknown, light, dark };
+
+/// What the desktop reports right now (on Linux: the xdg-desktop-portal `color-scheme`).
+pub fn systemTheme() SystemTheme {
+    return switch (c.SDL_GetSystemTheme()) {
+        c.SDL_SYSTEM_THEME_LIGHT => .light,
+        c.SDL_SYSTEM_THEME_DARK => .dark,
+        else => .unknown,
+    };
+}
+
+pub const WindowSize = struct { window: Window, size: SizePx };
+pub const WindowScale = struct { window: Window, scale: f32 };
+
+/// The events mdr reacts to, as plain Zig values. Anything that needs a follow-up query
+/// (scale, theme) is resolved here, so the control plane can fold events with a pure function.
+pub const Event = union(enum) {
+    /// SIGINT/SIGTERM, or the last window was closed (SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE).
+    quit,
+    /// The user or compositor asks to close one window. Whether that ends the app is policy.
+    window_close_requested: Window,
+    /// The window's contents were lost or it was just mapped: it must be drawn again.
+    window_exposed: Window,
+    /// The drawable size in physical pixels changed (resize, or a scale change).
+    window_pixel_size: WindowSize,
+    /// The content scale changed (moved to another monitor, or the scale setting changed).
+    window_display_scale: WindowScale,
+    system_theme: SystemTheme,
+    /// Everything mdr doesn't handle yet (mouse motion, focus, keys until M1, …).
+    other,
+};
+
+/// Blocks until an event arrives. This is how the idle app uses 0 % CPU.
+pub fn waitEvent() error{EventWait}!Event {
+    var raw: c.SDL_Event = undefined;
+    if (!c.SDL_WaitEvent(&raw)) {
+        logError("SDL_WaitEvent");
+        return error.EventWait;
+    }
+    return translate(&raw);
+}
+
+/// Returns the next pending event without blocking, or null when the queue is empty.
+pub fn pollEvent() ?Event {
+    var raw: c.SDL_Event = undefined;
+    if (!c.SDL_PollEvent(&raw)) return null;
+    return translate(&raw);
+}
+
+fn translate(raw: *const c.SDL_Event) Event {
+    switch (raw.type) {
+        c.SDL_EVENT_QUIT => return .quit,
+        c.SDL_EVENT_SYSTEM_THEME_CHANGED => return .{ .system_theme = systemTheme() },
+        c.SDL_EVENT_WINDOW_CLOSE_REQUESTED,
+        c.SDL_EVENT_WINDOW_EXPOSED,
+        c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
+        c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
+        => {},
+        else => return .other,
+    }
+    const window: Window = .{ .id = raw.window.windowID };
+    // An event can outlive its window (queued, then the window was destroyed): drop it.
+    const handle: *c.SDL_Window = c.SDL_GetWindowFromID(window.id) orelse return .other;
+    return switch (raw.type) {
+        c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => .{ .window_close_requested = window },
+        c.SDL_EVENT_WINDOW_EXPOSED => .{ .window_exposed = window },
+        c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => .{ .window_pixel_size = .{
+            .window = window,
+            .size = .{ .width_px = clampToU32(raw.window.data1), .height_px = clampToU32(raw.window.data2) },
+        } },
+        c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED => .{ .window_display_scale = .{
+            .window = window,
+            .scale = displayScaleOf(handle),
+        } },
+        else => unreachable, // The first switch only lets the four window events through.
+    };
+}
+
 test "SDL3 is linked, and runtime matches the translated headers' major version" {
     const linked = versionLinked();
     const compiled = versionCompiled();
@@ -43,4 +237,9 @@ test "SDL3 is linked, and runtime matches the translated headers' major version"
 
 test decodeVersion {
     try std.testing.expectEqual(Version{ .major = 3, .minor = 4, .micro = 20 }, decodeVersion(3_004_020));
+}
+
+test clampToU32 {
+    try std.testing.expectEqual(@as(u32, 0), clampToU32(-5));
+    try std.testing.expectEqual(@as(u32, 1250), clampToU32(1250));
 }

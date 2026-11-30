@@ -19,8 +19,9 @@ Must-haves (from `PROMPT.md`, do not drop any):
 4. **Dark / light** themes, toggleable at runtime. The **default follows the system**.
 
 ## Current status
-M0 in progress: dev shell, build graph and `src/core/` exist. **Start at the "Next up" line in
-`docs/ROADMAP.md`.** All commands below exist; `golden` only discovers fixtures until M0 task 6.
+M0 nearly done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
+`--render-png` and golden diffs exist. **Start at the "Next up" line in `docs/ROADMAP.md`.** All
+commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
@@ -47,12 +48,13 @@ src/main.zig       CLI, single-instance hand-off, starts App
 src/limits.zig     every capacity limit, as comptime constants
 src/core/          bounded arenas, rings, pools, LRU, hashing, asserts, tracing
 src/c/             one tiny .h per C library, fed to translate-c (nothing else lives here)
-src/platform/      SDL3 window/input/clipboard/theme, inotify, IPC socket, fontconfig, xdg-open
+src/platform/      SDL3 window/input/clipboard/theme, SDL_GPU device/swapchain/offscreen (the only SDL importer),
+                   Vulkan driver selection, inotify, IPC socket, fontconfig, xdg-open
 src/md/            cmark-gfm bridge, math/alert/emoji/slug passes, HTML-subset tokenizer, IR
 src/text/          font fallback, HarfBuzz shaping + shape cache, line breaking, glyph atlas
 src/style/         GitHub light/dark tokens, typography metrics, prettylights syntax palette
 src/layout/        layoutBlock(), tables, lists, hit-testing, selection geometry
-src/render/        draw list, SDL_GPU backend, headless PNG output
+src/render/        draw list (pure; platform/gpu.zig submits it), PNG encode/decode
 src/vim/           pure key→command state machine, command-line parser
 src/app/           control plane: docs, views, tabs, windows, command executor, scheduler
 src/highlight/     tree-sitter loader, query → token spans

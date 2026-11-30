@@ -35,6 +35,11 @@ pub const image_pixels_max: u64 = 64_000_000;
 
 // Rendering.
 pub const draw_instances_max: u32 = 262_144;
+/// Headless `--render-png` size. One offscreen texture: Vulkan guarantees only 4096 per side,
+/// but every desktop driver and lavapipe give 16384. Taller documents need tiling (M2).
+/// Readback memory at the maximum: 8192 × 16384 × 4 B = 512 MiB, allocated only in that mode.
+pub const render_png_width_px_max: u32 = 8192;
+pub const render_png_height_px_max: u32 = 16_384;
 
 // Syntax highlighting.
 pub const grammars_max: u32 = 64;
@@ -48,6 +53,8 @@ comptime {
         std.debug.assert(std.math.isPowerOfTwo(capacity));
     }
     std.debug.assert(windows_max <= docs_max);
+    // The download buffer size is a u32.
+    std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);
     // A full atlas pair: 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB).
     std.debug.assert(@as(u64, glyph_atlas_px) * glyph_atlas_px * (1 + 4) == 20 * MiB);

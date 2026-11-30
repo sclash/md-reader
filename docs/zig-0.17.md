@@ -47,6 +47,30 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** stdout: `var w = std.Io.File.Writer.init(.stdout(), io, &buffer); const out = &w.interface;`
   then `out.print(…)`, `out.flush()`. `std.debug.print(fmt, args)` (stderr, no `io`).
   `std.process.exit(status: u8) noreturn`.
+- **[src]** More `std.Io.Dir` (note the argument order, `io` isn't always second):
+  `readFile(dir, io, path, buffer) ![]u8` (whole small file into a buffer, e.g. sysfs attributes),
+  `readFileAlloc(dir, io, path, gpa, .limited(n)) ![]u8`, `writeFile(dir, io, .{ .sub_path, .data })`,
+  `createFile(dir, io, path, .{}) !File`, `createDirPath(dir, io, path)`, `openDirAbsolute(io, path, opts)`,
+  `copyFile(src_dir, src_path, dst_dir, dst_path, io, .{})`. File writer: `std.Io.File.Writer.init(file, io, &buf)`,
+  then `&w.interface`, and `flush()` at the end.
+- **[src]** In-memory I/O: `var w: std.Io.Writer = .fixed(buf)` (full buffer → `error.WriteFailed`),
+  `w.buffered()` = bytes written; `std.Io.Writer.Allocating.init(gpa)` → `.writer`, `.written()`, `deinit()`.
+  `var r: std.Io.Reader = .fixed(bytes)`; `r.readSliceAll(dest)`. Writer helpers: `writeAll`, `writeByte`,
+  `writeInt(T, value, .big)`. `std.mem.writeInt(u32, buf[0..4], v, .big)` / `readInt` for arrays.
+- **[compiled]** Format specifiers: `{t}` prints an enum tag or error name; `{f}` calls
+  `pub fn format(value: T, writer: *std.Io.Writer) std.Io.Writer.Error!void`. `{s:>12}`, `{d:7.2}` work.
+- **[compiled]** `std.log.scoped(.name).err/warn/info/debug(fmt, args)`. Debug builds print `debug`;
+  ReleaseFast/Small drop it.
+- **[src]** Processes: `std.process.run(gpa, io, .{ .argv, .environ_map = &map }) !RunResult{ term, stdout,
+  stderr }`, `term.success()`. Child env: `var map = try init.environ_map.clone(gpa); try map.put(k, v);`
+  (`init.environ_map.get(k) ?[]const u8`).
+- **[src]** Compression (process/Child.zig, compress/flate/): `std.compress.flate.Compress.init(output: *Writer
+  (buffer > 8 B), window: []u8 (≥ flate.max_window_len = 64 KiB), .zlib, .fastest) Writer.Error!Compress`.
+  Write into `&compress.writer`, then `compress.finish()`. Don't move the struct after `init`. It falls back to
+  stored blocks only for blocks without matches, so the output has no tight bound.
+  `flate.Decompress.init(input: *Reader, .zlib, window)` → read from `&decompress.reader`.
+  `std.hash.Crc32` (= CRC-32/ISO-HDLC, PNG's): `.init()`, `update(bytes)`, `final()`, `hash(bytes)`;
+  `std.hash.Adler32` exists.
 
 ## Threads and synchronisation
 - **[src]** `std.Thread.spawn(config, function, args)` still exists. **`std.Thread.Pool` is gone**,
@@ -121,6 +145,11 @@ notes · **[unverified]** inferred, so check it before relying on it.
   (use `@splat`).
 - **[notes]** `@enumFromInt` / `@intFromEnum` deprecated → `@fromBackingInt` / `@backingInt`.
 - **[notes]** `@hasDecl` only sees `pub` declarations.
+- **[compiled]** `std.builtin` is now `std.lang`. `builtin.mode` is `std.lang.Optimize` with tags
+  `.debug, .safe, .fast, .small`. The old names survive as *declarations* (`pub const Debug: @This() = .debug`),
+  so a decl literal like `.ReleaseSafe` works wherever there's a result type (function argument, typed const),
+  which is why `build.zig` code still compiles. In `builtin.mode == .Debug` there is no result type, so it's an
+  enum literal and fails ("no field named 'Debug'"). Write `builtin.mode == .debug`.
 
 ## C interop (translate-c package)
 ```sh
@@ -154,6 +183,15 @@ const sdl: Translator = .init(translate_c, .{
   on unknown flags only under `.force`/debug. It parses `-I -L -l -D` and `-Wl,-rpath,DIR`
   (→ RUNPATH), so the binary runs from the dev shell with no LD_LIBRARY_PATH for linked libs.
   Use the **pkg-config name** (`sdl3`, `freetype2`), not the library name.
+- **[compiled]** translate-c turns C enum *constants* into `c_int`, but enum-typed *parameters* into `c_uint`
+  (the enum type). A runtime-selected value fails ("expected type 'c_uint', found 'c_int'"), so type it:
+  `const mode: c.SDL_GPUPresentMode = if (x) c.SDL_GPU_PRESENTMODE_MAILBOX else c.SDL_GPU_PRESENTMODE_VSYNC;`.
+  `switch (raw.type) { c.SDL_EVENT_QUIT => … }` on a `u32` works, because comptime constants coerce.
+  C structs: `var info = std.mem.zeroes(c.SDL_GPUTextureCreateInfo);` then set fields. C `bool` returns are
+  Zig `bool`, and pointer returns are optional (`orelse`). A `T *const *` parameter takes `&[_]?*T{p}`.
+- **[src]** `std.c` declares `getenv` but **not** `setenv`/`unsetenv`. Declare them:
+  `extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;`
+  (in the module that links libc).
 - **[observed]** Zig also reads Nix's `NIX_LDFLAGS`/`NIX_CFLAGS_COMPILE`, so a dev-shell build's
   RUNPATH lists every dev-shell lib dir (plus `./outputs/out/lib`). Harmless for dev builds. The
   M9 Nix package builds in a derivation, so check its RUNPATH there.
@@ -183,8 +221,12 @@ const sdl: Translator = .init(translate_c, .{
   `b.addWriteFiles()` → `wf.add(sub_path, bytes) LazyPath`; `Module.addAnonymousImport(name, CreateOptions)`.
 - **[observed]** `zig fetch` stores packages as `~/.cache/zig/p/<hash>.tar.gz` (not unpacked).
   `zig build` unpacks dependencies into a **project-local `zig-pkg/`**: keep it in `.gitignore`.
-- **[observed]** A Run step's stdout is shown by `zig build`. A test binary that panics aborts its
-  remaining tests, so use `-Dtest-filter` to run the rest.
+- **[observed]** A Run step's stdout is shown by `zig build`. A panicking test is reported as a crash and
+  the runner goes on with the rest ("2 pass, 9 crash (11 total)"), so one TODO panic doesn't hide other results.
+- **[src]** Tests: `var tmp = std.testing.tmpDir(.{ .iterate = true }); defer tmp.cleanup();` → `tmp.dir`
+  (an `Io.Dir`), with `std.testing.io` as the `io`. Other helpers used: `std.meta.eql`, `std.meta.stringToEnum`,
+  `std.EnumArray(E, T).initFill(v)`, `std.mem.sortUnstable(T, items, {}, lessThan)`,
+  `var list: std.ArrayList(T) = .empty; try list.append(gpa, x);`.
 
 ## Open questions (resolve, then move above with a tag)
 - How to embed build-generated files (SPIR-V shaders) with `@embedFile` under 0.17

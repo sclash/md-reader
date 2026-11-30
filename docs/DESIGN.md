@@ -1,6 +1,6 @@
 # mdr: Design
 
-Status: agreed design, nothing implemented yet. Build order is in `ROADMAP.md`. Agent rules are in `../AGENTS.md`.
+Status: agreed design; M0 (foundation) is being implemented. Build order is in `ROADMAP.md`. Agent rules are in `../AGENTS.md`.
 Numbers marked *(verify)* come from memory or estimates. Confirm them against the source or by measurement
 when you implement, then remove the marker.
 
@@ -41,6 +41,8 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 013 | SVG renderer: **TBD in M5** (lunasvg built with `zig c++` vs plutosvg) | shields.io badges contain `<text>` | never link nixpkgs' libstdc++ `lunasvg` into our libc++ binary |
 | 014 | Greedy line breaking (like browsers), not Knuth–Plass | match GitHub's look, cheaper | — |
 | 015 | Each subsystem is a **named Zig module** with explicit imports in `build.zig` (M0) | the compiler enforces the dependency direction: data plane can't import `app`, and only `platform` (or the one wrapper module) can import a `c_*` translate-c module | one test binary per module root (each module's tests compile against only its own imports). Adding a subsystem means adding a module + its imports + a test root in `build.zig` |
+| 016 | At startup, **narrow the Vulkan loader to the boot GPU's drivers** (`VK_LOADER_DRIVERS_SELECT` from `/sys/class/drm/card*/device/{boot_vga,vendor}`) unless the user set `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` or `VK_LOADER_DRIVERS_SELECT` (M0) | NixOS's Mesa installs 13 Vulkan drivers, and the loader scans all of them on each of the ~10 loader calls inside `SDL_CreateGPUDevice`: 83–92 ms against 27–35 ms with Intel's two (i5-1035G1, ReleaseFast, 5 runs). That alone broke the 100 ms cold-start budget | `platform/vulkan_drivers.zig`, runs before `SDL_Init` (setenv is not thread-safe). Reading sysfs costs 0.07–0.17 ms. If no device can be created with the narrowed set, mdr retries once with every driver. Hybrid laptops get the boot (integrated) GPU, which is what a reader wants |
+| 017 | **PNG encoder in pure Zig** on `std.compress.flate` (zlib) + `std.hash.Crc32`, supersedes "vendored `stb_image_write`" (M0) | 0.17's std has a zlib compressor, so a ~70-line encoder needs no C, no translate-c module and no new dependency. The decoder for the same subset lets the golden diff read our PNGs | `render/png.zig`: 8-bit RGBA, filter 0, one IDAT. Costs 28 KB of binary (ReleaseSmall, measured). `stb_image` for *decoding* document images is still planned for M5 |
 
 ---
 
@@ -88,6 +90,7 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `image_cache_bytes` / `gpu_texture_bytes` | 256 MiB / 256 MiB | LRU |
 | `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
 | `draw_instances_max` | 262 144 per frame | ≈ 12–16 MiB instance buffer |
+| `render_png_width_px_max` / `render_png_height_px_max` | 8192 / 16 384 | headless: one offscreen texture. Taller documents need tiling (M2) |
 | `grammars_max` | 64 | resident tree-sitter languages |
 | `trace_spans_max` | 4096 | per-thread trace ring; oldest spans overwritten and counted as dropped |
 
@@ -240,6 +243,15 @@ background. The scroll anchor keeps the view stable while refining.
 ## 7. Rendering
 
 - One SDL_GPU device shared by all windows, a swapchain per window. VSYNC present (MAILBOX when available).
+  The swapchain is `SDR_LINEAR` (an sRGB format, so blending happens in linear light, §5), with `SDR` as the
+  fallback. Colours stay sRGB-encoded bytes until the GPU boundary, where `platform/gpu.zig` decodes them for an
+  sRGB target. All SDL_GPU calls live in `platform/gpu.zig` (ADR-015: one wrapper per C library). `render/` stays
+  pure: it builds draw lists and encodes PNGs.
+- **Startup (M0, measured, ReleaseFast, i5-1035G1):** GPU select 0.1 ms · `SDL_Init` 5–8 ms · window 0.4 ms ·
+  GPU device 27–38 ms (ADR-016) · swapchain 5–16 ms · first clear-and-present 5–10 ms. Total 45–75 ms before
+  any document work. `mdr --first-frame-and-exit` prints this breakdown.
+- **Hidden windows:** a frame presented while the screen was locked (MAILBOX) returned without blocking. Recheck
+  under VSYNC and on hidden workspaces in M3, where live updates draw while the window may be hidden.
 - **Primitives** (one instance format, ~48–64 B): `rect` (SDF rounded rect + border), `glyph` (R8 mask or RGBA
   color page), `image` (texture slot + uv). Plus `path`: pre-tessellated triangles with per-vertex coverage for AA,
   used for diagram edges/shapes and octicons.
@@ -250,9 +262,12 @@ background. The scroll anchor keeps the view stable while refining.
   outline), upload through a preallocated transfer buffer, run one render pass. Overlays use the same primitives.
 - **Animation:** smooth scroll (see §17) requests frames until it settles, then the loop goes back to blocking
   in `SDL_WaitEvent`.
-- **Headless:** `--render-png out.png --width N` renders the whole document height to an offscreen texture
-  (tiled past the max texture size), reads it back, and writes a PNG (vendored `stb_image_write`).
-  Goldens and agents depend on this.
+- **Headless:** `--render-png out.png --width N [--theme light|dark]` renders the whole document height to an
+  offscreen `R8G8B8A8_UNORM_SRGB` texture (tiled past the max texture size from M2; M0 renders a fixed 400 px),
+  downloads it through a transfer buffer, and writes a PNG (ADR-017). SDL runs with the `offscreen` video
+  driver, so no display or compositor is involved. Headless never asks the desktop for its theme: `system`
+  means light there, so renders are reproducible. Lavapipe and the Intel driver produce byte-identical PNGs for
+  the M0 canvas. Goldens and agents depend on this.
 - **Chrome:** tab bar (only with > 1 tab), status line (mode · doc · position % · live/stale/deleted indicator),
   command line, hint labels, outline overlay, toasts. All themed.
 
@@ -355,7 +370,9 @@ Typing narrows the labels; a unique match activates.
 
 Modes: `system` (default), `light`, `dark`. At startup, `SDL_GetSystemTheme()`; afterwards
 `SDL_EVENT_SYSTEM_THEME_CHANGED`. On Linux SDL reads the xdg-desktop-portal `org.freedesktop.appearance
-color-scheme` *(verify in M0; the portal on the dev machine answers 1 = dark)*. If SDL reports unknown → light.
+color-scheme` over D-Bus. Verified in M0: on the dev machine the portal answers 1 and SDL reports dark at startup
+(a live switch is checked by hand, see ROADMAP M0). If SDL reports unknown → light. A pinned mode ignores theme
+events. Switching back to `system` (M4) asks `SDL_GetSystemTheme()` again, which returns SDL's cached value.
 Tokens (`src/style/theme.zig`): canvas default/subtle, fg default/muted, border default/muted, accent,
 neutral muted, the 5 alert colours, and the prettylights syntax palette, for both light and dark, transcribed
 from the pinned github-markdown-css. Colours are applied at draw time only.

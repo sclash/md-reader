@@ -14,6 +14,12 @@ const Modules = struct {
     c_sdl: *std.Build.Module,
     /// The only importer of `c_*` modules (SDL now; inotify, IPC, fontconfig later).
     platform: *std.Build.Module,
+    /// Data plane: theme tokens and typography. Pure, imports nothing of ours.
+    style: *std.Build.Module,
+    /// Data plane: draw lists and PNG output. Pure; GPU submission lives in `platform`.
+    render: *std.Build.Module,
+    /// Control plane: the event loop, scheduling and commands.
+    app: *std.Build.Module,
     /// Root of the executable (`src/main.zig`). Deliberately has no `c_*` import.
     main: *std.Build.Module,
 };
@@ -40,6 +46,9 @@ pub fn build(b: *std.Build) void {
         .{ "limits", mods.limits },
         .{ "core", mods.core },
         .{ "platform", mods.platform },
+        .{ "style", mods.style },
+        .{ "render", mods.render },
+        .{ "app", mods.app },
         .{ "main", mods.main },
     };
     for (test_roots) |root| {
@@ -48,7 +57,15 @@ pub fn build(b: *std.Build) void {
     }
 
     // zig build golden [-- --update]: headless renders of tests/fixtures/*.md vs tests/golden/*.png.
-    const golden_tool = addTool(b, "golden", "tools/golden.zig", .ReleaseSafe, &.{});
+    // The golden diff decodes PNGs with our own decoder (render/png.zig), built for the host.
+    const render_host = b.createModule(.{
+        .root_source_file = b.path("src/render/render.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const golden_tool = addTool(b, "golden", "tools/golden.zig", .ReleaseSafe, &.{
+        .{ .name = "render", .module = render_host },
+    });
     const golden_run = b.addRunArtifact(golden_tool);
     golden_run.addArtifactArg(exe);
     golden_run.addArgs(&.{ "tests/fixtures", "tests/golden" });
@@ -109,8 +126,20 @@ fn createModules(
             .{ .name = "c_sdl", .module = c_sdl },
         },
     });
-    const main = b.createModule(.{
-        .root_source_file = b.path("src/main.zig"),
+    const style = b.createModule(.{
+        .root_source_file = b.path("src/style/style.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    const render = b.createModule(.{
+        .root_source_file = b.path("src/render/render.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+    });
+    const app = b.createModule(.{
+        .root_source_file = b.path("src/app/app.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
@@ -119,9 +148,28 @@ fn createModules(
             .{ .name = "limits", .module = limits },
             .{ .name = "core", .module = core },
             .{ .name = "platform", .module = platform },
+            .{ .name = "style", .module = style },
+            .{ .name = "render", .module = render },
         },
     });
-    return .{ .limits = limits, .core = core, .c_sdl = c_sdl, .platform = platform, .main = main };
+    const main = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{.{ .name = "app", .module = app }},
+    });
+    return .{
+        .limits = limits,
+        .core = core,
+        .c_sdl = c_sdl,
+        .platform = platform,
+        .style = style,
+        .render = render,
+        .app = app,
+        .main = main,
+    };
 }
 
 /// One C header → one Zig module, linked through pkg-config (the Nix dev shell provides the
