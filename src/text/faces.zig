@@ -24,6 +24,8 @@ pub const FaceTable = struct {
     library: ft.Library,
     opened: [limits.font_faces_max]?Opened,
     failed: std.StaticBitSet(limits.font_faces_max),
+    /// Faces opened so far (the non-null `opened` slots): frame building asserts it doesn't change.
+    opened_count: u32,
 
     pub const Error = hb.Error || ft.Error;
 
@@ -50,10 +52,16 @@ pub const FaceTable = struct {
         table.library = try .init();
         table.opened = @splat(null);
         table.failed = .empty;
+        table.opened_count = 0;
         errdefer table.deinit();
         for (0..fonts.FontSet.primaries_len) |id| {
             table.opened[id] = try Opened.open(&table.library, set.face(@intCast(id)));
+            table.opened_count += 1;
         }
+    }
+
+    pub fn openedCount(table: *const FaceTable) u32 {
+        return table.opened_count;
     }
 
     pub fn deinit(table: *FaceTable) void {
@@ -80,6 +88,7 @@ pub const FaceTable = struct {
         if (!table.failed.isSet(id)) {
             if (Opened.open(&table.library, table.set.face(id))) |opened| {
                 table.opened[id] = opened;
+                table.opened_count += 1;
                 return &table.opened[id].?;
             } else |err| {
                 log.err("cannot open {s} (index {d}): {t}; its text renders as tofu", .{

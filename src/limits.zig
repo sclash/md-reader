@@ -40,8 +40,8 @@ pub const font_faces_max: u32 = 512;
 pub const shape_item_bytes_max: u32 = 4096;
 /// Glyphs one shaped word may produce (some scripts decompose a character into several glyphs).
 pub const shape_glyphs_max: u32 = 2 * shape_item_bytes_max;
-/// Shape cache ring: header + text + 20 B per glyph, ≈ 260 B for an average Latin word, so ≈ 30 k
-/// words. The 57 KB nixpkgs README needs 2 556 entries ≈ 0.66 MiB. Reserved, committed on touch.
+/// Shape cache ring: header + text + 24 B per glyph, ≈ 300 B for an average Latin word, so ≈ 28 k
+/// words. The 57 KB nixpkgs README needs 2 567 entries, 0.75 MiB (measured). Reserved, committed on touch.
 pub const shape_cache_bytes: u64 = 8 * MiB;
 
 // Images.
@@ -51,7 +51,18 @@ pub const image_encoded_bytes_max: u64 = 32 * MiB;
 /// Larger images are downscaled on decode.
 pub const image_pixels_max: u64 = 64_000_000;
 
+// Layout.
+/// A laid-out document's height (and a paragraph's), in physical px. Positions are i32 in 1/64 px:
+/// 2^24 px is 2^30, half the i32 range, and layout checks each sum in i64 before storing it.
+/// ≈ 700 k lines of 24 px: a 32 MiB document of short paragraphs, or a window 1 px wide, can pass it;
+/// what's past it isn't laid out, and the view says so.
+pub const layout_height_px_max: u32 = 1 << 24;
+
 // Rendering.
+/// Device pixel ratio, from the desktop or `--scale`. Below 1/4 a 16 px body would be under 4 px
+/// (the glyph cache needs ≥ 1 px); above 4, glyph sizes stay under the atlas's 1023 px cap.
+pub const display_scale_min: f32 = 0.25;
+pub const display_scale_max: f32 = 4;
 pub const draw_instances_max: u32 = 262_144;
 /// Headless `--render-png` size. One offscreen texture: Vulkan guarantees only 4096 per side,
 /// but every desktop driver and lavapipe give 16384. Taller documents need tiling (M2).
@@ -74,6 +85,9 @@ comptime {
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);
+    // A height in range, in 1/64 px, is at most half the i32 range.
+    std.debug.assert(@as(u64, layout_height_px_max) * 64 <= (std.math.maxInt(i32) + 1) / 2);
+    std.debug.assert(display_scale_min > 0 and display_scale_min < 1 and display_scale_max >= 2);
     // A full atlas pair: 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB).
     std.debug.assert(@as(u64, glyph_atlas_px) * glyph_atlas_px * (1 + 4) == 20 * MiB);
 }

@@ -19,7 +19,7 @@ pub const Rect = quad.Rect;
 
 /// GPU objects as they leave this file: opaque Zig types, so no `c_sdl` type is visible outside
 /// the platform module. Only this file turns them back into SDL pointers (`sdlDevice`, …).
-pub const Device = opaque {};
+pub const Device = quad.Device;
 pub const Texture = opaque {};
 pub const TransferBuffer = opaque {};
 
@@ -31,7 +31,7 @@ pub const FrameResult = enum { presented, skipped };
 pub const Swapchain = struct {
     window: Window,
     present_mode: PresentMode,
-    format: c.SDL_GPUTextureFormat,
+    format: quad.TextureFormat,
 };
 
 pub const Gpu = struct {
@@ -77,7 +77,7 @@ pub const Gpu = struct {
         return .{
             .window = window,
             .present_mode = if (mailbox) .mailbox else .vsync,
-            .format = c.SDL_GetGPUSwapchainTextureFormat(gpu.sdlDevice(), handle),
+            .format = @enumFromInt(c.SDL_GetGPUSwapchainTextureFormat(gpu.sdlDevice(), handle)),
         };
     }
 
@@ -87,12 +87,12 @@ pub const Gpu = struct {
 
     /// The quad pipeline for a window's swapchain (`claimWindow` first).
     pub fn createWindowRenderer(gpu: Gpu, swapchain: Swapchain) error{GpuPipeline}!QuadRenderer {
-        return QuadRenderer.create(gpu.sdlDevice(), swapchain.format);
+        return QuadRenderer.create(gpu.device, swapchain.format);
     }
 
     /// The quad pipeline for offscreen targets (`createOffscreen`).
     pub fn createOffscreenRenderer(gpu: Gpu) error{GpuPipeline}!QuadRenderer {
-        return QuadRenderer.create(gpu.sdlDevice(), Offscreen.format);
+        return QuadRenderer.create(gpu.device, @enumFromInt(Offscreen.format));
     }
 
     /// Draws `frame` into the window and presents it. Blocks until a swapchain image is free,
@@ -116,13 +116,13 @@ pub const Gpu = struct {
             // Minimised or occluded. The atlas rectangles were taken from the pages, so upload them
             // anyway (a skipped upload would leave them missing on the GPU for good), then submit:
             // SDL's own examples submit the buffer in this case.
-            const uploaded = renderer.uploadFrame(command_buffer, frame);
+            const uploaded = renderer.uploadFrame(@ptrCast(command_buffer), frame);
             if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) sdl.logError("SDL_SubmitGPUCommandBuffer");
             try uploaded;
             return .skipped;
         };
         std.debug.assert(width_px > 0 and height_px > 0); // An acquired image always has a size.
-        renderer.record(command_buffer, target, .{ .width_px = width_px, .height_px = height_px }, frame) catch |err| {
+        renderer.record(@ptrCast(command_buffer), @ptrCast(target), .{ .width_px = width_px, .height_px = height_px }, frame) catch |err| {
             // A swapchain texture was acquired, so the buffer can't be cancelled, only submitted.
             _ = c.SDL_SubmitGPUCommandBuffer(command_buffer);
             return err;
@@ -178,7 +178,7 @@ pub const Gpu = struct {
             return error.GpuFrame;
         };
         // No swapchain texture is involved, so cancelling on failure is allowed.
-        renderer.record(command_buffer, offscreen.sdlTexture(), offscreen.size, frame) catch |err| {
+        renderer.record(@ptrCast(command_buffer), @ptrCast(offscreen.sdlTexture()), offscreen.size, frame) catch |err| {
             _ = c.SDL_CancelGPUCommandBuffer(command_buffer);
             return err;
         };
@@ -221,6 +221,32 @@ pub const Gpu = struct {
 
     pub fn unmapOffscreen(gpu: Gpu, offscreen: Offscreen) void {
         c.SDL_UnmapGPUTransferBuffer(gpu.sdlDevice(), offscreen.sdlDownload());
+    }
+
+    /// Draws `frame` into the offscreen target and submits it without waiting or reading back:
+    /// the same CPU work as `presentFrame` minus the swapchain acquire (the frame-CPU bench).
+    pub fn drawOffscreen(gpu: Gpu, offscreen: Offscreen, renderer: *QuadRenderer, frame: Frame) error{GpuFrame}!void {
+        std.debug.assert(!offscreen.size.isEmpty());
+        const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.sdlDevice()) orelse {
+            sdl.logError("SDL_AcquireGPUCommandBuffer");
+            return error.GpuFrame;
+        };
+        renderer.record(@ptrCast(command_buffer), @ptrCast(offscreen.sdlTexture()), offscreen.size, frame) catch |err| {
+            _ = c.SDL_CancelGPUCommandBuffer(command_buffer);
+            return err;
+        };
+        if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) {
+            sdl.logError("SDL_SubmitGPUCommandBuffer");
+            return error.GpuFrame;
+        }
+    }
+
+    /// Blocks until the GPU has finished everything submitted so far.
+    pub fn waitIdle(gpu: Gpu) error{GpuFrame}!void {
+        if (!c.SDL_WaitForGPUIdle(gpu.sdlDevice())) {
+            sdl.logError("SDL_WaitForGPUIdle");
+            return error.GpuFrame;
+        }
     }
 
     fn sdlDevice(gpu: Gpu) *c.SDL_GPUDevice {

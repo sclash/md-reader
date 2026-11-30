@@ -96,9 +96,11 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `shape_cache_entries` | 65 536 | LRU |
 | `font_faces_max` | 512 | primaries + fallback chain; faces past it are dropped with a warning (tofu) |
 | `shape_item_bytes_max` / `shape_glyphs_max` | 4096 / 8192 | one shaped word; longer words and clusters are cut |
-| `shape_cache_bytes` | 8 MiB | shape cache ring, ≈ 30 k Latin words (the 57 KB README needs 0.66 MiB) |
+| `shape_cache_bytes` | 8 MiB | shape cache ring, ≈ 28 k Latin words (the 57 KB README needs 0.75 MiB) |
+| `layout_height_px_max` | 2²⁴ px | a laid-out document (and a paragraph): positions are i32 in 1/64 px. Past it the rest isn't laid out, with a warning (M1 review: an `a\n\n` × 900 000 file overflowed at 900 px) |
 | `image_cache_bytes` / `gpu_texture_bytes` | 256 MiB / 256 MiB | LRU |
 | `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
+| `display_scale_min` / `display_scale_max` | 0.25 / 4 | `--scale` outside is refused; a desktop scale outside is clamped, with a warning |
 | `draw_instances_max` | 262 144 per frame | ≈ 12–16 MiB instance buffer |
 | `render_png_width_px_max` / `render_png_height_px_max` | 8192 / 16 384 | headless: one offscreen texture. Taller documents need tiling (M2) |
 | `grammars_max` | 64 | resident tree-sitter languages |
@@ -200,7 +202,8 @@ math, diagrams, images) are cached by content hash, so moving a block never reco
 **Resolution (module `fonts`, `src/platform/fonts.zig`, M1).** At startup fontconfig resolves 10 primaries
 (body and mono × regular/bold/italic/bold italic, then emoji and math) and the fallback chain: `FcFontSort` of
 the regular body pattern with trim (176 faces in the dev shell, 172 on a full NixOS desktop). Every face gets a
-stable `FaceId`; a chain face equal to a primary reuses the primary's id, so no file is loaded twice. Bold is
+stable `FaceId`; a chain face equal to a primary reuses the primary's id, so no face is opened twice (two faces of
+one file, such as Noto Sans regular and its SemiBold instance, each map it: the page cache shares the bytes). Bold is
 weight 600 (GitHub's semibold): on Noto Sans that's a named instance of the variable font, encoded in FC_INDEX
 bits 16–30 (FreeType's convention). Patterns are built field by field: fontconfig's name syntax reads the `-` in
 `SFMono-Regular` as a point-size separator, and the mono stack then silently resolved to the regular weight.
@@ -223,7 +226,7 @@ Grapheme clusters with emoji presentation (VS16, ZWJ sequences, flags, skin tone
 (the itemizer, M1 task 2).
 
 **Itemisation → shaping (M1, `text/itemize.zig`).** A styled span is cut into *words*: runs of grapheme clusters
-(libunibreak) with one face and one script, ending after each U+0020 (the space stays with its word), at a face or
+(UAX #29, `unibreak.graphemeBreaks`) with one face and one script, ending after each U+0020 (the space stays with its word), at a face or
 script change, or at `shape_item_bytes_max`. Han, Hiragana, Katakana and Bopomofo clusters and emoji clusters are
 words of their own. Common/Inherited clusters join the current word. A cluster takes the face of its first
 codepoint (`FaceMemo`), so marks stay with their base. An emoji-presentation cluster (UTS #51: VS16, a ZWJ followed
@@ -235,10 +238,10 @@ VS15) goes to the emoji face whole. The two properties come from `src/text/emoji
 LTR. A result doesn't depend on the pixel size, so one entry serves body text, headings and every zoom level, and
 the cache key has no size. Layout converts with `units × size_px / upem`. HarfBuzz's OpenType functions don't
 hint, so this loses nothing. Named instances are applied with `hb_font_set_var_named_instance` (HarfBuzz sees only
-the low 16 bits of the face index). The font file is mapped once, by HarfBuzz's blob; FreeType reads the same bytes.
+the low 16 bits of the face index). Each face's file is mapped once, by HarfBuzz's blob; FreeType reads the same bytes.
 
-**`ShapeCache` (`text/shape_cache.zig`).** Key = (face, features, xxh3(word)) → glyph ids, clusters, advances
-and offsets. Word granularity is the user's choice (M1), measured on a 57 KB README (nixpkgs `pkgs/README.md`:
+**`ShapeCache` (`text/shape_cache.zig`).** Key = (face, features, xxh3(word)) → glyph ids, clusters, advances,
+nominal advances (before kerning, for ADR-022's whole-pixel positioning) and offsets. Word granularity is the user's choice (M1), measured on a 57 KB README (nixpkgs `pkgs/README.md`:
 385 paragraphs, 9 142 words, 2 556 distinct) with Noto Sans, ReleaseFast: first open 5.6 ms (5.2 ms shaping whole
 runs), reshaping everything again 0.28 ms (31 ns per word; 5.2 ms without a cache), editing one paragraph ~2 µs
 (estimate; 13 µs for a whole-run reshape). The cost is kerning or ligatures across a space; no paragraph of the
@@ -246,6 +249,11 @@ README changed width. Storage: a log-structured ring (16-byte header, the word's
 glyphs) indexed by an open-addressing table at most half full, with backward-shift deletion. Eviction is FIFO
 with reinsertion: a hit on a record in the older half of the ring moves it to the head, an O(1) approximation of
 LRU. A returned glyph slice is valid until the next cache call; layout copies it right away.
+`zig build bench` (M1 task 6, README): HarfBuzz shapes its 7 858 words in 7.3–8.6 ms uncached (6.6–7.7 MB/s), a
+hit costs 22–24 ns per word (≈ 300 MB/s), and the README's 2 567 distinct words take 0.75 MiB of the ring. A glyph
+is 24 bytes: the nominal advance is stored with it (user's choice, task 6), because looking it up in HarfBuzz on
+every layout (`hb_font_get_glyph_h_advance`, 9.6–10.5 ns, ≈ 15 ns per glyph in context; the estimate was 20–40)
+cost 0.8–1.0 ms of a 2.7 ms layout at 1×. It is computed on a miss, in design units like the rest.
 
 **Line breaking (`text/line_breaks.zig`, M1).** Opportunities follow Chrome (ADR-020): a break after every run
 of spaces, whatever follows; between two printable ASCII characters, Blink's pair table, generated from Chromium
@@ -256,7 +264,26 @@ Measured against Chromium 158 (width-0 divs, every opportunity becomes a line en
 runs (UAX #14 forbids `x !` and `( x`), the minus rule reproduces the 10 measured contexts, and libunibreak agreed
 with Chrome's ICU on 3 707 of 3 708 pairs with a non-ASCII character (`€+` differs). Whole paragraphs: 25 of 25
 (20 README paragraphs and a punctuation-heavy one, 150–640 px) break identically line by line; strict UAX #14 alone
-matched 13 of 20.
+matched 13 of 20. Measured (`zig build bench`, README): 5.7–5.9 ns/byte, of which ≈ 1.7 is libunibreak (13 ns/byte)
+on the 13 % of bytes in paragraphs with any non-ASCII character. A compile-time 16 KiB pair table for all-ASCII
+paragraphs measured 3.45 ns/byte overall but −0.1 ms per README layout, within the run-to-run noise: the branches stay
+(user's choice, task 6). Chunking libunibreak to non-ASCII stretches, as graphemes do, would need UAX #14's
+longer contexts (spaces between pairs, quotation and numeric rules): not attempted.
+
+**Grapheme clusters (`text/unibreak.zig`, M1 task 6).** An ASCII fast path (user's choice): between two ASCII bytes
+a cluster always ends, except CR × LF, so ASCII runs are classified 16 bytes per step and libunibreak sees only the
+non-ASCII stretches, each with one ASCII byte of context on both sides (a rule joining an ASCII character to a
+non-ASCII one, GB9/GB9a/GB9b, depends on that pair alone; GB11–GB13 live inside the stretch). Identical to
+libunibreak on 5 000 random texts of marks, ZWJ sequences, keycaps, flags, Prepend, SpacingMark, Hangul and CR LF.
+Measured on the README (99.7 % ASCII): 0.21 ns/byte instead of 25.7–27.3, the itemizer 7.8 ns/byte instead of 33.
+Fault model: libunibreak 7.0 doesn't validate UTF-8 (a lead byte swallows the next bytes, a sequence cut short by
+the end of the text stops it, leaving the tail unwritten, and the line breaker then writes INDETERMINATE inside the
+text). The wrapper pre-fills its outputs, maps INDETERMINATE to "no break" and sets the last byte itself. A
+swallowed byte may be a hard break (`x E3 \n \n abc` is one line): wrong, but bounded, and unreachable from M2's
+valid UTF-8 (M1 review). Found in
+task 6: a paragraph ending in a truncated sequence crashed Debug builds on an assertion (undefined behaviour in
+release). M2's cmark bridge hands over valid UTF-8 (cmark replaces invalid sequences with U+FFFD); the wrapper
+holds the boundary anyway, and the layout's random test now includes malformed bytes.
 
 **Paragraph layout (`text/lines.zig`, M1).** `lines.layout(pipeline, buffers, text, spans, width, strut)`: spans →
 words (itemizer) → shaped glyphs in one flat array with pen positions as prefix sums in 1/65536 px (HarfBuzz's
@@ -271,12 +298,16 @@ inside one line), lines (glyph, run and byte ranges, width without hanging space
 Chrome's half-leading around the strut (the block's primary font): ascent and descent rounded to whole pixels, half
 the leading floored to a pixel above (Noto Sans at 16/24 px: baseline 18 px; 20/30: 22; 32/48: 36). Every buffer
 belongs to the caller (`lines.Buffers`), so nothing allocates.
-Measured (ReleaseFast, the 57 KB README's 367 paragraphs at 830 px → 717 lines): opportunities 4.9 ns/byte on the
-ASCII path (estimate 1–2: one branchy decision per byte) and 13–16 ns/byte through libunibreak; a warm re-layout
-63–87 ns/byte (3.6–4.9 ms), of which the itemizer takes 38 (libunibreak's grapheme pass 26; the estimate was 5–8)
-and the rest of the pass (advance conversion, greedy fill, runs) ≈ 13, as estimated; cold (first shaping, fallback
-faces opening) 9–16 ms. Task 6 decides on an ASCII fast path for graphemes and a branchless byte-pair table for
-breaks (user's choice: record now, decide with the benches). `zig build atlas-dump -- <prefix> --width <px>` draws a
+Measured (ReleaseFast, the 57 KB README's paragraphs at 830 px, M1 task 4): opportunities 4.9 ns/byte on the ASCII
+path (estimate 1–2) and 13–16 ns/byte through libunibreak; a warm re-layout 63–87 ns/byte (3.6–4.9 ms), of which
+the itemizer took 38 (libunibreak's grapheme pass 26; the estimate was 5–8). After task 6's grapheme fast path and
+cached nominal advances, `zig build bench` measures a warm re-layout at 35–42 ns/byte (2.0–2.4 ms; it was 4.0–4.2 ms
+at 1× and 3.2–3.5 ms above), nearly the same at 1× and above (whole-pixel adds 1–6 ns per glyph, run to run); cold
+(first shaping, fallback faces opening) 8.6–15 ms. The fill is linear in a line's glyphs: it tracks where the line's
+visible part ends instead of rescanning hanging spaces per cut (M1 review: 64 000 spaces took 2 s, now 2.8 ms, a
+bench row). Heights are bounded by `layout_height_px_max` (`error.ParagraphTooTall`), and a hanging glyph's x stops
+there. C0 controls and DEL are hidden and take no width (Blink's TreatAsZeroWidthSpace: fonts map them to a tofu
+box); a tab is hidden and takes the font's space advance (Chrome's `white-space: normal`; tab stops for `pre` in M2). `zig build atlas-dump -- <prefix> --width <px>` draws a
 wrapped paragraph and prints its lines.
 
 **Rasterisation (`text/ft.zig`, M1):** FreeType grayscale AA with light hinting *(match GitHub's Chrome-on-Linux
@@ -370,25 +401,48 @@ background. The scroll anchor keeps the view stable while refining.
   before the copy by the barrier SDL's Vulkan backend puts on the texture (one queue). A frame with no swapchain
   image (minimised) still uploads, or its rectangles would be lost. Everything is created once: the instance
   buffer (12 MiB, `draw_instances_max`), its transfer buffer, a page-sized transfer buffer per page (4 + 16 MiB);
-  host-visible memory is touched only as far as a frame writes. Measured: pipeline 0.4 ms (Mesa's shader cache);
+  host-visible memory is touched only as far as a frame writes. Writes with `cycle = true` give a resource still
+  used by a frame in flight a new internal copy (SDL's contract), so with SDL's default of 2 frames in flight a
+  window holds at most 3 copies: 132 MiB of address space, not 44 (M1 review). Measured peak RSS at the first frame
+  (offscreen, Intel, GPU driver included): 38 MiB empty, 43.6 MiB with the 57 KB README (budget: 60 MB without
+  the driver). RSS while scrolling in a window is measured with M3's tracing. Measured: pipeline 0.4 ms (Mesa's shader cache);
   the process's **first texture** costs 14–15 ms (driver set-up, not size: the 16 MiB page after it costs 1.3 ms).
 - **Frame building (M1, `render/text_draw.zig`, `app/document_view.zig`):** visible paragraphs → glyph quads,
-  epoch = frame number. `Session.buildFrame` asserts that it made no allocation (`core.CountingAllocator` wraps
-  every allocator the app has). A full atlas page skips only the glyphs that miss (cached ones still draw) and
+  epoch = frame number. `Session.buildFrame` asserts that it made no allocation: `core.CountingAllocator` wraps
+  every allocator the app has, and `document_view.Footprint` covers what frame building reaches without one (the
+  used bytes of every arena of the text system and the document, and the faces opened), since none of those
+  structures holds an allocator (M1 review: the counter alone couldn't fail). FreeType's own mallocs while
+  rasterising a new glyph are ADR-005's flagged exception. `zig build bench` checks the same while scrolling.
+  `drawVisible` walks the paragraphs from the top (§6 asks for a binary search: M2's block layout; measured fine
+  for M1, 0.9 ms p99 at 4K on 380 000 paragraphs). A full atlas page skips only the glyphs that miss (cached ones still draw) and
   logs the count (user's choice: skip and report; measured: a page holds 3 500–4 000 distinct 32 px CJK glyphs in
   one frame, a 4K screen at 2× ≈ 4 900 CJK positions, so only near-all-distinct screens overflow).
+- **Frame CPU (M1 task 6, `zig build bench`, enforced):** in-process on the boot GPU, a 3840×2160 offscreen target,
+  the README scrolled top to bottom twice in 240 frames per pass; a frame's CPU = `DocumentView.buildFrame` +
+  `Gpu.drawOffscreen` (record, uploads, submit; the swapchain acquire is left out, as the budget says), with the GPU
+  drained between frames outside the timing. Measured: at 1× (10 400 quads) p50 0.25 ms, p99 0.51–0.52 ms; at 2×
+  (6 100 quads) p50 0.18–0.20 ms, p99 0.36–0.48 ms; 0 allocations. The budget (4 ms) is enforced on the p99.
+- **Glyph upload (M1 task 6, measured, no budget):** the README's first frame rasterises 74–90 glyphs (25–30 µs
+  each, every face's auto-hinter set-up included); the process's first upload costs 2.6–5.3 ms of driver set-up,
+  later ones 0.25 ms. Worst case, one 4K screen of 4 000 distinct CJK ideographs: rasterisation 65 ms (16 µs per
+  glyph), upload of 1.26 MiB of atlas 1.3 ms, GPU 1 ms. So rasterisation, not upload, is what can break the frame
+  budget: a first scroll through a CJK document meeting ≳ 250 new glyphs in one frame passes 4 ms. **Open (M3,
+  with the scheduler and workers):** rasterise ahead of the viewport on a worker, or cap rasterisation per frame
+  and draw the missing glyphs on the next frames (unlike a full atlas, this converges: drawn glyphs stay cached).
 - **Startup (M0, measured, ReleaseFast, i5-1035G1):** GPU select 0.1 ms · `SDL_Init` 5–8 ms · window 0.4 ms ·
   GPU device 27–38 ms (ADR-016) · swapchain 5–16 ms · first clear-and-present 5–10 ms. Total 45–75 ms before
   any document work. `mdr --first-frame-and-exit` prints this breakdown, and `zig build bench` enforces the
-  100 ms budget on the median of 11 runs with SDL's offscreen driver on the real GPU (34 ms; no Wayland
-  handshake, so a few ms low). `-Dbench-window` adds real windows (user's choice, M0 review).
+  100 ms budget on the median of 11 runs with SDL's offscreen driver on the real GPU (M0, empty document: 34 ms;
+  no Wayland handshake, so a few ms low). Since M1 task 6 it opens the 57 KB README (`tests/bench/`). `-Dbench-window` adds real windows (user's choice, M0 review).
 - **Startup (M1 task 5, user's choice):** after the window exists (its size and scale are known), a worker thread
   sets up the text system, reads the document, lays it out and rasterises the first screen's glyphs
   (`DocumentView.warmGlyphs`, which leaves the dirty rectangles for the first frame to upload), while the main
   thread creates the GPU device. ADR-018's driver retry joins the worker before `setenv` (fontconfig calls
   `getenv`). Measured on the 57 KB README (ReleaseFast, offscreen, real GPU): worker 30–35 ms, hidden behind the
   device's 28–38 ms (main thread waits 0–3.5 ms); first frame 4–6 ms; total 50–60 ms (sequential, on a 400-byte
-  fixture: 67–82 ms). Headless runs the same job inline.
+  fixture: 67–82 ms). Headless runs the same job inline. `zig build bench` (task 6, README): median 51.7–52.6 ms.
+  The critical path is now GPU device 28–33 ms, then "pipeline" 17–20 ms (the process's first texture, 14–15 ms
+  of it), then the first frame 4–6 ms; the worker's 28–33 ms stays hidden behind the device.
 - **Hidden windows:** a frame presented while the screen was locked (MAILBOX) returned without blocking. Recheck
   under VSYNC and on hidden workspaces in M3, where live updates draw while the window may be hidden.
 - **Primitives** (one instance format, 48 B): `rect` (SDF rounded rect + border), `glyph` (R8 mask or RGBA
@@ -404,7 +458,8 @@ background. The scroll anchor keeps the view stable while refining.
 - **Animation:** smooth scroll (see §17) requests frames until it settles, then the loop goes back to blocking
   in `SDL_WaitEvent`.
 - **Headless:** `--render-png out.png --width N [--theme light|dark]` renders the whole document height to an
-  offscreen `R8G8B8A8_UNORM_SRGB` texture (tiled past the max texture size from M2; M0 renders a fixed 400 px),
+  offscreen `R8G8B8A8_UNORM` texture holding sRGB-encoded values, as a window's SDR swapchain does (ADR-021); at
+  most 16 384 px tall until M2 tiles it,
   downloads it through a transfer buffer, and writes a PNG (ADR-017) under a temporary name, renamed when complete,
   so a failure never leaves a partial file (the output must be a regular file: not `/dev/stdout`). The document path and `--width` are checked before SDL starts (an
   error costs ~20 ms, not a GPU device). SDL runs with the `offscreen` video
@@ -652,6 +707,9 @@ centred block (very common in READMEs).
   screenshot via Playwright MCP. Differences we accept are listed in §18.
 - **Benchmarks:** parse MB/s, IR build, shaping MB/s, layout µs per block, frame CPU, cold start
   (`--first-frame-and-exit`), edit-to-photon (inject `BUFFER`, timestamp → present), binary size, RSS.
+  Since M1 (`tools/bench*.zig`, on `tests/bench/nixpkgs-readme.md`): core micro-benchmarks, the text stages
+  (graphemes, break opportunities, itemize, shaping uncached and cached, warm layout at 1× and above), frame CPU
+  while scrolling at 4K (enforced) with the first frame's glyph upload, and cold start (enforced).
 - **Fuzzing:** cmark bridge, HTML tokenizer, TeX parser, Mermaid parsers, IPC frame parser.
 - **Allocation audits:** tests run the frame/input paths with a counting allocator and assert zero allocations.
 
@@ -686,5 +744,7 @@ Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - Kerning (M1 task 5): Chrome applies no L–T kerning in Noto Sans where HarfBuzz here applies ≈ 0.18 px per pair
   ("LTLTLTLTLT": 1 px narrower at 1×, 1.6 px at 2×); other kerned pairs at 2× come out up to 0.07 device px per
   pair narrower (AVAV: 0.32 px over 9 pairs). Every non-kerned word measured matches to 1/32 px.
+- Tabs (M1 review): a tab takes one space's advance wherever it reaches layout. Chrome collapses it to a space in
+  normal text (the same), but `pre` blocks advance to tab stops (`tab-size`): M2's code blocks.
 - Glyph tops (M1 task 5): on the fixture at 1×, the ink of each paragraph's second line starts 1 px lower than
   Chrome's (same baselines, same extents). Ink per line: +3–4 % on light, −3–4 % on dark (ADR-021).

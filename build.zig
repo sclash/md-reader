@@ -103,10 +103,16 @@ pub fn build(b: *std.Build) void {
     const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
         .{ .name = "core", .module = fast.core },
         .{ .name = "limits", .module = fast.limits },
+        .{ .name = "text", .module = fast.text },
+        .{ .name = "layout", .module = fast.layout },
+        .{ .name = "render", .module = fast.render },
+        .{ .name = "platform", .module = fast.platform },
+        .{ .name = "app", .module = fast.app },
     });
     const bench_run = b.addRunArtifact(bench_tool);
     bench_run.addArtifactArg(exe_fast);
-    bench_run.addArg("tests/fixtures/empty.md"); // Until M2 draws documents (then a 50 KB README).
+    // The AGENTS.md budgets are set for a 50 KB README (tests/bench/README.md says where it's from).
+    bench_run.addArg("tests/bench/nixpkgs-readme.md");
     if (bench_window) bench_run.addArg("--window");
     bench_run.setCwd(b.path("."));
     bench_run.has_side_effects = true;

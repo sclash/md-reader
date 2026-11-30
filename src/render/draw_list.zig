@@ -3,7 +3,8 @@
 //! `init` (the instance array is sized to `limits.draw_instances_max` there).
 //!
 //! Coordinates are physical pixels with the origin at the target's top-left. Colours are
-//! sRGB-encoded with straight alpha, as the theme stores them; the vertex shader decodes them.
+//! sRGB-encoded with straight alpha, as the theme stores them, and stay encoded to the UNORM target
+//! (ADR-021: nothing decodes them; blending happens on encoded values, as in Chrome).
 //!
 //! Fault model: a full list returns `error.DrawListFull` and keeps what it has, so the frame
 //! still draws everything pushed before the limit. The caller reports it (a limit is never silent).

@@ -21,8 +21,9 @@
 //! Estimates for the hot path: hit = xxh3 of ~11 B (~5 ns) + 1–2 probes into a 1 MiB table
 //! (one likely cache miss) + a header/text compare on the record's line ≈ 20–40 ns; the
 //! measured hash-map stand-in took 31 ns. Miss = HarfBuzz (~0.5 µs fixed + ~0.1 µs/glyph) + one
-//! record copy. Memory: ring and table reserved at init in a `BoundedArena` (9 MiB of address
-//! space), committed on touch; the README's 2 556 words take ≈ 0.66 MiB.
+//! record copy. Measured (`zig build bench`): a hit costs 24 ns per word. Memory: ring and table
+//! reserved at init in a `BoundedArena` (9 MiB of address space), committed on touch; the
+//! README's 2 567 words take 0.75 MiB (24-byte glyphs, with the nominal advance: hb.zig).
 //!
 //! Lifetime: a returned glyph slice is valid until the next `get` or `put` on the cache (either
 //! may evict or move records). Layout copies glyphs into its own block right away.
@@ -304,7 +305,7 @@ const testing = std.testing;
 /// Deterministic fake glyphs for a word: one per byte, id = byte, advance = length.
 fn fakeGlyphs(text: []const u8, out: []Glyph) []Glyph {
     for (text, out[0..text.len], 0..) |byte, *glyph, i| {
-        glyph.* = .{ .id = byte, .cluster = @intCast(i), .x_advance = @intCast(text.len), .x_offset = 0, .y_offset = 0 };
+        glyph.* = .{ .id = byte, .cluster = @intCast(i), .x_advance = @intCast(text.len), .nominal_advance = byte, .x_offset = 0, .y_offset = 0 };
     }
     return out[0..text.len];
 }

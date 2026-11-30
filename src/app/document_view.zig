@@ -64,6 +64,22 @@ pub const TextSystem = struct {
     }
 };
 
+/// What frame building could allocate without a Zig allocator: bumps of the arenas it can reach,
+/// and fallback faces opened (HarfBuzz and FreeType map and malloc). `Session.buildFrame` asserts
+/// it doesn't change, next to the counting allocator (which sees only the app's own allocators).
+/// FreeType's mallocs while rasterising a new glyph are ADR-005's flagged exception.
+pub const Footprint = struct {
+    arena_bytes: usize,
+    faces_opened: u32,
+
+    pub fn of(system: *const TextSystem, view: *const DocumentView) Footprint {
+        var arena_bytes = system.memo.arena.usedBytes() + system.shapes.arena.usedBytes() + system.glyphs.arena.usedBytes() +
+            view.document.arena.usedBytes();
+        for (&system.glyphs.pages) |*page| arena_bytes += page.arena.usedBytes();
+        return .{ .arena_bytes = arena_bytes, .faces_opened = system.faces.openedCount() };
+    }
+};
+
 /// Where a frame goes and how it looks.
 pub const Viewport = struct {
     size: platform.sdl.SizePx,
@@ -100,28 +116,46 @@ pub const DocumentView = struct {
         view.* = undefined;
     }
 
+    pub const LayoutError = error{ ShapeFailed, TooManyGlyphs };
+
     /// Lays the document out again if the content width or the scale changed. Returns the
-    /// document's height including both margins, in physical px.
-    pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) !u32 {
-        assert(scale > 0);
+    /// height of what was laid out, including both margins, in physical px. A document taller than
+    /// `limits.layout_height_px_max` at this width is laid out up to there and the rest is left
+    /// out, with a warning (a limit is never silent); the view still draws what fits.
+    pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
+        assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
         if (width_px != view.laid_width_px or scale != view.laid_scale) {
             const margin_px = marginPx(scale);
             // At least one pixel of text width, however narrow the window.
             const content_px = @max(@as(i64, width_px) - 2 * @as(i64, margin_px), 1);
-            const size_64 = to64(body_css_px, scale);
-            const line_height_64: i32 = @intCast(to64(line_height_css_px, scale));
-            const body_font = system.faces.font(fonts.FontSet.primaryId(.body, .regular));
-            try view.document.layout(system.pipeline(), @intCast(content_px * 64), .{
-                .size_64 = size_64,
-                .line_height_64 = line_height_64,
-                .gap_64 = @intCast(to64(paragraph_gap_css_px, scale)),
-                .strut = .init(body_font, size_64, line_height_64),
-                .positioning = .forScale(scale),
-            });
+            view.document.layout(system.pipeline(), @intCast(content_px * 64), bodyStyle(system, scale)) catch |err| switch (err) {
+                error.DocumentTooTall => log.warn("the document is taller than {d} px at {d} px wide: the last {d} of its {d} paragraphs are left out", .{
+                    limits.layout_height_px_max,           width_px,
+                    view.document.paragraphCount() - view.document.laidCount(), view.document.paragraphCount(),
+                }),
+                error.ParagraphTooTall => unreachable, // `Document.layout` maps it to DocumentTooTall.
+                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+            };
             view.laid_width_px = width_px;
             view.laid_scale = scale;
         }
+        assert(view.document.height_64 <= @as(i64, limits.layout_height_px_max) * 64);
         return 2 * marginPx(view.laid_scale) + @as(u32, @intCast(@divFloor(view.document.height_64 + 63, 64)));
+    }
+
+    /// GitHub's body text at `scale` (physical px), as every paragraph is laid out in M1.
+    pub fn bodyStyle(system: *TextSystem, scale: f32) layout.plain.Style {
+        assert(scale > 0);
+        const size_64 = to64(body_css_px, scale);
+        const line_height_64: i32 = @intCast(to64(line_height_css_px, scale));
+        const body_font = system.faces.font(fonts.FontSet.primaryId(.body, .regular));
+        return .{
+            .size_64 = size_64,
+            .line_height_64 = line_height_64,
+            .gap_64 = @intCast(to64(paragraph_gap_css_px, scale)),
+            .strut = .init(body_font, size_64, line_height_64),
+            .positioning = .forScale(scale),
+        };
     }
 
     /// Builds the frame's draw list and collects the atlas rectangles it rasterised. Nothing
@@ -163,7 +197,7 @@ pub const DocumentView = struct {
         };
         const ink = style.theme.textDefault(viewport.scheme);
         const color: render.draw_list.Rgba8 = .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = ink.a };
-        for (0..view.document.paragraphCount()) |index| {
+        for (0..view.document.laidCount()) |index| {
             const paragraph, const top_64 = view.document.paragraph(index);
             const top_px = margin_px + @divFloor(top_64, 64) - viewport.scroll_px;
             if (top_px >= target.viewport_height_px) break;
@@ -198,6 +232,24 @@ pub fn marginPx(scale: f32) u32 {
 /// CSS px at `scale` in physical 1/64 px.
 fn to64(css_px: comptime_int, scale: f32) u32 {
     return @intFromFloat(@round(@as(f32, css_px) * scale * 64));
+}
+
+test "a document taller than the layout limit keeps the paragraphs that fit" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = try .init("one\n\ntwo\n\nthree");
+    defer view.deinit();
+    var tall = DocumentView.bodyStyle(&system, 1);
+    // Line boxes of 40 % of the limit: two paragraphs fit, the third would pass it.
+    tall.strut.line_height_64 = @intCast(@as(i64, limits.layout_height_px_max) * 64 * 2 / 5);
+    tall.gap_64 = 0;
+    try std.testing.expectError(error.DocumentTooTall, view.document.layout(system.pipeline(), 900 * 64, tall));
+    try std.testing.expectEqual(@as(usize, 2), view.document.laidCount());
+    try std.testing.expectEqual(2 * tall.strut.line_height_64, view.document.height_64);
+    // A normal layout lays out all three again.
+    try view.document.layout(system.pipeline(), 900 * 64, DocumentView.bodyStyle(&system, 1));
+    try std.testing.expectEqual(@as(usize, 3), view.document.laidCount());
 }
 
 test to64 {

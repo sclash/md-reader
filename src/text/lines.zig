@@ -4,6 +4,9 @@
 //! - a line ends at the last opportunity where its text still fits. Spaces at the end of a line
 //!   hang: they don't count toward the width (CSS `white-space: normal`);
 //! - a hard break (LF, CR, VT, FF, NEL, LS, PS) always ends its line, and its glyph is hidden;
+//! - other C0 controls and DEL are hidden and take no width (Blink's TreatAsZeroWidthSpace; fonts
+//!   map them to `.notdef`, a tofu box); a tab is hidden and takes a space's advance, as it does
+//!   in Chrome's `white-space: normal` (tab stops for `pre` are M2's);
 //! - when no opportunity on the line fits (an overlong word), the line ends at the last grapheme
 //!   boundary that fits, and it always holds at least one grapheme.
 //! No hyphenation; a soft hyphen breaks without showing a hyphen (HarfBuzz hides U+00AD).
@@ -21,10 +24,12 @@
 //! device scale ≤ 1 (ADR-022). Outputs in 1/64 px (`_64`). All physical pixels: the display scale
 //! is already in the sizes and the width.
 //!
-//! Estimates (Latin, per byte; task 6 measures): break opportunities 1–2 ns (Chrome's ASCII
-//! table; libunibreak's 13 ns only for non-ASCII text), graphemes 26 ns (measured, libunibreak),
-//! warm word lookups ≈ 6 ns, advance conversion ≈ 8 ns, greedy pass and positions ≈ 5–7 ns.
-//! ≈ 50 ns/byte: 2.8 ms to re-lay out the whole 56 KB README warm.
+//! Measured (`zig build bench`, ReleaseFast, the 57 KB README at 830 px): a warm re-layout costs
+//! 35–42 ns/byte (2.0–2.4 ms), nearly the same at 1× and above (whole-pixel: 1–6 ns more per glyph):
+//! itemizer 7.8 ns, break opportunities 5.9 ns (the ASCII path ≈ 4.6, libunibreak 13 for paragraphs
+//! with non-ASCII text), word lookups ≈ 3.4 ns (24 ns per word), the rest (advance conversion,
+//! greedy fill, runs) ≈ 20 ns. The estimate was ≈ 50 ns/byte; it was 74 before task 6's grapheme
+//! fast path and cached nominal advances.
 //! Memory: the caller owns every buffer (`Buffers`); nothing allocates here. A shape-cache miss
 //! shapes with HarfBuzz (its internal mallocs are ADR-005's flagged exception).
 const std = @import("std");
@@ -70,7 +75,7 @@ pub const Strut = struct {
 
 /// A glyph placed on its line.
 pub const Glyph = struct {
-    /// Glyph index in its run's face, or `hidden` (a hard break: nothing to draw).
+    /// Glyph index in its run's face, or `hidden` (a hard break, a tab or a control: nothing to draw).
     id: u32,
     /// Byte offset in the paragraph's text of the first character the glyph belongs to.
     cluster: u32,
@@ -168,7 +173,9 @@ pub const Piece = struct {
     face: fonts.FaceId,
 };
 
-pub const Error = error{ ShapeFailed, TooManyGlyphs };
+/// `ParagraphTooTall`: its lines would pass `limits.layout_height_px_max` (a huge paragraph in a
+/// very narrow column), where positions in 1/64 px could overflow an i32.
+pub const Error = error{ ShapeFailed, TooManyGlyphs, ParagraphTooTall };
 
 /// How glyph advances are positioned. Chrome on Linux turns subpixel positioning on only above a
 /// device scale of 1; at 1× every advance is the hinted one, a whole pixel (measured in Chromium
@@ -210,7 +217,9 @@ pub fn layout(
     var run_count: u32 = 0;
     var piece: u32 = 0;
     var start: u32 = 0;
+    const height_max_64: i64 = @as(i64, limits.layout_height_px_max) * 64;
     while (start < shaped.glyph_count) : (line_count += 1) {
+        if (@as(i64, line_count + 1) * strut.line_height_64 > height_max_64) return error.ParagraphTooTall;
         const end = pass.lineEnd(start);
         assert(end > start and end <= shaped.glyph_count);
         const run_start = run_count;
@@ -258,23 +267,27 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
             const upem = font.upem;
             for (shaped) |glyph| {
                 const cluster = span_start + word.start + glyph.cluster;
-                const hidden = isHardBreak(text[cluster..]);
+                const invisible = invisibility(text[cluster..]);
                 buffers.pen_16[count] = pen_16;
                 buffers.glyphs[count] = .{
-                    .id = if (hidden) Glyph.hidden else glyph.id,
+                    .id = if (invisible == .visible) glyph.id else Glyph.hidden,
                     .cluster = cluster,
                     .x_64 = scale64(glyph.x_offset, upem, span.size_64),
                     .y_64 = -scale64(glyph.y_offset, upem, span.size_64),
                 };
-                if (!hidden) {
+                if (invisible == .tab) pen_16 += switch (positioning) {
+                    .subpixel => scale16(font.space_advance, upem, span.size_64),
+                    .whole_pixel => roundToPixel16(scale16(font.space_advance, upem, span.size_64)),
+                };
+                if (invisible == .visible) {
                     const advance_16 = scale16(glyph.x_advance, upem, span.size_64);
                     pen_16 += switch (positioning) {
                         .subpixel => advance_16,
                         // Chrome at 1×: the hinted (rounded) advance plus the kerning rounded on its
-                        // own. Reproduces 8 of 9 measured words exactly (ADR-022). One HarfBuzz lookup per
-                        // glyph (estimate 20–40 ns with HVAR; task 6 measures it).
+                        // own. Reproduces 8 of 9 measured words exactly (ADR-022). The nominal advance
+                        // comes from the shape cache (a HarfBuzz lookup here cost ≈ 15 ns per glyph).
                         .whole_pixel => blk: {
-                            const nominal_16 = scale16(font.nominalAdvance(glyph.id), upem, span.size_64);
+                            const nominal_16 = scale16(glyph.nominal_advance, upem, span.size_64);
                             break :blk roundToPixel16(nominal_16) + roundToPixel16(advance_16 - nominal_16);
                         },
                     };
@@ -364,15 +377,21 @@ const Pass = struct {
     /// The greedy decision: the line that starts before glyph `start` ends before the returned
     /// glyph. It takes the last opportunity where the line fits; with none, the last grapheme
     /// boundary that fits (break-word); with neither, the first boundary (one grapheme overflows).
+    /// Linear in the line's glyphs: the end of its visible part is tracked as the line grows, not
+    /// found again for each cut (`visibleWidth` per cut made a run of spaces quadratic: 64 000
+    /// spaces took 2 s, M1 review).
     fn lineEnd(pass: *const Pass, start: u32) u32 {
         assert(start < pass.glyphs.len);
         var last_allow: ?u32 = null;
         var last_fit: ?u32 = null;
+        // After the last glyph of the line so far that doesn't hang: `visibleWidth`'s `last`.
+        var visible_end = start;
         var glyph = start + 1;
         while (glyph <= pass.glyphs.len) : (glyph += 1) {
+            if (!pass.hangs(glyph - 1)) visible_end = glyph;
             const cut = pass.cutBefore(glyph);
             if (cut == .none) continue;
-            if (pass.visibleWidth(start, glyph) > pass.width_16) return last_allow orelse last_fit orelse glyph;
+            if (pass.pen_16[visible_end] - pass.pen_16[start] > pass.width_16) return last_allow orelse last_fit orelse glyph;
             switch (cut) {
                 .none => unreachable,
                 .must => return glyph,
@@ -385,14 +404,31 @@ const Pass = struct {
     }
 
     /// Turns the offsets in `x_64` into positions from the line's left edge (once per line).
+    /// Only hanging spaces run past the line's width, without bound (millions of them overflowed
+    /// an i32, M1 review); they draw nothing, so their position stops at the layout limit.
     fn place(pass: *const Pass, start: u32, end: u32) void {
         assert(start < end and end <= pass.glyphs.len);
         const origin_16 = pass.pen_16[start];
+        const x_max_16: i64 = @as(i64, limits.layout_height_px_max) * 65536;
         for (pass.glyphs[start..end], pass.pen_16[start..end]) |*glyph, pen_16| {
-            glyph.x_64 += to64(pen_16 - origin_16);
+            glyph.x_64 += to64(@min(pen_16 - origin_16, x_max_16));
         }
     }
 };
+
+const Invisibility = enum { visible, tab, zero_width };
+
+/// Whether the character at the start of `text` draws: hard breaks and controls don't (and take
+/// no width), a tab doesn't (and takes a space's width). Everything else is the font's business.
+fn invisibility(text: []const u8) Invisibility {
+    assert(text.len > 0);
+    if (isHardBreak(text)) return .zero_width;
+    return switch (text[0]) {
+        '\t' => .tab,
+        0x00...0x08, 0x0E...0x1F, 0x7F => .zero_width,
+        else => .visible,
+    };
+}
 
 /// UAX #14's hard-break characters (classes BK, CR, LF, NL) at the start of `text`.
 fn isHardBreak(text: []const u8) bool {
@@ -656,7 +692,9 @@ test "layout: random paragraphs at random widths satisfy the greedy invariants" 
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
-    const pieces = [_][]const u8{ "a", "bc", "W", "fi", " ", " ", " ", "-", "x/y", "日", "\u{1F600}", "e\u{0301}", "\n", "\u{00A0}" };
+    // The last three are malformed UTF-8 (a lone continuation byte, sequences cut short): layout
+    // must hold its invariants on any bytes (unibreak.zig's fault model).
+    const pieces = [_][]const u8{ "a", "bc", "W", "fi", " ", " ", " ", "-", "x/y", "日", "\u{1F600}", "e\u{0301}", "\n", "\u{00A0}", "\x80", "\xE3\x81", "\xF0" };
     var prng: std.Random.DefaultPrng = .init(0x6C696E6573); // fixed seed: reproducible
     const random = prng.random();
     var text_buffer: [256]u8 = undefined;
@@ -674,6 +712,74 @@ test "layout: random paragraphs at random widths satisfy the greedy invariants" 
         try expectGreedy(&pass, paragraph.lines);
         try testing.expectEqual(@as(u32, @intCast(text.len)), paragraph.lines[paragraph.lines.len - 1].byte_end);
     }
+}
+
+test "layout: a tab draws nothing and takes a space's width; controls take nothing" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Each pair is laid out in turn (results live in the shared buffers), so compare widths and ids.
+    for ([_][2][]const u8{ .{ "a\tb", "a b" }, .{ "a\x01b", "ab" }, .{ "a\x7Fb\x1Bc", "abc" } }) |pair| {
+        const with = try f.run(pair[0], unbounded);
+        const width_64 = with.lines[0].width_64;
+        for (with.glyphs) |glyph| {
+            const byte = pair[0][glyph.cluster];
+            try testing.expectEqual(byte < 0x20 or byte == 0x7F, glyph.id == Glyph.hidden);
+        }
+        try testing.expectEqual((try f.run(pair[1], unbounded)).lines[0].width_64, width_64);
+    }
+    // At 1×, the tab takes the space's whole-pixel advance.
+    const spans = [_]Span{.{ .end = 3, .format = body, .size_64 = size_16px }};
+    const tab = (try layout(f.pipeline(), &f.buffers, "a\tb", &spans, unbounded, f.strut(), .whole_pixel)).lines[0].width_64;
+    try testing.expectEqual((try layout(f.pipeline(), &f.buffers, "a b", &spans, unbounded, f.strut(), .whole_pixel)).lines[0].width_64, tab);
+}
+
+test "layout: a run of spaces hangs whole, however long" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // The fill used to rescan the run for every cut inside it (quadratic, M1 review).
+    var text: [1000]u8 = @splat(' ');
+    text[0] = 'a';
+    text[text.len - 1] = 'b';
+    const paragraph = try f.run(&text, 100 * 64);
+    try expectLines(&text, paragraph, &.{ text[0 .. text.len - 1], "b" });
+}
+
+test "layout: hanging spaces stop at the layout limit instead of overflowing x" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // ≈ 260 px per space at a 1000 px font: 70 000 of them reach 18 M px, past the 2^24 px clamp.
+    // (130 000 overflowed an i32 in 1/64 px before the clamp, M1 review.)
+    const count = 70_000;
+    var buffers: Buffers = try .init(testing.allocator, count + 1, count + 1);
+    defer buffers.deinit(testing.allocator);
+    const text = try testing.allocator.alloc(u8, count + 1);
+    defer testing.allocator.free(text);
+    @memset(text, ' ');
+    text[count] = 'b';
+    const spans = [_]Span{.{ .end = count + 1, .format = body, .size_64 = 1000 * 64 }};
+    const strut: Strut = .{ .line_height_64 = 1500 * 64, .baseline_64 = 1100 * 64 };
+    const paragraph = try layout(f.pipeline(), &buffers, text, &spans, 100 * 64, strut, .subpixel);
+    const spaces = paragraph.lines[0];
+    try testing.expectEqual(@as(u32, count), spaces.glyph_end);
+    const x_max_64: i32 = @intCast(@as(i64, limits.layout_height_px_max) * 64);
+    try testing.expectEqual(x_max_64, paragraph.glyphs[count - 1].x_64);
+    for (paragraph.glyphs[0..count]) |glyph| try testing.expect(glyph.x_64 >= 0 and glyph.x_64 <= x_max_64);
+}
+
+test "layout: a paragraph taller than the layout limit fails instead of overflowing" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Line boxes of 40 % of the limit: two lines fit, the third would pass it.
+    const tall: Strut = .{ .line_height_64 = @intCast(@as(i64, limits.layout_height_px_max) * 64 * 2 / 5), .baseline_64 = 0 };
+    const two = [_]Span{.{ .end = 2, .format = body, .size_64 = size_16px }};
+    const three = [_]Span{.{ .end = 3, .format = body, .size_64 = size_16px }};
+    // Width 1/64 px: one grapheme per line.
+    try testing.expectEqual(@as(usize, 2), (try layout(f.pipeline(), &f.buffers, "ab", &two, 1, tall, .subpixel)).lines.len);
+    try testing.expectError(error.ParagraphTooTall, layout(f.pipeline(), &f.buffers, "abc", &three, 1, tall, .subpixel));
 }
 
 test "positioning: whole pixels at 1× reproduce Chrome's widths, subpixels its 2× widths" {

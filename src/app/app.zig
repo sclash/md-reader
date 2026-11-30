@@ -9,7 +9,8 @@ const core = @import("core");
 const platform = @import("platform");
 const style = @import("style");
 const render = @import("render");
-const document_view = @import("document_view.zig");
+/// Public for `zig build bench` (frame CPU), which drives a view without a window.
+pub const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const schemeOf = @import("frame_state.zig").schemeOf;
@@ -40,9 +41,10 @@ pub const RenderPng = struct {
     /// Device pixel ratio, as a display's scale (goldens use 1, 1.25 and 2).
     scale: f32 = 1,
 
-    pub const scale_max = 4;
-
+    /// Only after `checkRenderSize`: the width and scale are in range, so the product fits.
     fn widthPhysicalPx(render_png: RenderPng) u32 {
+        assert(render_png.width_px <= limits.render_png_width_px_max);
+        assert(render_png.scale >= limits.display_scale_min and render_png.scale <= limits.display_scale_max);
         return @intFromFloat(@round(@as(f32, @floatFromInt(render_png.width_px)) * render_png.scale));
     }
 };
@@ -148,6 +150,7 @@ const Session = struct {
             return error.DocumentOpen;
         };
         errdefer gpa.free(session.source);
+        assert(session.source.len <= limits.doc_bytes_max);
         session.view = DocumentView.init(session.source) catch |err| {
             log.err("cannot reserve memory to lay out {s}: {t}", .{ path, err });
             return error.OutOfMemory;
@@ -173,12 +176,16 @@ const Session = struct {
         };
     }
 
-    /// Builds the frame and checks the AGENTS.md rule: no allocation while building it.
+    /// Builds the frame and checks the AGENTS.md rule: no allocation while building it. The
+    /// counting allocator sees the app's allocators; the footprint, the arenas and faces that
+    /// frame building can reach without one (`document_view.Footprint`).
     fn buildFrame(session: *Session, viewport: document_view.Viewport) platform.gpu.Frame {
         const allocations = session.counting.count;
+        const footprint: document_view.Footprint = .of(&session.text, &session.view);
         var shortfall: document_view.Shortfall = .{};
         const frame = session.view.buildFrame(&session.text, &session.list, viewport, &shortfall);
         assert(session.counting.count == allocations);
+        assert(std.meta.eql(document_view.Footprint.of(&session.text, &session.view), footprint));
         if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
         if (shortfall.draw_list_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
         return frame;
@@ -207,6 +214,7 @@ const Startup = struct {
 
     fn work(startup: *Startup) Error!void {
         const begin = std.Io.Timestamp.now(startup.io, .awake);
+        assert(!startup.ready); // Runs once.
         try startup.session.init(startup.io, startup.counting, startup.path);
         startup.ready = true;
         const set_up = std.Io.Timestamp.now(startup.io, .awake);
@@ -262,15 +270,41 @@ fn checkDocument(io: std.Io, path: []const u8) Error!void {
 
 /// A limit, not an assert: the width and scale come from the command line.
 fn checkRenderSize(render_png: RenderPng) Error!void {
-    if (!(render_png.scale > 0 and render_png.scale <= RenderPng.scale_max)) {
-        log.err("--scale must be in (0, {d}] (got {d})", .{ RenderPng.scale_max, render_png.scale });
-        return error.RenderTooLarge;
+    const problem = renderSizeProblem(render_png) orelse return;
+    switch (problem) {
+        .scale => log.err("--scale must be in [{d}, {d}] (got {d})", .{ limits.display_scale_min, limits.display_scale_max, render_png.scale }),
+        .width => log.err("--width must be 1..{d} px (got {d})", .{ limits.render_png_width_px_max, render_png.width_px }),
+        .physical_width => log.err("--width × --scale must be 1..{d} px (got {d})", .{ limits.render_png_width_px_max, render_png.widthPhysicalPx() }),
     }
+    return error.RenderTooLarge;
+}
+
+const RenderSizeProblem = enum { scale, width, physical_width };
+
+/// Which bound `render_png` breaks, if any. Each value is checked on its own before they're
+/// multiplied, so no input can overflow the product (a NaN scale fails the first check).
+fn renderSizeProblem(render_png: RenderPng) ?RenderSizeProblem {
+    if (!(render_png.scale >= limits.display_scale_min and render_png.scale <= limits.display_scale_max)) return .scale;
+    if (render_png.width_px == 0 or render_png.width_px > limits.render_png_width_px_max) return .width;
     const width_px = render_png.widthPhysicalPx();
-    if (render_png.width_px == 0 or width_px == 0 or width_px > limits.render_png_width_px_max) {
-        log.err("--width × --scale must be 1..{d} px (got {d})", .{ limits.render_png_width_px_max, width_px });
-        return error.RenderTooLarge;
-    }
+    if (width_px == 0 or width_px > limits.render_png_width_px_max) return .physical_width;
+    return null;
+}
+
+test renderSizeProblem {
+    const at = struct {
+        fn size(width_px: u32, scale: f32) RenderPng {
+            return .{ .output_path = "x.png", .width_px = width_px, .scale = scale };
+        }
+    };
+    try std.testing.expectEqual(null, renderSizeProblem(at.size(900, 1.25)));
+    // Each of these crashed or overflowed before being refused (M1 review).
+    try std.testing.expectEqual(.width, renderSizeProblem(at.size(std.math.maxInt(u32), 1)));
+    try std.testing.expectEqual(.width, renderSizeProblem(at.size(2_000_000_000, 4)));
+    try std.testing.expectEqual(.scale, renderSizeProblem(at.size(900, 0.06)));
+    try std.testing.expectEqual(.scale, renderSizeProblem(at.size(900, std.math.nan(f32))));
+    try std.testing.expectEqual(.width, renderSizeProblem(at.size(0, 1)));
+    try std.testing.expectEqual(.physical_width, renderSizeProblem(at.size(8000, 2)));
 }
 
 /// Creates the device. If narrowing the Vulkan drivers left none that works, retries once with
@@ -377,6 +411,8 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
 }
 
 fn writePng(io: std.Io, gpa: std.mem.Allocator, path: []const u8, size: sdl.SizePx, rgba: []const u8) Error!void {
+    assert(!size.isEmpty());
+    assert(rgba.len == @as(usize, size.width_px) * size.height_px * 4);
     const header: render.png.Header = .{ .width_px = size.width_px, .height_px = size.height_px };
     // One-shot mode: the scratch lives until the process exits (startup allocation, allowed).
     const scratch_bytes = render.png.encodeScratchBytes(header);

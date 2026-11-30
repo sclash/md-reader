@@ -140,6 +140,19 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `free(ctx, memory, alignment, ret_addr) void`. Helpers `Allocator.noResize/noRemap/noFree`.
 - **[src]** `std.Random.DefaultPrng.init(seed)`, `.random().uintLessThan(T, n)`.
 
+## Unicode, enums, vectors, benchmarks
+- **[src]** `std.unicode.utf8Encode(c: u21, out: []u8) error{ Utf8CannotEncodeSurrogateHalf,
+  CodepointTooLarge }!u3` (unicode.zig:44): writes the sequence, returns its length.
+- **[src]** `std.enums.fromInt(comptime E: type, integer: anytype) ?E` (enums.zig:10): a checked
+  integer → enum, `null` when no tag has that value (use it on bytes a C library wrote into an enum array).
+- **[compiled]** SIMD over bytes: `const block: @Vector(16, u8) = text[i..][0..16].*;` then
+  `@reduce(.Or, block >= @as(V, @splat(0x80)))` (a vector compare gives `@Vector(16, bool)`), and
+  `out[i..][0..16].* = @splat(byte)` stores 16 bytes (`text/unibreak.zig`, 0.21 ns/byte).
+- **[src]** `std.mem.doNotOptimizeAway(val: anytype) void` (mem.zig:4873): keeps a benchmark's result alive.
+- **[src]** The test runner fails a test that logs at `.err`, whatever `std.testing.log_level` says
+  (compiler/test_runner.zig:353 counts every `.err` call; `log_level` only filters printing). So test the
+  decision as a pure function and keep the `log.err` in a thin caller (`app.renderSizeProblem`).
+
 ## Linux specifics
 - **[src]** `std.os.linux.inotify_init1(flags)`, `inotify_add_watch(fd, path: [*:0]const u8, mask)`,
   `inotify_rm_watch(fd, wd)` return raw `usize` (decode errors with `std.os.linux.E.init`

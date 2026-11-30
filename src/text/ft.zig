@@ -32,8 +32,8 @@ const assert = std.debug.assert;
 
 pub const Error = error{ FontOpen, GlyphLoad, GlyphTooLarge, OutOfMemory };
 
-/// Horizontal subpixel positions per pixel. DESIGN §5: 4 bins below 2× scale, 1 at 2× and above
-/// (the caller passes bin 0 there).
+/// Horizontal subpixel positions per pixel. DESIGN §5: 4 bins above 1× and below 2×; 1 at ≤ 1×
+/// (whole pixels, ADR-022) and at ≥ 2× (the caller passes bin 0 there).
 pub const subpixel_bins = 4;
 pub const Bin = std.math.IntFittingRange(0, subpixel_bins - 1);
 

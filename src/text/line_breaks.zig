@@ -9,8 +9,10 @@
 //!   Chrome's ICU on 3 707 of 3 708 measured pairs (the exception: `€+`).
 //! A text made only of printable ASCII, spaces, tabs and hard breaks never calls libunibreak.
 //!
-//! Estimates: the ASCII path ≈ 1–2 ns/byte (a branch or two and a table load per byte) instead of
-//! libunibreak's 13 ns/byte (measured, 57 KB README).
+//! Measured (57 KB README, `zig build bench`): 5.9 ns/byte overall; ≈ 4.6 on the ASCII path (the
+//! estimate was 1–2) and 13 through libunibreak for the 13 % of bytes in paragraphs with non-ASCII
+//! text. A compile-time 16 KiB pair table (one load per byte) measured 3.45 ns/byte overall, but
+//! only 0.1 ms per README layout, inside the noise: the branches stay (user's choice, M1 task 6).
 const std = @import("std");
 const unibreak = @import("unibreak.zig");
 const ascii_breaks = @import("ascii_breaks.zig");

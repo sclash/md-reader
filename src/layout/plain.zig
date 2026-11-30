@@ -6,7 +6,10 @@
 //! Memory: one `BoundedArena` per document, reserved at load from the source size and committed
 //! on touch. Re-layout (resize, scale change) reuses the same arrays: nothing allocates after `init`.
 //! Fault model: a paragraph whose glyphs pass the arrays' bound fails with `error.TooManyGlyphs`
-//! (the bounds hold 2 glyphs per byte, as `limits.shape_glyphs_max` does per word).
+//! (the bounds hold 2 glyphs per byte, as `limits.shape_glyphs_max` does per word). A document
+//! taller than `limits.layout_height_px_max` stops at the first paragraph that would pass it, with
+//! `error.DocumentTooTall`. After any error the paragraphs laid out before it stay valid
+//! (`laidCount`), so a caller can still draw them.
 const std = @import("std");
 const limits = @import("limits");
 const core = @import("core");
@@ -47,9 +50,13 @@ pub const Document = struct {
     runs: []lines.Run,
     lines: []lines.Line,
     laid: []Laid,
+    /// Paragraphs laid out by the last `layout`, from the first: all of them unless it failed.
+    laid_count: u32 = 0,
+    /// Of the laid-out paragraphs, ≤ `limits.layout_height_px_max` px.
     height_64: i32 = 0,
 
     pub const InitError = core.BoundedArena.InitError || error{ArenaCapacity};
+    pub const LayoutError = lines.Error || error{ TooManyGlyphs, DocumentTooTall };
 
     /// Collapses and splits `source`, then reserves everything layout will need.
     pub fn init(source: []const u8) InitError!Document {
@@ -90,18 +97,32 @@ pub const Document = struct {
         return document.ends.len;
     }
 
-    /// Lays every paragraph out at `width_64` (physical 1/64 px), stacking them from y = 0.
-    pub fn layout(document: *Document, pipeline: lines.Pipeline, width_64: i32, style: Style) (lines.Error || error{TooManyGlyphs})!void {
+    /// The paragraphs `paragraph` may be asked for: the ones the last `layout` laid out.
+    pub fn laidCount(document: *const Document) usize {
+        return document.laid_count;
+    }
+
+    /// Lays every paragraph out at `width_64` (physical 1/64 px), stacking them from y = 0. Sums are
+    /// checked in i64 against `limits.layout_height_px_max` before they're stored (fault model).
+    pub fn layout(document: *Document, pipeline: lines.Pipeline, width_64: i32, style: Style) LayoutError!void {
         assert(width_64 > 0);
+        document.laid_count = 0;
+        document.height_64 = 0;
+        const height_max_64: i64 = @as(i64, limits.layout_height_px_max) * 64;
         var glyph_count: u32 = 0;
         var run_count: u32 = 0;
         var line_count: u32 = 0;
-        var top_64: i32 = 0;
+        var top_64: i64 = 0;
         var start: u32 = 0;
-        for (document.ends, document.laid) |end, *laid| {
+        for (document.ends, document.laid, 0..) |end, *laid, index| {
             const spans = [_]lines.Span{.{ .end = end - start, .format = .{ .family = .body, .style = .regular }, .size_64 = style.size_64 }};
-            const laid_out = try lines.layout(pipeline, &document.scratch, document.text[start..end], &spans, width_64, style.strut, style.positioning);
+            const laid_out = lines.layout(pipeline, &document.scratch, document.text[start..end], &spans, width_64, style.strut, style.positioning) catch |err| switch (err) {
+                error.ParagraphTooTall => return error.DocumentTooTall,
+                else => |other| return other,
+            };
             if (glyph_count + laid_out.glyphs.len > document.glyphs.len) return error.TooManyGlyphs;
+            const bottom_64 = top_64 + laid_out.height_64;
+            if (bottom_64 > height_max_64) return error.DocumentTooTall;
             // Runs and lines index the paragraph's own glyphs and runs, so plain copies stay valid.
             laid.* = .{
                 .glyph_start = glyph_count,
@@ -110,7 +131,7 @@ pub const Document = struct {
                 .run_end = run_count + @as(u32, @intCast(laid_out.runs.len)),
                 .line_start = line_count,
                 .line_end = line_count + @as(u32, @intCast(laid_out.lines.len)),
-                .top_64 = top_64,
+                .top_64 = @intCast(top_64),
                 .height_64 = laid_out.height_64,
             };
             @memcpy(document.glyphs[laid.glyph_start..laid.glyph_end], laid_out.glyphs);
@@ -119,15 +140,17 @@ pub const Document = struct {
             glyph_count = laid.glyph_end;
             run_count = laid.run_end;
             line_count = laid.line_end;
-            top_64 += laid_out.height_64 + style.gap_64;
+            document.laid_count = @intCast(index + 1);
+            document.height_64 = @intCast(bottom_64);
+            top_64 = bottom_64 + style.gap_64;
             start = end;
         }
-        document.height_64 = if (document.ends.len == 0) 0 else top_64 - style.gap_64;
-        assert(document.height_64 >= 0);
+        assert(document.laid_count == document.ends.len);
     }
 
     /// The paragraph's layout and its top in the document (after `layout`).
     pub fn paragraph(document: *const Document, index: usize) struct { lines.Paragraph, i32 } {
+        assert(index < document.laid_count);
         const laid = document.laid[index];
         return .{ .{
             .glyphs = document.glyphs[laid.glyph_start..laid.glyph_end],

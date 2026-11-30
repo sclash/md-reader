@@ -1,0 +1,273 @@
+//! `zig build bench`, text section: each stage of the text pipeline (DESIGN §5) timed over a
+//! whole document, laid out as M1 does (`layout.plain`: collapsed paragraphs of body text) at a
+//! fixed content width, so the numbers don't depend on a window. Each row is the median of
+//! `passes` passes over the document. No budgets: the rows track the estimates in each module's
+//! header comment (AGENTS.md budgets cover cold start and frames, in bench_frame.zig).
+//! Dev-only, never shipped.
+const std = @import("std");
+const core = @import("core");
+const text = @import("text");
+const layout = @import("layout");
+const app = @import("app");
+const limits = @import("limits");
+
+const TextSystem = app.document_view.TextSystem;
+const DocumentView = app.document_view.DocumentView;
+const assert = std.debug.assert;
+
+/// Odd, so the median is one pass.
+const passes = 21;
+/// The content width (physical px at 1×) DESIGN §5's README numbers were measured at.
+const content_width_px = 830;
+
+pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []const u8) !void {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var document: layout.plain.Document = try .init(source);
+    defer document.deinit();
+    const paragraphs = try arena.alloc([]const u8, document.paragraphCount());
+    var start: u32 = 0;
+    for (document.ends, paragraphs) |end, *paragraph| {
+        paragraph.* = document.text[start..end];
+        start = end;
+    }
+    const bytes = document.text.len;
+    const share = asciiShare(paragraphs, bytes);
+    try out.print("text pipeline: {d} paragraphs, {d} bytes after collapsing ({d:.1} % ASCII, {d:.1} % in all-ASCII " ++
+        "paragraphs), at {d} px; median of {d} passes\n", .{
+        paragraphs.len, bytes, share.ascii_percent, share.all_ascii_percent, content_width_px, passes,
+    });
+
+    // The first layout pays for opening fallback faces and shaping every distinct word.
+    var stage: Layout = .{ .system = &system, .document = &document, .style = DocumentView.bodyStyle(&system, 1) };
+    const cold_ns = try once(io, &stage);
+    const glyphs = stage.glyphCount();
+    const shapes = &system.shapes;
+    try row(out, "layout, cold (fresh caches)", ms(cold_ns), "ms", try note(arena, "shape cache: {d} words, {d:.2} MiB of ring", .{
+        shapes.stats.misses, @as(f64, @floatFromInt(shapes.head - shapes.tail)) / (1024 * 1024),
+    }));
+
+    const scratch = &document.scratch;
+    const graphemes_ns = try median(io, Graphemes{ .paragraphs = paragraphs, .out = scratch.graphemes, .find = text.unibreak.graphemeBreaks });
+    try row(out, "graphemes (ASCII fast path)", perByte(graphemes_ns, bytes), "ns/byte", "");
+    const uax_ns = try median(io, Graphemes{ .paragraphs = paragraphs, .out = scratch.graphemes, .find = text.unibreak.graphemeBreaksUax });
+    try row(out, "graphemes (libunibreak alone, reference)", perByte(uax_ns, bytes), "ns/byte", "");
+    const breaks_ns = try median(io, LineBreaks{ .paragraphs = paragraphs, .out = scratch.line_breaks });
+    try row(out, "break opportunities (Chrome rules)", perByte(breaks_ns, bytes), "ns/byte", "");
+    const itemize_ns = try median(io, Itemize{ .system = &system, .paragraphs = paragraphs, .scratch = scratch });
+    try row(out, "itemize (graphemes + faces + words)", perByte(itemize_ns, bytes), "ns/byte", "");
+
+    const words = try collectWords(arena, &system, paragraphs, scratch);
+    var word_bytes: usize = 0;
+    for (words) |word| word_bytes += word.word.end - word.word.start;
+    const shape_ns = try median(io, ShapeUncached{ .system = &system, .words = words, .out = scratch.shaped });
+    try row(out, "shaping, HarfBuzz (no cache)", mbPerS(word_bytes, shape_ns), "MB/s", try note(arena, "{d} words, {d:.2} ms", .{ words.len, ms(shape_ns) }));
+    const cached_ns = try median(io, ShapeCached{ .system = &system, .words = words, .out = scratch.shaped });
+    try row(out, "shaping, ShapeCache hits", mbPerS(word_bytes, cached_ns), "MB/s", try note(arena, "{d:.1} ns per word", .{perUnit(cached_ns, words.len)}));
+
+    stage.style.positioning = .subpixel;
+    const subpixel_ns = try median(io, &stage);
+    stage.style.positioning = .whole_pixel;
+    const whole_ns = try median(io, &stage);
+    try row(out, "layout, warm (1×: whole-pixel advances)", ms(whole_ns), "ms", try note(arena, "{d:.1} ns/byte, {d} glyphs", .{ perByte(whole_ns, bytes), glyphs }));
+    try row(out, "layout, warm (subpixel advances)", ms(subpixel_ns), "ms", try note(arena, "{d:.1} ns/byte; whole-pixel costs {d:.1} ns/glyph more", .{
+        perByte(subpixel_ns, bytes),
+        (@as(f64, @floatFromInt(whole_ns)) - @as(f64, @floatFromInt(subpixel_ns))) / @as(f64, @floatFromInt(glyphs)),
+    }));
+    var spaces: Spaces = try .init(arena, &system);
+    const spaces_ns = try median(io, &spaces);
+    try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
+    try out.flush();
+}
+
+/// Pathological input that a collapsing document can't produce (M2's `pre` blocks can): a
+/// paragraph of one letter, 64 000 spaces and one letter, at a narrow width. Every space is a
+/// cut, and they all hang.
+const Spaces = struct {
+    system: *TextSystem,
+    text: []const u8,
+    buffers: text.lines.Buffers,
+    spans: [1]text.lines.Span,
+
+    const count = 64_000;
+
+    fn init(arena: std.mem.Allocator, system: *TextSystem) !Spaces {
+        const bytes = try arena.alloc(u8, count + 2);
+        @memset(bytes, ' ');
+        bytes[0] = 'a';
+        bytes[bytes.len - 1] = 'b';
+        const length: u32 = @intCast(bytes.len);
+        return .{
+            .system = system,
+            .text = bytes,
+            .buffers = try .init(arena, length, 2 * length + limits.shape_glyphs_max),
+            .spans = .{.{ .end = length, .format = body, .size_64 = 16 * 64 }},
+        };
+    }
+
+    fn run(stage: *Spaces) !u64 {
+        const strut = DocumentView.bodyStyle(stage.system, 1).strut;
+        const paragraph = try text.lines.layout(stage.system.pipeline(), &stage.buffers, stage.text, &stage.spans, 100 * 64, strut, .subpixel);
+        return paragraph.lines.len;
+    }
+};
+
+/// How much of the text the ASCII fast paths cover: bytes, and bytes in paragraphs that are all ASCII.
+fn asciiShare(paragraphs: []const []const u8, bytes: usize) struct { ascii_percent: f64, all_ascii_percent: f64 } {
+    var ascii: usize = 0;
+    var all_ascii: usize = 0;
+    for (paragraphs) |paragraph| {
+        var count: usize = 0;
+        for (paragraph) |byte| count += @intFromBool(byte < 0x80);
+        ascii += count;
+        if (count == paragraph.len) all_ascii += count;
+    }
+    const total: f64 = @floatFromInt(bytes);
+    return .{ .ascii_percent = 100 * @as(f64, @floatFromInt(ascii)) / total, .all_ascii_percent = 100 * @as(f64, @floatFromInt(all_ascii)) / total };
+}
+
+/// A word with the paragraph it was cut from (`shapeWord` takes both).
+const WordRef = struct { paragraph: []const u8, word: text.itemize.Word };
+
+fn collectWords(arena: std.mem.Allocator, system: *TextSystem, paragraphs: []const []const u8, scratch: *text.lines.Buffers) ![]WordRef {
+    var words: std.ArrayList(WordRef) = .empty;
+    for (paragraphs) |paragraph| {
+        for (text.itemize.itemize(&system.memo, &system.set, body, paragraph, scratch.graphemes, scratch.words)) |word| {
+            try words.append(arena, .{ .paragraph = paragraph, .word = word });
+        }
+    }
+    return words.items;
+}
+
+const body: text.itemize.Format = .{ .family = .body, .style = .regular };
+
+const Graphemes = struct {
+    paragraphs: []const []const u8,
+    out: []u8,
+    find: *const fn (text: []const u8, out: []u8) void,
+
+    fn run(stage: Graphemes) !u64 {
+        var checksum: u64 = 0;
+        for (stage.paragraphs) |paragraph| {
+            stage.find(paragraph, stage.out[0..paragraph.len]);
+            checksum +%= stage.out[paragraph.len / 2];
+        }
+        return checksum;
+    }
+};
+
+const LineBreaks = struct {
+    paragraphs: []const []const u8,
+    out: []text.unibreak.LineBreak,
+
+    fn run(stage: LineBreaks) !u64 {
+        var checksum: u64 = 0;
+        for (stage.paragraphs) |paragraph| {
+            text.line_breaks.find(paragraph, stage.out[0..paragraph.len]);
+            checksum +%= @intFromEnum(stage.out[paragraph.len / 2]);
+        }
+        return checksum;
+    }
+};
+
+const Itemize = struct {
+    system: *TextSystem,
+    paragraphs: []const []const u8,
+    scratch: *text.lines.Buffers,
+
+    fn run(stage: Itemize) !u64 {
+        var checksum: u64 = 0;
+        for (stage.paragraphs) |paragraph| {
+            checksum +%= text.itemize.itemize(&stage.system.memo, &stage.system.set, body, paragraph, stage.scratch.graphemes, stage.scratch.words).len;
+        }
+        return checksum;
+    }
+};
+
+const ShapeUncached = struct {
+    system: *TextSystem,
+    words: []const WordRef,
+    out: []text.hb.Glyph,
+
+    fn run(stage: ShapeUncached) !u64 {
+        var checksum: u64 = 0;
+        for (stage.words) |ref| {
+            const word_text = ref.paragraph[ref.word.start..ref.word.end];
+            checksum +%= (try stage.system.shaper.shape(stage.system.faces.font(ref.word.face), ref.word.script, word_text, stage.out)).len;
+        }
+        return checksum;
+    }
+};
+
+const ShapeCached = struct {
+    system: *TextSystem,
+    words: []const WordRef,
+    out: []text.hb.Glyph,
+
+    fn run(stage: ShapeCached) !u64 {
+        var checksum: u64 = 0;
+        for (stage.words) |ref| {
+            const system = stage.system;
+            checksum +%= (try text.itemize.shapeWord(&system.shapes, &system.shaper, &system.faces, ref.paragraph, ref.word, stage.out)).len;
+        }
+        return checksum;
+    }
+};
+
+const Layout = struct {
+    system: *TextSystem,
+    document: *layout.plain.Document,
+    style: layout.plain.Style,
+
+    fn run(stage: *Layout) !u64 {
+        try stage.document.layout(stage.system.pipeline(), content_width_px * 64, stage.style);
+        return @intCast(stage.document.height_64);
+    }
+
+    fn glyphCount(stage: *const Layout) usize {
+        var count: usize = 0;
+        for (0..stage.document.paragraphCount()) |index| count += stage.document.paragraph(index)[0].glyphs.len;
+        return count;
+    }
+};
+
+/// The median of `passes` runs of `stage.run()`, in ns.
+fn median(io: std.Io, stage: anytype) !u64 {
+    var samples: [passes]u64 = undefined;
+    for (&samples) |*sample| sample.* = try once(io, stage);
+    std.mem.sortUnstable(u64, &samples, {}, std.sort.asc(u64));
+    return samples[passes / 2];
+}
+
+fn once(io: std.Io, stage: anytype) !u64 {
+    const start_ns = core.trace.nowNs(io);
+    std.mem.doNotOptimizeAway(try stage.run());
+    return core.trace.nowNs(io) - start_ns;
+}
+
+fn row(out: *std.Io.Writer, name: []const u8, value: f64, unit: []const u8, extra: []const u8) !void {
+    try out.print("  {s:<44} {d:>9.2} {s:<9} {s}\n", .{ name, value, unit, extra });
+}
+
+fn note(arena: std.mem.Allocator, comptime format: []const u8, args: anytype) ![]const u8 {
+    return std.fmt.allocPrint(arena, format, args);
+}
+
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6;
+}
+
+fn perByte(ns: u64, bytes: usize) f64 {
+    return perUnit(ns, bytes);
+}
+
+fn perUnit(ns: u64, units: usize) f64 {
+    assert(units > 0);
+    return @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(units));
+}
+
+fn mbPerS(bytes: usize, ns: u64) f64 {
+    assert(ns > 0);
+    return @as(f64, @floatFromInt(bytes)) * 1e3 / @as(f64, @floatFromInt(ns));
+}

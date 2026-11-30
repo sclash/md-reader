@@ -2,15 +2,20 @@
 //!
 //! Usage (wired by build.zig): bench <mdr-exe> <document.md> [--window]
 //!
-//! Core micro-benchmarks print ns/op. They have no budget: the numbers are tracked by eye against
-//! the estimates in each module's header comment. The AGENTS.md cold-start budget is enforced: it
-//! runs `mdr --first-frame-and-exit` several times and fails the step when the median is over.
-//! By default SDL's offscreen video driver is used on the real GPU, so no window appears; that
-//! skips the Wayland window handshake and reads a few ms low. `--window` adds a run with real
-//! windows (they flash on screen). Edit-to-photon and frame CPU arrive with M3 and M1.
+//! Sections, in order:
+//! - core micro-benchmarks (ns/op) and the text pipeline's stages on the document
+//!   (bench_text.zig): no budgets, tracked by eye against each module's header estimates;
+//! - frame CPU while scrolling the document at 4K (bench_frame.zig): AGENTS.md budget, enforced;
+//! - cold start: runs `mdr --first-frame-and-exit <document>` several times and enforces the
+//!   AGENTS.md budget on the median. SDL's offscreen video driver is used on the real GPU, so no
+//!   window appears; that skips the Wayland window handshake and reads a few ms low. `--window`
+//!   adds a run with real windows (they flash on screen).
+//! A run over budget fails the step. Edit-to-photon arrives with M3.
 const std = @import("std");
 const core = @import("core");
 const limits = @import("limits");
+const bench_text = @import("bench_text.zig");
+const bench_frame = @import("bench_frame.zig");
 
 const Bench = struct {
     name: []const u8,
@@ -26,7 +31,7 @@ const benches = [_]Bench{
     .{ .name = "bounded_arena alloc 32 B", .operations = 50_000_000, .run = benchArena },
 };
 
-/// AGENTS.md: cold start → first frame ≤ 100 ms (50 KB README; M0 draws no document yet).
+/// AGENTS.md: cold start → first frame ≤ 100 ms (50 KB README).
 const cold_start_ms_max = 100.0;
 /// Odd, so the median is one run. The first run may pay for a cold page cache; the median absorbs it.
 const cold_start_runs = 11;
@@ -57,7 +62,15 @@ pub fn main(init: std.process.Init) !void {
         });
         try out.flush();
     }
-    const cold_start: ColdStart = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document_path = args[2] };
+    const document_path = args[2];
+    const document = std.Io.Dir.cwd().readFileAlloc(io, document_path, arena, .limited(limits.doc_bytes_max)) catch |err| {
+        std.debug.print("bench: cannot read {s}: {t}\n", .{ document_path, err });
+        std.process.exit(2);
+    };
+    try out.print("document: {s} ({d} bytes)\n", .{ document_path, document.len });
+    try bench_text.run(io, arena, out, document);
+    if (try bench_frame.run(io, arena, out, document) == .over_budget) over_budget += 1;
+    const cold_start: ColdStart = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document_path = document_path };
     var failed: u32 = 0;
     for ([_]ColdStart.Mode{ .offscreen, .window }) |mode| {
         if (mode == .window and args.len < 4) continue;
@@ -136,6 +149,11 @@ fn parseTotalMs(stderr: []const u8) ?f64 {
 test parseTotalMs {
     try std.testing.expectEqual(@as(?f64, 52.31), parseTotalMs("  gpu device:   30.10 ms\n       total:   52.31 ms\n"));
     try std.testing.expectEqual(@as(?f64, null), parseTotalMs("error(app): cannot open x.md\n"));
+}
+
+test {
+    _ = bench_text;
+    _ = bench_frame;
 }
 
 fn benchSpsc(operations: u64) u64 {

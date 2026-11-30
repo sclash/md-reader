@@ -32,7 +32,9 @@
 //! Estimates (hot path = `get`, once per drawn glyph): a multiply-shift hash, 1–2 probes into a
 //! 512 KiB table (L2), one pool read and one stamp write ≈ 10–20 ns. 5 000 glyphs on a 4K frame
 //! ≈ 0.1 ms. `insert` (a miss) scans ≤ 512 bands (≈ 1 µs) and copies ≤ one glyph, next to a
-//! rasterisation of 5–50 µs.
+//! rasterisation of 5–50 µs. On a full page it first picks bands to evict (`pickRun`): bands ×
+//! bands per run, ≈ 2 500 steps for 16 px text, at worst 512 × 144 ≈ 74 k for the tallest class
+//! (576 px over 4 px bands), ≈ 70 µs (estimate; M1 review), next to that glyph's rasterisation.
 //! Fault model: no errors after `init` except `error.AtlasFull`. Sizes are preconditions (asserted).
 //! Threads: one owner (the UI thread, which builds frames).
 const std = @import("std");
@@ -544,7 +546,8 @@ pub const Run = struct { start: u16, end: u16 };
 /// (in y order) that are at least `height` tall and contain no shelf used in `epoch`. Picks the
 /// run whose newest use is oldest (pure LRU over runs; a free band counts as never used); on a tie
 /// the shortest run, so fewer glyphs are lost. Null when every run hits a shelf in use.
-/// Cost: O(bands × bands per run) ≈ 512 × 5 for 16 px text; only on a miss with a full page.
+/// Cost: O(bands × bands per run) ≈ 512 × 5 for 16 px text, at worst 512 × 144 for the tallest
+/// class; only on a miss with a full page.
 fn pickRun(bands: []const Atlas.Band, order: []const u16, height: u16, epoch: u32) ?Run {
     var best: ?Run = null;
     var best_newest: u32 = 0;

@@ -9,6 +9,7 @@
 //! function here must be called from it.
 const std = @import("std");
 const c = @import("c_sdl");
+const limits = @import("limits");
 
 const log = std.log.scoped(.sdl);
 
@@ -141,14 +142,17 @@ fn handleOf(window: Window) *c.SDL_Window {
     return handle.?;
 }
 
+/// The window's display scale, always in `limits.display_scale_min..display_scale_max`.
 fn displayScaleOf(handle: *c.SDL_Window) f32 {
     const scale = c.SDL_GetWindowDisplayScale(handle);
     // 0 means SDL failed to answer. 1.0 is the safe default; it only costs sharpness.
-    if (scale <= 0) {
+    if (!(scale > 0)) {
         logError("SDL_GetWindowDisplayScale");
         return 1.0;
     }
-    return scale;
+    const clamped = std.math.clamp(scale, limits.display_scale_min, limits.display_scale_max);
+    if (clamped != scale) log.warn("display scale {d} is outside [{d}, {d}]: drawing at {d}", .{ scale, limits.display_scale_min, limits.display_scale_max, clamped });
+    return clamped;
 }
 
 fn clampToU32(value: c_int) u32 {

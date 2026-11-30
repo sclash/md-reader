@@ -13,9 +13,14 @@
 //! Colours stay sRGB-encoded end to end and targets are UNORM, so the hardware blends encoded
 //! values as Chrome's compositor does (ADR-021: linear-light blending drew text 17–20 % lighter
 //! than GitHub on white).
-//! Memory, all reserved at `create`: instance buffer 12 MiB on the GPU plus its 12 MiB transfer
+//! Memory, reserved at `create`: instance buffer 12 MiB on the GPU plus its 12 MiB transfer
 //! buffer, one transfer buffer per atlas page as large as the page (4 + 16 MiB), so a frame can
-//! always upload a full page. Host-visible memory is touched only as far as a frame writes it.
+//! always upload a full page: 44 MiB. Written with `cycle = true` (all but the atlas textures),
+//! SDL gives a resource still used by a frame in flight a new internal copy (SDL_gpu.h, "cycle"):
+//! with SDL's default of 2 frames in flight, at most 3 copies, 132 MiB of address space in a
+//! window (one frame at a time offscreen). Host-visible memory is touched only as far as a frame
+//! writes it. Measured peak RSS at the first frame (offscreen, Intel, driver included): 38 MiB
+//! for an empty document, 43.6 MiB for the 57 KB README.
 //! Fault model: creation failures are logged and fatal (no pipeline, no reader); a failed map
 //! or pass begin during a frame is `error.GpuFrame`.
 const std = @import("std");
@@ -49,6 +54,12 @@ pub const Frame = struct {
     clear_srgba: [4]u8,
 };
 
+/// What the rest of the program sees of SDL's GPU objects (gpu.zig casts its own SDL pointers to
+/// these): opaque handles and our own enum, so no SDL type is visible outside `platform`.
+pub const Device = opaque {};
+pub const CommandBuffer = opaque {};
+/// An `SDL_GPUTextureFormat` value, opaque to callers.
+pub const TextureFormat = enum(c.SDL_GPUTextureFormat) { _ };
 pub const Pipeline = opaque {};
 pub const Buffer = opaque {};
 pub const Sampler = opaque {};
@@ -65,7 +76,7 @@ const Uniforms = extern struct {
 };
 
 pub const QuadRenderer = struct {
-    device: *c.SDL_GPUDevice,
+    device: *Device,
     pipeline: *Pipeline,
     sampler: *Sampler,
     instance_buffer: *Buffer,
@@ -76,10 +87,12 @@ pub const QuadRenderer = struct {
     pub const instance_bytes_max: u32 = limits.draw_instances_max * @sizeOf(Instance);
 
     /// `target_format` must be a UNORM format (ADR-021: blending happens on encoded values).
-    pub fn create(device: *c.SDL_GPUDevice, target_format: c.SDL_GPUTextureFormat) error{GpuPipeline}!QuadRenderer {
+    pub fn create(handle: *Device, target: TextureFormat) error{GpuPipeline}!QuadRenderer {
+        const device: *c.SDL_GPUDevice = @ptrCast(handle);
+        const target_format = @intFromEnum(target);
         assert(target_format != c.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB and target_format != c.SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM_SRGB);
         var renderer: QuadRenderer = undefined;
-        renderer.device = device;
+        renderer.device = handle;
         renderer.pipeline = @ptrCast(try createPipeline(device, target_format));
         errdefer c.SDL_ReleaseGPUGraphicsPipeline(device, renderer.sdlPipeline());
         var sampler_info = std.mem.zeroes(c.SDL_GPUSamplerCreateInfo);
@@ -112,7 +125,7 @@ pub const QuadRenderer = struct {
     }
 
     pub fn destroy(renderer: *QuadRenderer) void {
-        const device = renderer.device;
+        const device = renderer.sdlDevice();
         for (renderer.pages, renderer.page_uploads) |page, upload| {
             c.SDL_ReleaseGPUTexture(device, @ptrCast(page));
             c.SDL_ReleaseGPUTransferBuffer(device, @ptrCast(upload));
@@ -128,17 +141,18 @@ pub const QuadRenderer = struct {
     /// `target` (`size` px). On error the caller cancels or submits the buffer as SDL allows.
     pub fn record(
         renderer: *QuadRenderer,
-        command_buffer: *c.SDL_GPUCommandBuffer,
-        target: *c.SDL_GPUTexture,
+        commands: *CommandBuffer,
+        target: *Texture,
         size: sdl.SizePx,
         frame: Frame,
     ) error{GpuFrame}!void {
+        const command_buffer: *c.SDL_GPUCommandBuffer = @ptrCast(commands);
         assert(frame.instances.len <= limits.draw_instances_max);
         assert(!size.isEmpty());
-        try renderer.uploadFrame(command_buffer, frame);
+        try renderer.uploadFrame(commands, frame);
 
         var color_target = std.mem.zeroes(c.SDL_GPUColorTargetInfo);
-        color_target.texture = target;
+        color_target.texture = @ptrCast(target);
         color_target.clear_color = clearColor(frame.clear_srgba);
         color_target.load_op = c.SDL_GPU_LOADOP_CLEAR;
         color_target.store_op = c.SDL_GPU_STOREOP_STORE;
@@ -162,7 +176,8 @@ pub const QuadRenderer = struct {
 
     /// The copy pass: instances, then each page's dirty rectangles packed row by row. `record`
     /// calls it; call it alone for a frame that can't be drawn (no swapchain image).
-    pub fn uploadFrame(renderer: *QuadRenderer, command_buffer: *c.SDL_GPUCommandBuffer, frame: Frame) error{GpuFrame}!void {
+    pub fn uploadFrame(renderer: *QuadRenderer, commands: *CommandBuffer, frame: Frame) error{GpuFrame}!void {
+        const command_buffer: *c.SDL_GPUCommandBuffer = @ptrCast(commands);
         const has_pages = frame.pages[0].dirty.len > 0 or frame.pages[1].dirty.len > 0;
         if (frame.instances.len == 0 and !has_pages) return;
         const copy_pass = c.SDL_BeginGPUCopyPass(command_buffer) orelse {
@@ -174,7 +189,7 @@ pub const QuadRenderer = struct {
             const bytes = std.mem.sliceAsBytes(frame.instances);
             const mapped = try renderer.map(renderer.instance_upload, bytes.len);
             @memcpy(mapped, bytes);
-            c.SDL_UnmapGPUTransferBuffer(renderer.device, @ptrCast(renderer.instance_upload));
+            c.SDL_UnmapGPUTransferBuffer(renderer.sdlDevice(), @ptrCast(renderer.instance_upload));
             const source: c.SDL_GPUTransferBufferLocation = .{ .transfer_buffer = @ptrCast(renderer.instance_upload), .offset = 0 };
             const destination: c.SDL_GPUBufferRegion = .{ .buffer = @ptrCast(renderer.instance_buffer), .offset = 0, .size = @intCast(bytes.len) };
             // Cycle: the previous frame may still be reading the instance buffer.
@@ -211,16 +226,20 @@ pub const QuadRenderer = struct {
                 c.SDL_UploadToGPUTexture(copy_pass, &source, &destination, false);
             }
             assert(offset <= pageUploadBytes(bytes_per_pixel));
-            c.SDL_UnmapGPUTransferBuffer(renderer.device, @ptrCast(transfer));
+            c.SDL_UnmapGPUTransferBuffer(renderer.sdlDevice(), @ptrCast(transfer));
         }
     }
 
     fn map(renderer: *QuadRenderer, transfer: *TransferBuffer, len: usize) error{GpuFrame}![]u8 {
-        const mapped: [*]u8 = @ptrCast(c.SDL_MapGPUTransferBuffer(renderer.device, @ptrCast(transfer), true) orelse {
+        const mapped: [*]u8 = @ptrCast(c.SDL_MapGPUTransferBuffer(renderer.sdlDevice(), @ptrCast(transfer), true) orelse {
             sdl.logError("SDL_MapGPUTransferBuffer");
             return error.GpuFrame;
         });
         return mapped[0..len];
+    }
+
+    fn sdlDevice(renderer: *const QuadRenderer) *c.SDL_GPUDevice {
+        return @ptrCast(renderer.device);
     }
 
     fn sdlPipeline(renderer: *const QuadRenderer) *c.SDL_GPUGraphicsPipeline {
@@ -331,7 +350,7 @@ fn failed(comptime what: []const u8) error{GpuPipeline} {
 }
 
 /// The float clear value for a UNORM target, which stores the sRGB-encoded bytes unchanged.
-pub fn clearColor(srgba: [4]u8) c.SDL_FColor {
+fn clearColor(srgba: [4]u8) c.SDL_FColor {
     return .{ .r = unormToFloat(srgba[0]), .g = unormToFloat(srgba[1]), .b = unormToFloat(srgba[2]), .a = unormToFloat(srgba[3]) };
 }
 

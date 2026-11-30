@@ -3,15 +3,14 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M1 task 6 (benches: shaping MB/s, glyph upload, cold start to first frame), then the M1 review by a
-fresh-context reviewer (AGENTS.md) before closing M1. Tasks 1–5 are done. For task 6: the cold-start bench still opens
-`tests/fixtures/empty.md`; switch it to a ~50 KB README (measured by hand with nixpkgs' 57 KB `pkgs/README.md`:
-50–60 ms, decide whether to commit a fixture of that size or generate one); add frame CPU (building + upload, 0
-allocations: `Session.buildFrame` already asserts it) and the per-glyph cost of `.whole_pixel` positioning
-(`hb.Font.nominalAdvance`, estimate 20–40 ns per glyph at 1×); decide the ASCII fast paths for graphemes (26 ns/byte)
-and break opportunities (4.9 ns/byte) with the benches (user's choice: record, then decide). Known gaps for M2's
-side-by-side are in DESIGN §18 (L–T kerning, kerned pairs at 2×, glyph tops). For M2: `layout/plain.zig` and
-`lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout arena and a paragraph limit exist.
+**Next up:** M2 task 1 (vendor cmark-gfm), in a fresh session. M1 is closed: tasks 1–6 done, the M1 review's findings
+fixed (see the M1 "Review" entry). Known gaps for M2's side-by-side are in DESIGN §18 (L–T kerning, kerned pairs at
+2×, glyph tops, tab stops in `pre`). For M2: `layout/plain.zig` and `lines.Buffers.init` are stand-ins until
+`layoutBlock()`, the layout arena and a paragraph limit exist; `drawVisible` should find the first visible block by
+binary search (§6); the bridge must hand layout valid UTF-8 (cmark does) and collapse white space outside `pre`.
+Open for M3: rasterising a first scroll through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a
+document path swapped for a FIFO between `checkDocument`'s stat and the read blocks startup (M3's loader replaces
+that path).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -146,7 +145,29 @@ fixes"). Its 14 findings were fixed in the M0 review-fix commit, and a second fr
       (Hyprland, Intel, run by Claude): the README draws in a real window; `G`, `gg` and `jj` scroll, and `gg` returns
       to a capture byte-identical to the first. 10 new tests (scroll policy, paragraph splitting, Chrome's widths at
       1× and 2×, counting allocator, draw list, embedded SPIR-V); the 2 sRGB-decode tests went with the linear path.*
-- [ ] Benches: shaping MB/s, glyph upload, cold start to first frame.
+- [x] Benches: shaping MB/s, glyph upload, cold start to first frame.
+      *Done: `zig build bench` runs on `tests/bench/nixpkgs-readme.md` (the 57 KB README, committed with its MIT
+      notice: user's choice over a generated text). `tools/bench_text.zig` times each text stage; `tools/bench_frame.zig`
+      scrolls the README through a 4K offscreen target (frame CPU p99 0.5 ms at 1× and 2×, 0 allocations; enforced
+      against 4 ms) and times glyph upload (a 4 000-ideograph CJK screen: rasterisation 65 ms, upload 1.3 ms); cold
+      start opens the README (median 52 ms; enforced against 100 ms). Decided with the numbers (user's choices): an
+      ASCII fast path for grapheme clusters (25.7 → 0.21 ns/byte), nominal advances stored in the shape cache (1×
+      whole-pixel layout 4.2 → 2.1 ms, now equal to subpixel), and no pair table for break opportunities (−0.1 ms,
+      within the noise). Found and fixed: libunibreak doesn't validate UTF-8, and a paragraph ending in a truncated
+      sequence crashed Debug builds (undefined behaviour in release); the wrapper now holds its fault model. 4 new
+      tests (the fast path against libunibreak on 5 000 random texts, malformed UTF-8 through both wrappers and the
+      fast path, the bench's nearest-rank percentile); the 2 000-paragraph layout test now mixes in malformed bytes.*
+- [x] Review (AGENTS.md: two fresh-context Opus reviewers, high effort; text pipeline / GPU, app, build and tools).
+      *Exit criteria held (both inspected the goldens; cold start 48.7–55 ms; frame CPU p99 < 1 ms at 4K). Fixed:
+      crashes on hostile input: a document or paragraph taller than an i32 in 1/64 px (a 2.7 MB file of short
+      paragraphs at 900 px; now `layout_height_px_max`, what fits is drawn and the rest reported), `--width
+      4294967295` and `--scale 0.06` (now `display_scale_min/max`, checked before multiplying; desktop scales
+      clamped), x overflow after millions of hanging spaces (clamped); line filling quadratic on space runs (2 s for
+      64 000 spaces, now 2.8 ms); tabs and C0 controls drawn as tofu (now hidden, as in Chrome); the zero-allocation
+      assert couldn't fail (now also asserts `Footprint`: arena bytes and faces opened); SDL types visible outside
+      `platform` (now opaque); docs (SDL's buffer cycling: up to 3 copies, 132 MiB of address space; measured RSS
+      38 / 43.6 MiB; stale comments). 6 new tests (render-size checks, height limit at paragraph and document level,
+      hanging-space clamp, a 1 000-space run, tabs and controls).*
 
 **Exit:** a paragraph mixing Latin, emoji ZWJ sequences and CJK renders crisply at 1×, 1.25× and 2× (goldens,
 inspected) · frame building does zero allocations (asserted) · cold-start number recorded against its budget.
@@ -174,6 +195,8 @@ in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 1
 - [ ] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser.
 - [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn).
 - [ ] Per-stage tracing + edit-to-photon benchmark.
+- [ ] Glyph rasterisation off the critical path (DESIGN §7 "Glyph upload", open): a first scroll through CJK text
+      meets ≳ 250 new glyphs per frame at 16 µs each. Rasterise ahead of the viewport on a worker, or cap it per frame.
 
 **Exit:** p50 ≤ 8 ms / p99 ≤ 16 ms edit-to-photon on the 200 KB fixture · nvim `:w` works with the default
 `backupcopy` and with `backupcopy=yes` · typing in nvim updates the render without saving · cursor sync keeps the

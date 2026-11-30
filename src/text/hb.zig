@@ -14,7 +14,9 @@
 //! (`error.ShapeFailed`) or the result doesn't fit the caller's slice (`error.TooManyGlyphs`).
 //! Memory: HarfBuzz mallocs internally (ADR-005's flagged exception). The `Shaper`'s buffer is
 //! pre-allocated at init for `limits.shape_item_bytes_max`, so steady-state shaping doesn't allocate.
-//! The font file is mapped once, by the blob; FreeType (task 3) reads the same bytes through `bytes`.
+//! Each opened face maps its file once, by the blob; FreeType (task 3) reads the same bytes through
+//! `bytes`. Two faces of one file (Noto Sans regular and its SemiBold instance) map it twice; the
+//! page cache shares the bytes.
 //! Threads: a `Font` may be shared read-only by threads; a `Shaper` belongs to one thread.
 const std = @import("std");
 const limits = @import("limits");
@@ -31,6 +33,9 @@ pub const Font = struct {
     blob: *c.hb_blob_t,
     /// Design units per em: the unit of every position `shape` returns.
     upem: u32,
+    /// The advance of U+0020, in design units (a quarter em if the font has no space): what a
+    /// tab takes until M2 lays out tab stops (`lines.zig`).
+    space_advance: i32,
 
     pub fn open(face: fonts.Face) Error!Font {
         const blob = c.hb_blob_create_from_file_or_fail(face.path.ptr) orelse return error.FontOpen;
@@ -45,7 +50,12 @@ pub const Font = struct {
         const upem = c.hb_face_get_upem(hb_face);
         assert(upem >= 16 and upem <= 16_384); // OpenType's range for unitsPerEm.
         c.hb_font_set_scale(font, @intCast(upem), @intCast(upem));
-        return .{ .font = font, .blob = blob, .upem = upem };
+        var space: c.hb_codepoint_t = 0;
+        const space_advance: i32 = if (c.hb_font_get_nominal_glyph(font, ' ', &space) != 0)
+            c.hb_font_get_glyph_h_advance(font, space)
+        else
+            @intCast(upem / 4);
+        return .{ .font = font, .blob = blob, .upem = upem, .space_advance = space_advance };
     }
 
     pub fn close(font: *Font) void {
@@ -54,15 +64,15 @@ pub const Font = struct {
         font.* = undefined;
     }
 
-    /// Horizontal-layout extents in design units: OS/2 typo metrics when the font sets
-    /// USE_TYPO_METRICS, else hhea (with MVAR applied to a variable font's instance). The same
-    /// choice Skia makes for Chrome, so the line box (half-leading) matches GitHub's.
     /// The glyph's advance before shaping (hmtx, with HVAR for a variable instance), in design
-    /// units: what `shape`'s `x_advance` is before GPOS kerning adjusts it.
-    pub fn nominalAdvance(font: *const Font, glyph: u32) i32 {
+    /// units: what `shape`'s `x_advance` is before GPOS kerning adjusts it. ≈ 10 ns (measured).
+    fn nominalAdvance(font: *const Font, glyph: u32) i32 {
         return c.hb_font_get_glyph_h_advance(font.font, glyph);
     }
 
+    /// Horizontal-layout extents in design units: OS/2 typo metrics when the font sets
+    /// USE_TYPO_METRICS, else hhea (with MVAR applied to a variable font's instance). The same
+    /// choice Skia makes for Chrome, so the line box (half-leading) matches GitHub's.
     pub fn extents(font: *const Font) Extents {
         var raw: c.hb_font_extents_t = undefined;
         // HarfBuzz always fills them (it synthesises from the upem when the tables lack them).
@@ -94,6 +104,10 @@ pub const Glyph = struct {
     /// Byte offset in the shaped text of the first character this glyph belongs to.
     cluster: u32,
     x_advance: i32,
+    /// The advance before kerning (`Font.nominalAdvance`). Chrome rounds it and the kerning
+    /// separately at 1× (ADR-022). Stored with the glyph so the shape cache serves it: looking it
+    /// up per glyph on every layout cost 0.8–1.0 ms of a 2.7 ms README layout (user's choice, M1).
+    nominal_advance: i32,
     x_offset: i32,
     y_offset: i32,
 };
@@ -168,6 +182,7 @@ pub const Shaper = struct {
                 .id = info.codepoint,
                 .cluster = info.cluster,
                 .x_advance = position.x_advance,
+                .nominal_advance = font.nominalAdvance(info.codepoint),
                 .x_offset = position.x_offset,
                 .y_offset = position.y_offset,
             };
