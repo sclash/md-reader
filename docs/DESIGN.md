@@ -43,6 +43,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 015 | Each subsystem is a **named Zig module** with explicit imports in `build.zig` (M0) | the compiler enforces the dependency direction: data plane can't import `app`, and only `platform` (or the one wrapper module) can import a `c_*` translate-c module | one test binary per module root (each module's tests compile against only its own imports). Adding a subsystem means adding a module + its imports + a test root in `build.zig` |
 | 016 | At startup, **narrow the Vulkan loader to the boot GPU's drivers** (`VK_LOADER_DRIVERS_SELECT` from `/sys/class/drm/card*/device/{boot_vga,vendor}`) unless the user set `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` or `VK_LOADER_DRIVERS_SELECT` (M0) | NixOS's Mesa installs 13 Vulkan drivers, and the loader scans all of them on each of the ~10 loader calls inside `SDL_CreateGPUDevice`: 83–92 ms against 27–35 ms with Intel's two (i5-1035G1, ReleaseFast, 5 runs). That alone broke the 100 ms cold-start budget | `platform/vulkan_drivers.zig`, runs before `SDL_Init` (setenv is not thread-safe). Reading sysfs costs 0.07–0.17 ms. If no device can be created with the narrowed set, mdr retries once with every driver. Hybrid laptops get the boot (integrated) GPU, which is what a reader wants |
 | 017 | **PNG encoder in pure Zig** on `std.compress.flate` (zlib) + `std.hash.Crc32`, supersedes "vendored `stb_image_write`" (M0) | 0.17's std has a zlib compressor, so a ~70-line encoder needs no C, no translate-c module and no new dependency. The decoder for the same subset lets the golden diff read our PNGs | `render/png.zig`: 8-bit RGBA, filter 0, one IDAT. Costs 28 KB of binary (ReleaseSmall, measured). `stb_image` for *decoding* document images is still planned for M5 |
+| 019 | **Fallback faces open on first use** (M1), the second documented lazy-init exception after ADR-010 | the fallback chain has 176 faces (a mapping and a parse each), and a Latin document needs none of them | `text/faces.zig`: the 10 primaries open at init and fail it if they can't. A fallback face that fails to open is logged once, remembered, and drawn with the body font (tofu) |
 | 018 | **Amends ADR-016 and ADR-017 after the M0 review** (M0). ADR-016: also leave the loader alone when the user set `VK_ADD_DRIVER_FILES`, `VK_LOADER_DRIVERS_DISABLE`, `DRI_PRIME`, `MESA_VK_DEVICE_SELECT` or `__NV_PRIME_RENDER_OFFLOAD`; retry with all drivers only while mdr has one thread. ADR-017: the decoder takes arbitrary bytes | `DRI_PRIME=1` on Intel + AMD needs RADV, which `*intel*` would hide. `unsetenv` after `SDL_Init` could race with `getenv` in a thread SDL or a driver started. A CRC-valid header of 2³²−1 px overflowed the size computation, and std 0.17's zlib decoder never checks the Adler-32 | The retry reads `Threads:` from `/proc/self/status` (refusing if the read is cut off); with more than one thread it fails with an error naming `VK_LOADER_DRIVERS_SELECT='*'`. Measured with a glob that matches nothing: one thread, the retry works (90 ms device). Children spawned through `std.process` get the startup environment, so the narrowing never reaches them; don't spawn through libc or `SDL_OpenURL`. The decoder bounds sizes by the `render_png_*` limits and checks the Adler-32 and the end of the stream itself. User's choice: the checked retry |
 
 ---
@@ -89,6 +90,8 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction |
 | `shape_cache_entries` | 65 536 | LRU |
 | `font_faces_max` | 512 | primaries + fallback chain; faces past it are dropped with a warning (tofu) |
+| `shape_item_bytes_max` / `shape_glyphs_max` | 4096 / 8192 | one shaped word; longer words and clusters are cut |
+| `shape_cache_bytes` | 8 MiB | shape cache ring, ≈ 30 k Latin words (the 57 KB README needs 0.66 MiB) |
 | `image_cache_bytes` / `gpu_texture_bytes` | 256 MiB / 256 MiB | LRU |
 | `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
 | `draw_instances_max` | 262 144 per frame | ≈ 12–16 MiB instance buffer |
@@ -214,9 +217,30 @@ cache, which cost 1.4–6.3 ns per lookup plus 8–178 ms of chain walks per 1 M
 Grapheme clusters with emoji presentation (VS16, ZWJ sequences, flags, skin tones) go to the emoji font as a whole
 (the itemizer, M1 task 2).
 
-**Itemisation → shaping:** split runs by (font, style, script). HarfBuzz shapes each item. `ShapeCache` key =
-(font_id, size_26_6, features, xxh3(text)) → glyph ids, advances, clusters. Shaping does not depend on width,
-so resizing only re-breaks lines.
+**Itemisation → shaping (M1, `text/itemize.zig`).** A styled span is cut into *words*: runs of grapheme clusters
+(libunibreak) with one face and one script, ending after each U+0020 (the space stays with its word), at a face or
+script change, or at `shape_item_bytes_max`. Han, Hiragana, Katakana and Bopomofo clusters and emoji clusters are
+words of their own. Common/Inherited clusters join the current word. A cluster takes the face of its first
+codepoint (`FaceMemo`), so marks stay with their base. An emoji-presentation cluster (UTS #51: VS16, a ZWJ followed
+by an Extended_Pictographic, skin tones, tag sequences, regional indicators, or an Emoji_Presentation base without
+VS15) goes to the emoji face whole. The two properties come from `src/text/emoji_data.zig`, generated from Unicode
+17.0's `emoji-data.txt` by `tools/gen_emoji_data.zig` (dev-only; rerun when Unicode changes).
+
+**Shaping (`text/hb.zig`).** HarfBuzz shapes one word at the font's design units (scale = upem), language `en`,
+LTR. A result doesn't depend on the pixel size, so one entry serves body text, headings and every zoom level, and
+the cache key has no size. Layout converts with `units × size_px / upem`. HarfBuzz's OpenType functions don't
+hint, so this loses nothing. Named instances are applied with `hb_font_set_var_named_instance` (HarfBuzz sees only
+the low 16 bits of the face index). The font file is mapped once, by HarfBuzz's blob; FreeType reads the same bytes.
+
+**`ShapeCache` (`text/shape_cache.zig`).** Key = (face, features, xxh3(word)) → glyph ids, clusters, advances
+and offsets. Word granularity is the user's choice (M1), measured on a 57 KB README (nixpkgs `pkgs/README.md`:
+385 paragraphs, 9 142 words, 2 556 distinct) with Noto Sans, ReleaseFast: first open 5.6 ms (5.2 ms shaping whole
+runs), reshaping everything again 0.28 ms (31 ns per word; 5.2 ms without a cache), editing one paragraph ~2 µs
+(estimate; 13 µs for a whole-run reshape). The cost is kerning or ligatures across a space; no paragraph of the
+README changed width. Storage: a log-structured ring (16-byte header, the word's text for an exact compare, the
+glyphs) indexed by an open-addressing table at most half full, with backward-shift deletion. Eviction is FIFO
+with reinsertion: a hit on a record in the older half of the ring moves it to the head, an O(1) approximation of
+LRU. A returned glyph slice is valid until the next cache call; layout copies it right away.
 
 **Line breaking:** libunibreak break opportunities → greedy fill (ADR-014). Like GitHub's `word-wrap: break-word`,
 an overlong word breaks at grapheme boundaries. No hyphenation.

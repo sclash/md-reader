@@ -30,6 +30,13 @@ pub const shape_cache_entries: u32 = 65_536;
 /// full NixOS desktop). Faces past the cap are dropped with a warning; what only they cover
 /// renders as tofu.
 pub const font_faces_max: u32 = 512;
+/// Longest text HarfBuzz shapes in one call. Longer items are split at a grapheme boundary.
+pub const shape_item_bytes_max: u32 = 4096;
+/// Glyphs one shaped word may produce (some scripts decompose a character into several glyphs).
+pub const shape_glyphs_max: u32 = 2 * shape_item_bytes_max;
+/// Shape cache ring: header + text + 20 B per glyph, ≈ 260 B for an average Latin word, so ≈ 30 k
+/// words. The 57 KB nixpkgs README needs 2 556 entries ≈ 0.66 MiB. Reserved, committed on touch.
+pub const shape_cache_bytes: u64 = 8 * MiB;
 
 // Images.
 pub const image_cache_bytes: u64 = 256 * MiB;
@@ -54,7 +61,7 @@ pub const grammars_max: u32 = 64;
 pub const trace_spans_max: u32 = 4096;
 
 comptime {
-    for (.{ job_ring_capacity, result_ring_capacity, trace_spans_max }) |capacity| {
+    for (.{ job_ring_capacity, result_ring_capacity, trace_spans_max, shape_cache_bytes }) |capacity| {
         std.debug.assert(std.math.isPowerOfTwo(capacity));
     }
     std.debug.assert(windows_max <= docs_max);

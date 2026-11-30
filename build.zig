@@ -13,6 +13,8 @@ const Modules = struct {
     core: *std.Build.Module,
     c_sdl: *std.Build.Module,
     c_fc: *std.Build.Module,
+    c_hb: *std.Build.Module,
+    c_ub: *std.Build.Module,
     /// The only importer of `c_sdl` (SDL now; inotify, IPC, xdg-open later).
     platform: *std.Build.Module,
     /// fontconfig wrapper (`src/platform/fonts.zig`), the only importer of `c_fc`. Its own module,
@@ -161,6 +163,8 @@ fn createModules(
             .{ .name = "c_fc", .module = c_fc },
         },
     });
+    const c_hb = translateC(b, target, optimize, "src/c/harfbuzz.h", "harfbuzz");
+    const c_ub = translateC(b, target, optimize, "src/c/unibreak.h", "libunibreak");
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,
@@ -170,6 +174,8 @@ fn createModules(
             .{ .name = "limits", .module = limits },
             .{ .name = "core", .module = core },
             .{ .name = "fonts", .module = fonts },
+            .{ .name = "c_hb", .module = c_hb },
+            .{ .name = "c_ub", .module = c_ub },
         },
     });
     const style = b.createModule(.{
@@ -212,6 +218,8 @@ fn createModules(
         .core = core,
         .c_sdl = c_sdl,
         .c_fc = c_fc,
+        .c_hb = c_hb,
+        .c_ub = c_ub,
         .platform = platform,
         .fonts = fonts,
         .text = text,

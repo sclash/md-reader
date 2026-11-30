@@ -248,6 +248,11 @@ const sdl: Translator = .init(translate_c, .{
   failed ("run test fonts stderr", then "failed command"), even when every test passed. Keep measurements out
   of tests: put them in `tools/bench.zig` or a scratch program.
 - **[src]** `std.fs.path.basename(path) []const u8` still exists (fs/path.zig:1525).
+- **[src]** `std.StaticBitSet(n)`: no `initEmpty()`; use the decls `.empty` / `.full` (bit_set.zig:405),
+  then `isSet(i)`, `set(i)`. `std.unicode.utf8ByteSequenceLength(byte) !u3`, `utf8Decode(bytes) !u21`,
+  `replacement_character` (unicode.zig). `std.hash.XxHash3.hash(seed: u64, input) u64`.
+- **[compiled]** A capture may not shadow a declaration of the enclosing struct (`|*font|` inside a struct
+  with `fn font`): "capture shadows declaration".
 - **[observed]** A Run step's stdout is shown by `zig build`. A panicking test is reported as a crash and
   the runner goes on with the rest ("2 pass, 9 crash (11 total)"), so one TODO panic doesn't hide other results.
 - **[src]** Tests: `var tmp = std.testing.tmpDir(.{ .iterate = true }); defer tmp.cleanup();` → `tmp.dir`
