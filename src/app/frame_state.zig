@@ -11,6 +11,7 @@ const style = @import("style");
 
 const sdl = platform.sdl;
 const theme = style.theme;
+const assert = std.debug.assert;
 
 pub const FrameState = struct {
     window: sdl.Window,
@@ -22,6 +23,17 @@ pub const FrameState = struct {
     /// The next frame would look different from the last presented one.
     dirty: bool = true,
     quit: bool = false,
+    /// Physical px from the document's top to the viewport's top (M1's temporary scrolling;
+    /// M4's vim machine and `View` replace it).
+    scroll_px: i32 = 0,
+    /// The largest scroll: the document's height minus the viewport's, never negative. The app
+    /// sets it after each layout (`setScrollMax`).
+    scroll_max_px: i32 = 0,
+    /// `g` was pressed and waits for a second `g`.
+    pending_g: bool = false,
+
+    /// `j`/`k` move one body line: GitHub's 16 px text at line-height 1.5.
+    pub const scroll_line_css_px = 24;
 
     /// A frame is drawn only when something changed, and never into an empty (minimised) window.
     pub fn wantsFrame(state: FrameState) bool {
@@ -64,8 +76,46 @@ pub const FrameState = struct {
                 state.scheme = scheme;
                 state.dirty = true;
             },
+            .key_press => |key| {
+                if (key.window.id != state.window.id) return;
+                state.applyKey(key);
+            },
             .other => {},
         }
+    }
+
+    /// After a layout: a shorter document (or a taller window) may pull the scroll back.
+    pub fn setScrollMax(state: *FrameState, scroll_max_px: i32) void {
+        state.scroll_max_px = @max(scroll_max_px, 0);
+        state.scrollTo(state.scroll_px);
+        assert(state.scroll_px >= 0 and state.scroll_px <= state.scroll_max_px);
+    }
+
+    fn applyKey(state: *FrameState, key: sdl.KeyPress) void {
+        const pending_g = state.pending_g;
+        state.pending_g = false;
+        const line_px: i32 = @intFromFloat(@round(scroll_line_css_px * state.scale));
+        switch (key.keycode) {
+            'j' => state.scrollTo(state.scroll_px +| line_px),
+            'k' => state.scrollTo(state.scroll_px -| line_px),
+            'G' => state.scrollTo(state.scroll_max_px),
+            'g' => if (key.shift) {
+                state.scrollTo(state.scroll_max_px);
+            } else if (pending_g) {
+                state.scrollTo(0);
+            } else {
+                state.pending_g = true;
+            },
+            else => {},
+        }
+    }
+
+    /// Clamps to [0, scroll_max_px]; a frame only when the scroll actually moved.
+    fn scrollTo(state: *FrameState, scroll_px: i32) void {
+        const clamped = std.math.clamp(scroll_px, 0, state.scroll_max_px);
+        if (clamped == state.scroll_px) return;
+        state.scroll_px = clamped;
+        state.dirty = true;
     }
 };
 
@@ -184,4 +234,53 @@ test "events for another window change nothing" {
 test schemeOf {
     try testing.expectEqual(@as(?theme.Scheme, null), schemeOf(.unknown));
     try testing.expectEqual(@as(?theme.Scheme, .dark), schemeOf(.dark));
+}
+
+fn press(state: *FrameState, keycode: u32, shift: bool) void {
+    state.apply(.{ .key_press = .{ .window = window_test, .keycode = keycode, .shift = shift, .repeat = false } });
+}
+
+test "j k gg G scroll within [0, scroll_max_px], and a scroll that changes nothing costs no frame" {
+    var state = stateTest();
+    state.scale = 1.25;
+    state.setScrollMax(100);
+    press(&state, 'j', false);
+    try testing.expectEqual(@as(i32, 30), state.scroll_px); // 24 css px at 1.25×
+    try testing.expect(state.wantsFrame());
+    press(&state, 'G', false);
+    try testing.expectEqual(@as(i32, 100), state.scroll_px);
+    state.dirty = false;
+    press(&state, 'j', false); // Already at the bottom.
+    try testing.expect(!state.wantsFrame());
+    press(&state, 'k', false);
+    try testing.expectEqual(@as(i32, 70), state.scroll_px);
+    press(&state, 'g', false);
+    try testing.expectEqual(@as(i32, 70), state.scroll_px); // Waits for the second g.
+    press(&state, 'g', false);
+    try testing.expectEqual(@as(i32, 0), state.scroll_px);
+    press(&state, 'g', true); // Shift+g as SDL may report it.
+    try testing.expectEqual(@as(i32, 100), state.scroll_px);
+}
+
+test "another key between the two g's cancels gg" {
+    var state = stateTest();
+    state.setScrollMax(100);
+    state.scroll_px = 50;
+    press(&state, 'g', false);
+    press(&state, 'x', false);
+    press(&state, 'g', false);
+    try testing.expectEqual(@as(i32, 50), state.scroll_px);
+    try testing.expect(state.pending_g);
+}
+
+test "a shorter document pulls the scroll back; a document shorter than the window can't scroll" {
+    var state = stateTest();
+    state.setScrollMax(500);
+    state.scroll_px = 400;
+    state.setScrollMax(300);
+    try testing.expectEqual(@as(i32, 300), state.scroll_px);
+    state.setScrollMax(-20);
+    try testing.expectEqual(@as(i32, 0), state.scroll_px);
+    press(&state, 'j', false);
+    try testing.expectEqual(@as(i32, 0), state.scroll_px);
 }

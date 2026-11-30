@@ -2,7 +2,7 @@
 //! them. Conversion to linear light happens only at the GPU boundary (platform/gpu.zig), because the
 //! swapchain encoding decides which form the hardware wants.
 //!
-//! M0 holds only the canvas colour. M2 transcribes the full token set from the pinned
+//! M1 holds only the canvas and text colours. M2 transcribes the full token set from the pinned
 //! github-markdown-css and records its version here.
 const std = @import("std");
 
@@ -27,6 +27,15 @@ pub fn canvasDefault(scheme: Scheme) Rgba8 {
     return switch (scheme) {
         .light => .{ .r = 0xff, .g = 0xff, .b = 0xff },
         .dark => .{ .r = 0x0d, .g = 0x11, .b = 0x17 },
+    };
+}
+
+/// `--fgColor-default` in github-markdown-css: light `#1f2328`, dark `#f0f6fc`.
+/// *(verify against the pinned CSS in M2)*
+pub fn textDefault(scheme: Scheme) Rgba8 {
+    return switch (scheme) {
+        .light => .{ .r = 0x1f, .g = 0x23, .b = 0x28 },
+        .dark => .{ .r = 0xf0, .g = 0xf6, .b = 0xfc },
     };
 }
 

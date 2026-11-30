@@ -25,8 +25,10 @@ const Modules = struct {
     text: *std.Build.Module,
     /// Data plane: theme tokens and typography. Pure, imports nothing of ours.
     style: *std.Build.Module,
-    /// Data plane: draw lists and PNG output. Pure; GPU submission lives in `platform`.
+    /// Data plane: draw lists, glyph quads and PNG output. Pure; GPU submission lives in `platform`.
     render: *std.Build.Module,
+    /// Data plane: block layout (M1: the plain-text stand-in, DESIGN §6).
+    layout: *std.Build.Module,
     /// Control plane: the event loop, scheduling and commands.
     app: *std.Build.Module,
     /// Root of the executable (`src/main.zig`). Deliberately has no `c_*` import.
@@ -37,7 +39,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const mods = createModules(b, target, optimize, null);
+    const shaders = compileShaders(b);
+    const mods = createModules(b, target, optimize, null, shaders);
     const exe = b.addExecutable(.{ .name = "mdr", .root_module = mods.main });
     b.installArtifact(exe);
 
@@ -59,6 +62,7 @@ pub fn build(b: *std.Build) void {
         .{ "text", mods.text },
         .{ "style", mods.style },
         .{ "render", mods.render },
+        .{ "layout", mods.layout },
         .{ "app", mods.app },
         .{ "main", mods.main },
     };
@@ -74,14 +78,14 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
     });
-    const render_host = b.createModule(.{
-        .root_source_file = b.path("src/render/render.zig"),
+    const png_host = b.createModule(.{
+        .root_source_file = b.path("src/render/png.zig"),
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
         .imports = &.{.{ .name = "limits", .module = limits_host }},
     });
     const golden_tool = addTool(b, "golden", "tools/golden.zig", .ReleaseSafe, &.{
-        .{ .name = "render", .module = render_host },
+        .{ .name = "png", .module = png_host },
     });
     const golden_run = b.addRunArtifact(golden_tool);
     golden_run.addArtifactArg(exe);
@@ -93,7 +97,7 @@ pub fn build(b: *std.Build) void {
 
     // zig build bench: always ReleaseFast, regardless of -Doptimize, so numbers are comparable.
     // The cold-start bench runs a ReleaseFast mdr offscreen; -Dbench-window adds real windows.
-    const fast = createModules(b, target, .ReleaseFast, null);
+    const fast = createModules(b, target, .ReleaseFast, null, shaders);
     const exe_fast = b.addExecutable(.{ .name = "mdr", .root_module = fast.main });
     const bench_window = b.option(bool, "bench-window", "bench: also time cold start with real windows (they flash)") orelse false;
     const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
@@ -124,7 +128,7 @@ pub fn build(b: *std.Build) void {
     b.step("atlas-dump", "Rasterise a paragraph and dump the glyph atlases as PNG (dev-only)").dependOn(&atlas_dump_run.step);
 
     // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
-    const small = createModules(b, target, .ReleaseSmall, true);
+    const small = createModules(b, target, .ReleaseSmall, true, shaders);
     const exe_small = b.addExecutable(.{ .name = "mdr", .root_module = small.main });
     const size_tool = addTool(b, "size", "tools/size.zig", .ReleaseSafe, &.{});
     const size_run = b.addRunArtifact(size_tool);
@@ -138,6 +142,7 @@ fn createModules(
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     strip: ?bool,
+    shaders: Shaders,
 ) Modules {
     const limits = b.createModule(.{
         .root_source_file = b.path("src/limits.zig"),
@@ -153,18 +158,6 @@ fn createModules(
         .imports = &.{.{ .name = "limits", .module = limits }},
     });
     const c_sdl = translateC(b, target, optimize, "src/c/sdl.h", "sdl3");
-    const platform = b.createModule(.{
-        .root_source_file = b.path("src/platform/platform.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "limits", .module = limits },
-            .{ .name = "core", .module = core },
-            .{ .name = "c_sdl", .module = c_sdl },
-        },
-    });
     const c_fc = translateC(b, target, optimize, "src/c/fontconfig.h", "fontconfig");
     const fonts = b.createModule(.{
         .root_source_file = b.path("src/platform/fonts.zig"),
@@ -194,18 +187,47 @@ fn createModules(
             .{ .name = "c_ft", .module = c_ft },
         },
     });
+    const render = b.createModule(.{
+        .root_source_file = b.path("src/render/render.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "text", .module = text },
+        },
+    });
+    const platform = b.createModule(.{
+        .root_source_file = b.path("src/platform/platform.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "c_sdl", .module = c_sdl },
+            .{ .name = "render", .module = render },
+        },
+    });
+    // SPIR-V embedded with `@embedFile("<name>")`: each anonymous import's root is a generated .spv.
+    for (shaders.names, shaders.spirv) |name, spirv| platform.addAnonymousImport(name, .{ .root_source_file = spirv });
     const style = b.createModule(.{
         .root_source_file = b.path("src/style/style.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
     });
-    const render = b.createModule(.{
-        .root_source_file = b.path("src/render/render.zig"),
+    const layout = b.createModule(.{
+        .root_source_file = b.path("src/layout/layout.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{.{ .name = "limits", .module = limits }},
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "text", .module = text },
+        },
     });
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/app.zig"),
@@ -219,6 +241,9 @@ fn createModules(
             .{ .name = "platform", .module = platform },
             .{ .name = "style", .module = style },
             .{ .name = "render", .module = render },
+            .{ .name = "fonts", .module = fonts },
+            .{ .name = "text", .module = text },
+            .{ .name = "layout", .module = layout },
         },
     });
     const main = b.createModule(.{
@@ -242,9 +267,29 @@ fn createModules(
         .text = text,
         .style = style,
         .render = render,
+        .layout = layout,
         .app = app,
         .main = main,
     };
+}
+
+/// GLSL 450 → SPIR-V (DESIGN §7), compiled once: the bytecode doesn't depend on the target.
+/// `glslangValidator` comes from the dev shell (flake.nix), found on PATH when the step runs.
+const Shaders = struct {
+    const sources = [_][]const u8{ "quad.vert", "quad.frag" };
+    names: [sources.len][]const u8,
+    spirv: [sources.len]std.Build.LazyPath,
+};
+
+fn compileShaders(b: *std.Build) Shaders {
+    var shaders: Shaders = undefined;
+    for (Shaders.sources, &shaders.names, &shaders.spirv) |source, *name, *spirv| {
+        name.* = b.fmt("{s}.spv", .{source});
+        const glslang = b.addSystemCommand(&.{ "glslangValidator", "--quiet", "-V", "--target-env", "vulkan1.0", "-g0", "-Os", "-o" });
+        spirv.* = glslang.addOutputFileArg2(name.*, .{});
+        glslang.addFileArg2(b.path(b.fmt("shaders/{s}", .{source})), .{});
+    }
+    return shaders;
 }
 
 /// One C header → one Zig module, linked through pkg-config (the Nix dev shell provides the

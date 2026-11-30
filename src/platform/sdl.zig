@@ -169,6 +169,11 @@ pub fn systemTheme() SystemTheme {
 pub const WindowSize = struct { window: Window, size: SizePx };
 pub const WindowScale = struct { window: Window, scale: f32 };
 
+/// A key press in a window. `keycode` is SDL's layout-dependent key code (a Unicode codepoint for
+/// character keys: `'j'`); with `shift` held SDL may report the shifted character (`'G'`).
+/// M1's temporary scroll keys read it; M4's vim machine replaces this with text input.
+pub const KeyPress = struct { window: Window, keycode: u32, shift: bool, repeat: bool };
+
 /// The events mdr reacts to, as plain Zig values. Anything that needs a follow-up query
 /// (scale, theme) is resolved here, so the control plane can fold events with a pure function.
 pub const Event = union(enum) {
@@ -183,7 +188,8 @@ pub const Event = union(enum) {
     /// The content scale changed (moved to another monitor, or the scale setting changed).
     window_display_scale: WindowScale,
     system_theme: SystemTheme,
-    /// Everything mdr doesn't handle yet (mouse motion, focus, keys until M1, …).
+    key_press: KeyPress,
+    /// Everything mdr doesn't handle yet (mouse motion, focus, key releases, …).
     other,
 };
 
@@ -208,6 +214,15 @@ fn translate(raw: *const c.SDL_Event) Event {
     switch (raw.type) {
         c.SDL_EVENT_QUIT => return .quit,
         c.SDL_EVENT_SYSTEM_THEME_CHANGED => return .{ .system_theme = systemTheme() },
+        c.SDL_EVENT_KEY_DOWN => {
+            if (raw.key.windowID == 0 or c.SDL_GetWindowFromID(raw.key.windowID) == null) return .other;
+            return .{ .key_press = .{
+                .window = .{ .id = raw.key.windowID },
+                .keycode = raw.key.key,
+                .shift = raw.key.mod & c.SDL_KMOD_SHIFT != 0,
+                .repeat = raw.key.repeat,
+            } };
+        },
         c.SDL_EVENT_WINDOW_CLOSE_REQUESTED,
         c.SDL_EVENT_WINDOW_EXPOSED,
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,

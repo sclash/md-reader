@@ -57,6 +57,12 @@ pub const Font = struct {
     /// Horizontal-layout extents in design units: OS/2 typo metrics when the font sets
     /// USE_TYPO_METRICS, else hhea (with MVAR applied to a variable font's instance). The same
     /// choice Skia makes for Chrome, so the line box (half-leading) matches GitHub's.
+    /// The glyph's advance before shaping (hmtx, with HVAR for a variable instance), in design
+    /// units: what `shape`'s `x_advance` is before GPOS kerning adjusts it.
+    pub fn nominalAdvance(font: *const Font, glyph: u32) i32 {
+        return c.hb_font_get_glyph_h_advance(font.font, glyph);
+    }
+
     pub fn extents(font: *const Font) Extents {
         var raw: c.hb_font_extents_t = undefined;
         // HarfBuzz always fills them (it synthesises from the upem when the tables lack them).

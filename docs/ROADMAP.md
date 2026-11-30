@@ -3,17 +3,15 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M1 task 5 (`quad` shader pipeline, draw paragraphs, temporary scrolling). Tasks 1–4 are done.
-Open for task 5, all measured in DESIGN §5: (a) where `FontSet.init` (≈ 8–13 ms) and the auto-hinter's first use
-per primary face (≈ 1.2 ms each) go in the startup sequence (both could overlap `SDL_CreateGPUDevice`); (b) what
-the frame builder does on `error.AtlasFull` (skip and report, or flush and draw a second pass: "draw the rest next
-frame" never converges); (c) uploads come from `Atlas.takeDirty` (one rect per dirty shelf), the epoch is the
-frame number (≥ 1), sampling is nearest at 1:1; (d) draw `lines.layout`'s output as `atlas-dump` does on the CPU:
-skip `Glyph.hidden`, subpixel bin = `x_64` rounded to the nearest quarter pixel below 2× (whole pixels at ≥ 2×),
-glyph baseline = paragraph top + `line.baseline_64` + `glyph.y_64`. For task 6 (user's choice: record, then
-decide with the benches): ASCII fast paths for graphemes (26 ns/byte) and break opportunities (4.9 ns/byte).
-For M2: `lines.Buffers.init` is a stand-in until the layout arena and a paragraph limit exist; the bridge must
-collapse whitespace (`white-space: normal`) before layout.
+**Next up:** M1 task 6 (benches: shaping MB/s, glyph upload, cold start to first frame), then the M1 review by a
+fresh-context reviewer (AGENTS.md) before closing M1. Tasks 1–5 are done. For task 6: the cold-start bench still opens
+`tests/fixtures/empty.md`; switch it to a ~50 KB README (measured by hand with nixpkgs' 57 KB `pkgs/README.md`:
+50–60 ms, decide whether to commit a fixture of that size or generate one); add frame CPU (building + upload, 0
+allocations: `Session.buildFrame` already asserts it) and the per-glyph cost of `.whole_pixel` positioning
+(`hb.Font.nominalAdvance`, estimate 20–40 ns per glyph at 1×); decide the ASCII fast paths for graphemes (26 ns/byte)
+and break opportunities (4.9 ns/byte) with the benches (user's choice: record, then decide). Known gaps for M2's
+side-by-side are in DESIGN §18 (L–T kerning, kerned pairs at 2×, glyph tops). For M2: `layout/plain.zig` and
+`lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout arena and a paragraph limit exist.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -136,7 +134,18 @@ fixes"). Its 14 findings were fixed in the M0 review-fix commit, and a second fr
       13 of 20). Measured: a warm re-layout of the 57 KB README costs 3.6–4.9 ms; libunibreak's grapheme pass is
       26 ns/byte of it (the itemizer's estimate is corrected). 11 new tests, including 2 000 random paragraphs
       against the greedy invariants and 5 000 random texts through both break paths.*
-- [ ] `quad` shader pipeline (rect SDF + glyph + image); draw paragraphs; temporary `j k gg G` scrolling.
+- [x] `quad` shader pipeline (rect SDF + glyph + image); draw paragraphs; temporary `j k gg G` scrolling.
+      *Done: `shaders/quad.{vert,frag}` → SPIR-V at build time, `platform/quad.zig` (one instanced draw, uploads from
+      `takeDirty`, atlas written without cycling: DESIGN §7), `render/{draw_list,text_draw}.zig`, the plain-text
+      stand-in `layout/plain.zig`, `app/document_view.zig`; `--scale` for headless renders; goldens at 1×, 1.25×, 2×
+      in both themes (inspected). The `image` kind waits for M5's decoder (DESIGN §7). Four choices, each measured
+      first, all the user's: startup work on a worker overlapping GPU device creation (57 KB README: 50–60 ms to the
+      first frame); a full atlas skips and reports (a page holds 3 500–4 000 distinct 32 px CJK glyphs per frame);
+      ADR-021, blending on encoded values (linear light drew 17–20 % less ink than Chrome); ADR-022, Chrome's
+      whole-pixel advances at ≤ 1× (at 900 px the fixture's lines now match Chrome's extents exactly). Desktop check
+      (Hyprland, Intel, run by Claude): the README draws in a real window; `G`, `gg` and `jj` scroll, and `gg` returns
+      to a capture byte-identical to the first. 10 new tests (scroll policy, paragraph splitting, Chrome's widths at
+      1× and 2×, counting allocator, draw list, embedded SPIR-V); the 2 sRGB-decode tests went with the linear path.*
 - [ ] Benches: shaping MB/s, glyph upload, cold start to first frame.
 
 **Exit:** a paragraph mixing Latin, emoji ZWJ sequences and CJK renders crisply at 1×, 1.25× and 2× (goldens,

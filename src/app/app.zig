@@ -1,15 +1,20 @@
 //! Control plane: documents, views, tabs, windows, the command executor and the scheduler
-//! (DESIGN §2). M0: one window that clears to the theme's canvas colour and blocks in
-//! `SDL_WaitEvent` between frames, or one headless frame written as a PNG.
+//! (DESIGN §2). M1: one window drawing the document as plain-text paragraphs, with temporary
+//! `j k gg G` scrolling, blocking in `SDL_WaitEvent` between frames; or one headless frame of the
+//! whole document written as a PNG.
 const std = @import("std");
 const builtin = @import("builtin");
 const limits = @import("limits");
+const core = @import("core");
 const platform = @import("platform");
 const style = @import("style");
 const render = @import("render");
+const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const schemeOf = @import("frame_state.zig").schemeOf;
+const TextSystem = document_view.TextSystem;
+const DocumentView = document_view.DocumentView;
 
 const sdl = platform.sdl;
 const Gpu = platform.gpu.Gpu;
@@ -30,11 +35,17 @@ pub const Options = struct {
 
 pub const RenderPng = struct {
     output_path: []const u8,
+    /// In CSS px: the PNG is `width_px × scale` physical pixels wide.
     width_px: u32,
-};
+    /// Device pixel ratio, as a display's scale (goldens use 1, 1.25 and 2).
+    scale: f32 = 1,
 
-/// Until M2 lays out documents, a headless render is this tall.
-const headless_height_px_placeholder: u32 = 400;
+    pub const scale_max = 4;
+
+    fn widthPhysicalPx(render_png: RenderPng) u32 {
+        return @intFromFloat(@round(@as(f32, @floatFromInt(render_png.width_px)) * render_png.scale));
+    }
+};
 
 pub const Error = error{
     SdlInit,
@@ -42,11 +53,14 @@ pub const Error = error{
     WindowQuery,
     GpuDevice,
     GpuSwapchain,
+    GpuPipeline,
     GpuOffscreen,
     GpuFrame,
     EventWait,
+    FontsInit,
     DocumentOpen,
     DocumentTooLarge,
+    DocumentLayout,
     RenderTooLarge,
     OutputCreate,
     PngTooLarge,
@@ -55,21 +69,29 @@ pub const Error = error{
 };
 
 /// Runs until the user quits, or renders one PNG. `start` is when the process began work.
-/// `gpa` is used only for one-shot startup allocations (the headless PNG scratch).
+/// `gpa` is used only for startup allocations (document bytes, draw list, PNG scratch).
 pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options: Options) Error!void {
     var phases: Phases = .{ .io = io, .start = start };
     // Argument checks first: a bad argument costs microseconds, not an SDL and GPU startup.
     try checkDocument(io, options.path);
-    if (options.render_png) |render_png| try checkRenderSize(render_png.width_px);
+    if (options.render_png) |render_png| try checkRenderSize(render_png);
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
     var narrowing = platform.vulkan_drivers.narrowToBootGpu(io);
     phases.mark("gpu select");
+    // Every allocation after startup would show up here: frame building asserts it adds none.
+    var counting: core.CountingAllocator = .init(gpa);
+    var session: Session = undefined;
     if (options.render_png) |render_png| {
         try sdl.initHeadless();
         defer sdl.deinit();
-        const gpu = try createGpu(io, &narrowing);
+        const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
-        try runHeadless(io, gpa, gpu, theme.resolve(options.theme_mode, null), render_png);
+        // Headless has no budget: the startup job runs on this thread.
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .session = &session, .layout_at = null };
+        startup.run();
+        defer startup.deinit();
+        try startup.result;
+        try runHeadless(io, gpu, &session, theme.resolve(options.theme_mode, null), render_png);
     } else {
         try sdl.init();
         defer sdl.deinit();
@@ -77,14 +99,152 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         const window = try sdl.Window.create("mdr", sdl.Window.size_default.width, sdl.Window.size_default.height);
         defer window.destroy();
         phases.mark("window");
-        const gpu = try createGpu(io, &narrowing);
+        // Text setup, reading, layout and the first screen's glyphs run on a worker while this
+        // thread creates the GPU device (user's choice, M1 task 5; DESIGN §7 "Startup").
+        var startup: Startup = .{
+            .io = io,
+            .counting = &counting,
+            .path = options.path,
+            .session = &session,
+            .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
+        };
+        var worker: Worker = .{ .thread = std.Thread.spawn(.{}, Startup.run, .{&startup}) catch |err| blk: {
+            log.warn("no startup thread ({t}): setting up text on the main thread", .{err});
+            startup.run();
+            break :blk null;
+        } };
+        defer startup.deinit(); // After the join below (defers run in reverse).
+        defer worker.join();
+        const gpu = try createGpu(io, &narrowing, &worker);
         defer gpu.destroy();
         phases.mark("gpu device");
-        try runWindow(gpu, window, narrowing, &phases, options);
+        worker.join();
+        phases.mark("worker wait");
+        try startup.result;
+        startup.notePhases(&phases);
+        try runWindow(gpu, window, &session, narrowing, &phases, options);
     }
 }
 
-/// M0 doesn't read documents yet, but a missing, unreadable or oversized file is reported now.
+/// Everything one document needs, created at startup (M1: one document, one window).
+const Session = struct {
+    counting: *core.CountingAllocator,
+    source: []u8,
+    text: TextSystem,
+    view: DocumentView,
+    list: render.DrawList,
+
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: []const u8) Error!void {
+        session.counting = counting;
+        const gpa = counting.allocator();
+        session.text.init() catch |err| {
+            log.err("cannot set up fonts: {t}", .{err});
+            return error.FontsInit;
+        };
+        errdefer session.text.deinit();
+        // checkDocument already refused oversized files; the limit here covers a race with a writer.
+        session.source = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limits.doc_bytes_max)) catch |err| {
+            log.err("cannot read {s}: {t}", .{ path, err });
+            return error.DocumentOpen;
+        };
+        errdefer gpa.free(session.source);
+        session.view = DocumentView.init(session.source) catch |err| {
+            log.err("cannot reserve memory to lay out {s}: {t}", .{ path, err });
+            return error.OutOfMemory;
+        };
+        errdefer session.view.deinit();
+        session.list = try render.DrawList.init(gpa);
+    }
+
+    fn deinit(session: *Session) void {
+        const gpa = session.counting.allocator();
+        session.list.deinit(gpa);
+        session.view.deinit();
+        gpa.free(session.source);
+        session.text.deinit();
+        session.* = undefined;
+    }
+
+    /// Lays out for this window width and scale if needed; returns the document height in px.
+    fn layout(session: *Session, width_px: u32, scale: f32) Error!u32 {
+        return session.view.ensureLayout(&session.text, width_px, scale) catch |err| {
+            log.err("layout failed: {t}", .{err});
+            return error.DocumentLayout;
+        };
+    }
+
+    /// Builds the frame and checks the AGENTS.md rule: no allocation while building it.
+    fn buildFrame(session: *Session, viewport: document_view.Viewport) platform.gpu.Frame {
+        const allocations = session.counting.count;
+        var shortfall: document_view.Shortfall = .{};
+        const frame = session.view.buildFrame(&session.text, &session.list, viewport, &shortfall);
+        assert(session.counting.count == allocations);
+        if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
+        if (shortfall.draw_list_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
+        return frame;
+    }
+};
+
+/// The startup job: everything that needs no GPU, from fonts to the first screen's glyphs.
+/// Runs on a worker in window mode (overlapping `SDL_CreateGPUDevice`), inline when headless.
+/// The worker owns `session` until it is joined; then the main thread does.
+const Startup = struct {
+    io: std.Io,
+    counting: *core.CountingAllocator,
+    path: []const u8,
+    session: *Session,
+    /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
+    layout_at: ?struct { size: sdl.SizePx, scale: f32 },
+    result: Error!void = {},
+    /// `session` was set up and must be torn down.
+    ready: bool = false,
+    /// Text setup and reading (Session.init does both), then the first layout and warm-up.
+    durations_ms: [2]f64 = .{ 0, 0 },
+
+    fn run(startup: *Startup) void {
+        startup.result = startup.work();
+    }
+
+    fn work(startup: *Startup) Error!void {
+        const begin = std.Io.Timestamp.now(startup.io, .awake);
+        try startup.session.init(startup.io, startup.counting, startup.path);
+        startup.ready = true;
+        const set_up = std.Io.Timestamp.now(startup.io, .awake);
+        startup.durations_ms[0] = Phases.milliseconds(begin, set_up);
+        const at = startup.layout_at orelse return;
+        if (at.size.isEmpty()) return;
+        _ = try startup.session.layout(at.size.width_px, at.scale);
+        startup.session.view.warmGlyphs(&startup.session.text, &startup.session.list, .{
+            .size = at.size,
+            .scale = at.scale,
+            .scheme = .light, // Glyph masks don't depend on the colour.
+            .scroll_px = 0,
+        });
+        startup.durations_ms[1] = Phases.milliseconds(set_up, std.Io.Timestamp.now(startup.io, .awake));
+    }
+
+    fn deinit(startup: *Startup) void {
+        if (startup.ready) startup.session.deinit();
+        startup.ready = false;
+    }
+
+    fn notePhases(startup: *const Startup, phases: *Phases) void {
+        phases.note("fonts+read", startup.durations_ms[0]);
+        phases.note("layout+warm", startup.durations_ms[1]);
+    }
+};
+
+/// The startup thread, joined at most once (before the first frame, or before ADR-018's retry).
+const Worker = struct {
+    thread: ?std.Thread,
+
+    fn join(worker: *Worker) void {
+        if (worker.thread) |thread| thread.join();
+        worker.thread = null;
+    }
+};
+
+/// A missing, unreadable or oversized file is reported before any SDL or GPU work.
 fn checkDocument(io: std.Io, path: []const u8) Error!void {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
         log.err("cannot open {s}: {t}", .{ path, err });
@@ -100,24 +260,30 @@ fn checkDocument(io: std.Io, path: []const u8) Error!void {
     }
 }
 
-/// A limit, not an assert: the width comes from the command line.
-fn checkRenderSize(width_px: u32) Error!void {
-    if (width_px == 0 or width_px > limits.render_png_width_px_max) {
-        log.err("--width must be 1..{d} px (got {d})", .{ limits.render_png_width_px_max, width_px });
+/// A limit, not an assert: the width and scale come from the command line.
+fn checkRenderSize(render_png: RenderPng) Error!void {
+    if (!(render_png.scale > 0 and render_png.scale <= RenderPng.scale_max)) {
+        log.err("--scale must be in (0, {d}] (got {d})", .{ RenderPng.scale_max, render_png.scale });
         return error.RenderTooLarge;
     }
-    comptime assert(headless_height_px_placeholder <= limits.render_png_height_px_max);
+    const width_px = render_png.widthPhysicalPx();
+    if (render_png.width_px == 0 or width_px == 0 or width_px > limits.render_png_width_px_max) {
+        log.err("--width × --scale must be 1..{d} px (got {d})", .{ limits.render_png_width_px_max, width_px });
+        return error.RenderTooLarge;
+    }
 }
 
 /// Creates the device. If narrowing the Vulkan drivers left none that works, retries once with
 /// all of them, but only while that is still safe (ADR-018: no other thread may call getenv).
-/// Measured with a glob that matches nothing: mdr still has one thread there, so the retry runs.
-fn createGpu(io: std.Io, narrowing: *platform.vulkan_drivers.Narrowing) Error!Gpu {
+/// The startup worker calls getenv (fontconfig), so it is joined first. Measured with a glob that
+/// matches nothing: mdr then has one thread again, so the retry runs.
+fn createGpu(io: std.Io, narrowing: *platform.vulkan_drivers.Narrowing, worker: ?*Worker) Error!Gpu {
     return Gpu.create(builtin.mode == .debug) catch |err| {
         const glob = switch (narrowing.*) {
             .narrowed => |glob| glob,
             .user_choice, .unknown, .widened => return err,
         };
+        if (worker) |running| running.join();
         platform.vulkan_drivers.widen(io) catch {
             log.err("no GPU with Vulkan drivers {s}, and other threads are running, so retrying " ++
                 "with all drivers isn't safe; run with VK_LOADER_DRIVERS_SELECT='*'", .{glob});
@@ -132,6 +298,7 @@ fn createGpu(io: std.Io, narrowing: *platform.vulkan_drivers.Narrowing) Error!Gp
 fn runWindow(
     gpu: Gpu,
     window: sdl.Window,
+    session: *Session,
     narrowing: platform.vulkan_drivers.Narrowing,
     phases: *Phases,
     options: Options,
@@ -139,6 +306,9 @@ fn runWindow(
     const swapchain = try gpu.claimWindow(window);
     defer gpu.releaseWindow(swapchain);
     phases.mark("swapchain");
+    var renderer = try gpu.createWindowRenderer(swapchain);
+    defer renderer.destroy();
+    phases.mark("pipeline");
 
     var state: FrameState = .{
         .window = window,
@@ -147,11 +317,10 @@ fn runWindow(
         .mode = options.theme_mode,
         .scheme = theme.resolve(options.theme_mode, schemeOf(sdl.systemTheme())),
     };
-    log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, srgb target {}, {d}x{d} px, scale {d}, {t}", .{
+    log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, {d}x{d} px, scale {d}, {t}", .{
         NarrowingFormat{ .narrowing = narrowing }, sdl.videoDriver(),
         gpu.driverName(),
         swapchain.present_mode,
-        swapchain.srgb_target,
         state.size.width_px,
         state.size.height_px,
         state.scale,
@@ -160,12 +329,14 @@ fn runWindow(
 
     while (true) {
         if (state.wantsFrame()) {
-            const canvas = theme.canvasDefault(state.scheme);
-            const frame = try gpu.presentClear(swapchain, .{ canvas.r, canvas.g, canvas.b, canvas.a });
+            const height_px = try session.layout(state.size.width_px, state.scale);
+            state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
+            const frame = session.buildFrame(.{ .size = state.size, .scale = state.scale, .scheme = state.scheme, .scroll_px = state.scroll_px });
+            const result = try gpu.presentFrame(swapchain, &renderer, frame);
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
-            if (frame == .presented) state.dirty = false;
-            if (options.first_frame_and_exit and frame == .presented) {
+            if (result == .presented) state.dirty = false;
+            if (options.first_frame_and_exit and result == .presented) {
                 phases.mark("first frame");
                 phases.print();
                 return;
@@ -185,16 +356,27 @@ fn runWindow(
     }
 }
 
-/// One frame into an offscreen texture, read back and written as a PNG (DESIGN §7).
-fn runHeadless(io: std.Io, gpa: std.mem.Allocator, gpu: Gpu, scheme: theme.Scheme, render_png: RenderPng) Error!void {
-    const size: sdl.SizePx = .{ .width_px = render_png.width_px, .height_px = headless_height_px_placeholder };
-    assert(size.width_px > 0 and size.width_px <= limits.render_png_width_px_max); // checkRenderSize
+/// The whole document in one offscreen frame, read back and written as a PNG (DESIGN §7).
+fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, render_png: RenderPng) Error!void {
+    const width_px = render_png.widthPhysicalPx();
+    assert(width_px > 0 and width_px <= limits.render_png_width_px_max); // checkRenderSize
+    const height_px = try session.layout(width_px, render_png.scale);
+    if (height_px > limits.render_png_height_px_max) {
+        log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
+        return error.RenderTooLarge;
+    }
+    const size: sdl.SizePx = .{ .width_px = width_px, .height_px = @max(height_px, 1) };
     const offscreen = try gpu.createOffscreen(size);
     defer gpu.destroyOffscreen(offscreen);
-    const canvas = theme.canvasDefault(scheme);
-    const rgba = try gpu.renderClearAndRead(offscreen, .{ canvas.r, canvas.g, canvas.b, canvas.a });
+    var renderer = try gpu.createOffscreenRenderer();
+    defer renderer.destroy();
+    const frame = session.buildFrame(.{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_px = 0 });
+    const rgba = try gpu.renderAndRead(offscreen, &renderer, frame);
     defer gpu.unmapOffscreen(offscreen);
+    try writePng(io, session.counting.allocator(), render_png.output_path, size, rgba);
+}
 
+fn writePng(io: std.Io, gpa: std.mem.Allocator, path: []const u8, size: sdl.SizePx, rgba: []const u8) Error!void {
     const header: render.png.Header = .{ .width_px = size.width_px, .height_px = size.height_px };
     // One-shot mode: the scratch lives until the process exits (startup allocation, allowed).
     const scratch_bytes = render.png.encodeScratchBytes(header);
@@ -202,7 +384,7 @@ fn runHeadless(io: std.Io, gpa: std.mem.Allocator, gpu: Gpu, scheme: theme.Schem
         log.err("out of memory for the PNG encoder's {d} bytes of scratch", .{scratch_bytes});
         return error.OutOfMemory;
     };
-    const path = render_png.output_path;
+    defer gpa.free(scratch);
     // Written under a temporary name and renamed at the end, so a failure leaves no partial file.
     var atomic = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = true }) catch |err| {
         log.err("cannot create {s}: {t}", .{ path, err });
@@ -250,9 +432,22 @@ const Phases = struct {
     names: [phases_max][]const u8 = undefined,
     times: [phases_max]std.Io.Timestamp = undefined,
     count: u8 = 0,
+    /// Work that ran on the startup worker, in parallel with the phases above.
+    note_names: [notes_max][]const u8 = undefined,
+    note_ms: [notes_max]f64 = undefined,
+    note_count: u8 = 0,
+
+    const notes_max = 4;
+
+    fn note(phases: *Phases, name: []const u8, duration_ms: f64) void {
+        std.debug.assert(phases.note_count < notes_max);
+        phases.note_names[phases.note_count] = name;
+        phases.note_ms[phases.note_count] = duration_ms;
+        phases.note_count += 1;
+    }
 
     /// Not an input-driven capacity (so not in limits.zig): bounded by the `mark` calls in `run`.
-    const phases_max = 8;
+    const phases_max = 12;
 
     fn mark(phases: *Phases, name: []const u8) void {
         std.debug.assert(phases.count < phases_max);
@@ -270,6 +465,9 @@ const Phases = struct {
             previous = time;
         }
         std.debug.print("{s:>12}: {d:7.2} ms\n", .{ "total", milliseconds(phases.start, previous) });
+        for (phases.note_names[0..phases.note_count], phases.note_ms[0..phases.note_count]) |name, duration_ms| {
+            std.debug.print("{s:>12}: {d:7.2} ms (startup worker, in parallel)\n", .{ name, duration_ms });
+        }
     }
 
     fn milliseconds(from: std.Io.Timestamp, to: std.Io.Timestamp) f64 {
@@ -279,4 +477,5 @@ const Phases = struct {
 
 test {
     _ = @import("frame_state.zig");
+    _ = document_view;
 }

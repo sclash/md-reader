@@ -1,0 +1,107 @@
+//! Laid-out paragraphs → glyph quads (DESIGN §5, §7). Pure data plane: it reads `lines.layout`'s
+//! output, looks glyphs up in the `GlyphCache` (rasterising misses into the CPU atlas pages) and
+//! pushes instances. The upload of what it rasterised is the caller's job (`Atlas.takeDirty`).
+//!
+//! Placement, exactly as tools/atlas_dump.zig draws on the CPU: the pen x is snapped to the
+//! nearest subpixel bin (a quarter pixel when `subpixel`, else a whole pixel), the glyph's
+//! baseline is the paragraph top + `line.baseline_64` + `glyph.y_64` rounded to a pixel, and the
+//! bitmap's top-left is pen + (left, -top). Hidden glyphs (hard breaks) and empty bitmaps (spaces)
+//! push nothing. Nothing allocates.
+//!
+//! A full atlas page (`error.AtlasFull`: the frame needs more distinct glyphs than a page holds,
+//! ≈ 3 500–4 000 distinct 32 px CJK glyphs) skips only the glyphs that miss: glyphs already in the
+//! atlas still draw. The caller reports the count (user's choice, M1: skip and report).
+const std = @import("std");
+const text = @import("text");
+const draw_list = @import("draw_list.zig");
+
+const assert = std.debug.assert;
+const lines = text.lines;
+
+pub const Error = draw_list.DrawList.Error;
+
+pub const Target = struct {
+    list: *draw_list.DrawList,
+    glyphs: *text.GlyphCache,
+    faces: *text.FaceTable,
+    /// The frame number (≥ 1): glyphs used in this epoch stay in the atlas until the next one.
+    epoch: u32,
+    /// Quarter-pixel bins below 2× scale, whole pixels at ≥ 2× (DESIGN §5).
+    subpixel: bool,
+    /// Lines entirely outside [0, viewport_height_px) are skipped.
+    viewport_height_px: i32,
+};
+
+/// Draws `paragraph` with its top-left at (`x_px`, `top_px`) in the target's pixels. Returns how
+/// many glyphs a full atlas page left out.
+pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_px: i32, top_px: i32, color: draw_list.Rgba8) Error!u32 {
+    assert(target.epoch >= 1);
+    assert(target.viewport_height_px >= 0);
+    if (paragraph.lines.len == 0) return 0;
+    var skipped: u32 = 0;
+    // M1: one strut per paragraph, so every line box has the same height.
+    const line_height_64 = @divExact(paragraph.height_64, @as(i32, @intCast(paragraph.lines.len)));
+    for (paragraph.lines) |line| {
+        // Cull with a line height of margin each side: glyphs may overflow their box (emoji).
+        const baseline_px = top_px + roundDiv64(line.baseline_64);
+        const margin_px = ceilDiv64(line_height_64);
+        if (baseline_px + margin_px <= 0 or baseline_px - margin_px >= target.viewport_height_px) continue;
+        for (paragraph.runs[line.run_start..line.run_end]) |run| {
+            for (paragraph.glyphs[run.glyph_start..run.glyph_end]) |placed| {
+                if (placed.id == lines.Glyph.hidden) continue;
+                drawGlyph(target, run, placed, x_px, top_px + roundDiv64(line.baseline_64 + placed.y_64), color) catch |err| switch (err) {
+                    error.AtlasFull => skipped += 1,
+                    error.DrawListFull => return error.DrawListFull,
+                };
+            }
+        }
+    }
+    return skipped;
+}
+
+fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_px: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {
+    const bin_64: i32 = if (target.subpixel) 16 else 64;
+    const snapped_64 = @divFloor(placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
+    const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
+    assert(target.subpixel or bin == 0);
+    const glyph = try target.glyphs.get(target.faces, .{
+        .face = run.face,
+        .glyph = placed.id,
+        .size_64 = run.size_64,
+        .bin = bin,
+    }, target.epoch);
+    const bitmap = glyph.placed;
+    if (bitmap.width == 0 or bitmap.height == 0) return;
+    const left_px = x_px + @divFloor(snapped_64, 64) + bitmap.left;
+    const top_px = baseline_px - bitmap.top;
+    try target.list.push(.{
+        .x_px = @floatFromInt(left_px),
+        .y_px = @floatFromInt(top_px),
+        .width_px = @floatFromInt(bitmap.width),
+        .height_px = @floatFromInt(bitmap.height),
+        .texel_x = bitmap.x,
+        .texel_y = bitmap.y,
+        .texel_width = bitmap.width,
+        .texel_height = bitmap.height,
+        .color = color,
+        .kind = switch (glyph.page) {
+            .mask => .mask_glyph,
+            .color => .color_glyph,
+        },
+    });
+}
+
+fn roundDiv64(value_64: i32) i32 {
+    return @divFloor(value_64 + 32, 64);
+}
+
+fn ceilDiv64(value_64: i32) i32 {
+    return @divFloor(value_64 + 63, 64);
+}
+
+test roundDiv64 {
+    try std.testing.expectEqual(@as(i32, 18), roundDiv64(18 * 64));
+    try std.testing.expectEqual(@as(i32, 19), roundDiv64(18 * 64 + 32));
+    try std.testing.expectEqual(@as(i32, -1), roundDiv64(-64));
+    try std.testing.expectEqual(@as(i32, 2), ceilDiv64(65));
+}

@@ -20,7 +20,8 @@ Must-haves (from `PROMPT.md`, do not drop any):
 
 ## Current status
 M0 done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
-`--render-png` and golden diffs exist. **Start at the "Next up" line in `docs/ROADMAP.md`.** All
+`--render-png` and golden diffs exist. M1 in progress: the text pipeline draws plain-text paragraphs
+through the quad shader (window and headless, 1×/1.25×/2× goldens). **Start at the "Next up" line in `docs/ROADMAP.md`.** All
 commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -82,7 +83,7 @@ zig build bench -Dbench-window       # also time cold start with real windows (t
 zig build size                       # ReleaseSmall + strip, print binary size
 zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
 tools/gen-ascii-breaks.sh > src/text/ascii_breaks.zig   # regenerate Chrome's ASCII line-break table (dev-only, needs chromium)
-zig-out/bin/mdr --render-png out.png --width 900 file.md   # headless render (Vulkan via lavapipe ok)
+zig-out/bin/mdr --render-png out.png --width 900 [--scale 1.25] file.md   # headless render (Vulkan via lavapipe ok)
 tools/gh-reference.sh file.md        # GitHub's own HTML for side-by-side comparison
 ```
 

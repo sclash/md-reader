@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
         const line_height_64: i32 = @intFromFloat(@round(body_px * 1.5 * scale * 64));
         const width_64: i32 = @intFromFloat(width_px * scale * 64);
         const spans = [_]text.lines.Span{.{ .end = @intCast(paragraph.len), .format = .{ .family = .body, .style = .regular }, .size_64 = size_64 }};
-        laid.* = try text.lines.layout(pipeline, &buffers, paragraph, &spans, width_64, .init(body_font, size_64, line_height_64));
+        laid.* = try text.lines.layout(pipeline, &buffers, paragraph, &spans, width_64, .init(body_font, size_64, line_height_64), .forScale(scale));
         canvas_width = @max(canvas_width, @as(u32, @intFromFloat(width_px * scale)) + 2 * margin_px);
         canvas_height += @intCast(@divFloor(laid.height_64, 64) + margin_px);
     }
@@ -81,8 +81,8 @@ pub fn main(init: std.process.Init) !void {
         for (margin_px..margin_px + @as(u32, @intFromFloat(width_px * scale))) |x| canvas.pixels[(rule_y * canvas_width + x) * 4 ..][0..3].* = .{ 200, 200, 200 };
         for (laid.lines) |line| for (laid.runs[line.run_start..line.run_end]) |run| for (laid.glyphs[run.glyph_start..run.glyph_end]) |placed| {
             if (placed.id == text.lines.Glyph.hidden) continue;
-            // DESIGN §5: 4 subpixel bins below 2×, 1 at 2× and above (rounded to the nearest bin).
-            const bin_64: i32 = if (scale < 2) 16 else 64;
+            // DESIGN §5: 4 subpixel bins above 1× and below 2×, else 1 (rounded to the nearest bin).
+            const bin_64: i32 = if (scale > 1 and scale < 2) 16 else 64;
             const snapped_64 = @divFloor(placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
             const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
             const before = std.Io.Timestamp.now(io, .awake);

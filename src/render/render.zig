@@ -1,7 +1,12 @@
-//! Render data plane: draw lists (M1) and headless PNG output. Pure: GPU submission lives in
-//! platform/gpu.zig, so nothing here touches SDL (ADR-015).
+//! Render data plane: draw lists, glyph quads from laid-out text, and headless PNG output. Pure:
+//! GPU submission lives in platform/gpu.zig, so nothing here touches SDL (ADR-015).
 pub const png = @import("png.zig");
+pub const draw_list = @import("draw_list.zig");
+pub const DrawList = draw_list.DrawList;
+pub const text_draw = @import("text_draw.zig");
 
 test {
     _ = png;
+    _ = draw_list;
+    _ = text_draw;
 }

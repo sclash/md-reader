@@ -1,6 +1,6 @@
 //! `zig build golden [-- --update]`: renders every tests/fixtures/*.md headless with
-//! `mdr --render-png` under lavapipe, in both themes, and compares each render with
-//! tests/golden/<name>.<theme>.png. Dev-only, never shipped.
+//! `mdr --render-png` under lavapipe, in both themes at 1×, 1.25× and 2×, and compares each render
+//! with tests/golden/<name>.<theme>@<scale>x.png. Dev-only, never shipped.
 //!
 //! Usage (wired by build.zig): golden <mdr-exe> <fixtures-dir> <golden-dir> [--update]
 //!
@@ -9,10 +9,12 @@
 //! Lavapipe (software Vulkan, pinned by flake.lock) makes renders identical on every machine,
 //! so the tolerance only absorbs floating-point noise.
 const std = @import("std");
-const png = @import("render").png;
+const png = @import("png");
 
 const width_px = 900;
 const themes = [_][]const u8{ "light", "dark" };
+/// The M1 exit scales: crisp text at 1×, a fractional scale, and 2× (DESIGN §5 bins differ in each).
+const scales = [_][]const u8{ "1", "1.25", "2" };
 const out_dir_path = "zig-out/golden";
 /// A pixel differs when any channel is off by more than this.
 const channel_delta_max = 2;
@@ -56,10 +58,12 @@ pub fn main(init: std.process.Init) !void {
     const names = try fixtureNames(context);
     var counts = std.EnumArray(Outcome, u32).initFill(0);
     for (names) |name| {
-        for (themes) |theme| counts.getPtr(try checkOne(context, name, theme)).* += 1;
+        for (themes) |theme| for (scales) |scale| {
+            counts.getPtr(try checkOne(context, name, theme, scale)).* += 1;
+        };
     }
-    std.debug.print("golden: {d} passed, {d} failed, {d} updated ({d} fixtures × {d} themes)\n", .{
-        counts.get(.pass), counts.get(.fail), counts.get(.updated), names.len, themes.len,
+    std.debug.print("golden: {d} passed, {d} failed, {d} updated ({d} fixtures × {d} themes × {d} scales)\n", .{
+        counts.get(.pass), counts.get(.fail), counts.get(.updated), names.len, themes.len, scales.len,
     });
     if (counts.get(.fail) > 0) std.process.exit(1);
 }
@@ -83,12 +87,12 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-fn checkOne(context: Context, name: []const u8, theme: []const u8) !Outcome {
+fn checkOne(context: Context, name: []const u8, theme: []const u8, scale: []const u8) !Outcome {
     const io = context.io;
     const fixture = try std.fmt.allocPrint(context.arena, "{s}/{s}.md", .{ context.fixtures_path, name });
-    const actual = try std.fmt.allocPrint(context.arena, "{s}/{s}.{s}.png", .{ out_dir_path, name, theme });
-    const expected = try std.fmt.allocPrint(context.arena, "{s}/{s}.{s}.png", .{ context.golden_path, name, theme });
-    try render(context, fixture, actual, theme);
+    const actual = try std.fmt.allocPrint(context.arena, "{s}/{s}.{s}@{s}x.png", .{ out_dir_path, name, theme, scale });
+    const expected = try std.fmt.allocPrint(context.arena, "{s}/{s}.{s}@{s}x.png", .{ context.golden_path, name, theme, scale });
+    try render(context, fixture, actual, theme, scale);
 
     const cwd = std.Io.Dir.cwd();
     if (context.update) {
@@ -104,11 +108,11 @@ fn checkOne(context: Context, name: []const u8, theme: []const u8) !Outcome {
     return compare(context.arena, expected, expected_bytes, actual, actual_bytes);
 }
 
-fn render(context: Context, fixture: []const u8, output: []const u8, theme: []const u8) !void {
+fn render(context: Context, fixture: []const u8, output: []const u8, theme: []const u8, scale: []const u8) !void {
     var width_buffer: [16]u8 = undefined;
     const width = try std.fmt.bufPrint(&width_buffer, "{d}", .{width_px});
     const result = try std.process.run(context.arena, context.io, .{
-        .argv = &.{ context.mdr_path, "--render-png", output, "--width", width, "--theme", theme, fixture },
+        .argv = &.{ context.mdr_path, "--render-png", output, "--width", width, "--scale", scale, "--theme", theme, fixture },
         .environ_map = context.environ,
     });
     if (!result.term.success()) {

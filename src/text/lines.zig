@@ -16,7 +16,9 @@
 //! intra-word opportunities in the 57 KB nixpkgs README has one).
 //!
 //! Units: advances and pen positions in 1/65536 px (`_16`, the precision HarfBuzz gives Chrome),
-//! summed exactly as integers. Outputs in 1/64 px (`_64`). All physical pixels: the display scale
+//! summed exactly as integers. With `.whole_pixel` positioning each advance is rounded to whole
+//! pixels first (the nominal advance and the kerning separately), as Chrome does on Linux at a
+//! device scale ≤ 1 (ADR-022). Outputs in 1/64 px (`_64`). All physical pixels: the display scale
 //! is already in the sizes and the width.
 //!
 //! Estimates (Latin, per byte; task 6 measures): break opportunities 1–2 ns (Chrome's ASCII
@@ -168,6 +170,19 @@ pub const Piece = struct {
 
 pub const Error = error{ ShapeFailed, TooManyGlyphs };
 
+/// How glyph advances are positioned. Chrome on Linux turns subpixel positioning on only above a
+/// device scale of 1; at 1× every advance is the hinted one, a whole pixel (measured in Chromium
+/// 158: "supercalifragilisticexpialidocious" is 247 px at 1×, 242.79 px at 1.25×–2×). ADR-022.
+pub const Positioning = enum {
+    subpixel,
+    whole_pixel,
+
+    pub fn forScale(scale: f32) Positioning {
+        assert(scale > 0);
+        return if (scale > 1) .subpixel else .whole_pixel;
+    }
+};
+
 /// Lays out `text` (styled by `spans`) in lines at most `width_64` wide.
 pub fn layout(
     pipeline: Pipeline,
@@ -176,11 +191,12 @@ pub fn layout(
     spans: []const Span,
     width_64: i32,
     strut: Strut,
+    positioning: Positioning,
 ) Error!Paragraph {
     assert(text.len > 0 and text.len <= buffers.graphemes.len);
     assert(spans.len > 0 and spans[spans.len - 1].end == text.len);
     assert(width_64 > 0);
-    const shaped = try shapeSpans(pipeline, buffers, text, spans);
+    const shaped = try shapeSpans(pipeline, buffers, text, spans, positioning);
     line_breaks.find(text, buffers.line_breaks[0..text.len]);
     const pass: Pass = .{
         .text = text,
@@ -225,7 +241,7 @@ const Shaped = struct { glyph_count: u32, piece_count: u32 };
 
 /// Itemizes and shapes every span into `buffers.glyphs` (x_64/y_64 hold the glyph's offset for
 /// now), the pen positions and the pieces. Leaves each span's grapheme ends in `graphemes`.
-fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []const Span) Error!Shaped {
+fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []const Span, positioning: Positioning) Error!Shaped {
     var count: u32 = 0;
     var piece_count: u32 = 0;
     var pen_16: i64 = 0;
@@ -238,7 +254,8 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
             const shaped = try itemize.shapeWord(pipeline.cache, pipeline.shaper, pipeline.faces, span_text, word, buffers.shaped);
             if (shaped.len == 0) continue;
             if (count + shaped.len > buffers.glyphs.len) return error.TooManyGlyphs;
-            const upem = pipeline.faces.font(word.face).upem;
+            const font = pipeline.faces.font(word.face);
+            const upem = font.upem;
             for (shaped) |glyph| {
                 const cluster = span_start + word.start + glyph.cluster;
                 const hidden = isHardBreak(text[cluster..]);
@@ -249,7 +266,19 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                     .x_64 = scale64(glyph.x_offset, upem, span.size_64),
                     .y_64 = -scale64(glyph.y_offset, upem, span.size_64),
                 };
-                if (!hidden) pen_16 += scale16(glyph.x_advance, upem, span.size_64);
+                if (!hidden) {
+                    const advance_16 = scale16(glyph.x_advance, upem, span.size_64);
+                    pen_16 += switch (positioning) {
+                        .subpixel => advance_16,
+                        // Chrome at 1×: the hinted (rounded) advance plus the kerning rounded on its
+                        // own. Reproduces 8 of 9 measured words exactly (ADR-022). One HarfBuzz lookup per
+                        // glyph (estimate 20–40 ns with HVAR; task 6 measures it).
+                        .whole_pixel => blk: {
+                            const nominal_16 = scale16(font.nominalAdvance(glyph.id), upem, span.size_64);
+                            break :blk roundToPixel16(nominal_16) + roundToPixel16(advance_16 - nominal_16);
+                        },
+                    };
+                }
                 count += 1;
             }
             const last = if (piece_count > 0) &buffers.pieces[piece_count - 1] else null;
@@ -376,6 +405,11 @@ fn isHardBreak(text: []const u8) bool {
     };
 }
 
+/// To the nearest whole pixel (halves up), as FreeType rounds a hinted advance.
+fn roundToPixel16(value_16: i64) i64 {
+    return @divFloor(value_16 + 32768, 65536) * 65536;
+}
+
 /// Design units to 1/65536 px, rounded as HarfBuzz rounds a scaled position.
 fn scale16(units: i32, upem: u32, size_64: u32) i64 {
     return @divFloor(@as(i64, units) * size_64 * 1024 + upem / 2, upem);
@@ -438,7 +472,7 @@ const Fixture = struct {
     /// Body text at 16 px.
     fn run(f: *Fixture, text: []const u8, width_64: i32) !Paragraph {
         const spans = [_]Span{.{ .end = @intCast(text.len), .format = body, .size_64 = size_16px }};
-        return layout(f.pipeline(), &f.buffers, text, &spans, width_64, f.strut());
+        return layout(f.pipeline(), &f.buffers, text, &spans, width_64, f.strut(), .subpixel);
     }
 
     /// The pass `layout` just ran (its scratch is still in the buffers), for the checks.
@@ -560,7 +594,7 @@ test "layout: runs follow faces and sizes across spans and lines" {
         .{ .end = 7, .format = .{ .family = .body, .style = .bold }, .size_64 = size_16px },
         .{ .end = 10, .format = .{ .family = .mono, .style = .regular }, .size_64 = 870 }, // 85 %: 13.6 px
     };
-    const wide = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut());
+    const wide = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut(), .subpixel);
     try testing.expectEqual(@as(usize, 3), wide.runs.len);
     try testing.expectEqual(regular, wide.runs[0].face);
     try testing.expectEqual(bold, wide.runs[1].face);
@@ -569,7 +603,7 @@ test "layout: runs follow faces and sizes across spans and lines" {
 
     // "foobar" has no opportunity at the span boundary: it moves to its own line whole.
     const foobar_64 = wide.glyphs[6].x_64;
-    const narrow = try layout(f.pipeline(), &f.buffers, text, &spans, foobar_64 + 1, f.strut());
+    const narrow = try layout(f.pipeline(), &f.buffers, text, &spans, foobar_64 + 1, f.strut(), .subpixel);
     try expectLines(text, narrow, &.{ "foobar ", "baz" });
     try testing.expectEqual(@as(u32, 0), narrow.lines[0].run_start);
     try testing.expectEqual(@as(u32, 2), narrow.lines[0].run_end);
@@ -577,7 +611,7 @@ test "layout: runs follow faces and sizes across spans and lines" {
 
     // Two spans with the same format and size merge into one run.
     const same = [_]Span{ .{ .end = 3, .format = body, .size_64 = size_16px }, .{ .end = 10, .format = body, .size_64 = size_16px } };
-    try testing.expectEqual(@as(usize, 1), (try layout(f.pipeline(), &f.buffers, text, &same, unbounded, f.strut())).runs.len);
+    try testing.expectEqual(@as(usize, 1), (try layout(f.pipeline(), &f.buffers, text, &same, unbounded, f.strut(), .subpixel)).runs.len);
 }
 
 /// What any greedy fill must satisfy, checked line by line: lines tile the glyphs and end at cut
@@ -639,5 +673,42 @@ test "layout: random paragraphs at random widths satisfy the greedy invariants" 
         const pass = f.pass(text, paragraph, width_64);
         try expectGreedy(&pass, paragraph.lines);
         try testing.expectEqual(@as(u32, @intCast(text.len)), paragraph.lines[paragraph.lines.len - 1].byte_end);
+    }
+}
+
+test "positioning: whole pixels at 1× reproduce Chrome's widths, subpixels its 2× widths" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Chromium 158, Noto Sans 16 px, getBoundingClientRect().width at device scale 1 and 2.
+    // The width is where a following "a" starts, so a trailing space counts as Chrome counts it.
+    // At 2× kerned pairs come out up to 0.07 device px per pair narrower than Chrome (AVAV: 0.32
+    // px over 9 pairs). Chrome applies no L–T kerning where HarfBuzz here applies ≈ 0.18 px per
+    // pair, so "LTLTLTLTLT" is 1 px narrower at 1× and 1.6 px at 2×. Known gaps, left for M2's
+    // side-by-side (DESIGN §18). Fields: word, 1× px, 1× tolerance px, 2× px, 2× tolerance px.
+    const cases = [_]struct { []const u8, i32, i32, f64, f64 }{
+        .{ "supercalifragilisticexpialidocious", 247, 0, 242.7891, 1.0 / 32.0 },
+        .{ "Typography", 91, 0, 89.25, 1.0 / 32.0 },
+        .{ "well-known ", 91, 0, 89.4297, 1.0 / 32.0 },
+        .{ "https://example.com/a/b ", 192, 0, 190.7266, 1.0 / 32.0 },
+        // Kerned pairs: Chrome kerns at 1× too, rounding each pair's adjustment to whole pixels.
+        .{ "AVAVAVAVAV", 91, 0, 93.3672, 0.33 },
+        .{ "TyTyTyTyTy", 85, 0, 83.6875, 0.33 },
+        .{ "WAWAWAWAWA", 116, 0, 119.7656, 0.33 },
+        .{ "LTLTLTLTLT", 85, 1, 85.125, 1.7 },
+        .{ "To Yo Va", 63, 0, 61.9688, 0.33 },
+    };
+    var text_buffer: [64]u8 = undefined;
+    for (cases) |case| {
+        const word, const whole_px, const whole_tolerance_px, const subpixel_px, const tolerance_px = case;
+        const text = try std.fmt.bufPrint(&text_buffer, "{s}a", .{word});
+        const spans = [_]Span{.{ .end = @intCast(text.len), .format = body, .size_64 = size_16px }};
+        const whole = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut(), .whole_pixel);
+        const whole_64 = whole.glyphs[whole.glyphs.len - 1].x_64;
+        try testing.expectEqual(@as(i32, 0), @mod(whole_64, 64)); // Whole pixels.
+        try testing.expect(@abs(whole_64 - whole_px * 64) <= whole_tolerance_px * 64);
+        const sub = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut(), .subpixel);
+        const sub_px = @as(f64, @floatFromInt(sub.glyphs[sub.glyphs.len - 1].x_64)) / 64;
+        try testing.expectApproxEqAbs(subpixel_px, sub_px, tolerance_px);
     }
 }

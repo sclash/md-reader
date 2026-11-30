@@ -9,8 +9,13 @@
 const std = @import("std");
 const c = @import("c_sdl");
 const sdl = @import("sdl.zig");
+const quad = @import("quad.zig");
 
 const Window = sdl.Window;
+pub const QuadRenderer = quad.QuadRenderer;
+pub const Frame = quad.Frame;
+pub const Page = quad.Page;
+pub const Rect = quad.Rect;
 
 /// GPU objects as they leave this file: opaque Zig types, so no `c_sdl` type is visible outside
 /// the platform module. Only this file turns them back into SDL pointers (`sdlDevice`, …).
@@ -25,11 +30,8 @@ pub const FrameResult = enum { presented, skipped };
 /// Per-window presentation state chosen when the window is claimed.
 pub const Swapchain = struct {
     window: Window,
-    /// True when the swapchain images use an sRGB format (`SDR_LINEAR`). The hardware then
-    /// encodes on write, so clears and shaders work in linear light (DESIGN §5: linear-light
-    /// blending). False means a UNORM image that stores sRGB-encoded values unchanged.
-    srgb_target: bool,
     present_mode: PresentMode,
+    format: c.SDL_GPUTextureFormat,
 };
 
 pub const Gpu = struct {
@@ -56,31 +58,26 @@ pub const Gpu = struct {
         return if (name) |n| std.mem.span(n) else "unknown";
     }
 
-    /// Creates the window's swapchain: `SDR_LINEAR` when supported (else `SDR`), and `MAILBOX`
-    /// when supported (else `VSYNC`, which is always available), as DESIGN §7 asks.
+    /// Creates the window's swapchain: `SDR` (a UNORM image that stores sRGB-encoded values
+    /// unchanged, so blending happens on encoded values, ADR-021; always supported), and
+    /// `MAILBOX` when supported (else `VSYNC`, which is always available), as DESIGN §7 asks.
     pub fn claimWindow(gpu: Gpu, window: Window) error{GpuSwapchain}!Swapchain {
         const handle = handleOf(window);
         if (!c.SDL_ClaimWindowForGPUDevice(gpu.sdlDevice(), handle)) {
             sdl.logError("SDL_ClaimWindowForGPUDevice");
             return error.GpuSwapchain;
         }
-        const srgb_target = c.SDL_WindowSupportsGPUSwapchainComposition(
-            gpu.sdlDevice(),
-            handle,
-            c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR,
-        );
         const mailbox = c.SDL_WindowSupportsGPUPresentMode(gpu.sdlDevice(), handle, c.SDL_GPU_PRESENTMODE_MAILBOX);
-        const composition: c.SDL_GPUSwapchainComposition = if (srgb_target) c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR else c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
         const present: c.SDL_GPUPresentMode = if (mailbox) c.SDL_GPU_PRESENTMODE_MAILBOX else c.SDL_GPU_PRESENTMODE_VSYNC;
-        if (!c.SDL_SetGPUSwapchainParameters(gpu.sdlDevice(), handle, composition, present)) {
+        if (!c.SDL_SetGPUSwapchainParameters(gpu.sdlDevice(), handle, c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR, present)) {
             sdl.logError("SDL_SetGPUSwapchainParameters");
             c.SDL_ReleaseWindowFromGPUDevice(gpu.sdlDevice(), handle);
             return error.GpuSwapchain;
         }
         return .{
             .window = window,
-            .srgb_target = srgb_target,
             .present_mode = if (mailbox) .mailbox else .vsync,
+            .format = c.SDL_GetGPUSwapchainTextureFormat(gpu.sdlDevice(), handle),
         };
     }
 
@@ -88,9 +85,19 @@ pub const Gpu = struct {
         c.SDL_ReleaseWindowFromGPUDevice(gpu.sdlDevice(), handleOf(swapchain.window));
     }
 
-    /// Clears the whole window to `srgba` (sRGB-encoded bytes, straight alpha) and presents.
-    /// Blocks until a swapchain image is free, which bounds the frames in flight (SDL default 2).
-    pub fn presentClear(gpu: Gpu, swapchain: Swapchain, srgba: [4]u8) error{GpuFrame}!FrameResult {
+    /// The quad pipeline for a window's swapchain (`claimWindow` first).
+    pub fn createWindowRenderer(gpu: Gpu, swapchain: Swapchain) error{GpuPipeline}!QuadRenderer {
+        return QuadRenderer.create(gpu.sdlDevice(), swapchain.format);
+    }
+
+    /// The quad pipeline for offscreen targets (`createOffscreen`).
+    pub fn createOffscreenRenderer(gpu: Gpu) error{GpuPipeline}!QuadRenderer {
+        return QuadRenderer.create(gpu.sdlDevice(), Offscreen.format);
+    }
+
+    /// Draws `frame` into the window and presents it. Blocks until a swapchain image is free,
+    /// which bounds the frames in flight (SDL default 2).
+    pub fn presentFrame(gpu: Gpu, swapchain: Swapchain, renderer: *QuadRenderer, frame: Frame) error{GpuFrame}!FrameResult {
         const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.sdlDevice()) orelse {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
@@ -106,24 +113,20 @@ pub const Gpu = struct {
             return error.GpuFrame;
         }
         const target = texture orelse {
-            // Minimised or occluded. SDL's own examples submit the empty buffer in this case.
+            // Minimised or occluded. The atlas rectangles were taken from the pages, so upload them
+            // anyway (a skipped upload would leave them missing on the GPU for good), then submit:
+            // SDL's own examples submit the buffer in this case.
+            const uploaded = renderer.uploadFrame(command_buffer, frame);
             if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) sdl.logError("SDL_SubmitGPUCommandBuffer");
+            try uploaded;
             return .skipped;
         };
         std.debug.assert(width_px > 0 and height_px > 0); // An acquired image always has a size.
-
-        var color_target = std.mem.zeroes(c.SDL_GPUColorTargetInfo);
-        color_target.texture = target;
-        color_target.clear_color = clearColor(swapchain.srgb_target, srgba);
-        color_target.load_op = c.SDL_GPU_LOADOP_CLEAR;
-        color_target.store_op = c.SDL_GPU_STOREOP_STORE;
-        const pass = c.SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null) orelse {
-            sdl.logError("SDL_BeginGPURenderPass");
+        renderer.record(command_buffer, target, .{ .width_px = width_px, .height_px = height_px }, frame) catch |err| {
             // A swapchain texture was acquired, so the buffer can't be cancelled, only submitted.
             _ = c.SDL_SubmitGPUCommandBuffer(command_buffer);
-            return error.GpuFrame;
+            return err;
         };
-        c.SDL_EndGPURenderPass(pass);
         if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) {
             sdl.logError("SDL_SubmitGPUCommandBuffer");
             return error.GpuFrame;
@@ -138,7 +141,7 @@ pub const Gpu = struct {
 
         var texture_info = std.mem.zeroes(c.SDL_GPUTextureCreateInfo);
         texture_info.type = c.SDL_GPU_TEXTURETYPE_2D;
-        texture_info.format = c.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+        texture_info.format = Offscreen.format;
         texture_info.usage = c.SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
         texture_info.width = size.width_px;
         texture_info.height = size.height_px;
@@ -165,27 +168,20 @@ pub const Gpu = struct {
         c.SDL_ReleaseGPUTexture(gpu.sdlDevice(), offscreen.sdlTexture());
     }
 
-    /// Clears the offscreen target to `srgba`, copies it into the download buffer, waits for the
-    /// GPU and maps the buffer. Returns tightly packed RGBA8 rows, sRGB-encoded. The slice is valid
-    /// until `unmapOffscreen`.
-    pub fn renderClearAndRead(gpu: Gpu, offscreen: Offscreen, srgba: [4]u8) error{GpuFrame}![]const u8 {
+    /// Draws `frame` into the offscreen target, copies it into the download buffer, waits for
+    /// the GPU and maps the buffer. Returns tightly packed RGBA8 rows, sRGB-encoded. The slice is
+    /// valid until `unmapOffscreen`.
+    pub fn renderAndRead(gpu: Gpu, offscreen: Offscreen, renderer: *QuadRenderer, frame: Frame) error{GpuFrame}![]const u8 {
         std.debug.assert(!offscreen.size.isEmpty());
         const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.sdlDevice()) orelse {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
         };
-        var color_target = std.mem.zeroes(c.SDL_GPUColorTargetInfo);
-        color_target.texture = offscreen.sdlTexture();
-        color_target.clear_color = clearColor(true, srgba);
-        color_target.load_op = c.SDL_GPU_LOADOP_CLEAR;
-        color_target.store_op = c.SDL_GPU_STOREOP_STORE;
         // No swapchain texture is involved, so cancelling on failure is allowed.
-        const pass = c.SDL_BeginGPURenderPass(command_buffer, &color_target, 1, null) orelse {
-            sdl.logError("SDL_BeginGPURenderPass");
+        renderer.record(command_buffer, offscreen.sdlTexture(), offscreen.size, frame) catch |err| {
             _ = c.SDL_CancelGPUCommandBuffer(command_buffer);
-            return error.GpuFrame;
+            return err;
         };
-        c.SDL_EndGPURenderPass(pass);
 
         const copy_pass = c.SDL_BeginGPUCopyPass(command_buffer) orelse {
             sdl.logError("SDL_BeginGPUCopyPass");
@@ -240,6 +236,7 @@ pub const Offscreen = struct {
     size: sdl.SizePx,
 
     pub const bytes_per_pixel = 4;
+    const format = c.SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
 
     /// Fits a u32: `createOffscreen` asserts it.
     pub fn sizeBytes(offscreen: Offscreen) u32 {
@@ -262,56 +259,6 @@ fn handleOf(window: Window) *c.SDL_Window {
     return handle.?;
 }
 
-/// The float clear value for a target. An sRGB-format target encodes on write, so it must be
-/// given linear light. A UNORM target stores the value as is, so it gets the encoded value.
-/// Alpha is linear in both cases.
-fn clearColor(srgb_target: bool, srgba: [4]u8) c.SDL_FColor {
-    const decode = if (srgb_target) &srgbToLinear else &unormToFloat;
-    return .{
-        .r = decode(srgba[0]),
-        .g = decode(srgba[1]),
-        .b = decode(srgba[2]),
-        .a = unormToFloat(srgba[3]),
-    };
-}
-
-fn unormToFloat(value: u8) f32 {
-    return @as(f32, @floatFromInt(value)) / 255.0;
-}
-
-/// The sRGB transfer function (IEC 61966-2-1), from an encoded byte to linear light in [0, 1].
-pub fn srgbToLinear(encoded: u8) f32 {
-    const value = unormToFloat(encoded);
-    const linear = if (value <= 0.04045) value / 12.92 else std.math.pow(f32, (value + 0.055) / 1.055, 2.4);
-    std.debug.assert(linear >= 0 and linear <= 1);
-    return linear;
-}
-
-/// Inverse of `srgbToLinear`, rounded to the nearest byte: what an sRGB target stores.
-fn linearToSrgb(linear: f32) u8 {
-    std.debug.assert(linear >= 0 and linear <= 1);
-    const encoded = if (linear <= 0.0031308) linear * 12.92 else 1.055 * std.math.pow(f32, linear, 1.0 / 2.4) - 0.055;
-    return @intFromFloat(@round(encoded * 255.0));
-}
-
-test srgbToLinear {
-    try std.testing.expectEqual(@as(f32, 0), srgbToLinear(0));
-    try std.testing.expectApproxEqAbs(@as(f32, 1), srgbToLinear(255), 1e-6);
-    // GitHub dark canvas #0d1117: red 0x0d is ~0.4 % of full linear light, not 5 %.
-    try std.testing.expectApproxEqAbs(@as(f32, 0.004025), srgbToLinear(0x0d), 1e-5);
-}
-
-test "an sRGB target stores the byte we started from, for all 256 values" {
-    for (0..256) |byte| {
-        const encoded: u8 = @intCast(byte);
-        try std.testing.expectEqual(encoded, linearToSrgb(srgbToLinear(encoded)));
-    }
-}
-
-test clearColor {
-    const unorm = clearColor(false, .{ 0x0d, 0x11, 0x17, 0xff });
-    try std.testing.expectApproxEqAbs(@as(f32, 13.0 / 255.0), unorm.r, 1e-6);
-    const linear = clearColor(true, .{ 0x0d, 0x11, 0x17, 0x80 });
-    try std.testing.expectApproxEqAbs(srgbToLinear(0x0d), linear.r, 1e-6);
-    try std.testing.expectApproxEqAbs(@as(f32, 128.0 / 255.0), linear.a, 1e-6);
+test {
+    _ = quad;
 }

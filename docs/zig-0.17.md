@@ -258,6 +258,13 @@ const sdl: Translator = .init(translate_c, .{
   `b.graph.host` is the host `ResolvedTarget` (for dev tools). `b.addOptions()` +
   `options.addOption(T, name, value)`, imported via `options.createModule()`.
   `b.addWriteFiles()` → `wf.add(sub_path, bytes) LazyPath`; `Module.addAnonymousImport(name, CreateOptions)`.
+- **[src]** `b.addSystemCommand(argv: []const []const u8) *Step.Run` (Build.zig:743): argv[0] is found on PATH
+  when the step runs (no build-time lookup; `b.findProgramLazy(.{ .names = … }) LazyPath` exists for that).
+  `run.addOutputFileArg2(sub_path, .{}) LazyPath` and `run.addFileArg2(lazy_path, .{})` (Run.zig:323, :375;
+  `PathArgOptions{ prefix, suffix, make_absolute }`); the non-`2` forms are deprecated.
+- **[compiled]** Embedding a generated file: `module.addAnonymousImport("quad.vert.spv", .{ .root_source_file =
+  generated })`, then `@embedFile("quad.vert.spv")` in that module works (the import name, not a path). Copy it
+  into an aligned constant when the consumer needs alignment: `const spirv align(4) = @embedFile("…").*;`.
 - **[observed]** `zig fetch` stores packages as `~/.cache/zig/p/<hash>.tar.gz` (not unpacked).
   `zig build` unpacks dependencies into a **project-local `zig-pkg/`**: keep it in `.gitignore`.
 - **[observed]** A test that writes to stderr (`std.debug.print`) makes `zig build test` report the test step as
@@ -277,6 +284,4 @@ const sdl: Translator = .init(translate_c, .{
   `var list: std.ArrayList(T) = .empty; try list.append(gpa, x);`.
 
 ## Open questions (resolve, then move above with a tag)
-- How to embed build-generated files (SPIR-V shaders) with `@embedFile` under 0.17
-  (`b.addWriteFiles` + `addAnonymousImport`?).
 - Built-in fuzzer invocation in 0.17 (`zig build test --fuzz`?).

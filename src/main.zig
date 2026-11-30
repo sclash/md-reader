@@ -4,7 +4,7 @@ const app = @import("app");
 
 const usage =
     \\usage: mdr [--theme system|light|dark] [--first-frame-and-exit] [--] <file.md>
-    \\       mdr --render-png <out.png> --width <px> [--theme light|dark] [--] <file.md>
+    \\       mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
     \\Each flag at most once. `--` ends the flags, for a file name that starts with `-`.
     \\
 ;
@@ -32,6 +32,7 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
     var path: ?[]const u8 = null;
     var render_png_path: ?[]const u8 = null;
     var width_px: ?u32 = null;
+    var scale: ?f32 = null;
     var theme_mode: ?@TypeOf(options.theme_mode) = null;
     var flags_ended = false;
     var index: usize = 0;
@@ -51,6 +52,9 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
         } else if (std.mem.eql(u8, arg, "--width")) {
             if (width_px != null) return error.Usage;
             width_px = std.fmt.parseInt(u32, try value(args, &index), 10) catch return error.Usage;
+        } else if (std.mem.eql(u8, arg, "--scale")) {
+            if (scale != null) return error.Usage;
+            scale = std.fmt.parseFloat(f32, try value(args, &index)) catch return error.Usage;
         } else if (std.mem.eql(u8, arg, "--theme")) {
             if (theme_mode != null) return error.Usage;
             theme_mode = std.meta.stringToEnum(@TypeOf(options.theme_mode), try value(args, &index)) orelse
@@ -63,8 +67,8 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
     if (theme_mode) |mode| options.theme_mode = mode;
     if (render_png_path) |output_path| {
         if (options.first_frame_and_exit) return error.Usage;
-        options.render_png = .{ .output_path = output_path, .width_px = width_px orelse return error.Usage };
-    } else if (width_px != null) {
+        options.render_png = .{ .output_path = output_path, .width_px = width_px orelse return error.Usage, .scale = scale orelse 1 };
+    } else if (width_px != null or scale != null) {
         return error.Usage;
     }
     // The two modes exclude each other, and a headless render always has a width.
@@ -94,6 +98,10 @@ test parseArgs {
     try std.testing.expectEqualStrings("out.png", headless.render_png.?.output_path);
     try std.testing.expectEqual(@as(u32, 900), headless.render_png.?.width_px);
     try std.testing.expectEqual(.system, headless.theme_mode);
+    try std.testing.expectEqual(@as(f32, 1), headless.render_png.?.scale);
+
+    const scaled = try parseArgs(&.{ "--render-png", "out.png", "--width", "900", "--scale", "1.25", "a.md" });
+    try std.testing.expectEqual(@as(f32, 1.25), scaled.render_png.?.scale);
 
     for ([_][]const [:0]const u8{
         &.{},
@@ -101,6 +109,8 @@ test parseArgs {
         &.{ "--bogus", "a.md" },
         &.{ "--render-png", "out.png", "a.md" }, // no --width
         &.{ "--width", "900", "a.md" }, // --width without --render-png
+        &.{ "--scale", "2", "a.md" }, // --scale without --render-png
+        &.{ "--render-png", "o.png", "--width", "9", "--scale", "x", "a.md" },
         &.{ "--render-png", "out.png", "--width", "wide", "a.md" },
         &.{ "--theme", "sepia", "a.md" },
         &.{"--render-png"},
