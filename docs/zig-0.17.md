@@ -210,6 +210,11 @@ const sdl: Translator = .init(translate_c, .{
 - **[src]** `std.c` declares `getenv` but **not** `setenv`/`unsetenv`. Declare them:
   `extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;`
   (in the module that links libc).
+- **[compiled]** A C array of pointers to an opaque type (`FcPattern **fonts` in `FcFontSet`) translates to a
+  many-pointer whose *elements* are optional (`?*FcPattern`): slice it with `set.fonts[0..@intCast(set.nfont)]`
+  and unwrap each element with `orelse`. Opaque C typedefs become `opaque {}`, and returned pointers are `?*T`.
+- **[compiled]** String macros (`#define FC_FILE "file"`) translate to string constants that pass straight to
+  `const char *` parameters, and a Zig `[:0]const u8` passes as `family.ptr`.
 - **[observed]** Zig also reads Nix's `NIX_LDFLAGS`/`NIX_CFLAGS_COMPILE`, so a dev-shell build's
   RUNPATH lists every dev-shell lib dir (plus `./outputs/out/lib`). Harmless for dev builds. The
   M9 Nix package builds in a derivation, so check its RUNPATH there.
@@ -239,6 +244,10 @@ const sdl: Translator = .init(translate_c, .{
   `b.addWriteFiles()` → `wf.add(sub_path, bytes) LazyPath`; `Module.addAnonymousImport(name, CreateOptions)`.
 - **[observed]** `zig fetch` stores packages as `~/.cache/zig/p/<hash>.tar.gz` (not unpacked).
   `zig build` unpacks dependencies into a **project-local `zig-pkg/`**: keep it in `.gitignore`.
+- **[observed]** A test that writes to stderr (`std.debug.print`) makes `zig build test` report the test step as
+  failed ("run test fonts stderr", then "failed command"), even when every test passed. Keep measurements out
+  of tests: put them in `tools/bench.zig` or a scratch program.
+- **[src]** `std.fs.path.basename(path) []const u8` still exists (fs/path.zig:1525).
 - **[observed]** A Run step's stdout is shown by `zig build`. A panicking test is reported as a crash and
   the runner goes on with the rest ("2 pass, 9 crash (11 total)"), so one TODO panic doesn't hide other results.
 - **[src]** Tests: `var tmp = std.testing.tmpDir(.{ .iterate = true }); defer tmp.cleanup();` → `tmp.dir`

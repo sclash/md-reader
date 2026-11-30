@@ -12,8 +12,14 @@ const Modules = struct {
     limits: *std.Build.Module,
     core: *std.Build.Module,
     c_sdl: *std.Build.Module,
-    /// The only importer of `c_*` modules (SDL now; inotify, IPC, fontconfig later).
+    c_fc: *std.Build.Module,
+    /// The only importer of `c_sdl` (SDL now; inotify, IPC, xdg-open later).
     platform: *std.Build.Module,
+    /// fontconfig wrapper (`src/platform/fonts.zig`), the only importer of `c_fc`. Its own module,
+    /// not part of `platform`, so the text pipeline can use it without linking SDL.
+    fonts: *std.Build.Module,
+    /// Data plane: font fallback, shaping, line breaking, glyph atlases (DESIGN §5).
+    text: *std.Build.Module,
     /// Data plane: theme tokens and typography. Pure, imports nothing of ours.
     style: *std.Build.Module,
     /// Data plane: draw lists and PNG output. Pure; GPU submission lives in `platform`.
@@ -46,6 +52,8 @@ pub fn build(b: *std.Build) void {
         .{ "limits", mods.limits },
         .{ "core", mods.core },
         .{ "platform", mods.platform },
+        .{ "fonts", mods.fonts },
+        .{ "text", mods.text },
         .{ "style", mods.style },
         .{ "render", mods.render },
         .{ "app", mods.app },
@@ -141,6 +149,29 @@ fn createModules(
             .{ .name = "c_sdl", .module = c_sdl },
         },
     });
+    const c_fc = translateC(b, target, optimize, "src/c/fontconfig.h", "fontconfig");
+    const fonts = b.createModule(.{
+        .root_source_file = b.path("src/platform/fonts.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "c_fc", .module = c_fc },
+        },
+    });
+    const text = b.createModule(.{
+        .root_source_file = b.path("src/text/text.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "fonts", .module = fonts },
+        },
+    });
     const style = b.createModule(.{
         .root_source_file = b.path("src/style/style.zig"),
         .target = target,
@@ -180,7 +211,10 @@ fn createModules(
         .limits = limits,
         .core = core,
         .c_sdl = c_sdl,
+        .c_fc = c_fc,
         .platform = platform,
+        .fonts = fonts,
+        .text = text,
         .style = style,
         .render = render,
         .app = app,

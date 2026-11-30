@@ -1,0 +1,350 @@
+//! fontconfig wrapper (DESIGN §5). Resolves GitHub's font stacks to font files once, at startup,
+//! and afterwards answers one question: does face `id` cover codepoint `cp`? This is the only file
+//! that imports `c_fc`. Callers see paths, face indices and `FaceId`s, never a fontconfig type.
+//!
+//! Faces are numbered once. The 10 primaries come first (body and mono × 4 styles, then emoji and
+//! math), followed by every other face of the fallback chain. The chain is fontconfig's sort for the
+//! regular body pattern, minus the faces that add no coverage (`FcFontSort` with trim). It is kept as
+//! a list of `FaceId`s, so a chain entry that is also a primary (Noto Sans comes first) reuses the
+//! primary's id and no font file is ever loaded twice.
+//!
+//! Patterns are built field by field, never parsed from a string: fontconfig's name syntax reads
+//! the `-` in GitHub's `SFMono-Regular` as a point-size separator, and the whole mono stack then
+//! silently resolves to the regular weight.
+//!
+//! Fault model: a font that isn't installed is not an error. fontconfig always returns its best
+//! substitute, and we log what each primary resolved to. The errors are fontconfig failing to load
+//! its configuration, a match without a file, and allocation failure inside fontconfig. A full face
+//! table is not an error either: the rest of the chain is dropped with a warning, and what only
+//! those faces cover renders as tofu.
+//! Memory: fontconfig mallocs internally (ADR-005's flagged exception). The matched patterns and
+//! the sorted set stay alive until `deinit`, because every path and charset points into them.
+//! Threads: `init` runs on one thread. Afterwards every query is a read (`FcCharSetHasChar`), so
+//! any thread may call `covers` and `face`.
+const std = @import("std");
+const limits = @import("limits");
+const c = @import("c_fc");
+
+const assert = std.debug.assert;
+const log = std.log.scoped(.fonts);
+
+/// Index of a face in its `FontSet`. Stable for the lifetime of the set.
+pub const FaceId = u16;
+
+pub const Family = enum(u1) { body, mono };
+pub const Style = enum(u2) { regular, bold, italic, bold_italic };
+
+/// A face as FreeType and HarfBuzz want to open it.
+pub const Face = struct {
+    /// Lives as long as the `FontSet` that returned it.
+    path: [:0]const u8,
+    /// FreeType's convention, which fontconfig uses too: bits 0–15 select the face in a
+    /// collection (`.ttc`), bits 16–30 the named instance of a variable font, plus one
+    /// (0 = default instance). Noto Sans SemiBold is `6 << 16`.
+    index: u32,
+    /// Has colour glyphs (CBDT/COLR/sbix): goes to the RGBA atlas.
+    color: bool,
+};
+
+pub const Error = error{ FontConfigLoad, FontMatch, OutOfMemory };
+
+/// GitHub's CSS stacks (github-markdown-css `font-family`), minus the CSS keywords that aren't
+/// family names (`-apple-system`, `BlinkMacSystemFont`, `ui-monospace`). The last name is
+/// fontconfig's generic family, matching what Chrome on Linux falls back to.
+const body_families = [_][:0]const u8{ "Segoe UI", "Noto Sans", "Helvetica", "Arial", "sans-serif" };
+const mono_families = [_][:0]const u8{ "SFMono-Regular", "SF Mono", "Menlo", "Consolas", "Liberation Mono", "monospace" };
+const emoji_families = [_][:0]const u8{ "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "emoji" };
+const math_families = [_][:0]const u8{ "Latin Modern Math", "STIX Two Math", "math" };
+/// Fonts declaring the math "language" (`und-zmth`) win if no named math family is installed.
+const math_lang = "und-zmth";
+
+/// GitHub draws `strong`, `b` and headings at weight 600 (`--base-text-weight-semibold`).
+const weight_bold = c.FC_WEIGHT_SEMIBOLD;
+
+pub const FontSet = struct {
+    config: *c.FcConfig,
+    /// `FcFontMatch` results for the primaries, owned. Their paths and charsets are borrowed.
+    matched: [primaries_len]*c.FcPattern,
+    /// `FcFontSort` result for the chain, owned.
+    sorted: *c.FcFontSet,
+    entries: [limits.font_faces_max]Entry,
+    entries_len: u16,
+    /// The fallback chain in fontconfig's order, as ids into `entries`.
+    chain: [limits.font_faces_max]FaceId,
+    chain_len: u16,
+
+    const Entry = struct {
+        face: Face,
+        /// Borrowed from `matched` or `sorted`.
+        charset: *const c.FcCharSet,
+    };
+
+    pub const primaries_len = 10;
+    pub const emoji_id: FaceId = 8;
+    pub const math_id: FaceId = 9;
+
+    /// The primary face for a family and style: ids 0–7.
+    pub fn primaryId(family: Family, style: Style) FaceId {
+        const id: FaceId = @as(FaceId, @intFromEnum(family)) * 4 + @intFromEnum(style);
+        assert(id < emoji_id);
+        return id;
+    }
+
+    /// Loads fontconfig's configuration (it reads `FONTCONFIG_FILE`, which the dev shell pins)
+    /// and resolves every primary plus the chain. In place, because the set is ~6 KiB.
+    pub fn init(set: *FontSet) Error!void {
+        const config = c.FcInitLoadConfigAndFonts() orelse return error.FontConfigLoad;
+        errdefer c.FcConfigDestroy(config);
+        set.config = config;
+        set.entries_len = 0;
+        set.chain_len = 0;
+
+        var matched_len: usize = 0;
+        errdefer for (set.matched[0..matched_len]) |pattern| c.FcPatternDestroy(pattern);
+        for ([_]Family{ .body, .mono }) |family| {
+            const families: []const [:0]const u8 = switch (family) {
+                .body => &body_families,
+                .mono => &mono_families,
+            };
+            for ([_]Style{ .regular, .bold, .italic, .bold_italic }) |style| {
+                set.matched[matched_len] = try match(config, try stylePattern(families, style));
+                matched_len += 1;
+            }
+        }
+        set.matched[matched_len] = try match(config, try familyPattern(&emoji_families));
+        matched_len += 1;
+        set.matched[matched_len] = try match(config, try mathPattern());
+        matched_len += 1;
+        assert(matched_len == primaries_len);
+        for (set.matched) |pattern| {
+            set.entries[set.entries_len] = try entryOf(pattern);
+            set.entries_len += 1;
+        }
+        assert(set.entries_len == primaries_len);
+
+        set.sorted = try sort(config, try stylePattern(&body_families, .regular));
+        set.fillChain();
+        set.logResolved();
+    }
+
+    pub fn deinit(set: *FontSet) void {
+        c.FcFontSetDestroy(set.sorted);
+        for (set.matched) |pattern| c.FcPatternDestroy(pattern);
+        c.FcConfigDestroy(set.config);
+        set.* = undefined;
+    }
+
+    pub fn len(set: *const FontSet) u16 {
+        return set.entries_len;
+    }
+
+    pub fn face(set: *const FontSet, id: FaceId) Face {
+        assert(id < set.entries_len);
+        return set.entries[id].face;
+    }
+
+    /// The fallback chain, best first. May contain primary ids.
+    pub fn fallbackChain(set: *const FontSet) []const FaceId {
+        return set.chain[0..set.chain_len];
+    }
+
+    /// Whether face `id` has a glyph for `cp` (its cmap, as fontconfig cached it).
+    pub fn covers(set: *const FontSet, id: FaceId, cp: u21) bool {
+        assert(id < set.entries_len);
+        return c.FcCharSetHasChar(set.entries[id].charset, cp) != 0;
+    }
+
+    /// Maps the sorted set to ids. Faces equal to a primary reuse its id; the rest are appended
+    /// until the table is full.
+    fn fillChain(set: *FontSet) void {
+        assert(set.entries_len == primaries_len and set.chain_len == 0);
+        const fonts = set.sorted.fonts[0..@intCast(set.sorted.nfont)];
+        for (fonts, 0..) |maybe_pattern, position| {
+            const pattern = maybe_pattern orelse continue;
+            const entry = entryOf(pattern) catch continue; // No file or charset: not usable.
+            var id = set.findPrimary(entry.face);
+            if (id == null) {
+                if (set.entries_len == limits.font_faces_max) {
+                    log.warn("font_faces_max ({d}) reached: dropping the last {d} fallback faces", .{
+                        limits.font_faces_max, fonts.len - position,
+                    });
+                    break;
+                }
+                set.entries[set.entries_len] = entry;
+                id = set.entries_len;
+                set.entries_len += 1;
+            }
+            set.chain[set.chain_len] = id.?;
+            set.chain_len += 1;
+        }
+        // Each face appears once in a trimmed sort, so the chain is never longer than the table.
+        assert(set.chain_len <= set.entries_len);
+    }
+
+    fn findPrimary(set: *const FontSet, wanted: Face) ?FaceId {
+        for (set.entries[0..primaries_len], 0..) |entry, id| {
+            if (entry.face.index == wanted.index and std.mem.eql(u8, entry.face.path, wanted.path)) {
+                return @intCast(id);
+            }
+        }
+        return null;
+    }
+
+    fn logResolved(set: *const FontSet) void {
+        const names = [primaries_len][]const u8{
+            "body regular", "body bold",   "body italic", "body bold italic",
+            "mono regular", "mono bold",   "mono italic", "mono bold italic",
+            "emoji",        "math",
+        };
+        for (names, set.entries[0..primaries_len]) |name, entry| {
+            log.debug("{s}: {s} (index {d})", .{ name, std.fs.path.basename(entry.face.path), entry.face.index });
+        }
+        log.debug("fallback chain: {d} faces, {d} distinct", .{ set.chain_len, set.entries_len });
+    }
+};
+
+fn entryOf(pattern: *const c.FcPattern) Error!FontSet.Entry {
+    var file: [*c]c.FcChar8 = null;
+    if (c.FcPatternGetString(pattern, c.FC_FILE, 0, &file) != c.FcResultMatch or file == null) {
+        return error.FontMatch;
+    }
+    var index: c_int = 0;
+    if (c.FcPatternGetInteger(pattern, c.FC_INDEX, 0, &index) != c.FcResultMatch) index = 0;
+    var color: c.FcBool = c.FcFalse;
+    if (c.FcPatternGetBool(pattern, c.FC_COLOR, 0, &color) != c.FcResultMatch) color = c.FcFalse;
+    var charset: ?*c.FcCharSet = null;
+    if (c.FcPatternGetCharSet(pattern, c.FC_CHARSET, 0, &charset) != c.FcResultMatch) {
+        return error.FontMatch;
+    }
+    assert(index >= 0);
+    return .{
+        .face = .{
+            .path = std.mem.span(@as([*:0]const u8, @ptrCast(file))),
+            .index = @intCast(index),
+            .color = color != c.FcFalse,
+        },
+        .charset = charset orelse return error.FontMatch,
+    };
+}
+
+/// A pattern listing `families` in priority order. Caller owns it.
+fn familyPattern(families: []const [:0]const u8) Error!*c.FcPattern {
+    assert(families.len > 0);
+    const pattern = c.FcPatternCreate() orelse return error.OutOfMemory;
+    errdefer c.FcPatternDestroy(pattern);
+    for (families) |family| {
+        if (c.FcPatternAddString(pattern, c.FC_FAMILY, family.ptr) == c.FcFalse) return error.OutOfMemory;
+    }
+    return pattern;
+}
+
+fn stylePattern(families: []const [:0]const u8, style: Style) Error!*c.FcPattern {
+    const pattern = try familyPattern(families);
+    errdefer c.FcPatternDestroy(pattern);
+    const weight: c_int = switch (style) {
+        .regular, .italic => c.FC_WEIGHT_REGULAR,
+        .bold, .bold_italic => weight_bold,
+    };
+    const slant: c_int = switch (style) {
+        .regular, .bold => c.FC_SLANT_ROMAN,
+        .italic, .bold_italic => c.FC_SLANT_ITALIC,
+    };
+    if (c.FcPatternAddInteger(pattern, c.FC_WEIGHT, weight) == c.FcFalse) return error.OutOfMemory;
+    if (c.FcPatternAddInteger(pattern, c.FC_SLANT, slant) == c.FcFalse) return error.OutOfMemory;
+    return pattern;
+}
+
+fn mathPattern() Error!*c.FcPattern {
+    const pattern = try familyPattern(&math_families);
+    errdefer c.FcPatternDestroy(pattern);
+    const langs = c.FcLangSetCreate() orelse return error.OutOfMemory;
+    defer c.FcLangSetDestroy(langs);
+    if (c.FcLangSetAdd(langs, math_lang) == c.FcFalse) return error.OutOfMemory;
+    if (c.FcPatternAddLangSet(pattern, c.FC_LANG, langs) == c.FcFalse) return error.OutOfMemory;
+    return pattern;
+}
+
+/// Best match for `pattern`, which this consumes. Caller owns the result.
+fn match(config: *c.FcConfig, pattern: *c.FcPattern) Error!*c.FcPattern {
+    defer c.FcPatternDestroy(pattern);
+    try substitute(config, pattern);
+    var result: c.FcResult = c.FcResultNoMatch;
+    const matched = c.FcFontMatch(config, pattern, &result) orelse return error.FontMatch;
+    assert(result == c.FcResultMatch);
+    return matched;
+}
+
+/// Every face in fontconfig's order for `pattern` (consumed), minus those that add no coverage.
+fn sort(config: *c.FcConfig, pattern: *c.FcPattern) Error!*c.FcFontSet {
+    defer c.FcPatternDestroy(pattern);
+    try substitute(config, pattern);
+    var result: c.FcResult = c.FcResultNoMatch;
+    const sorted = c.FcFontSort(config, pattern, c.FcTrue, null, &result) orelse return error.FontMatch;
+    assert(sorted.*.nfont >= 0);
+    return sorted;
+}
+
+/// The two steps fontconfig requires before matching: config rules, then defaults.
+fn substitute(config: *c.FcConfig, pattern: *c.FcPattern) Error!void {
+    if (c.FcConfigSubstitute(config, pattern, c.FcMatchPattern) == c.FcFalse) return error.OutOfMemory;
+    c.FcDefaultSubstitute(pattern);
+}
+
+// Tests run in the dev shell, where FONTCONFIG_FILE pins the font set (flake.nix).
+const testing = std.testing;
+
+fn expectFile(set: *const FontSet, id: FaceId, basename: []const u8) !void {
+    try testing.expectEqualStrings(basename, std.fs.path.basename(set.face(id).path));
+}
+
+test "FontSet resolves GitHub's stacks to the pinned fonts" {
+    var set: FontSet = undefined;
+    try set.init();
+    defer set.deinit();
+
+    try expectFile(&set, FontSet.primaryId(.body, .regular), "NotoSans.ttf");
+    try expectFile(&set, FontSet.primaryId(.body, .bold), "NotoSans.ttf");
+    try expectFile(&set, FontSet.primaryId(.body, .italic), "NotoSans-Italic.ttf");
+    try expectFile(&set, FontSet.primaryId(.mono, .regular), "LiberationMono-Regular.ttf");
+    // The pitfall from the header comment: parsed from a string, this was the regular file.
+    try expectFile(&set, FontSet.primaryId(.mono, .bold), "LiberationMono-Bold.ttf");
+    try expectFile(&set, FontSet.primaryId(.mono, .bold_italic), "LiberationMono-BoldItalic.ttf");
+    try expectFile(&set, FontSet.emoji_id, "NotoColorEmoji.ttf");
+    try expectFile(&set, FontSet.math_id, "latinmodern-math.otf");
+
+    // Noto Sans is one variable font: bold is the SemiBold named instance, not another file.
+    try testing.expectEqual(@as(u32, 0), set.face(FontSet.primaryId(.body, .regular)).index);
+    try testing.expect(set.face(FontSet.primaryId(.body, .bold)).index >> 16 != 0);
+    try testing.expect(set.face(FontSet.emoji_id).color);
+    try testing.expect(!set.face(FontSet.primaryId(.body, .regular)).color);
+}
+
+test "FontSet coverage and the fallback chain" {
+    var set: FontSet = undefined;
+    try set.init();
+    defer set.deinit();
+
+    const body = FontSet.primaryId(.body, .regular);
+    try testing.expect(set.covers(body, 'A'));
+    try testing.expect(set.covers(body, 0x00E9)); // é
+    try testing.expect(!set.covers(body, 0x3042)); // あ
+    try testing.expect(set.covers(FontSet.emoji_id, 0x1F600)); // 😀
+    try testing.expect(set.covers(FontSet.primaryId(.mono, .regular), '{'));
+
+    // The chain starts with the body font and reaches a CJK face for あ.
+    const chain = set.fallbackChain();
+    try testing.expect(chain.len > 10);
+    try testing.expectEqual(body, chain[0]);
+    const cjk = for (chain) |id| {
+        if (set.covers(id, 0x3042)) break id;
+    } else return error.TestUnexpectedResult;
+    try testing.expect(std.mem.indexOf(u8, set.face(cjk).path, "CJK") != null);
+
+    // Every chain entry is a valid id, and no face appears twice in the table.
+    for (chain) |id| try testing.expect(id < set.len());
+    for (0..set.len()) |i| for (i + 1..set.len()) |j| {
+        const a = set.face(@intCast(i));
+        const b = set.face(@intCast(j));
+        try testing.expect(a.index != b.index or !std.mem.eql(u8, a.path, b.path));
+    };
+}

@@ -88,6 +88,7 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `job_ring_capacity` / `result_ring_capacity` | 256 / 256 | |
 | `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction |
 | `shape_cache_entries` | 65 536 | LRU |
+| `font_faces_max` | 512 | primaries + fallback chain; faces past it are dropped with a warning (tofu) |
 | `image_cache_bytes` / `gpu_texture_bytes` | 256 MiB / 256 MiB | LRU |
 | `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
 | `draw_instances_max` | 262 144 per frame | ≈ 12–16 MiB instance buffer |
@@ -188,8 +189,30 @@ math, diagrams, images) are cached by content hash, so moving a block never reco
 - emoji: Noto Color Emoji (CBDT/COLR → RGBA atlas). Math: `:lang=und-zmth` → Latin Modern Math, STIX Two Math as fallback
 - Mermaid: `"trebuchet ms", verdana, arial, sans-serif` (Mermaid's default) → whatever fontconfig resolves
 
-**Fallback:** per-codepoint coverage via FcCharSet down the chain, memoised in a fixed codepoint→font table.
-Grapheme clusters with emoji presentation (VS16, ZWJ sequences, flags, skin tones) go to the emoji font as a whole.
+**Resolution (module `fonts`, `src/platform/fonts.zig`, M1).** At startup fontconfig resolves 10 primaries
+(body and mono × regular/bold/italic/bold italic, then emoji and math) and the fallback chain: `FcFontSort` of
+the regular body pattern with trim (176 faces in the dev shell, 172 on a full NixOS desktop). Every face gets a
+stable `FaceId`; a chain face equal to a primary reuses the primary's id, so no file is loaded twice. Bold is
+weight 600 (GitHub's semibold): on Noto Sans that's a named instance of the variable font, encoded in FC_INDEX
+bits 16–30 (FreeType's convention). Patterns are built field by field: fontconfig's name syntax reads the `-` in
+`SFMono-Regular` as a point-size separator, and the mono stack then silently resolved to the regular weight.
+The module is separate from `platform` (ADR-015's "one wrapper module"), so `text` uses it without linking SDL.
+Measured (ReleaseFast, warm cache): config load 3.8 ms, 10 matches 3.0 ms (7.4 ms on a first run), sort 1.1 ms,
+so ≈ 8 ms warm and 13 ms cold. Where it goes in the startup sequence is decided in task 5 (it could overlap
+GPU device creation). The dev shell's `fonts.conf` is hermetic (no `<include>`): nixpkgs' `makeFontsConf`
+included `/etc/fonts/conf.d`, which leaked the host's fonts and `~/.config/fontconfig` into the goldens.
+
+**Fallback (`text.FaceMemo`, `src/text/fallback.zig`, M1).** A flat table with one `u32` per codepoint: an 8-bit
+mask of the style primaries that cover it, a resolved bit, and the first covering chain face. 0x110000 × 4 B =
+4.25 MiB of reserved address space in its own `BoundedArena`, committed on first touch; all-zero means "not
+resolved yet", so nothing is initialised (a Latin document commits 4 KiB). Coverage is exact per style. A primary
+that lacks the codepoint falls down the chain in fontconfig's order, and a codepoint no face covers uses the
+primary, whose `.notdef` draws the tofu box (as Chrome does). Measured: 0.5–1.0 ns per lookup and no misses after
+the first sight; a resolve costs 8 coverage checks plus 8 ns per chain face walked (`A` 8 ns, `あ` 413 ns,
+uncovered 1.5 µs). User's choice (M1) over a two-level table with a fixed page pool and a direct-mapped hash
+cache, which cost 1.4–6.3 ns per lookup plus 8–178 ms of chain walks per 1 M-codepoint pass of CJK text.
+Grapheme clusters with emoji presentation (VS16, ZWJ sequences, flags, skin tones) go to the emoji font as a whole
+(the itemizer, M1 task 2).
 
 **Itemisation → shaping:** split runs by (font, style, script). HarfBuzz shapes each item. `ShapeCache` key =
 (font_id, size_26_6, features, xxh3(text)) → glyph ids, advances, clusters. Shaping does not depend on width,

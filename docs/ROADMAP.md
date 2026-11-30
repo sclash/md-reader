@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M1, from its first task (fontconfig wrapper). M0 is closed; its review is recorded under M0's exit line.
+**Next up:** M1 task 2 (HarfBuzz shaping + `ShapeCache`). Task 1 is done.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -93,7 +93,12 @@ fixes"). Its 14 findings were fixed in the M0 review-fix commit, and a second fr
   to fail), and the atomic PNG write needs a regular-file output (not `/dev/stdout`, and a symlink is replaced).
 
 ## M1: Text pipeline
-- [ ] fontconfig wrapper: GitHub body/mono stacks, emoji and math fonts, fixed codepoint→font fallback table.
+- [x] fontconfig wrapper: GitHub body/mono stacks, emoji and math fonts, fixed codepoint→font fallback table.
+      *Done: module `fonts` (`src/platform/fonts.zig`) resolves the 10 primaries and the 176-face fallback chain
+      (≈ 8 ms warm, 13 ms cold; it joins the startup sequence in task 5). `text.FaceMemo` is a flat
+      codepoint→face table (user's choice after a bench: 0.5–1 ns per lookup, no misses). The dev shell's
+      `fonts.conf` is now hermetic: the old one leaked the host's fonts and fontconfig preferences.
+      6 tests (2 against the real pinned fonts).*
 - [ ] HarfBuzz shaping + `ShapeCache` (LRU, fixed entries).
 - [ ] FreeType rasterisation + R8/RGBA atlases (shelf packer, LRU frame stamps, never grows).
 - [ ] libunibreak line breaking + greedy wrap; one paragraph laid out at a given width.

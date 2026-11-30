@@ -25,6 +25,11 @@ pub const result_ring_capacity: u32 = 256;
 /// Side of each square glyph atlas: R8 (masks) and RGBA8 (colour emoji). No growth, LRU eviction.
 pub const glyph_atlas_px: u32 = 2048;
 pub const shape_cache_entries: u32 = 65_536;
+/// Distinct font faces mdr can name: 10 primaries (body and mono × 4 styles, emoji, math) plus
+/// fontconfig's trimmed fallback chain for the body stack (176 faces in the dev shell, 172 on a
+/// full NixOS desktop). Faces past the cap are dropped with a warning; what only they cover
+/// renders as tofu.
+pub const font_faces_max: u32 = 512;
 
 // Images.
 pub const image_cache_bytes: u64 = 256 * MiB;

@@ -21,7 +21,17 @@
         liberation_ttf
         lmmath
       ];
-      fontsConf = pkgs.makeFontsConf { fontDirectories = fonts; };
+      # Hermetic on purpose: no <include>. nixpkgs' makeFontsConf includes /etc/fonts/conf.d, which on
+      # NixOS adds the host's font directories and (through 50-user.conf) ~/.config/fontconfig, so
+      # `monospace` resolved to the user's JetBrains Mono and two noto-fonts versions were visible.
+      # mdr names its families explicitly (DESIGN §5), so it needs no alias rules.
+      fontsConf = pkgs.writeText "mdr-fonts.conf" ''
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+        ${lib.concatMapStrings (f: "  <dir>${f}</dir>\n") fonts}  <cachedir prefix="xdg">fontconfig</cachedir>
+        </fontconfig>
+      '';
 
       # Test grammars for M6, laid out as <dir>/<lang>/{parser,queries/highlights.scm}.
       # Shipped binaries never hardcode this path: it is passed via MDR_GRAMMAR_DIR (see §11).
