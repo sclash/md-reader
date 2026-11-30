@@ -3,9 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** finish M0. All seven tasks are ticked; tasks 4–7 still need the user's go-ahead to commit. Then the
-M0 milestone review (fresh-context reviewer against the DoD and the exit criteria), fix its findings, tick M0.
-After that, M1.
+**Next up:** M1, from its first task (fontconfig wrapper). M0 is closed; its review is recorded under M0's exit line.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -76,6 +74,23 @@ After that, M1.
 
 **Exit:** the window opens and follows a live system theme switch · `--render-png` writes a PNG filled with the
 canvas colour · idle CPU is 0 % · `zig build test` is green · size step reports.
+
+**M0 closed (2026-11-30).** A fresh-context reviewer found every exit criterion met and no blockers ("tick after
+fixes"). Its 14 findings were fixed in the M0 review-fix commit, and a second fresh reviewer checked the fixes:
+- The cold-start budget is now enforced by `zig build bench`: the median of 11 offscreen runs on the real GPU
+  (34 ms); `-Dbench-window` adds real windows (user's choice).
+- The PNG decoder is safe on arbitrary bytes: sizes are bounded by the limits, and it checks the Adler-32 and the
+  end of the stream.
+- The Vulkan narrowing leaves alone any GPU or driver choice the user made (`DRI_PRIME` and the other variables
+  in ADR-018). It retries only while mdr has one thread (user's choice; measured: it does).
+- Bad arguments fail before SDL starts (about 20 ms). The PNG is written atomically.
+- GPU handles are opaque Zig types. The CLI rejects a repeated flag and accepts `--`. The flake's lavapipe path
+  no longer hard-codes the CPU. The flake itself still targets only x86_64-linux.
+- New tests: `translate`, the driver-variable precedence, hostile PNG inputs, the CLI, and a real unit check on
+  `nowNs`.
+- Second review: headless SDL now forces the `offscreen` driver over an `SDL_VIDEO_DRIVER` in the environment.
+  Accepted as they are: a GPU failure unrelated to drivers still tries the widened retry (it doubles only the time
+  to fail), and the atomic PNG write needs a regular-file output (not `/dev/stdout`, and a symlink is replaced).
 
 ## M1: Text pipeline
 - [ ] fontconfig wrapper: GitHub body/mono stacks, emoji and math fonts, fixed codepoint→font fallback table.

@@ -43,6 +43,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 015 | Each subsystem is a **named Zig module** with explicit imports in `build.zig` (M0) | the compiler enforces the dependency direction: data plane can't import `app`, and only `platform` (or the one wrapper module) can import a `c_*` translate-c module | one test binary per module root (each module's tests compile against only its own imports). Adding a subsystem means adding a module + its imports + a test root in `build.zig` |
 | 016 | At startup, **narrow the Vulkan loader to the boot GPU's drivers** (`VK_LOADER_DRIVERS_SELECT` from `/sys/class/drm/card*/device/{boot_vga,vendor}`) unless the user set `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` or `VK_LOADER_DRIVERS_SELECT` (M0) | NixOS's Mesa installs 13 Vulkan drivers, and the loader scans all of them on each of the ~10 loader calls inside `SDL_CreateGPUDevice`: 83–92 ms against 27–35 ms with Intel's two (i5-1035G1, ReleaseFast, 5 runs). That alone broke the 100 ms cold-start budget | `platform/vulkan_drivers.zig`, runs before `SDL_Init` (setenv is not thread-safe). Reading sysfs costs 0.07–0.17 ms. If no device can be created with the narrowed set, mdr retries once with every driver. Hybrid laptops get the boot (integrated) GPU, which is what a reader wants |
 | 017 | **PNG encoder in pure Zig** on `std.compress.flate` (zlib) + `std.hash.Crc32`, supersedes "vendored `stb_image_write`" (M0) | 0.17's std has a zlib compressor, so a ~70-line encoder needs no C, no translate-c module and no new dependency. The decoder for the same subset lets the golden diff read our PNGs | `render/png.zig`: 8-bit RGBA, filter 0, one IDAT. Costs 28 KB of binary (ReleaseSmall, measured). `stb_image` for *decoding* document images is still planned for M5 |
+| 018 | **Amends ADR-016 and ADR-017 after the M0 review** (M0). ADR-016: also leave the loader alone when the user set `VK_ADD_DRIVER_FILES`, `VK_LOADER_DRIVERS_DISABLE`, `DRI_PRIME`, `MESA_VK_DEVICE_SELECT` or `__NV_PRIME_RENDER_OFFLOAD`; retry with all drivers only while mdr has one thread. ADR-017: the decoder takes arbitrary bytes | `DRI_PRIME=1` on Intel + AMD needs RADV, which `*intel*` would hide. `unsetenv` after `SDL_Init` could race with `getenv` in a thread SDL or a driver started. A CRC-valid header of 2³²−1 px overflowed the size computation, and std 0.17's zlib decoder never checks the Adler-32 | The retry reads `Threads:` from `/proc/self/status` (refusing if the read is cut off); with more than one thread it fails with an error naming `VK_LOADER_DRIVERS_SELECT='*'`. Measured with a glob that matches nothing: one thread, the retry works (90 ms device). Children spawned through `std.process` get the startup environment, so the narrowing never reaches them; don't spawn through libc or `SDL_OpenURL`. The decoder bounds sizes by the `render_png_*` limits and checks the Adler-32 and the end of the stream itself. User's choice: the checked retry |
 
 ---
 
@@ -249,7 +250,9 @@ background. The scroll anchor keeps the view stable while refining.
   pure: it builds draw lists and encodes PNGs.
 - **Startup (M0, measured, ReleaseFast, i5-1035G1):** GPU select 0.1 ms · `SDL_Init` 5–8 ms · window 0.4 ms ·
   GPU device 27–38 ms (ADR-016) · swapchain 5–16 ms · first clear-and-present 5–10 ms. Total 45–75 ms before
-  any document work. `mdr --first-frame-and-exit` prints this breakdown.
+  any document work. `mdr --first-frame-and-exit` prints this breakdown, and `zig build bench` enforces the
+  100 ms budget on the median of 11 runs with SDL's offscreen driver on the real GPU (34 ms; no Wayland
+  handshake, so a few ms low). `-Dbench-window` adds real windows (user's choice, M0 review).
 - **Hidden windows:** a frame presented while the screen was locked (MAILBOX) returned without blocking. Recheck
   under VSYNC and on hidden workspaces in M3, where live updates draw while the window may be hidden.
 - **Primitives** (one instance format, ~48–64 B): `rect` (SDF rounded rect + border), `glyph` (R8 mask or RGBA
@@ -264,7 +267,9 @@ background. The scroll anchor keeps the view stable while refining.
   in `SDL_WaitEvent`.
 - **Headless:** `--render-png out.png --width N [--theme light|dark]` renders the whole document height to an
   offscreen `R8G8B8A8_UNORM_SRGB` texture (tiled past the max texture size from M2; M0 renders a fixed 400 px),
-  downloads it through a transfer buffer, and writes a PNG (ADR-017). SDL runs with the `offscreen` video
+  downloads it through a transfer buffer, and writes a PNG (ADR-017) under a temporary name, renamed when complete,
+  so a failure never leaves a partial file (the output must be a regular file: not `/dev/stdout`). The document path and `--width` are checked before SDL starts (an
+  error costs ~20 ms, not a GPU device). SDL runs with the `offscreen` video
   driver, so no display or compositor is involved. Headless never asks the desktop for its theme: `system`
   means light there, so renders are reproducible. Lavapipe and the Intel driver produce byte-identical PNGs for
   the M0 canvas. Goldens and agents depend on this.

@@ -19,7 +19,7 @@ Must-haves (from `PROMPT.md`, do not drop any):
 4. **Dark / light** themes, toggleable at runtime. The **default follows the system**.
 
 ## Current status
-M0 nearly done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
+M0 done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
 `--render-png` and golden diffs exist. **Start at the "Next up" line in `docs/ROADMAP.md`.** All
 commands below work.
 
@@ -77,7 +77,8 @@ zig build test -Dtest-filter=Ring    # only tests whose name contains "Ring" (re
 nix develop .#refs                   # dev shell + mermaid-cli (heavy, for reference renders)
 zig build golden                     # render tests/fixtures/*.md headless, diff against tests/golden/*.png
 zig build golden -- --update         # rewrite goldens (only after LOOKING at the new PNGs)
-zig build bench                      # throughput + latency benchmarks vs budgets below
+zig build bench                      # micro-benchmarks + cold start (median of 11, offscreen) vs budgets below
+zig build bench -Dbench-window       # also time cold start with real windows (they flash on screen)
 zig build size                       # ReleaseSmall + strip, print binary size
 zig-out/bin/mdr --render-png out.png --width 900 file.md   # headless render (Vulkan via lavapipe ok)
 tools/gh-reference.sh file.md        # GitHub's own HTML for side-by-side comparison
@@ -156,7 +157,7 @@ The repo files are the memory: this file, `docs/ROADMAP.md` (ticks + "Next up"),
 - **Don't initialise lazily** except where an ADR documents it (e.g. a tree-sitter grammar is
   loaded on the first code block of that language).
 
-## Performance budgets (enforced by `zig build bench`; tune only with an ADR)
+## Performance budgets (enforced by `zig build bench` once measurable: cold start from M0, the rest as their milestones land; tune only with an ADR)
 | Metric | Budget |
 |---|---|
 | Cold start → first frame, 50 KB README | ≤ 100 ms |

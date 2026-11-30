@@ -58,10 +58,16 @@ pub fn build(b: *std.Build) void {
 
     // zig build golden [-- --update]: headless renders of tests/fixtures/*.md vs tests/golden/*.png.
     // The golden diff decodes PNGs with our own decoder (render/png.zig), built for the host.
+    const limits_host = b.createModule(.{
+        .root_source_file = b.path("src/limits.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
     const render_host = b.createModule(.{
         .root_source_file = b.path("src/render/render.zig"),
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
+        .imports = &.{.{ .name = "limits", .module = limits_host }},
     });
     const golden_tool = addTool(b, "golden", "tools/golden.zig", .ReleaseSafe, &.{
         .{ .name = "render", .module = render_host },
@@ -75,13 +81,22 @@ pub fn build(b: *std.Build) void {
     b.step("golden", "Render fixtures headless and diff against goldens").dependOn(&golden_run.step);
 
     // zig build bench: always ReleaseFast, regardless of -Doptimize, so numbers are comparable.
+    // The cold-start bench runs a ReleaseFast mdr offscreen; -Dbench-window adds real windows.
     const fast = createModules(b, target, .ReleaseFast, null);
+    const exe_fast = b.addExecutable(.{ .name = "mdr", .root_module = fast.main });
+    const bench_window = b.option(bool, "bench-window", "bench: also time cold start with real windows (they flash)") orelse false;
     const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
         .{ .name = "core", .module = fast.core },
         .{ .name = "limits", .module = fast.limits },
     });
     const bench_run = b.addRunArtifact(bench_tool);
+    bench_run.addArtifactArg(exe_fast);
+    bench_run.addArg("tests/fixtures/empty.md"); // Until M2 draws documents (then a 50 KB README).
+    if (bench_window) bench_run.addArg("--window");
+    bench_run.setCwd(b.path("."));
     bench_run.has_side_effects = true;
+    const bench_test = b.addTest(.{ .name = "bench", .root_module = bench_tool.root_module, .filters = test_filters });
+    test_step.dependOn(&b.addRunArtifact(bench_test).step);
     b.step("bench", "Run benchmarks against the AGENTS.md budgets").dependOn(&bench_run.step);
 
     // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
@@ -137,6 +152,7 @@ fn createModules(
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .imports = &.{.{ .name = "limits", .module = limits }},
     });
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/app.zig"),

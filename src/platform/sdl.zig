@@ -60,7 +60,11 @@ pub fn init() error{SdlInit}!void {
 /// Starts SDL for headless rendering with the offscreen video driver. No compositor or portal
 /// is involved, so a render doesn't depend on the desktop and works without a display.
 pub fn initHeadless() error{SdlInit}!void {
-    if (!c.SDL_SetHint(c.SDL_HINT_VIDEO_DRIVER, "offscreen")) logError("SDL_SetHint");
+    // OVERRIDE: a normal-priority hint loses to an `SDL_VIDEO_DRIVER` in the environment, and then
+    // a "headless" render would depend on the display (and the translate test would open a window).
+    if (!c.SDL_SetHintWithPriority(c.SDL_HINT_VIDEO_DRIVER, "offscreen", c.SDL_HINT_OVERRIDE)) {
+        logError("SDL_SetHintWithPriority");
+    }
     try init();
 }
 
@@ -89,6 +93,7 @@ pub const Window = struct {
 
     /// Logical size of a new window, in desktop units (SDL scales it by the display scale).
     pub const size_default: struct { width: u32, height: u32 } = .{ .width = 1000, .height = 1100 };
+    /// Bounds the sizes mdr's own code passes (constants, so not an input limit for limits.zig).
     const size_max = 16_384;
 
     /// Creates a resizable window. `HIGH_PIXEL_DENSITY` asks for a back buffer at the display's
@@ -210,6 +215,7 @@ fn translate(raw: *const c.SDL_Event) Event {
         => {},
         else => return .other,
     }
+    std.debug.assert(raw.window.windowID != 0); // SDL window events always name their window.
     const window: Window = .{ .id = raw.window.windowID };
     // An event can outlive its window (queued, then the window was destroyed): drop it.
     const handle: *c.SDL_Window = c.SDL_GetWindowFromID(window.id) orelse return .other;
@@ -242,4 +248,34 @@ test decodeVersion {
 test clampToU32 {
     try std.testing.expectEqual(@as(u32, 0), clampToU32(-5));
     try std.testing.expectEqual(@as(u32, 1250), clampToU32(1250));
+}
+
+test "translate: window events name live windows, and a destroyed window's events are dropped" {
+    try initHeadless(); // The offscreen driver: no display needed, nothing appears.
+    defer deinit();
+    const window = try Window.create("translate test", 64, 48);
+    var raw = std.mem.zeroes(c.SDL_Event);
+    raw.window.windowID = window.id;
+
+    raw.type = c.SDL_EVENT_WINDOW_EXPOSED;
+    try std.testing.expectEqual(Event{ .window_exposed = window }, translate(&raw));
+    raw.type = c.SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+    try std.testing.expectEqual(Event{ .window_close_requested = window }, translate(&raw));
+    raw.type = c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+    raw.window.data1 = 1250;
+    raw.window.data2 = -1; // Clamped, never wrapped.
+    try std.testing.expectEqual(
+        Event{ .window_pixel_size = .{ .window = window, .size = .{ .width_px = 1250, .height_px = 0 } } },
+        translate(&raw),
+    );
+
+    window.destroy();
+    raw.type = c.SDL_EVENT_WINDOW_EXPOSED;
+    try std.testing.expectEqual(Event.other, translate(&raw));
+
+    raw = std.mem.zeroes(c.SDL_Event);
+    raw.type = c.SDL_EVENT_QUIT;
+    try std.testing.expectEqual(Event.quit, translate(&raw));
+    raw.type = c.SDL_EVENT_MOUSE_MOTION;
+    try std.testing.expectEqual(Event.other, translate(&raw));
 }

@@ -69,8 +69,22 @@ notes · **[unverified]** inferred, so check it before relying on it.
   Write into `&compress.writer`, then `compress.finish()`. Don't move the struct after `init`. It falls back to
   stored blocks only for blocks without matches, so the output has no tight bound.
   `flate.Decompress.init(input: *Reader, .zlib, window)` → read from `&decompress.reader`.
-  `std.hash.Crc32` (= CRC-32/ISO-HDLC, PNG's): `.init()`, `update(bytes)`, `final()`, `hash(bytes)`;
-  `std.hash.Adler32` exists.
+  **It reads the zlib Adler-32 trailer but never verifies it** (Decompress.zig ~507: `zlib.adler = try
+  in.takeInt(...)`), and it stops wherever the caller stops reading. To validate a stream: read the payload, then
+  one more `takeByte()` must give `error.EndOfStream` (that's when the trailer is read), then check
+  `input.bufferedLen() == 0` and compare `std.hash.Adler32.hash(payload)` with the last 4 bytes, big-endian.
+  `std.hash.Crc32` (= CRC-32/ISO-HDLC, PNG's): `.init()`, `update(bytes)`, `final()`, `hash(bytes)`.
+  `std.hash.Adler32`: `hash(bytes) u32`, or `var a: Adler32 = .{}; a.update(bytes);` then read `a.adler`.
+- **[src]** Atomic file write (Io/Dir.zig 1932, Io/File/Atomic.zig): `var af = try dir.createFileAtomic(io, path,
+  .{ .replace = true })`; `defer af.deinit(io)` (always, it deletes the temp file if not committed); write
+  through `af.file`; commit with `af.replace(io)` (needs `.replace = true`, asserted) or `af.link(io)` (fails
+  with `PathAlreadyExists`). There is no `finish`.
+- **[src]** After `error.WriteFailed` from a `File.Writer`, the cause is in `file_writer.err: ?File.Writer.Error`.
+- **[src]** Child environment: `std.process.run`/`spawn` without `.environ_map` pass the environment block
+  **captured at startup** (Io/Threaded.zig ~15449 in spawn, `t.environ.process_environ`), not libc's live `environ`.
+  `init.environ_map` is also a startup copy. So libc `setenv` after startup reaches neither.
+- **[src]** Sleep: `try io.sleep(.fromMilliseconds(2), .awake)` (`Io.Duration.fromMilliseconds(i64)`).
+  Sorting: `std.mem.sortUnstable(T, items, {}, std.sort.asc(T))`.
 
 ## Threads and synchronisation
 - **[src]** `std.Thread.spawn(config, function, args)` still exists. **`std.Thread.Pool` is gone**,
@@ -145,6 +159,10 @@ notes · **[unverified]** inferred, so check it before relying on it.
   (use `@splat`).
 - **[notes]** `@enumFromInt` / `@intFromEnum` deprecated → `@fromBackingInt` / `@backingInt`.
 - **[notes]** `@hasDecl` only sees `pub` declarations.
+- **[compiled]** In a function returning `!?E` (an optional error set as the payload), `catch |err| return err`
+  returns `err` as the *error*, not as the optional payload. Return `@as(?E, err)`, or restructure.
+- **[compiled]** `std.c.getenv` returns `?[*:0]u8` (mutable). To swap it for a fake in tests, take
+  `comptime getenv: anytype` rather than spelling out a function type.
 - **[compiled]** `std.builtin` is now `std.lang`. `builtin.mode` is `std.lang.Optimize` with tags
   `.debug, .safe, .fast, .small`. The old names survive as *declarations* (`pub const Debug: @This() = .debug`),
   so a decl literal like `.ReleaseSafe` works wherever there's a result type (function argument, typed const),

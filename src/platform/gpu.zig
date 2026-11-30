@@ -12,6 +12,12 @@ const sdl = @import("sdl.zig");
 
 const Window = sdl.Window;
 
+/// GPU objects as they leave this file: opaque Zig types, so no `c_sdl` type is visible outside
+/// the platform module. Only this file turns them back into SDL pointers (`sdlDevice`, …).
+pub const Device = opaque {};
+pub const Texture = opaque {};
+pub const TransferBuffer = opaque {};
+
 pub const PresentMode = enum { vsync, mailbox };
 
 pub const FrameResult = enum { presented, skipped };
@@ -27,8 +33,7 @@ pub const Swapchain = struct {
 };
 
 pub const Gpu = struct {
-    /// Opaque outside the platform module (nothing else may import `c_sdl`).
-    device: *c.SDL_GPUDevice,
+    device: *Device,
 
     /// Creates the Vulkan device. `debug_mode` turns on SDL's checks and, if `VK_LAYER_PATH`
     /// provides them, the Vulkan validation layers.
@@ -37,15 +42,17 @@ pub const Gpu = struct {
             sdl.logError("SDL_CreateGPUDevice");
             return error.GpuDevice;
         };
-        return .{ .device = device };
+        const gpu: Gpu = .{ .device = @ptrCast(device) };
+        std.debug.assert(std.mem.eql(u8, gpu.driverName(), "vulkan")); // The only driver we asked for.
+        return gpu;
     }
 
     pub fn destroy(gpu: Gpu) void {
-        c.SDL_DestroyGPUDevice(gpu.device);
+        c.SDL_DestroyGPUDevice(gpu.sdlDevice());
     }
 
     pub fn driverName(gpu: Gpu) []const u8 {
-        const name: ?[*:0]const u8 = c.SDL_GetGPUDeviceDriver(gpu.device);
+        const name: ?[*:0]const u8 = c.SDL_GetGPUDeviceDriver(gpu.sdlDevice());
         return if (name) |n| std.mem.span(n) else "unknown";
     }
 
@@ -53,21 +60,21 @@ pub const Gpu = struct {
     /// when supported (else `VSYNC`, which is always available), as DESIGN §7 asks.
     pub fn claimWindow(gpu: Gpu, window: Window) error{GpuSwapchain}!Swapchain {
         const handle = handleOf(window);
-        if (!c.SDL_ClaimWindowForGPUDevice(gpu.device, handle)) {
+        if (!c.SDL_ClaimWindowForGPUDevice(gpu.sdlDevice(), handle)) {
             sdl.logError("SDL_ClaimWindowForGPUDevice");
             return error.GpuSwapchain;
         }
         const srgb_target = c.SDL_WindowSupportsGPUSwapchainComposition(
-            gpu.device,
+            gpu.sdlDevice(),
             handle,
             c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR,
         );
-        const mailbox = c.SDL_WindowSupportsGPUPresentMode(gpu.device, handle, c.SDL_GPU_PRESENTMODE_MAILBOX);
+        const mailbox = c.SDL_WindowSupportsGPUPresentMode(gpu.sdlDevice(), handle, c.SDL_GPU_PRESENTMODE_MAILBOX);
         const composition: c.SDL_GPUSwapchainComposition = if (srgb_target) c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR_LINEAR else c.SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
         const present: c.SDL_GPUPresentMode = if (mailbox) c.SDL_GPU_PRESENTMODE_MAILBOX else c.SDL_GPU_PRESENTMODE_VSYNC;
-        if (!c.SDL_SetGPUSwapchainParameters(gpu.device, handle, composition, present)) {
+        if (!c.SDL_SetGPUSwapchainParameters(gpu.sdlDevice(), handle, composition, present)) {
             sdl.logError("SDL_SetGPUSwapchainParameters");
-            c.SDL_ReleaseWindowFromGPUDevice(gpu.device, handle);
+            c.SDL_ReleaseWindowFromGPUDevice(gpu.sdlDevice(), handle);
             return error.GpuSwapchain;
         }
         return .{
@@ -78,19 +85,21 @@ pub const Gpu = struct {
     }
 
     pub fn releaseWindow(gpu: Gpu, swapchain: Swapchain) void {
-        c.SDL_ReleaseWindowFromGPUDevice(gpu.device, handleOf(swapchain.window));
+        c.SDL_ReleaseWindowFromGPUDevice(gpu.sdlDevice(), handleOf(swapchain.window));
     }
 
     /// Clears the whole window to `srgba` (sRGB-encoded bytes, straight alpha) and presents.
     /// Blocks until a swapchain image is free, which bounds the frames in flight (SDL default 2).
     pub fn presentClear(gpu: Gpu, swapchain: Swapchain, srgba: [4]u8) error{GpuFrame}!FrameResult {
-        const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.device) orelse {
+        const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.sdlDevice()) orelse {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
         };
         var texture: ?*c.SDL_GPUTexture = null;
+        var width_px: u32 = 0;
+        var height_px: u32 = 0;
         const handle = handleOf(swapchain.window);
-        if (!c.SDL_WaitAndAcquireGPUSwapchainTexture(command_buffer, handle, &texture, null, null)) {
+        if (!c.SDL_WaitAndAcquireGPUSwapchainTexture(command_buffer, handle, &texture, &width_px, &height_px)) {
             sdl.logError("SDL_WaitAndAcquireGPUSwapchainTexture");
             // No texture was acquired, so cancelling is allowed (and frees the buffer).
             _ = c.SDL_CancelGPUCommandBuffer(command_buffer);
@@ -101,6 +110,7 @@ pub const Gpu = struct {
             if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) sdl.logError("SDL_SubmitGPUCommandBuffer");
             return .skipped;
         };
+        std.debug.assert(width_px > 0 and height_px > 0); // An acquired image always has a size.
 
         var color_target = std.mem.zeroes(c.SDL_GPUColorTargetInfo);
         color_target.texture = target;
@@ -135,36 +145,37 @@ pub const Gpu = struct {
         texture_info.layer_count_or_depth = 1;
         texture_info.num_levels = 1;
         texture_info.sample_count = c.SDL_GPU_SAMPLECOUNT_1;
-        const texture = c.SDL_CreateGPUTexture(gpu.device, &texture_info) orelse {
+        const texture = c.SDL_CreateGPUTexture(gpu.sdlDevice(), &texture_info) orelse {
             sdl.logError("SDL_CreateGPUTexture");
             return error.GpuOffscreen;
         };
         var transfer_info = std.mem.zeroes(c.SDL_GPUTransferBufferCreateInfo);
         transfer_info.usage = c.SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
         transfer_info.size = @intCast(size_bytes);
-        const download = c.SDL_CreateGPUTransferBuffer(gpu.device, &transfer_info) orelse {
+        const download = c.SDL_CreateGPUTransferBuffer(gpu.sdlDevice(), &transfer_info) orelse {
             sdl.logError("SDL_CreateGPUTransferBuffer");
-            c.SDL_ReleaseGPUTexture(gpu.device, texture);
+            c.SDL_ReleaseGPUTexture(gpu.sdlDevice(), texture);
             return error.GpuOffscreen;
         };
-        return .{ .texture = texture, .download = download, .size = size };
+        return .{ .texture = @ptrCast(texture), .download = @ptrCast(download), .size = size };
     }
 
     pub fn destroyOffscreen(gpu: Gpu, offscreen: Offscreen) void {
-        c.SDL_ReleaseGPUTransferBuffer(gpu.device, offscreen.download);
-        c.SDL_ReleaseGPUTexture(gpu.device, offscreen.texture);
+        c.SDL_ReleaseGPUTransferBuffer(gpu.sdlDevice(), offscreen.sdlDownload());
+        c.SDL_ReleaseGPUTexture(gpu.sdlDevice(), offscreen.sdlTexture());
     }
 
     /// Clears the offscreen target to `srgba`, copies it into the download buffer, waits for the
     /// GPU and maps the buffer. Returns tightly packed RGBA8 rows, sRGB-encoded. The slice is valid
     /// until `unmapOffscreen`.
     pub fn renderClearAndRead(gpu: Gpu, offscreen: Offscreen, srgba: [4]u8) error{GpuFrame}![]const u8 {
-        const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.device) orelse {
+        std.debug.assert(!offscreen.size.isEmpty());
+        const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.sdlDevice()) orelse {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
         };
         var color_target = std.mem.zeroes(c.SDL_GPUColorTargetInfo);
-        color_target.texture = offscreen.texture;
+        color_target.texture = offscreen.sdlTexture();
         color_target.clear_color = clearColor(true, srgba);
         color_target.load_op = c.SDL_GPU_LOADOP_CLEAR;
         color_target.store_op = c.SDL_GPU_STOREOP_STORE;
@@ -182,12 +193,12 @@ pub const Gpu = struct {
             return error.GpuFrame;
         };
         var source = std.mem.zeroes(c.SDL_GPUTextureRegion);
-        source.texture = offscreen.texture;
+        source.texture = offscreen.sdlTexture();
         source.w = offscreen.size.width_px;
         source.h = offscreen.size.height_px;
         source.d = 1;
         var destination = std.mem.zeroes(c.SDL_GPUTextureTransferInfo);
-        destination.transfer_buffer = offscreen.download;
+        destination.transfer_buffer = offscreen.sdlDownload();
         destination.pixels_per_row = offscreen.size.width_px;
         destination.rows_per_layer = offscreen.size.height_px;
         c.SDL_DownloadFromGPUTexture(copy_pass, &source, &destination);
@@ -197,35 +208,50 @@ pub const Gpu = struct {
             sdl.logError("SDL_SubmitGPUCommandBufferAndAcquireFence");
             return error.GpuFrame;
         };
-        defer c.SDL_ReleaseGPUFence(gpu.device, fence);
+        defer c.SDL_ReleaseGPUFence(gpu.sdlDevice(), fence);
         const fences = [_]?*c.SDL_GPUFence{fence};
-        if (!c.SDL_WaitForGPUFences(gpu.device, true, &fences, fences.len)) {
+        if (!c.SDL_WaitForGPUFences(gpu.sdlDevice(), true, &fences, fences.len)) {
             sdl.logError("SDL_WaitForGPUFences");
             return error.GpuFrame;
         }
-        const mapped: [*]const u8 = @ptrCast(c.SDL_MapGPUTransferBuffer(gpu.device, offscreen.download, false) orelse {
+        const mapped: [*]const u8 = @ptrCast(c.SDL_MapGPUTransferBuffer(gpu.sdlDevice(), offscreen.sdlDownload(), false) orelse {
             sdl.logError("SDL_MapGPUTransferBuffer");
             return error.GpuFrame;
         });
-        return mapped[0..offscreen.sizeBytes()];
+        const rgba = mapped[0..offscreen.sizeBytes()];
+        std.debug.assert(rgba.len == @as(usize, offscreen.size.width_px) * offscreen.size.height_px * 4);
+        return rgba;
     }
 
     pub fn unmapOffscreen(gpu: Gpu, offscreen: Offscreen) void {
-        c.SDL_UnmapGPUTransferBuffer(gpu.device, offscreen.download);
+        c.SDL_UnmapGPUTransferBuffer(gpu.sdlDevice(), offscreen.sdlDownload());
+    }
+
+    fn sdlDevice(gpu: Gpu) *c.SDL_GPUDevice {
+        return @ptrCast(gpu.device);
     }
 };
 
 /// An offscreen colour target plus a download buffer, for `--render-png` (DESIGN §7). It uses
 /// the same sRGB encoding as a window's swapchain, so a headless frame equals an on-screen one.
 pub const Offscreen = struct {
-    texture: *c.SDL_GPUTexture,
-    download: *c.SDL_GPUTransferBuffer,
+    texture: *Texture,
+    download: *TransferBuffer,
     size: sdl.SizePx,
 
     pub const bytes_per_pixel = 4;
 
+    /// Fits a u32: `createOffscreen` asserts it.
     pub fn sizeBytes(offscreen: Offscreen) u32 {
         return offscreen.size.width_px * offscreen.size.height_px * bytes_per_pixel;
+    }
+
+    fn sdlTexture(offscreen: Offscreen) *c.SDL_GPUTexture {
+        return @ptrCast(offscreen.texture);
+    }
+
+    fn sdlDownload(offscreen: Offscreen) *c.SDL_GPUTransferBuffer {
+        return @ptrCast(offscreen.download);
     }
 };
 

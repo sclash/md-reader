@@ -1,4 +1,4 @@
-//! Narrows the Vulkan loader to the boot GPU's drivers (ADR-016).
+//! Narrows the Vulkan loader to the boot GPU's drivers (ADR-016, amended by ADR-018).
 //!
 //! NixOS's Mesa installs 13 Vulkan drivers, and the loader scans every one of them on each of
 //! the ~10 loader calls SDL makes in `SDL_CreateGPUDevice`. Measured on an i5-1035G1 (Iris
@@ -6,34 +6,43 @@
 //! budget is 100 ms. The loader has a filter for this: `VK_LOADER_DRIVERS_SELECT`, a comma-
 //! separated list of globs on the driver manifest's file name (`intel_icd.x86_64.json`, …).
 //!
-//! Fault model: any failure to read sysfs means "unknown GPU", and nothing is narrowed. A driver
-//! variable the user set always wins. If no device can be created with the narrowed set, the
-//! caller calls `widen()` and retries once with every driver.
-//! Thread model: call before `SDL_Init` and before any thread starts, because `setenv` races
-//! with `getenv` in other threads.
+//! Fault model: any failure to read sysfs means "unknown GPU", and nothing is narrowed. Any
+//! variable in `env_user` (a driver or GPU choice the user made) wins. If no device can be created
+//! with the narrowed set, the caller calls `widen()` and retries once with every driver.
+//! Thread model: `setenv`/`unsetenv` race with `getenv` in other threads. `narrowToBootGpu` runs
+//! before `SDL_Init`, when mdr has one thread. `widen` runs later, so it checks the thread count
+//! in /proc/self/status and refuses (`error.ThreadsRunning`) unless it's still 1.
+//! Children: `std.process` spawns with the environment copied at startup, so the narrowing
+//! never reaches a child mdr starts that way (`xdg-open`, M4). Don't spawn through libc or SDL.
 const std = @import("std");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 const env_select = "VK_LOADER_DRIVERS_SELECT";
-/// Any of these set by the user means "they chose the drivers": leave the loader alone.
-const env_user = [_][:0]const u8{ "VK_DRIVER_FILES", "VK_ICD_FILENAMES", env_select };
+/// Any of these set means the user chose drivers or a GPU: leave the loader alone. The loader's
+/// own driver lists and filters, then GPU pickers that need a driver other than the boot GPU's
+/// (`DRI_PRIME=1` on Intel + AMD needs RADV, which `*intel*` would hide).
+const env_user = [_][:0]const u8{
+    "VK_DRIVER_FILES",           "VK_ICD_FILENAMES",      "VK_ADD_DRIVER_FILES",
+    env_select,                  "VK_LOADER_DRIVERS_DISABLE", "DRI_PRIME",
+    "MESA_VK_DEVICE_SELECT",     "__NV_PRIME_RENDER_OFFLOAD",
+};
 
 pub const Narrowing = union(enum) {
-    /// The user set one of `env_user`.
-    user_choice,
+    /// The user set this variable from `env_user`.
+    user_choice: [:0]const u8,
     /// No boot GPU found, or its vendor has no known driver name. All drivers stay visible.
     unknown,
     /// `VK_LOADER_DRIVERS_SELECT` was set to this glob list.
     narrowed: [:0]const u8,
+    /// This glob list found no working device, so `widen` removed it: all drivers are visible.
+    widened: [:0]const u8,
 };
 
 /// Sets `VK_LOADER_DRIVERS_SELECT` for the boot GPU's vendor, unless the user chose drivers.
 pub fn narrowToBootGpu(io: std.Io) Narrowing {
-    for (env_user) |name| {
-        if (std.c.getenv(name) != null) return .user_choice;
-    }
+    if (userVariable(std.c.getenv)) |name| return .{ .user_choice = name };
     var drm = std.Io.Dir.openDirAbsolute(io, "/sys/class/drm", .{ .iterate = true }) catch return .unknown;
     defer drm.close(io);
     const vendor = bootGpuVendor(io, drm) orelse return .unknown;
@@ -43,10 +52,37 @@ pub fn narrowToBootGpu(io: std.Io) Narrowing {
     return .{ .narrowed = glob };
 }
 
-/// Undoes `narrowToBootGpu`, so the next device creation sees every driver.
-pub fn widen() void {
+/// The first variable of `env_user` that is set. `getenv` is `std.c.getenv`, or a fake in tests.
+fn userVariable(comptime getenv: anytype) ?[:0]const u8 {
+    for (env_user) |name| {
+        if (getenv(name) != null) return name;
+    }
+    return null;
+}
+
+/// Undoes `narrowToBootGpu`, so the next device creation sees every driver. Only while mdr has a
+/// single thread: SDL or a driver may have started threads by now, and they may call `getenv`.
+pub fn widen(io: std.Io) error{ThreadsRunning}!void {
+    var buffer: [4096]u8 = undefined;
+    const status = std.Io.Dir.cwd().readFile(io, "/proc/self/status", &buffer) catch return error.ThreadsRunning;
+    // A full buffer may have cut the file (a long `Groups:` line), maybe mid-number: don't trust it.
+    if (status.len == buffer.len) return error.ThreadsRunning;
+    const threads_count = threadsCount(status) orelse return error.ThreadsRunning;
+    std.debug.assert(threads_count >= 1);
+    if (threads_count != 1) return error.ThreadsRunning;
     _ = unsetenv(env_select);
     std.debug.assert(std.c.getenv(env_select) == null);
+}
+
+/// The `Threads:` field of /proc/<pid>/status, or null if it's missing or malformed.
+fn threadsCount(status: []const u8) ?u32 {
+    var lines = std.mem.splitScalar(u8, status, '\n');
+    while (lines.next()) |line| {
+        const prefix = "Threads:";
+        if (!std.mem.startsWith(u8, line, prefix)) continue;
+        return std.fmt.parseInt(u32, std.mem.trim(u8, line[prefix.len..], " \t"), 10) catch null;
+    }
+    return null;
 }
 
 /// Driver manifest globs per PCI vendor. Intel: anv (Gen9+) and hasvk (Gen7–8). AMD: RADV and
@@ -134,6 +170,34 @@ test isCardName {
     try testing.expect(!isCardName("card"));
     try testing.expect(!isCardName("card0-eDP-1"));
     try testing.expect(!isCardName("renderD128"));
+}
+
+test "any driver or GPU choice by the user wins over the narrowing" {
+    const Fake = struct {
+        fn none(_: [*:0]const u8) ?[*:0]const u8 {
+            return null;
+        }
+        fn prime(name: [*:0]const u8) ?[*:0]const u8 {
+            return if (std.mem.eql(u8, std.mem.span(name), "DRI_PRIME")) "1" else null;
+        }
+        fn disable(name: [*:0]const u8) ?[*:0]const u8 {
+            return if (std.mem.eql(u8, std.mem.span(name), "VK_LOADER_DRIVERS_DISABLE")) "*intel*" else null;
+        }
+    };
+    try testing.expectEqual(@as(?[:0]const u8, null), userVariable(Fake.none));
+    try testing.expectEqualStrings("DRI_PRIME", userVariable(Fake.prime).?);
+    try testing.expectEqualStrings("VK_LOADER_DRIVERS_DISABLE", userVariable(Fake.disable).?);
+}
+
+test threadsCount {
+    try testing.expectEqual(@as(?u32, 1), threadsCount("Name:\tmdr\nState:\tR (running)\nThreads:\t1\nSigQ:\t0/1\n"));
+    try testing.expectEqual(@as(?u32, 12), threadsCount("Threads: 12"));
+    try testing.expectEqual(@as(?u32, null), threadsCount("Name:\tmdr\n"));
+    try testing.expectEqual(@as(?u32, null), threadsCount("Threads:\tmany\n"));
+    // The test runner itself: this process has at least one thread.
+    var buffer: [4096]u8 = undefined;
+    const status = try std.Io.Dir.cwd().readFile(testing.io, "/proc/self/status", &buffer);
+    try testing.expect(threadsCount(status).? >= 1);
 }
 
 test driverGlob {

@@ -71,7 +71,7 @@
         MDR_GRAMMAR_DIR = grammars;
         # Software Vulkan for headless tests. `zig build golden` sets VK_DRIVER_FILES to this for its
         # own runs only, so `zig build run` still uses the real GPU driver from /run/opengl-driver.
-        MDR_LAVAPIPE_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json";
+        MDR_LAVAPIPE_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";
         VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
         LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
 

@@ -71,11 +71,14 @@ pub fn SpanRing(comptime Stage: type, comptime capacity: u32) type {
 
 const testing = std.testing;
 
-test "nowNs is monotonic" {
-    const a = nowNs(testing.io);
-    const b = nowNs(testing.io);
-    try testing.expect(b >= a);
-    try testing.expect(a > 0);
+test "nowNs counts nanoseconds" {
+    // A 2 ms sleep must read as at least 2,000,000 ns, and well under a second: this catches a
+    // clock in the wrong unit (µs or ms) or one that doesn't advance.
+    const before_ns = nowNs(testing.io);
+    try testing.io.sleep(.fromMilliseconds(2), .awake);
+    const elapsed_ns = nowNs(testing.io) - before_ns;
+    try testing.expect(elapsed_ns >= 2 * std.time.ns_per_ms);
+    try testing.expect(elapsed_ns < std.time.ns_per_s);
 }
 
 test "SpanRing keeps the newest spans in order and counts drops" {

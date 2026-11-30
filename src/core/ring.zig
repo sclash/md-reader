@@ -59,6 +59,9 @@ pub fn SpscRing(comptime T: type, comptime capacity: u32) type {
         }
 
         /// Items currently queued. Exact only when neither side is running concurrently.
+        /// Call it from the producer or the consumer thread only: one of the two indices is then
+        /// the caller's own, so 0 <= queued <= capacity holds. From a third thread the two loads
+        /// can straddle a push and a pop, and the difference means nothing (the assert would fire).
         pub fn count(self: *const Self) u32 {
             const queued = self.tail.load(.acquire) -% self.head.load(.acquire);
             assert(queued <= capacity);

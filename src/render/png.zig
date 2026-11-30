@@ -5,9 +5,12 @@
 //!
 //! Fault model: wrong buffer sizes are caller bugs (asserted; the `*Bytes` functions give the
 //! sizes). Compressed output past the reserved bound (only pathological noise gets near it) is
-//! `error.PngTooLarge`. The decoder rejects anything outside the subset with `error.Unsupported`,
-//! and bad signatures, CRCs or zlib data with `error.Corrupt`. It never reads out of bounds.
+//! `error.PngTooLarge`. The decoder takes arbitrary bytes: it rejects anything outside the subset,
+//! including sizes past the `--render-png` limits, with `error.Unsupported`, and bad signatures,
+//! CRCs, zlib data, zlib checksums or trailing data with `error.Corrupt`. It never reads out of
+//! bounds, and the limits keep every size computation far from overflow.
 const std = @import("std");
+const limits = @import("limits");
 const flate = std.compress.flate;
 const Crc32 = std.hash.Crc32;
 
@@ -26,6 +29,7 @@ const filter_none: u8 = 0;
 
 /// Bytes of the filtered scanlines: one filter byte, then the row.
 fn scanlinesBytes(header: Header) usize {
+    assert(header.width_px <= limits.render_png_width_px_max and header.height_px <= limits.render_png_height_px_max);
     return (1 + @as(usize, header.width_px) * bytes_per_pixel) * header.height_px;
 }
 
@@ -63,14 +67,18 @@ pub fn encode(writer: *std.Io.Writer, header: Header, rgba: []const u8, scratch:
     }
     compress.finish() catch return error.PngTooLarge;
 
+    try writer.writeAll(signature);
+    try writeChunk(writer, "IHDR", &ihdrOf(header));
+    try writeChunk(writer, "IDAT", compressed.buffered());
+    try writeChunk(writer, "IEND", "");
+}
+
+fn ihdrOf(header: Header) [13]u8 {
     var ihdr: [13]u8 = undefined;
     std.mem.writeInt(u32, ihdr[0..4], header.width_px, .big);
     std.mem.writeInt(u32, ihdr[4..8], header.height_px, .big);
     ihdr[8..13].* = ihdr_format;
-    try writer.writeAll(signature);
-    try writeChunk(writer, "IHDR", &ihdr);
-    try writeChunk(writer, "IDAT", compressed.buffered());
-    try writeChunk(writer, "IEND", "");
+    return ihdr;
 }
 
 /// length (big-endian u32) · kind · data · CRC-32 of kind and data.
@@ -118,6 +126,10 @@ pub fn decodeHeader(png: []const u8) DecodeError!Header {
         .height_px = std.mem.readInt(u32, first.data[4..8], .big),
     };
     if (header.width_px == 0 or header.height_px == 0) return error.Corrupt;
+    // Only our own renders are read back, so their limits bound the decoder too.
+    if (header.width_px > limits.render_png_width_px_max or header.height_px > limits.render_png_height_px_max) {
+        return error.Unsupported;
+    }
     return header;
 }
 
@@ -136,10 +148,22 @@ pub fn decode(png: []const u8, rgba: []u8, scratch: []u8) DecodeError!Header {
         if (idat != null) return error.Unsupported; // `encode` writes exactly one IDAT.
         idat = chunk.data;
     }
-    var input: std.Io.Reader = .fixed(idat orelse return error.Corrupt);
+    const zlib = idat orelse return error.Corrupt;
+    var input: std.Io.Reader = .fixed(zlib);
     var decompress: flate.Decompress = .init(&input, .zlib, scratch[0..flate.max_window_len]);
     const scanlines = scratch[flate.max_window_len..][0..scanlinesBytes(header)];
     decompress.reader.readSliceAll(scanlines) catch return error.Corrupt;
+    // The stream must end right after the scanlines and fill the IDAT exactly. Reaching the end
+    // makes std read the Adler-32 trailer, but std 0.17 doesn't verify it, so it's checked here.
+    if (decompress.reader.takeByte()) |_| return error.Corrupt else |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => return error.Corrupt,
+    }
+    if (input.bufferedLen() != 0) return error.Corrupt;
+    assert(zlib.len >= 6); // A complete zlib stream: 2-byte header, data, 4-byte trailer.
+    if (std.hash.Adler32.hash(scanlines) != std.mem.readInt(u32, zlib[zlib.len - 4 ..][0..4], .big)) {
+        return error.Corrupt;
+    }
     for (0..header.height_px) |row| {
         const scanline = scanlines[row * (1 + row_bytes) ..][0 .. 1 + row_bytes];
         if (scanline[0] != filter_none) return error.Unsupported;
@@ -192,4 +216,102 @@ test "a solid 900x400 canvas compresses to a few KiB" {
     defer png.deinit();
     try encode(&png.writer, header, rgba, scratch);
     try testing.expect(png.written().len < 8 * 1024); // 1.44 MB of pixels.
+}
+
+/// Test helper: a PNG with the given header and IDAT payloads, every CRC correct.
+fn testPng(writer: *std.Io.Writer, header: Header, idats: []const []const u8) !void {
+    try writer.writeAll(signature);
+    try writeChunk(writer, "IHDR", &ihdrOf(header));
+    for (idats) |idat| try writeChunk(writer, "IDAT", idat);
+    try writeChunk(writer, "IEND", "");
+}
+
+/// Test helper: `scanlines` (filter bytes included) as a zlib stream in `out`.
+fn testZlib(scanlines: []const u8, out: []u8) ![]u8 {
+    const window = try testing.allocator.alloc(u8, flate.max_window_len);
+    defer testing.allocator.free(window);
+    var compressed: std.Io.Writer = .fixed(out);
+    var compress = try flate.Compress.init(&compressed, window, .zlib, .fastest);
+    try compress.writer.writeAll(scanlines);
+    try compress.finish();
+    return compressed.buffered();
+}
+
+/// Test helper: decodes a 1x1 PNG.
+fn testDecode1x1(png: []const u8) DecodeError!void {
+    var scratch: [flate.max_window_len + 5]u8 = undefined; // decodeScratchBytes of 1x1.
+    var rgba: [4]u8 = undefined;
+    _ = try decode(png, &rgba, &scratch);
+}
+
+test "a CRC-valid header with a huge size is rejected, not overflowed" {
+    var png_buffer: [256]u8 = undefined;
+    for ([_]Header{
+        .{ .width_px = std.math.maxInt(u32), .height_px = std.math.maxInt(u32) },
+        .{ .width_px = limits.render_png_width_px_max + 1, .height_px = 1 },
+        .{ .width_px = 1, .height_px = limits.render_png_height_px_max + 1 },
+    }) |header| {
+        var png: std.Io.Writer = .fixed(&png_buffer);
+        try testPng(&png, header, &.{});
+        try testing.expectError(error.Unsupported, decodeHeader(png.buffered()));
+    }
+}
+
+test "the decoder rejects bad zlib checksums, trailing data and non-subset files" {
+    const pixel = [_]u8{ filter_none, 1, 2, 3, 4 };
+    var zlib_buffer: [64]u8 = undefined;
+    const zlib = try testZlib(&pixel, &zlib_buffer);
+    const header: Header = .{ .width_px = 1, .height_px = 1 };
+    var png_buffer: [256]u8 = undefined;
+    var png: std.Io.Writer = .fixed(&png_buffer);
+
+    try testPng(&png, header, &.{zlib});
+    try testDecode1x1(png.buffered());
+
+    var bad_adler_buffer: [64]u8 = undefined;
+    const bad_adler = bad_adler_buffer[0..zlib.len];
+    @memcpy(bad_adler, zlib);
+    bad_adler[bad_adler.len - 1] ^= 0x01;
+    png = .fixed(&png_buffer);
+    try testPng(&png, header, &.{bad_adler});
+    try testing.expectError(error.Corrupt, testDecode1x1(png.buffered()));
+
+    var trailing_buffer: [64]u8 = undefined;
+    const trailing = trailing_buffer[0 .. zlib.len + 3];
+    @memcpy(trailing[0..zlib.len], zlib);
+    @memcpy(trailing[zlib.len..], "abc");
+    png = .fixed(&png_buffer);
+    try testPng(&png, header, &.{trailing});
+    try testing.expectError(error.Corrupt, testDecode1x1(png.buffered()));
+
+    png = .fixed(&png_buffer);
+    try testPng(&png, header, &.{ zlib, zlib });
+    try testing.expectError(error.Unsupported, testDecode1x1(png.buffered()));
+
+    png = .fixed(&png_buffer);
+    try testPng(&png, header, &.{});
+    try testing.expectError(error.Corrupt, testDecode1x1(png.buffered()));
+
+    var sub_filter_buffer: [64]u8 = undefined;
+    const sub_filter = try testZlib(&.{ 1, 1, 2, 3, 4 }, &sub_filter_buffer); // Filter type 1 (Sub).
+    png = .fixed(&png_buffer);
+    try testPng(&png, header, &.{sub_filter});
+    try testing.expectError(error.Unsupported, testDecode1x1(png.buffered()));
+}
+
+test "truncated files and oversized chunk lengths are corrupt, never read past the end" {
+    var zlib_buffer: [64]u8 = undefined;
+    const zlib = try testZlib(&.{ filter_none, 1, 2, 3, 4 }, &zlib_buffer);
+    var png_buffer: [256]u8 = undefined;
+    var png: std.Io.Writer = .fixed(&png_buffer);
+    try testPng(&png, .{ .width_px = 1, .height_px = 1 }, &.{zlib});
+    const valid = png.buffered();
+
+    for (0..valid.len) |len| {
+        try testing.expectError(error.Corrupt, testDecode1x1(valid[0..len]));
+    }
+    var long = png_buffer;
+    const idat_length_offset = signature.len + 12 + 13; // After the signature and the IHDR chunk.
+    std.mem.writeInt(u32, long[idat_length_offset..][0..4], std.math.maxInt(i32), .big);
+    try testing.expectError(error.Corrupt, testDecode1x1(long[0..valid.len]));
 }
