@@ -168,6 +168,13 @@ notes · **[unverified]** inferred, so check it before relying on it.
   so a decl literal like `.ReleaseSafe` works wherever there's a result type (function argument, typed const),
   which is why `build.zig` code still compiles. In `builtin.mode == .Debug` there is no result type, so it's an
   enum literal and fails ("no field named 'Debug'"). Write `builtin.mode == .debug`.
+- **[compiled]** `std.math.log2_int(usize, n)` returns `Log2Int(usize)` (`u6`), so `64 - log2_int(…)` is computed
+  in `u6` and fails at compile time ("type 'u6' cannot represent integer value '64'"). Widen first:
+  `64 - @as(u32, std.math.log2_int(usize, n))`.
+- **[compiled]** A local constant or a capture can't share a name with a declaration of the enclosing struct
+  (`pub fn page(…)` and `for (…) |*page|` → "capture shadows declaration of 'page'"). Rename the local.
+- **[compiled]** `std.math.IntFittingRange(0, 3)` is `u2`, and `zig build test -Dtest-filter=… -Doptimize=ReleaseFast`
+  runs one test optimised (handy for a scratch timing test).
 
 ## C interop (translate-c package)
 ```sh
@@ -215,6 +222,11 @@ const sdl: Translator = .init(translate_c, .{
   and unwrap each element with `orelse`. Opaque C typedefs become `opaque {}`, and returned pointers are `?*T`.
 - **[compiled]** String macros (`#define FC_FILE "file"`) translate to string constants that pass straight to
   `const char *` parameters, and a Zig `[:0]const u8` passes as `family.ptr`.
+- **[compiled]** FreeType (`src/c/freetype.h`): function-like macros become `pub inline fn`
+  (`FT_LOAD_TARGET_`, `FT_HAS_COLOR`), so `c.FT_LOAD_TARGET_LIGHT` (= `0x10000`) works as a constant, and
+  `FT_IMAGE_TAG` values such as `FT_GLYPH_FORMAT_OUTLINE` become `c_int` constants. A handle typedef to an
+  opaque struct is an optional pointer (`FT_Library = ?*struct_FT_LibraryRec_`); one to a struct defined in the
+  header is a C pointer (`FT_Face = [*c]struct_FT_FaceRec_`): initialise it with `null` and use `face.*.glyph`.
 - **[observed]** Zig also reads Nix's `NIX_LDFLAGS`/`NIX_CFLAGS_COMPILE`, so a dev-shell build's
   RUNPATH lists every dev-shell lib dir (plus `./outputs/out/lib`). Harmless for dev builds. The
   M9 Nix package builds in a derivation, so check its RUNPATH there.

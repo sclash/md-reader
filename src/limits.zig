@@ -24,6 +24,12 @@ pub const result_ring_capacity: u32 = 256;
 // Text.
 /// Side of each square glyph atlas: R8 (masks) and RGBA8 (colour emoji). No growth, LRU eviction.
 pub const glyph_atlas_px: u32 = 2048;
+/// Glyphs one atlas indexes. A 16 px Latin glyph takes ≈ 11×18 px with its gutter, so a full R8
+/// atlas holds ≈ 21 k of them; 32 k leaves room for small glyphs (punctuation, sub/superscripts).
+pub const glyph_atlas_entries: u32 = 32_768;
+/// Largest glyph bitmap side. Bigger glyphs (h1 at 2× scale is 64 px, a display integral ≈ 3 em)
+/// fail with an explicit error instead of filling the atlas with one glyph.
+pub const glyph_bitmap_px_max: u32 = 512;
 pub const shape_cache_entries: u32 = 65_536;
 /// Distinct font faces mdr can name: 10 primaries (body and mono × 4 styles, emoji, math) plus
 /// fontconfig's trimmed fallback chain for the body stack (176 faces in the dev shell, 172 on a

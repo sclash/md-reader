@@ -15,6 +15,7 @@ const Modules = struct {
     c_fc: *std.Build.Module,
     c_hb: *std.Build.Module,
     c_ub: *std.Build.Module,
+    c_ft: *std.Build.Module,
     /// The only importer of `c_sdl` (SDL now; inotify, IPC, xdg-open later).
     platform: *std.Build.Module,
     /// fontconfig wrapper (`src/platform/fonts.zig`), the only importer of `c_fc`. Its own module,
@@ -109,6 +110,19 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(bench_test).step);
     b.step("bench", "Run benchmarks against the AGENTS.md budgets").dependOn(&bench_run.step);
 
+    // zig build atlas-dump -- <prefix> ["text"]: dev-only preview of the text pipeline's glyphs.
+    const atlas_dump_tool = addTool(b, "atlas-dump", "tools/atlas_dump.zig", .ReleaseFast, &.{
+        .{ .name = "text", .module = fast.text },
+        .{ .name = "fonts", .module = fast.fonts },
+        .{ .name = "limits", .module = fast.limits },
+        .{ .name = "render", .module = fast.render },
+    });
+    const atlas_dump_run = b.addRunArtifact(atlas_dump_tool);
+    atlas_dump_run.addPassthruArgs();
+    atlas_dump_run.setCwd(b.path("."));
+    atlas_dump_run.has_side_effects = true;
+    b.step("atlas-dump", "Rasterise a paragraph and dump the glyph atlases as PNG (dev-only)").dependOn(&atlas_dump_run.step);
+
     // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
     const small = createModules(b, target, .ReleaseSmall, true);
     const exe_small = b.addExecutable(.{ .name = "mdr", .root_module = small.main });
@@ -165,6 +179,7 @@ fn createModules(
     });
     const c_hb = translateC(b, target, optimize, "src/c/harfbuzz.h", "harfbuzz");
     const c_ub = translateC(b, target, optimize, "src/c/unibreak.h", "libunibreak");
+    const c_ft = translateC(b, target, optimize, "src/c/freetype.h", "freetype2");
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,
@@ -176,6 +191,7 @@ fn createModules(
             .{ .name = "fonts", .module = fonts },
             .{ .name = "c_hb", .module = c_hb },
             .{ .name = "c_ub", .module = c_ub },
+            .{ .name = "c_ft", .module = c_ft },
         },
     });
     const style = b.createModule(.{
@@ -220,6 +236,7 @@ fn createModules(
         .c_fc = c_fc,
         .c_hb = c_hb,
         .c_ub = c_ub,
+        .c_ft = c_ft,
         .platform = platform,
         .fonts = fonts,
         .text = text,

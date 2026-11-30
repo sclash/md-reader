@@ -8,6 +8,11 @@ pub const ShapeCache = @import("shape_cache.zig").ShapeCache;
 pub const unibreak = @import("unibreak.zig");
 pub const FaceTable = @import("faces.zig").FaceTable;
 pub const itemize = @import("itemize.zig");
+pub const ft = @import("ft.zig");
+pub const atlas = @import("atlas.zig");
+pub const Atlas = atlas.Atlas;
+pub const glyph_cache = @import("glyph_cache.zig");
+pub const GlyphCache = glyph_cache.GlyphCache;
 
 test {
     _ = fallback;
@@ -16,4 +21,7 @@ test {
     _ = unibreak;
     _ = @import("faces.zig");
     _ = itemize;
+    _ = ft;
+    _ = atlas;
+    _ = glyph_cache;
 }

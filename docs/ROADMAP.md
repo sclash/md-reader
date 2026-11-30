@@ -3,10 +3,12 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M1 task 3 (FreeType rasterisation + atlases). Tasks 1–2 are done. FreeType should read the font
-bytes through `hb.Font.bytes()` (one mapping per face, `FT_New_Memory_Face`), with `FaceTable` (`text/faces.zig`)
-as the place to keep the FreeType face next to the HarfBuzz font. Still open from task 1, for task 5: where
-`FontSet.init` (≈ 8–13 ms) goes in the startup sequence.
+**Next up:** M1 task 4 (libunibreak line breaking + greedy wrap). Tasks 1–3 are done. Open for task 5, all
+measured in DESIGN §5: (a) where `FontSet.init` (≈ 8–13 ms) and the auto-hinter's first use per primary face
+(≈ 1.2 ms each) go in the startup sequence (both could overlap `SDL_CreateGPUDevice`); (b) what the frame builder
+does on `error.AtlasFull` (skip and report, or flush and draw a second pass: "draw the rest next frame" never
+converges); (c) uploads come from `Atlas.takeDirty` (one rect per dirty shelf), the epoch is the frame number
+(≥ 1), sampling is nearest at 1:1.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -109,7 +111,16 @@ fixes"). Its 14 findings were fixed in the M0 review-fix commit, and a second fr
       bench: reshaping a 57 KB README costs 0.28 ms instead of 5.2 ms), in a ring with FIFO-with-reinsertion
       eviction. Fallback faces open on first use (ADR-019). 18 tests in `text`, including a 20 000-operation
       random workload against a reference model.*
-- [ ] FreeType rasterisation + R8/RGBA atlases (shelf packer, LRU frame stamps, never grows).
+- [x] FreeType rasterisation + R8/RGBA atlases (shelf packer, LRU frame stamps, never grows).
+      *Done: `text/ft.zig` rasterises from HarfBuzz's mapping (light hinting, 4 subpixel bins; CBDT emoji
+      area-averaged from the 109 ppem strike), and `FaceTable` opens both libraries' faces together.
+      `text/atlas.zig`: bands and height-class shelves with a 1 px gutter; the LRU stamp is per shelf (epoch = frame);
+      eviction frees the oldest run of adjacent bands not used this frame; `error.AtlasFull` when nothing is evictable;
+      one dirty rect per shelf for upload. `text/glyph_cache.zig` picks the page by the face's format.
+      Measured (ReleaseFast): a hit costs 5.7 ns; a miss 8.7 µs (median); the auto-hinter costs 1.2–1.5 ms on a face's
+      first glyph; an emoji costs ~150 µs warm. Inspected with `zig build atlas-dump`: Latin, ZWJ emoji, flags, CJK
+      and Hangul share one baseline at 1×, 1.25× and 2×. 8 new tests, including a 20 000-step random workload
+      that checks every live glyph's pixels after evictions.*
 - [ ] libunibreak line breaking + greedy wrap; one paragraph laid out at a given width.
 - [ ] `quad` shader pipeline (rect SDF + glyph + image); draw paragraphs; temporary `j k gg G` scrolling.
 - [ ] Benches: shaping MB/s, glyph upload, cold start to first frame.

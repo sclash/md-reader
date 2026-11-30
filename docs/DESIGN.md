@@ -87,7 +87,9 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `doc_bytes_max` | 32 MiB | larger files are refused with a message |
 | `ipc_clients_max` | 16 | |
 | `job_ring_capacity` / `result_ring_capacity` | 256 / 256 | |
-| `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction |
+| `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction by shelf |
+| `glyph_atlas_entries` | 32 768 per page | ≈ 21 k 16 px Latin glyphs fill an R8 page; room for small ones |
+| `glyph_bitmap_px_max` | 512 | per side; bigger glyphs are drawn as nothing, with a log line |
 | `shape_cache_entries` | 65 536 | LRU |
 | `font_faces_max` | 512 | primaries + fallback chain; faces past it are dropped with a warning (tofu) |
 | `shape_item_bytes_max` / `shape_glyphs_max` | 4096 / 8192 | one shaped word; longer words and clusters are cut |
@@ -245,12 +247,43 @@ LRU. A returned glyph slice is valid until the next cache call; layout copies it
 **Line breaking:** libunibreak break opportunities → greedy fill (ADR-014). Like GitHub's `word-wrap: break-word`,
 an overlong word breaks at grapheme boundaries. No hyphenation.
 
-**Rasterisation:** FreeType grayscale AA with light hinting *(match GitHub's Chrome-on-Linux look by
-comparison)*. Subpixel x positioning in 4 bins at scale < 2, 1 bin at ≥ 2. Linear-light blending with
-gamma-correct coverage.
+**Rasterisation (`text/ft.zig`, M1):** FreeType grayscale AA with light hinting *(match GitHub's Chrome-on-Linux
+look by comparison)*. Subpixel x positioning in 4 bins at scale < 2, 1 bin at ≥ 2. Linear-light blending with
+gamma-correct coverage (the shader, task 5). FreeType opens each face from the bytes HarfBuzz mapped, with
+fontconfig's full index (named-instance bits included), and `FaceTable` keeps both next to each other: they open
+together and fail together (ADR-019). Light hinting snaps only vertically, so the outline is shifted by
+`bin / 4` px after hinting and HarfBuzz's unhinted advances stay valid. Embedded bitmaps in outline fonts are
+ignored. For TrueType fonts FreeType 2.14 routes `FT_LOAD_TARGET_LIGHT` to the **auto-hinter**, exactly what Chrome
+gets with fontconfig's default `hintslight`. Colour bitmap fonts (CBDT/sbix; the pinned Noto Color Emoji has a
+single 109 ppem strike of 136×128 PNGs) use the smallest strike ≥ the size (else the largest), decoded as
+premultiplied sRGB BGRA and area-averaged to the requested size as premultiplied RGBA (averaging encoded values,
+as Chrome does). COLR fonts draw their outlines as masks (not supported: none is pinned). A glyph FreeType can't
+draw is logged once and cached as empty.
+Measured (ReleaseFast, i5-1035G1, Noto Sans 16 px): steady state 8.7 µs per glyph (median of 131, load + hint +
+render). The **first** glyph of a face costs 1.2–1.5 ms (Liberation Mono 0.43 ms): the auto-hinter analyses the
+whole face once. The font's own TrueType hints (`FT_LOAD_NO_AUTOHINT`) would cost 4 µs first and 2 µs after (load
+only), unhinted 2 µs / 1 µs: the alternative if the M2 side-by-side comparison prefers that look. Task 5 can hide
+the first-use cost by warming the primaries on a worker while `SDL_CreateGPUDevice` blocks (27–38 ms). Emoji: 450–780
+µs per glyph cold (4.5 ms for the first, mostly libpng inside FreeType), ~150 µs warm, of which the area filter is
+56–86 µs.
 
-**Atlas:** shelf packer with an LRU frame stamp per glyph. When full, evict the oldest shelves. If a single frame
-needs more than fits, draw the rest next frame. The atlas never grows past its cap.
+**Atlas (`text/atlas.zig`, `text/glyph_cache.zig`, M1):** one page per format, R8 masks and RGBA8 colour, each
+2048² with a CPU copy (reserved in a `BoundedArena`, committed on touch: a Latin document touches ≈ 0.5 MiB of the
+R8 page). The page is cut into horizontal bands sorted by y; a band is free or a *shelf* holding glyphs of one
+height class (a multiple of 4 px up to 64 px, then a sixteenth of the next power of two: < 12.5 % waste) left to
+right, each with a cleared 1 px gutter right and below. A glyph goes on the first shelf of its class with room,
+else a shelf is cut from the first free band tall enough, else eviction makes room. The LRU stamp is per shelf:
+the newest *epoch* (frame number) in which one of its glyphs was looked up. Eviction frees the run of adjacent
+bands, at least as tall as needed and with no shelf used in the current epoch, whose newest use is oldest
+(`pickRun`); its glyphs leave the index. A full entry pool (`glyph_atlas_entries`) evicts the oldest shelf. A glyph
+used in the current epoch is never evicted, so quads already emitted stay valid. The atlas never grows past its cap.
+When nothing is evictable, `insert` returns `error.AtlasFull`. The earlier plan, "draw the rest next frame", never
+converges: the next frame needs the same glyphs. So what the frame builder does then (skip and report, or flush
+the draw list and continue in a second pass) is decided in task 5. Writes widen their shelf's dirty span;
+`takeDirty` returns one rect per dirty shelf for upload. The index is a pool of entries (stable indices, linked per
+shelf) plus an open-addressing table holding the whole 48-bit key (glyph, size in 1/64 px, face, bin), at most half
+full. Measured: a hit costs 5.7 ns (3 000 glyphs, random order, ReleaseFast). `zig build atlas-dump -- <prefix>`
+rasterises a mixed paragraph at 1×, 1.25× and 2× and writes the pages and a CPU composite as PNG (dev-only).
 
 ---
 
