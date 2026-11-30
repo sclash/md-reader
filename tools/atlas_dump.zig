@@ -1,28 +1,36 @@
-//! Dev-only (never shipped): rasterises a mixed paragraph through the real text pipeline
-//! (itemize → shape → GlyphCache) at 1×, 1.25× and 2×, then writes
-//!   <prefix>-text.png   the paragraph composited on the CPU (black on white, one line per scale),
+//! Dev-only (never shipped): lays out a mixed paragraph through the real text pipeline
+//! (itemize → shape → line breaking → GlyphCache) at 1×, 1.25× and 2×, then writes
+//!   <prefix>-text.png   the paragraphs composited on the CPU (black on white, one per scale),
 //!   <prefix>-mask.png   the used part of the R8 page,   <prefix>-color.png  the RGBA page,
-//! and prints the rasterisation cost. A preview of what task 5's quad shader must reproduce.
-//! Usage: zig build atlas-dump -- <prefix> ["text"]
+//! and prints each line of the 1× layout and the rasterisation cost. A preview of what task 5's
+//! quad shader must reproduce.
+//! Usage: zig build atlas-dump -- <prefix> [--width <css px>] ["text"]   (default width 360 px)
 const std = @import("std");
 const text = @import("text");
 const fonts = @import("fonts");
 const limits = @import("limits");
 const png = @import("render").png;
 
-const default_text = "Typography: “fi ffl” AVA Wo — 1.25× 👨‍👩‍👧 👍🏽 🇮🇹 日本語のテキスト 中文 한국어 café";
+const default_text = "Typography: “fi ffl” AVA Wo — 1.25× 👨‍👩‍👧 👍🏽 🇮🇹 日本語のテキスト 中文 한국어 café, well-known https://example.com/a/b supercalifragilisticexpialidocious";
 const scales = [_]f32{ 1, 1.25, 2 };
 const body_px = 16;
-const canvas_width = 1400;
-const line_height = 80;
+const margin_px = 8;
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 2 or args.len > 3) fail("usage: atlas-dump <prefix> [text]");
+    if (args.len < 2) fail("usage: atlas-dump <prefix> [--width <css px>] [text]");
     const prefix = args[1];
-    const paragraph = if (args.len == 3) args[2] else default_text;
+    var width_px: f32 = 360;
+    var paragraph: []const u8 = default_text;
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--width") and i + 1 < args.len) {
+            width_px = std.fmt.parseFloat(f32, args[i + 1]) catch fail("--width takes a number");
+            i += 1;
+        } else paragraph = args[i];
+    }
 
     text.unibreak.init();
     var set: fonts.FontSet = undefined;
@@ -39,56 +47,71 @@ pub fn main(init: std.process.Init) !void {
     defer shapes.deinit();
     var glyphs: text.GlyphCache = try .init();
     defer glyphs.deinit();
-    const scratch = try arena.alloc(text.hb.Glyph, limits.shape_glyphs_max);
-    const breaks = try arena.alloc(u8, paragraph.len);
-    const words = text.itemize.itemize(&memo, &set, .{ .family = .body, .style = .regular }, paragraph, breaks, try arena.alloc(text.itemize.Word, paragraph.len));
+    const pipeline: text.lines.Pipeline = .{ .set = &set, .memo = &memo, .faces = &faces, .shaper = &shaper, .cache = &shapes };
+    const body_font = faces.font(fonts.FontSet.primaryId(.body, .regular));
 
-    const canvas = try arena.alloc(u8, canvas_width * line_height * scales.len * 4);
-    @memset(canvas, 255);
+    // One layout per scale (each keeps its own buffers), then a canvas tall enough for all.
+    var layouts: [scales.len]text.lines.Paragraph = undefined;
+    var canvas_width: u32 = 0;
+    var canvas_height: u32 = 0;
+    for (scales, &layouts) |scale, *laid| {
+        var buffers: text.lines.Buffers = try .init(arena, @intCast(paragraph.len), @intCast(2 * paragraph.len + limits.shape_glyphs_max));
+        const size_64: u32 = @intFromFloat(body_px * scale * 64);
+        const line_height_64: i32 = @intFromFloat(@round(body_px * 1.5 * scale * 64));
+        const width_64: i32 = @intFromFloat(width_px * scale * 64);
+        const spans = [_]text.lines.Span{.{ .end = @intCast(paragraph.len), .format = .{ .family = .body, .style = .regular }, .size_64 = size_64 }};
+        laid.* = try text.lines.layout(pipeline, &buffers, paragraph, &spans, width_64, .init(body_font, size_64, line_height_64));
+        canvas_width = @max(canvas_width, @as(u32, @intFromFloat(width_px * scale)) + 2 * margin_px);
+        canvas_height += @intCast(@divFloor(laid.height_64, 64) + margin_px);
+    }
+    for (layouts[0].lines, 0..) |line, n| {
+        std.debug.print("line {d}: {d:.2} px |{s}|\n", .{ n, @as(f64, @floatFromInt(line.width_64)) / 64, paragraph[line.byte_start..line.byte_end] });
+    }
+
+    const canvas: Canvas = .{ .pixels = try arena.alloc(u8, canvas_width * canvas_height * 4), .width = canvas_width, .height = canvas_height };
+    @memset(canvas.pixels, 255);
     var rasterised: u32 = 0;
     var raster_ns: i96 = 0;
     // Per page: rasterisation times in order, to separate first-use costs from the steady state.
     var times: [2]std.ArrayList(u64) = .{ .empty, .empty };
-    for (scales, 0..) |scale, line| {
-        const size_px = body_px * scale;
-        const baseline: i32 = @intCast(line * line_height + line_height * 3 / 4);
-        var pen_x: f32 = 8;
-        for (words) |word| {
-            const upem: f32 = @floatFromInt(faces.font(word.face).upem);
-            for (try text.itemize.shapeWord(&shapes, &shaper, &faces, paragraph, word, scratch)) |shaped| {
-                const x = pen_x + @as(f32, @floatFromInt(shaped.x_offset)) * size_px / upem;
-                // DESIGN §5: 4 subpixel bins below 2×, 1 at 2× and above.
-                const bins: f32 = if (scale < 2) 4 else 1;
-                const snapped = @floor(x * bins + 0.5) / bins;
-                const whole = @floor(snapped);
-                const bin: text.ft.Bin = @intFromFloat((snapped - whole) * 4);
-                const before = std.Io.Timestamp.now(io, .awake);
-                const misses = glyphs.page(.mask).stats.misses + glyphs.page(.color).stats.misses;
-                const glyph = try glyphs.get(&faces, .{ .face = word.face, .glyph = shaped.id, .size_64 = @intFromFloat(size_px * 64), .bin = bin }, 1);
-                if (glyphs.page(.mask).stats.misses + glyphs.page(.color).stats.misses > misses) {
-                    rasterised += 1;
-                    const ns = before.durationTo(std.Io.Timestamp.now(io, .awake)).toNanoseconds();
-                    raster_ns += ns;
-                    try times[@intFromEnum(glyph.page)].append(arena, @intCast(ns));
-                }
-                const y_offset = @as(f32, @floatFromInt(shaped.y_offset)) * size_px / upem;
-                composite(canvas, glyphs.page(glyph.page), glyph, @as(i32, @intFromFloat(whole)), baseline - @as(i32, @intFromFloat(@round(y_offset))));
-                pen_x += @as(f32, @floatFromInt(shaped.x_advance)) * size_px / upem;
+    var top: i32 = 0;
+    for (scales, layouts) |scale, laid| {
+        // The width limit, as a grey rule under each paragraph.
+        const rule_y: u32 = @intCast(top + @divFloor(laid.height_64, 64));
+        for (margin_px..margin_px + @as(u32, @intFromFloat(width_px * scale))) |x| canvas.pixels[(rule_y * canvas_width + x) * 4 ..][0..3].* = .{ 200, 200, 200 };
+        for (laid.lines) |line| for (laid.runs[line.run_start..line.run_end]) |run| for (laid.glyphs[run.glyph_start..run.glyph_end]) |placed| {
+            if (placed.id == text.lines.Glyph.hidden) continue;
+            // DESIGN §5: 4 subpixel bins below 2×, 1 at 2× and above (rounded to the nearest bin).
+            const bin_64: i32 = if (scale < 2) 16 else 64;
+            const snapped_64 = @divFloor(placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
+            const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
+            const before = std.Io.Timestamp.now(io, .awake);
+            const misses = glyphs.page(.mask).stats.misses + glyphs.page(.color).stats.misses;
+            const glyph = try glyphs.get(&faces, .{ .face = run.face, .glyph = placed.id, .size_64 = run.size_64, .bin = bin }, 1);
+            if (glyphs.page(.mask).stats.misses + glyphs.page(.color).stats.misses > misses) {
+                rasterised += 1;
+                const ns = before.durationTo(std.Io.Timestamp.now(io, .awake)).toNanoseconds();
+                raster_ns += ns;
+                try times[@intFromEnum(glyph.page)].append(arena, @intCast(ns));
             }
-        }
+            const baseline = top + @divFloor(line.baseline_64 + placed.y_64 + 32, 64);
+            composite(canvas, glyphs.page(glyph.page), glyph, margin_px + @divFloor(snapped_64, 64), baseline);
+        };
+        top += @divFloor(laid.height_64, 64) + margin_px;
     }
     std.debug.print("{d} glyphs rasterised, {d:.1} µs each on average (ReleaseFast)\n", .{
         rasterised, @as(f64, @floatFromInt(raster_ns)) / 1000 / @as(f64, @floatFromInt(rasterised)),
     });
     for (times, [_][]const u8{ "mask", "color" }) |list, name| {
+        if (list.items.len == 0) continue;
         const sorted = try arena.dupe(u64, list.items);
         std.mem.sortUnstable(u64, sorted, {}, std.sort.asc(u64));
         std.debug.print("{s}: {d} glyphs, first {d:.1} µs, median {d:.1} µs, max {d:.1} µs\n", .{
             name, sorted.len, us(list.items[0]), us(sorted[sorted.len / 2]), us(sorted[sorted.len - 1]),
         });
-        for (list.items, 0..) |ns, i| if (ns > 100_000) std.debug.print("  #{d}: {d:.1} µs\n", .{ i, us(ns) });
+        for (list.items, 0..) |ns, n| if (ns > 100_000) std.debug.print("  #{d}: {d:.1} µs\n", .{ n, us(ns) });
     }
-    try writePng(io, arena, prefix, "text", canvas, canvas_width, line_height * scales.len);
+    try writePng(io, arena, prefix, "text", canvas.pixels, canvas.width, canvas.height);
     for ([_]text.glyph_cache.Page{ .mask, .color }) |which| {
         const page = glyphs.page(which);
         var rects: [limits.glyph_atlas_px / 4]text.atlas.Rect = undefined;
@@ -107,6 +130,8 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
+const Canvas = struct { pixels: []u8, width: u32, height: u32 };
+
 /// The page's pixel at (x, y) over white: masks as black ink, colour as premultiplied RGBA.
 fn onWhite(page: *const text.Atlas, x: u32, y: u32) [4]u8 {
     const at = @as(usize, y) * page.strideBytes() + @as(usize, x) * page.bytes_per_pixel;
@@ -119,14 +144,14 @@ fn onWhite(page: *const text.Atlas, x: u32, y: u32) [4]u8 {
 }
 
 /// Draws a glyph with its top-left at pen + (left, -top). Plain sRGB "over" (a preview only).
-fn composite(canvas: []u8, page: *const text.Atlas, glyph: text.glyph_cache.Glyph, pen_x: i32, baseline: i32) void {
+fn composite(canvas: Canvas, page: *const text.Atlas, glyph: text.glyph_cache.Glyph, pen_x: i32, baseline: i32) void {
     const placed = glyph.placed;
     for (0..placed.height) |row| for (0..placed.width) |column| {
         const x = pen_x + placed.left + @as(i32, @intCast(column));
         const y = baseline - placed.top + @as(i32, @intCast(row));
-        if (x < 0 or x >= canvas_width or y < 0 or y >= line_height * scales.len) continue;
+        if (x < 0 or x >= canvas.width or y < 0 or y >= canvas.height) continue;
         const source = onWhite(page, placed.x + @as(u32, @intCast(column)), placed.y + @as(u32, @intCast(row)));
-        const dest = canvas[(@as(usize, @intCast(y)) * canvas_width + @as(usize, @intCast(x))) * 4 ..][0..3];
+        const dest = canvas.pixels[(@as(usize, @intCast(y)) * canvas.width + @as(usize, @intCast(x))) * 4 ..][0..3];
         // Multiply: ink darkens, white leaves the canvas alone (good enough for overlapping glyphs).
         for (dest, source[0..3]) |*d, s| d.* = @intCast(@as(u32, d.*) * s / 255);
     };

@@ -14,9 +14,10 @@
 //! Script: Common and Inherited clusters (spaces, punctuation, marks) join the current word; a word
 //! that started neutral takes the first real script that joins it.
 //!
-//! Estimates for the hot path (Latin): libunibreak's cluster pass ~3–5 ns/byte, then per cluster
-//! a memo load (0.5 ns) and an ASCII fast path for the script, ≈ 5–8 ns per byte overall, 0.3–0.5 ms
-//! for a 57 KB README. Not measured yet: the task 6 bench covers it.
+//! Cost (Latin, measured on the 57 KB nixpkgs README, ReleaseFast, M1 task 4): 38 ns per byte,
+//! 2.1 ms for the README. The estimate was 5–8 ns: libunibreak's cluster pass alone costs 26 ns/byte
+//! (1.5 ms), classification ≈ 12. Task 6 decides whether an ASCII fast path is worth its code
+//! (user's choice: record, then decide with the benches).
 //! Memory: the caller passes the scratch (`breaks`, one byte per text byte) and the output
 //! (`out`, one `Word` per byte is always enough), from its layout arena. Nothing allocates here.
 const std = @import("std");

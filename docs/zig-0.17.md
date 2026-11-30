@@ -173,6 +173,10 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `64 - @as(u32, std.math.log2_int(usize, n))`.
 - **[compiled]** A local constant or a capture can't share a name with a declaration of the enclosing struct
   (`pub fn page(…)` and `for (…) |*page|` → "capture shadows declaration of 'page'"). Rename the local.
+- **[compiled]** `@typeInfo(T).@"struct"` is struct-of-arrays now: `field_names: []const [:0]const u8`,
+  `field_types: []const type`, `field_attrs` (default values, alignment), `decl_names`. There is no `.fields`.
+  `inline for (@typeInfo(T).@"struct".field_names) |name| @field(value, name)` (std/lang.zig:750).
+  `&.{}` coerces to an empty mutable slice of any type.
 - **[compiled]** `std.math.IntFittingRange(0, 3)` is `u2`, and `zig build test -Dtest-filter=… -Doptimize=ReleaseFast`
   runs one test optimised (handy for a scratch timing test).
 

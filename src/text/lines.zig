@@ -1,0 +1,643 @@
+//! Paragraph layout (DESIGN §5): one paragraph of styled spans → lines of positioned glyphs at a
+//! given width. Greedy fill (ADR-014) over Chrome's break opportunities (`line_breaks.zig`), as
+//! Chrome fills lines under GitHub's `word-wrap: break-word`:
+//! - a line ends at the last opportunity where its text still fits. Spaces at the end of a line
+//!   hang: they don't count toward the width (CSS `white-space: normal`);
+//! - a hard break (LF, CR, VT, FF, NEL, LS, PS) always ends its line, and its glyph is hidden;
+//! - when no opportunity on the line fits (an overlong word), the line ends at the last grapheme
+//!   boundary that fits, and it always holds at least one grapheme.
+//! No hyphenation; a soft hyphen breaks without showing a hyphen (HarfBuzz hides U+00AD).
+//!
+//! Shaping units stay the itemizer's space-delimited words (user's choice, M1: measured as fast
+//! as words cut at every opportunity, and it is Chrome's model). So a line may end inside a shaped
+//! word (after a hyphen, slash or dash, or in the break-word fallback). The cut falls at a HarfBuzz
+//! cluster boundary, so a ligature is never split, and the glyphs keep the advances they got in the
+//! whole word: a kern across a taken break would be counted at the line end (none of the 1 098
+//! intra-word opportunities in the 57 KB nixpkgs README has one).
+//!
+//! Units: advances and pen positions in 1/65536 px (`_16`, the precision HarfBuzz gives Chrome),
+//! summed exactly as integers. Outputs in 1/64 px (`_64`). All physical pixels: the display scale
+//! is already in the sizes and the width.
+//!
+//! Estimates (Latin, per byte; task 6 measures): break opportunities 1–2 ns (Chrome's ASCII
+//! table; libunibreak's 13 ns only for non-ASCII text), graphemes 26 ns (measured, libunibreak),
+//! warm word lookups ≈ 6 ns, advance conversion ≈ 8 ns, greedy pass and positions ≈ 5–7 ns.
+//! ≈ 50 ns/byte: 2.8 ms to re-lay out the whole 56 KB README warm.
+//! Memory: the caller owns every buffer (`Buffers`); nothing allocates here. A shape-cache miss
+//! shapes with HarfBuzz (its internal mallocs are ADR-005's flagged exception).
+const std = @import("std");
+const limits = @import("limits");
+const fonts = @import("fonts");
+const hb = @import("hb.zig");
+const unibreak = @import("unibreak.zig");
+const line_breaks = @import("line_breaks.zig");
+const itemize = @import("itemize.zig");
+const FaceMemo = @import("fallback.zig").FaceMemo;
+const FaceTable = @import("faces.zig").FaceTable;
+const ShapeCache = @import("shape_cache.zig").ShapeCache;
+
+const assert = std.debug.assert;
+
+/// Text of one format and size. Spans are contiguous: the first starts at 0, each next one where
+/// the previous ended, and the last ends at the end of the text.
+pub const Span = struct {
+    end: u32,
+    format: itemize.Format,
+    /// Font size in 1/64 px.
+    size_64: u32,
+};
+
+/// The CSS strut: the line box every line of the paragraph gets.
+pub const Strut = struct {
+    line_height_64: i32,
+    /// From the top of the line box.
+    baseline_64: i32,
+
+    /// Chrome's line box for a font: ascent and descent rounded to whole pixels, half the leading
+    /// floored to a whole pixel above them, the rest below.
+    pub fn init(font: *const hb.Font, size_64: u32, line_height_64: i32) Strut {
+        assert(size_64 > 0 and line_height_64 > 0);
+        const extents = font.extents();
+        const ascent_64 = roundToPixel(extents.ascender, font.upem, size_64);
+        const descent_64 = roundToPixel(-extents.descender, font.upem, size_64);
+        const leading_64 = line_height_64 - (ascent_64 + descent_64);
+        const above_64 = @divFloor(@divFloor(leading_64, 2), 64) * 64;
+        return .{ .line_height_64 = line_height_64, .baseline_64 = above_64 + ascent_64 };
+    }
+};
+
+/// A glyph placed on its line.
+pub const Glyph = struct {
+    /// Glyph index in its run's face, or `hidden` (a hard break: nothing to draw).
+    id: u32,
+    /// Byte offset in the paragraph's text of the first character the glyph belongs to.
+    cluster: u32,
+    /// From the line's left edge (pen position plus the glyph's offset).
+    x_64: i32,
+    /// From the baseline, y down.
+    y_64: i32,
+
+    pub const hidden: u32 = std.math.maxInt(u32);
+};
+
+/// Consecutive glyphs of one line with one face and size.
+pub const Run = struct {
+    glyph_start: u32,
+    glyph_end: u32,
+    size_64: u32,
+    face: fonts.FaceId,
+};
+
+pub const Line = struct {
+    glyph_start: u32,
+    glyph_end: u32,
+    run_start: u32,
+    run_end: u32,
+    /// The line's text, hanging spaces and hard breaks included.
+    byte_start: u32,
+    byte_end: u32,
+    /// Without the hanging spaces. Wider than the paragraph only when the line is a single
+    /// grapheme (or ligature) that doesn't fit on its own.
+    width_64: i32,
+    /// From the paragraph's top.
+    baseline_64: i32,
+};
+
+/// Slices into the `Buffers` it was laid out with: valid until the next `layout` on them.
+pub const Paragraph = struct {
+    glyphs: []const Glyph,
+    runs: []const Run,
+    lines: []const Line,
+    height_64: i32,
+};
+
+/// The text pipeline's shared state, as `layout` uses it.
+pub const Pipeline = struct {
+    set: *const fonts.FontSet,
+    memo: *FaceMemo,
+    faces: *FaceTable,
+    shaper: *hb.Shaper,
+    cache: *ShapeCache,
+};
+
+/// Scratch and output for paragraphs of up to `text_bytes_max` bytes and `glyphs_max` glyphs,
+/// allocated once (for M1's tests and tools; M2's layout arena replaces `init`).
+pub const Buffers = struct {
+    // Scratch, one entry per text byte.
+    graphemes: []u8,
+    line_breaks: []unibreak.LineBreak,
+    words: []itemize.Word,
+    /// One per word: a word's glyphs with its face and size (runs before lines cut them).
+    pieces: []Piece,
+    shaped: []hb.Glyph,
+    /// Pen position before each glyph, and after the last.
+    pen_16: []i64,
+    // Output. Lines hold ≥ 1 glyph and runs are pieces cut by lines, so only glyphs can overflow.
+    glyphs: []Glyph,
+    runs: []Run,
+    lines: []Line,
+
+    pub fn init(allocator: std.mem.Allocator, text_bytes_max: u32, glyphs_max: u32) !Buffers {
+        assert(text_bytes_max > 0 and glyphs_max > 0);
+        var buffers: Buffers = undefined;
+        inline for (@typeInfo(Buffers).@"struct".field_names) |name| @field(buffers, name) = &.{};
+        errdefer buffers.deinit(allocator);
+        buffers.graphemes = try allocator.alloc(u8, text_bytes_max);
+        buffers.line_breaks = try allocator.alloc(unibreak.LineBreak, text_bytes_max);
+        buffers.words = try allocator.alloc(itemize.Word, text_bytes_max);
+        buffers.pieces = try allocator.alloc(Piece, text_bytes_max);
+        buffers.shaped = try allocator.alloc(hb.Glyph, limits.shape_glyphs_max);
+        buffers.pen_16 = try allocator.alloc(i64, @as(usize, glyphs_max) + 1);
+        buffers.glyphs = try allocator.alloc(Glyph, glyphs_max);
+        buffers.runs = try allocator.alloc(Run, @as(usize, text_bytes_max) + glyphs_max);
+        buffers.lines = try allocator.alloc(Line, glyphs_max);
+        return buffers;
+    }
+
+    pub fn deinit(buffers: *Buffers, allocator: std.mem.Allocator) void {
+        inline for (@typeInfo(Buffers).@"struct".field_names) |name| allocator.free(@field(buffers, name));
+        buffers.* = undefined;
+    }
+};
+
+pub const Piece = struct {
+    glyph_end: u32,
+    size_64: u32,
+    face: fonts.FaceId,
+};
+
+pub const Error = error{ ShapeFailed, TooManyGlyphs };
+
+/// Lays out `text` (styled by `spans`) in lines at most `width_64` wide.
+pub fn layout(
+    pipeline: Pipeline,
+    buffers: *Buffers,
+    text: []const u8,
+    spans: []const Span,
+    width_64: i32,
+    strut: Strut,
+) Error!Paragraph {
+    assert(text.len > 0 and text.len <= buffers.graphemes.len);
+    assert(spans.len > 0 and spans[spans.len - 1].end == text.len);
+    assert(width_64 > 0);
+    const shaped = try shapeSpans(pipeline, buffers, text, spans);
+    line_breaks.find(text, buffers.line_breaks[0..text.len]);
+    const pass: Pass = .{
+        .text = text,
+        .glyphs = buffers.glyphs[0..shaped.glyph_count],
+        .pen_16 = buffers.pen_16[0 .. shaped.glyph_count + 1],
+        .graphemes = buffers.graphemes[0..text.len],
+        .line_breaks = buffers.line_breaks[0..text.len],
+        .width_16 = @as(i64, width_64) * 1024,
+    };
+    var line_count: u32 = 0;
+    var run_count: u32 = 0;
+    var piece: u32 = 0;
+    var start: u32 = 0;
+    while (start < shaped.glyph_count) : (line_count += 1) {
+        const end = pass.lineEnd(start);
+        assert(end > start and end <= shaped.glyph_count);
+        const run_start = run_count;
+        run_count = cutRuns(buffers, buffers.pieces[0..shaped.piece_count], &piece, start, end, run_count);
+        buffers.lines[line_count] = .{
+            .glyph_start = start,
+            .glyph_end = end,
+            .run_start = run_start,
+            .run_end = run_count,
+            .byte_start = if (start == 0) 0 else pass.glyphs[start].cluster,
+            .byte_end = if (end == shaped.glyph_count) @intCast(text.len) else pass.glyphs[end].cluster,
+            .width_64 = to64(pass.visibleWidth(start, end)),
+            .baseline_64 = @as(i32, @intCast(line_count)) * strut.line_height_64 + strut.baseline_64,
+        };
+        pass.place(start, end);
+        start = end;
+    }
+    assert(line_count > 0);
+    return .{
+        .glyphs = buffers.glyphs[0..shaped.glyph_count],
+        .runs = buffers.runs[0..run_count],
+        .lines = buffers.lines[0..line_count],
+        .height_64 = @as(i32, @intCast(line_count)) * strut.line_height_64,
+    };
+}
+
+const Shaped = struct { glyph_count: u32, piece_count: u32 };
+
+/// Itemizes and shapes every span into `buffers.glyphs` (x_64/y_64 hold the glyph's offset for
+/// now), the pen positions and the pieces. Leaves each span's grapheme ends in `graphemes`.
+fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []const Span) Error!Shaped {
+    var count: u32 = 0;
+    var piece_count: u32 = 0;
+    var pen_16: i64 = 0;
+    var span_start: u32 = 0;
+    for (spans) |span| {
+        assert(span.end > span_start and span.size_64 > 0);
+        const span_text = text[span_start..span.end];
+        const words = itemize.itemize(pipeline.memo, pipeline.set, span.format, span_text, buffers.graphemes[span_start..span.end], buffers.words);
+        for (words) |word| {
+            const shaped = try itemize.shapeWord(pipeline.cache, pipeline.shaper, pipeline.faces, span_text, word, buffers.shaped);
+            if (shaped.len == 0) continue;
+            if (count + shaped.len > buffers.glyphs.len) return error.TooManyGlyphs;
+            const upem = pipeline.faces.font(word.face).upem;
+            for (shaped) |glyph| {
+                const cluster = span_start + word.start + glyph.cluster;
+                const hidden = isHardBreak(text[cluster..]);
+                buffers.pen_16[count] = pen_16;
+                buffers.glyphs[count] = .{
+                    .id = if (hidden) Glyph.hidden else glyph.id,
+                    .cluster = cluster,
+                    .x_64 = scale64(glyph.x_offset, upem, span.size_64),
+                    .y_64 = -scale64(glyph.y_offset, upem, span.size_64),
+                };
+                if (!hidden) pen_16 += scale16(glyph.x_advance, upem, span.size_64);
+                count += 1;
+            }
+            const last = if (piece_count > 0) &buffers.pieces[piece_count - 1] else null;
+            if (last != null and last.?.face == word.face and last.?.size_64 == span.size_64) {
+                last.?.glyph_end = count;
+            } else {
+                buffers.pieces[piece_count] = .{ .glyph_end = count, .size_64 = span.size_64, .face = word.face };
+                piece_count += 1;
+            }
+        }
+        span_start = span.end;
+    }
+    assert(count > 0 and buffers.glyphs[0].cluster == 0);
+    buffers.pen_16[count] = pen_16;
+    return .{ .glyph_count = count, .piece_count = piece_count };
+}
+
+/// Emits the runs of the line [start, end): the pieces it overlaps, cut to it. `piece` is the
+/// first piece that may overlap, advanced past the pieces the line finishes.
+fn cutRuns(buffers: *Buffers, pieces: []const Piece, piece: *u32, start: u32, end: u32, run_count: u32) u32 {
+    var count = run_count;
+    var glyph = start;
+    while (glyph < end) {
+        const current = pieces[piece.*];
+        assert(current.glyph_end > glyph);
+        const run_end = @min(current.glyph_end, end);
+        buffers.runs[count] = .{ .glyph_start = glyph, .glyph_end = run_end, .size_64 = current.size_64, .face = current.face };
+        count += 1;
+        glyph = run_end;
+        if (run_end == current.glyph_end) piece.* += 1;
+    }
+    assert(count > run_count);
+    return count;
+}
+
+/// Where a line may end, before a glyph.
+const Cut = enum {
+    /// Inside a HarfBuzz cluster or a grapheme: never.
+    none,
+    /// A grapheme boundary: only when no `allow` on the line fits (`word-wrap: break-word`).
+    grapheme,
+    /// A UAX #14 opportunity.
+    allow,
+    /// A hard break, or the end of the text.
+    must,
+};
+
+/// The glyphs of one paragraph and what the greedy fill needs to know about them.
+const Pass = struct {
+    text: []const u8,
+    glyphs: []Glyph,
+    pen_16: []const i64,
+    graphemes: []const u8,
+    line_breaks: []const unibreak.LineBreak,
+    width_16: i64,
+
+    fn cutBefore(pass: *const Pass, glyph: u32) Cut {
+        assert(glyph > 0 and glyph <= pass.glyphs.len);
+        if (glyph == pass.glyphs.len) return .must;
+        const byte = pass.glyphs[glyph].cluster;
+        if (byte == pass.glyphs[glyph - 1].cluster) return .none;
+        assert(byte > pass.glyphs[glyph - 1].cluster);
+        return switch (pass.line_breaks[byte - 1]) {
+            .must => .must,
+            .allow => .allow,
+            .no, .inside_char => if (pass.graphemes[byte - 1] == unibreak.cluster_end) .grapheme else .none,
+        };
+    }
+
+    /// Width of the glyphs [start, end) without the spaces (and hard breaks) that end them.
+    fn visibleWidth(pass: *const Pass, start: u32, end: u32) i64 {
+        assert(start < end);
+        var last = end;
+        while (last > start and pass.hangs(last - 1)) last -= 1;
+        return pass.pen_16[last] - pass.pen_16[start];
+    }
+
+    fn hangs(pass: *const Pass, glyph: u32) bool {
+        const g = pass.glyphs[glyph];
+        return g.id == Glyph.hidden or pass.text[g.cluster] == ' ' or pass.text[g.cluster] == '\t';
+    }
+
+    /// The greedy decision: the line that starts before glyph `start` ends before the returned
+    /// glyph. It takes the last opportunity where the line fits; with none, the last grapheme
+    /// boundary that fits (break-word); with neither, the first boundary (one grapheme overflows).
+    fn lineEnd(pass: *const Pass, start: u32) u32 {
+        assert(start < pass.glyphs.len);
+        var last_allow: ?u32 = null;
+        var last_fit: ?u32 = null;
+        var glyph = start + 1;
+        while (glyph <= pass.glyphs.len) : (glyph += 1) {
+            const cut = pass.cutBefore(glyph);
+            if (cut == .none) continue;
+            if (pass.visibleWidth(start, glyph) > pass.width_16) return last_allow orelse last_fit orelse glyph;
+            switch (cut) {
+                .none => unreachable,
+                .must => return glyph,
+                .allow => last_allow = glyph,
+                .grapheme => {},
+            }
+            last_fit = glyph;
+        }
+        unreachable; // The end of the text is a `.must` cut.
+    }
+
+    /// Turns the offsets in `x_64` into positions from the line's left edge (once per line).
+    fn place(pass: *const Pass, start: u32, end: u32) void {
+        assert(start < end and end <= pass.glyphs.len);
+        const origin_16 = pass.pen_16[start];
+        for (pass.glyphs[start..end], pass.pen_16[start..end]) |*glyph, pen_16| {
+            glyph.x_64 += to64(pen_16 - origin_16);
+        }
+    }
+};
+
+/// UAX #14's hard-break characters (classes BK, CR, LF, NL) at the start of `text`.
+fn isHardBreak(text: []const u8) bool {
+    assert(text.len > 0);
+    return switch (text[0]) {
+        '\n', '\r', 0x0B, 0x0C => true,
+        0xC2 => text.len > 1 and text[1] == 0x85, // NEL
+        0xE2 => text.len > 2 and text[1] == 0x80 and (text[2] == 0xA8 or text[2] == 0xA9), // LS, PS
+        else => false,
+    };
+}
+
+/// Design units to 1/65536 px, rounded as HarfBuzz rounds a scaled position.
+fn scale16(units: i32, upem: u32, size_64: u32) i64 {
+    return @divFloor(@as(i64, units) * size_64 * 1024 + upem / 2, upem);
+}
+
+fn scale64(units: i32, upem: u32, size_64: u32) i32 {
+    return @intCast(@divFloor(@as(i64, units) * size_64 + upem / 2, upem));
+}
+
+/// Design units to whole pixels (in 1/64 px), in one rounding.
+fn roundToPixel(units: i32, upem: u32, size_64: u32) i32 {
+    const pixels = @divFloor(@as(i64, units) * size_64 + @as(i64, upem) * 32, @as(i64, upem) * 64);
+    return @intCast(pixels * 64);
+}
+
+fn to64(value_16: i64) i32 {
+    return @intCast(@divFloor(value_16 + 512, 1024));
+}
+
+const testing = std.testing;
+
+const body: itemize.Format = .{ .family = .body, .style = .regular };
+const size_16px: u32 = 16 * 64;
+
+const Fixture = struct {
+    set: fonts.FontSet,
+    memo: FaceMemo,
+    faces: FaceTable,
+    shaper: hb.Shaper,
+    cache: ShapeCache,
+    buffers: Buffers,
+
+    fn init(f: *Fixture) !void {
+        unibreak.init();
+        try f.set.init();
+        f.memo = try .init();
+        try f.faces.init(&f.set);
+        f.shaper = try .init();
+        f.cache = try .init(.{});
+        f.buffers = try .init(testing.allocator, 1024, 2048);
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.buffers.deinit(testing.allocator);
+        f.cache.deinit();
+        f.shaper.deinit();
+        f.faces.deinit();
+        f.memo.deinit();
+        f.set.deinit();
+    }
+
+    fn pipeline(f: *Fixture) Pipeline {
+        return .{ .set = &f.set, .memo = &f.memo, .faces = &f.faces, .shaper = &f.shaper, .cache = &f.cache };
+    }
+
+    fn strut(f: *Fixture) Strut {
+        return .init(f.faces.font(fonts.FontSet.primaryId(.body, .regular)), size_16px, 24 * 64);
+    }
+
+    /// Body text at 16 px.
+    fn run(f: *Fixture, text: []const u8, width_64: i32) !Paragraph {
+        const spans = [_]Span{.{ .end = @intCast(text.len), .format = body, .size_64 = size_16px }};
+        return layout(f.pipeline(), &f.buffers, text, &spans, width_64, f.strut());
+    }
+
+    /// The pass `layout` just ran (its scratch is still in the buffers), for the checks.
+    fn pass(f: *Fixture, text: []const u8, paragraph: Paragraph, width_64: i32) Pass {
+        const count = paragraph.glyphs.len;
+        return .{
+            .text = text,
+            .glyphs = f.buffers.glyphs[0..count],
+            .pen_16 = f.buffers.pen_16[0 .. count + 1],
+            .graphemes = f.buffers.graphemes[0..text.len],
+            .line_breaks = f.buffers.line_breaks[0..text.len],
+            .width_16 = @as(i64, width_64) * 1024,
+        };
+    }
+};
+
+fn expectLines(text: []const u8, paragraph: Paragraph, expected: []const []const u8) !void {
+    try testing.expectEqual(expected.len, paragraph.lines.len);
+    for (paragraph.lines, expected) |line, string| try testing.expectEqualStrings(string, text[line.byte_start..line.byte_end]);
+}
+
+const unbounded: i32 = 1 << 24;
+
+test "Strut: Chrome's half-leading for Noto Sans at 1×, 1.25× and 2×" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const font = f.faces.font(fonts.FontSet.primaryId(.body, .regular));
+    // 16 px: ascent 17.1 → 17, descent 4.69 → 5, leading 24 − 22 = 2, 1 above: baseline 18.
+    try testing.expectEqual(Strut{ .line_height_64 = 24 * 64, .baseline_64 = 18 * 64 }, Strut.init(font, 16 * 64, 24 * 64));
+    // 20 px: 21.4 → 21, 5.86 → 6, leading 3, floor(1.5) = 1 above: 22.
+    try testing.expectEqual(@as(i32, 22 * 64), Strut.init(font, 20 * 64, 30 * 64).baseline_64);
+    // 32 px: 34.2 → 34, 9.38 → 9, leading 5, 2 above: 36.
+    try testing.expectEqual(@as(i32, 36 * 64), Strut.init(font, 32 * 64, 48 * 64).baseline_64);
+}
+
+test "layout: a line takes the last opportunity that fits; trailing spaces hang" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "aaa aaa aaa";
+    const one_line = try f.run(text, unbounded);
+    try expectLines(text, one_line, &.{text});
+    // "aaa aaa" ends where the second space starts (glyph 7).
+    const fit_64 = one_line.glyphs[7].x_64;
+
+    // Fits within 1/64 px, without counting the space after it: the space hangs.
+    const fits = try f.run(text, fit_64 + 1);
+    try expectLines(text, fits, &.{ "aaa aaa ", "aaa" });
+    try testing.expectEqual(fit_64, fits.lines[0].width_64);
+    try testing.expectEqual(@as(i32, 0), fits.glyphs[fits.lines[1].glyph_start].x_64);
+    try testing.expectEqual(fits.lines[0].baseline_64 + 24 * 64, fits.lines[1].baseline_64);
+    try testing.expectEqual(@as(i32, 2 * 24 * 64), fits.height_64);
+
+    const short = try f.run(text, fit_64 - 1);
+    try expectLines(text, short, &.{ "aaa ", "aaa ", "aaa" });
+}
+
+test "layout: an overlong word breaks at grapheme boundaries, only when nothing else fits" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "ab abcde\u{0301}fghijkl";
+    const one_line = try f.run(text, unbounded);
+    const three_letters_64 = one_line.glyphs[6].x_64 - one_line.glyphs[3].x_64; // "abc"
+    const paragraph = try f.run(text, three_letters_64 + 1);
+    // "ab " ends at the space; then the word is cut where it no longer fits, é stays whole.
+    try expectLines(text, paragraph, &.{ "ab ", "abc", "de\u{0301}f", "ghi", "jkl" });
+    for (paragraph.lines) |line| try testing.expect(line.width_64 <= three_letters_64 + 1);
+
+    // Narrower than any grapheme: one grapheme per line, wider than the line.
+    const narrow = try f.run("de\u{0301}", 64);
+    try expectLines("de\u{0301}", narrow, &.{ "d", "e\u{0301}" });
+    try testing.expect(narrow.lines[0].width_64 > 64);
+}
+
+test "layout: hard breaks end lines and hide their glyph" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const one = try f.run("a\nb", unbounded);
+    try expectLines("a\nb", one, &.{ "a\n", "b" });
+    try testing.expectEqual(Glyph.hidden, one.glyphs[1].id);
+    try testing.expectEqual(one.glyphs[1].x_64, one.lines[0].width_64); // The newline adds no width.
+
+    const two = try f.run("a\r\n\nb", unbounded);
+    try expectLines("a\r\n\nb", two, &.{ "a\r\n", "\n", "b" });
+    try testing.expectEqual(@as(i32, 0), two.lines[1].width_64);
+}
+
+test "layout: cuts inside a shaped word after a hyphen; CJK and emoji sequences" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const hyphen = "well-well";
+    const one_line = try f.run(hyphen, unbounded);
+    try testing.expectEqual(@as(usize, 1), one_line.runs.len); // One shaped word.
+    const paragraph = try f.run(hyphen, one_line.glyphs[5].x_64 + 1);
+    try expectLines(hyphen, paragraph, &.{ "well-", "well" });
+
+    const cjk = "日本語";
+    const cjk_line = try f.run(cjk, unbounded);
+    try expectLines(cjk, try f.run(cjk, cjk_line.glyphs[1].x_64 + 1), &.{ "日", "本", "語" });
+
+    const family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    try expectLines(family ++ family, try f.run(family ++ family, 64), &.{ family, family });
+}
+
+test "layout: runs follow faces and sizes across spans and lines" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "foobar baz";
+    const regular = fonts.FontSet.primaryId(.body, .regular);
+    const bold = fonts.FontSet.primaryId(.body, .bold);
+    const mono = fonts.FontSet.primaryId(.mono, .regular);
+    const spans = [_]Span{
+        .{ .end = 3, .format = body, .size_64 = size_16px },
+        .{ .end = 7, .format = .{ .family = .body, .style = .bold }, .size_64 = size_16px },
+        .{ .end = 10, .format = .{ .family = .mono, .style = .regular }, .size_64 = 870 }, // 85 %: 13.6 px
+    };
+    const wide = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut());
+    try testing.expectEqual(@as(usize, 3), wide.runs.len);
+    try testing.expectEqual(regular, wide.runs[0].face);
+    try testing.expectEqual(bold, wide.runs[1].face);
+    try testing.expectEqual(mono, wide.runs[2].face);
+    try testing.expectEqual(@as(u32, 870), wide.runs[2].size_64);
+
+    // "foobar" has no opportunity at the span boundary: it moves to its own line whole.
+    const foobar_64 = wide.glyphs[6].x_64;
+    const narrow = try layout(f.pipeline(), &f.buffers, text, &spans, foobar_64 + 1, f.strut());
+    try expectLines(text, narrow, &.{ "foobar ", "baz" });
+    try testing.expectEqual(@as(u32, 0), narrow.lines[0].run_start);
+    try testing.expectEqual(@as(u32, 2), narrow.lines[0].run_end);
+    try testing.expectEqual(mono, narrow.runs[narrow.lines[1].run_start].face);
+
+    // Two spans with the same format and size merge into one run.
+    const same = [_]Span{ .{ .end = 3, .format = body, .size_64 = size_16px }, .{ .end = 10, .format = body, .size_64 = size_16px } };
+    try testing.expectEqual(@as(usize, 1), (try layout(f.pipeline(), &f.buffers, text, &same, unbounded, f.strut())).runs.len);
+}
+
+/// What any greedy fill must satisfy, checked line by line: lines tile the glyphs and end at cut
+/// points, never step over a hard break, overflow only when they hold a single unbreakable unit,
+/// can't be extended to the next usable cut, and use a grapheme cut only without an opportunity.
+fn expectGreedy(pass: *const Pass, lines: []const Line) !void {
+    const count: u32 = @intCast(pass.glyphs.len);
+    var start: u32 = 0;
+    for (lines) |line| {
+        try testing.expectEqual(start, line.glyph_start);
+        const end = line.glyph_end;
+        try testing.expect(end > start);
+        const end_cut = pass.cutBefore(end);
+        try testing.expect(end_cut != .none);
+        var inner_cut = false;
+        var inner_allow = false;
+        for (start + 1..end) |glyph| {
+            const cut = pass.cutBefore(@intCast(glyph));
+            try testing.expect(cut != .must);
+            inner_cut = inner_cut or cut != .none;
+            inner_allow = inner_allow or cut == .allow;
+        }
+        if (pass.visibleWidth(start, end) > pass.width_16) try testing.expect(!inner_cut);
+        if (end_cut == .grapheme) try testing.expect(!inner_allow);
+        if (end_cut != .must) {
+            // The next cut that would have extended this line overflows it.
+            var next = end + 1;
+            while (next <= count) : (next += 1) {
+                const cut = pass.cutBefore(next);
+                if (cut == .none or (end_cut == .allow and cut == .grapheme)) continue;
+                break;
+            }
+            try testing.expect(next <= count);
+            try testing.expect(pass.visibleWidth(start, next) > pass.width_16);
+        }
+        start = end;
+    }
+    try testing.expectEqual(count, start);
+}
+
+test "layout: random paragraphs at random widths satisfy the greedy invariants" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const pieces = [_][]const u8{ "a", "bc", "W", "fi", " ", " ", " ", "-", "x/y", "日", "\u{1F600}", "e\u{0301}", "\n", "\u{00A0}" };
+    var prng: std.Random.DefaultPrng = .init(0x6C696E6573); // fixed seed: reproducible
+    const random = prng.random();
+    var text_buffer: [256]u8 = undefined;
+    for (0..2000) |_| {
+        var len: usize = 0;
+        for (0..1 + random.uintLessThan(usize, 40)) |_| {
+            const piece = pieces[random.uintLessThan(usize, pieces.len)];
+            @memcpy(text_buffer[len..][0..piece.len], piece);
+            len += piece.len;
+        }
+        const text = text_buffer[0..len];
+        const width_64: i32 = 1 + random.intRangeAtMost(i32, 0, 300 * 64);
+        const paragraph = try f.run(text, width_64);
+        const pass = f.pass(text, paragraph, width_64);
+        try expectGreedy(&pass, paragraph.lines);
+        try testing.expectEqual(@as(u32, @intCast(text.len)), paragraph.lines[paragraph.lines.len - 1].byte_end);
+    }
+}

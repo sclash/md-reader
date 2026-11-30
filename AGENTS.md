@@ -80,7 +80,8 @@ zig build golden -- --update         # rewrite goldens (only after LOOKING at th
 zig build bench                      # micro-benchmarks + cold start (median of 11, offscreen) vs budgets below
 zig build bench -Dbench-window       # also time cold start with real windows (they flash on screen)
 zig build size                       # ReleaseSmall + strip, print binary size
-zig build atlas-dump -- /tmp/x       # rasterise a mixed paragraph, write the glyph atlases + a CPU composite (dev-only)
+zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
+tools/gen-ascii-breaks.sh > src/text/ascii_breaks.zig   # regenerate Chrome's ASCII line-break table (dev-only, needs chromium)
 zig-out/bin/mdr --render-png out.png --width 900 file.md   # headless render (Vulkan via lavapipe ok)
 tools/gh-reference.sh file.md        # GitHub's own HTML for side-by-side comparison
 ```

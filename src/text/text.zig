@@ -13,6 +13,8 @@ pub const atlas = @import("atlas.zig");
 pub const Atlas = atlas.Atlas;
 pub const glyph_cache = @import("glyph_cache.zig");
 pub const GlyphCache = glyph_cache.GlyphCache;
+pub const line_breaks = @import("line_breaks.zig");
+pub const lines = @import("lines.zig");
 
 test {
     _ = fallback;
@@ -24,4 +26,6 @@ test {
     _ = ft;
     _ = atlas;
     _ = glyph_cache;
+    _ = line_breaks;
+    _ = lines;
 }

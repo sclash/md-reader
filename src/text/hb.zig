@@ -54,6 +54,17 @@ pub const Font = struct {
         font.* = undefined;
     }
 
+    /// Horizontal-layout extents in design units: OS/2 typo metrics when the font sets
+    /// USE_TYPO_METRICS, else hhea (with MVAR applied to a variable font's instance). The same
+    /// choice Skia makes for Chrome, so the line box (half-leading) matches GitHub's.
+    pub fn extents(font: *const Font) Extents {
+        var raw: c.hb_font_extents_t = undefined;
+        // HarfBuzz always fills them (it synthesises from the upem when the tables lack them).
+        _ = c.hb_font_get_h_extents(font.font, &raw);
+        assert(raw.ascender > 0 and raw.descender <= 0);
+        return .{ .ascender = raw.ascender, .descender = raw.descender, .line_gap = raw.line_gap };
+    }
+
     /// The whole font file, mapped read-only. Valid until `close`.
     pub fn bytes(font: *const Font) []const u8 {
         var len: c_uint = 0;
@@ -61,6 +72,13 @@ pub const Font = struct {
         assert(len > 0);
         return @as([*]const u8, @ptrCast(data))[0..len];
     }
+};
+
+/// A font's vertical metrics in design units (y up: `descender` ≤ 0).
+pub const Extents = struct {
+    ascender: i32,
+    descender: i32,
+    line_gap: i32,
 };
 
 /// One shaped glyph, in design units of its font.
@@ -202,6 +220,8 @@ test "Shaper: Latin glyphs, clusters, kerning and the semibold instance" {
     // The named instance is applied: SemiBold is wider than Regular (same file).
     try testing.expect(try t.width(&bold, "Hello") > try t.width(&regular, "Hello"));
     try testing.expect(regular.bytes().len > 100_000);
+    // Noto Sans (pinned): ascender 1069, descender -293, no line gap.
+    try testing.expectEqual(Extents{ .ascender = 1069, .descender = -293, .line_gap = 0 }, regular.extents());
 }
 
 test "Shaper: an emoji ZWJ sequence is one glyph, CJK one glyph per character" {
