@@ -20,8 +20,9 @@ Must-haves (from `PROMPT.md`, do not drop any):
 
 ## Current status
 M0 done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
-`--render-png` and golden diffs exist. M1 in progress: the text pipeline draws plain-text paragraphs
-through the quad shader (window and headless, 1×/1.25×/2× goldens). **Start at the "Next up" line in `docs/ROADMAP.md`.** All
+`--render-png` and golden diffs exist. M1 done: the text pipeline draws plain-text paragraphs through the
+quad shader (window and headless, 1×/1.25×/2× goldens). M2 in progress: cmark-gfm → IR → passes, and GitHub's
+style tokens are done; block layout is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All
 commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

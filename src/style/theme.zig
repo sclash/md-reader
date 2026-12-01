@@ -1,10 +1,19 @@
-//! Theme tokens (DESIGN §10). Colours are stored sRGB-encoded, exactly as github-markdown-css writes
-//! them. Conversion to linear light happens only at the GPU boundary (platform/gpu.zig), because the
-//! swapchain encoding decides which form the hardware wants.
+//! Theme tokens (DESIGN §10): every colour github-markdown-css defines for light and dark, kept
+//! here as literals and checked against the pinned stylesheet by the test at the end (ADR-025).
+//! Colours are stored sRGB-encoded with straight alpha, exactly as the CSS writes them. Conversion
+//! to linear light happens only at the GPU boundary (platform/gpu.zig), because the swapchain
+//! encoding decides which form the hardware wants. Layout never reads colours (DESIGN §6), so a
+//! theme change only redraws.
 //!
-//! M1 holds only the canvas and text colours. M2 transcribes the full token set from the pinned
-//! github-markdown-css and records its version here.
+//! Field names follow the CSS custom properties: `--fgColor-accent` → `fg_accent`,
+//! `--borderColor-done-emphasis` → `border_done_emphasis`, `--focus-outlineColor` → `focus_outline`,
+//! `--color-prettylights-syntax-markup-inserted-bg` → `syntax.markup_inserted_bg`.
+//! `var()` references are resolved (`border_neutral_muted` is `--borderColor-muted`'s value).
 const std = @import("std");
+
+/// github-markdown-css release the tables were transcribed from (build.zig.zon pins its tarball).
+/// Re-run `zig build test` after changing the pin: the drift test names every token that moved.
+pub const css_version = "5.9.0";
 
 /// The colour scheme a frame is drawn in.
 pub const Scheme = enum { light, dark };
@@ -21,21 +30,205 @@ pub const Rgba8 = struct {
     a: u8 = 255,
 };
 
-/// `--bgColor-default` in github-markdown-css: light `#ffffff`, dark `#0d1117`.
-/// *(verify against the pinned CSS in M2)*
-pub fn canvasDefault(scheme: Scheme) Rgba8 {
-    return switch (scheme) {
-        .light => .{ .r = 0xff, .g = 0xff, .b = 0xff },
-        .dark => .{ .r = 0x0d, .g = 0x11, .b = 0x17 },
-    };
+/// GitHub's prettylights syntax palette (`.pl-*` classes), used by M6's highlighter.
+pub const Syntax = struct {
+    brackethighlighter_angle: Rgba8,
+    brackethighlighter_unmatched: Rgba8,
+    carriage_return_bg: Rgba8,
+    carriage_return_text: Rgba8,
+    comment: Rgba8,
+    constant: Rgba8,
+    constant_other_reference_link: Rgba8,
+    entity: Rgba8,
+    entity_tag: Rgba8,
+    invalid_illegal_bg: Rgba8,
+    invalid_illegal_text: Rgba8,
+    keyword: Rgba8,
+    markup_bold: Rgba8,
+    markup_changed_bg: Rgba8,
+    markup_changed_text: Rgba8,
+    markup_deleted_bg: Rgba8,
+    markup_deleted_text: Rgba8,
+    markup_heading: Rgba8,
+    markup_ignored_bg: Rgba8,
+    markup_ignored_text: Rgba8,
+    markup_inserted_bg: Rgba8,
+    markup_inserted_text: Rgba8,
+    markup_italic: Rgba8,
+    markup_list: Rgba8,
+    meta_diff_range: Rgba8,
+    storage_modifier_import: Rgba8,
+    string: Rgba8,
+    string_regexp: Rgba8,
+    sublimelinter_gutter_mark: Rgba8,
+    variable: Rgba8,
+};
+
+/// One scheme's colours. Where each is used (github-markdown-css rules, DESIGN §6):
+pub const Tokens = struct {
+    /// `mark` background.
+    bg_attention_muted: Rgba8,
+    /// Canvas; odd table rows.
+    bg_default: Rgba8,
+    /// Code blocks, `kbd`, even table rows.
+    bg_muted: Rgba8,
+    /// Inline code (translucent).
+    bg_neutral_muted: Rgba8,
+    /// Alert left borders: note, warning, caution, important, tip.
+    border_accent_emphasis: Rgba8,
+    border_attention_emphasis: Rgba8,
+    border_danger_emphasis: Rgba8,
+    /// Blockquote and plain alert left border, hr fill, table cell borders, footnotes top rule.
+    border_default: Rgba8,
+    border_done_emphasis: Rgba8,
+    /// h1/h2 bottom rule, table row top border (translucent).
+    border_muted: Rgba8,
+    /// `kbd` border and inset shadow.
+    border_neutral_muted: Rgba8,
+    border_success_emphasis: Rgba8,
+    /// Links; note alert title.
+    fg_accent: Rgba8,
+    /// Warning alert title.
+    fg_attention: Rgba8,
+    /// Caution alert title.
+    fg_danger: Rgba8,
+    /// Body text.
+    fg_default: Rgba8,
+    /// Important alert title.
+    fg_done: Rgba8,
+    /// Blockquote text, h6, footnotes.
+    fg_muted: Rgba8,
+    /// Tip alert title.
+    fg_success: Rgba8,
+    /// Focus ring (M4 hints and caret may use it).
+    focus_outline: Rgba8,
+    syntax: Syntax,
+};
+
+fn hex(comptime rgb: u24) Rgba8 {
+    return .{ .r = @truncate(rgb >> 16), .g = @truncate(rgb >> 8), .b = @truncate(rgb) };
 }
 
-/// `--fgColor-default` in github-markdown-css: light `#1f2328`, dark `#f0f6fc`.
-/// *(verify against the pinned CSS in M2)*
-pub fn textDefault(scheme: Scheme) Rgba8 {
+fn hexa(comptime rgba: u32) Rgba8 {
+    return .{ .r = @truncate(rgba >> 24), .g = @truncate(rgba >> 16), .b = @truncate(rgba >> 8), .a = @truncate(rgba) };
+}
+
+pub const light: Tokens = .{
+    .bg_attention_muted = hex(0xfff8c5),
+    .bg_default = hex(0xffffff),
+    .bg_muted = hex(0xf6f8fa),
+    .bg_neutral_muted = hexa(0x818b981f),
+    .border_accent_emphasis = hex(0x0969da),
+    .border_attention_emphasis = hex(0x9a6700),
+    .border_danger_emphasis = hex(0xcf222e),
+    .border_default = hex(0xd1d9e0),
+    .border_done_emphasis = hex(0x8250df),
+    .border_muted = hexa(0xd1d9e0b3),
+    .border_neutral_muted = hexa(0xd1d9e0b3),
+    .border_success_emphasis = hex(0x1a7f37),
+    .fg_accent = hex(0x0969da),
+    .fg_attention = hex(0x9a6700),
+    .fg_danger = hex(0xd1242f),
+    .fg_default = hex(0x1f2328),
+    .fg_done = hex(0x8250df),
+    .fg_muted = hex(0x59636e),
+    .fg_success = hex(0x1a7f37),
+    .focus_outline = hex(0x0969da),
+    .syntax = .{
+        .brackethighlighter_angle = hex(0x59636e),
+        .brackethighlighter_unmatched = hex(0x82071e),
+        .carriage_return_bg = hex(0xcf222e),
+        .carriage_return_text = hex(0xf6f8fa),
+        .comment = hex(0x59636e),
+        .constant = hex(0x0550ae),
+        .constant_other_reference_link = hex(0x0a3069),
+        .entity = hex(0x6639ba),
+        .entity_tag = hex(0x0550ae),
+        // ADR-025: the CSS refers to an undefined --bgColor-danger-muted; GitHub.com: #ffebe9.
+        .invalid_illegal_bg = hex(0xffebe9),
+        .invalid_illegal_text = hex(0xd1242f),
+        .keyword = hex(0xcf222e),
+        .markup_bold = hex(0x1f2328),
+        .markup_changed_bg = hex(0xffd8b5),
+        .markup_changed_text = hex(0x953800),
+        .markup_deleted_bg = hex(0xffebe9),
+        .markup_deleted_text = hex(0x82071e),
+        .markup_heading = hex(0x0550ae),
+        .markup_ignored_bg = hex(0x0550ae),
+        .markup_ignored_text = hex(0xd1d9e0),
+        .markup_inserted_bg = hex(0xdafbe1),
+        .markup_inserted_text = hex(0x116329),
+        .markup_italic = hex(0x1f2328),
+        .markup_list = hex(0x3b2300),
+        .meta_diff_range = hex(0x8250df),
+        .storage_modifier_import = hex(0x1f2328),
+        .string = hex(0x0a3069),
+        .string_regexp = hex(0x116329),
+        .sublimelinter_gutter_mark = hex(0x818b98),
+        .variable = hex(0x953800),
+    },
+};
+
+pub const dark: Tokens = .{
+    .bg_attention_muted = hexa(0xbb800926),
+    .bg_default = hex(0x0d1117),
+    .bg_muted = hex(0x151b23),
+    .bg_neutral_muted = hexa(0x656c7633),
+    .border_accent_emphasis = hex(0x1f6feb),
+    .border_attention_emphasis = hex(0x9e6a03),
+    .border_danger_emphasis = hex(0xda3633),
+    .border_default = hex(0x3d444d),
+    .border_done_emphasis = hex(0x8957e5),
+    .border_muted = hexa(0x3d444db3),
+    .border_neutral_muted = hexa(0x3d444db3),
+    .border_success_emphasis = hex(0x238636),
+    .fg_accent = hex(0x4493f8),
+    .fg_attention = hex(0xd29922),
+    .fg_danger = hex(0xf85149),
+    .fg_default = hex(0xf0f6fc),
+    .fg_done = hex(0xab7df8),
+    .fg_muted = hex(0x9198a1),
+    .fg_success = hex(0x3fb950),
+    .focus_outline = hex(0x1f6feb),
+    .syntax = .{
+        .brackethighlighter_angle = hex(0x9198a1),
+        .brackethighlighter_unmatched = hex(0xf85149),
+        .carriage_return_bg = hex(0xb62324),
+        .carriage_return_text = hex(0xf0f6fc),
+        .comment = hex(0x9198a1),
+        .constant = hex(0x79c0ff),
+        .constant_other_reference_link = hex(0xa5d6ff),
+        .entity = hex(0xd2a8ff),
+        .entity_tag = hex(0x7ee787),
+        // ADR-025: the CSS refers to an undefined --bgColor-danger-muted; GitHub.com: #f851491a.
+        .invalid_illegal_bg = hexa(0xf851491a),
+        .invalid_illegal_text = hex(0xf85149),
+        .keyword = hex(0xff7b72),
+        .markup_bold = hex(0xf0f6fc),
+        .markup_changed_bg = hex(0x5a1e02),
+        .markup_changed_text = hex(0xffdfb6),
+        .markup_deleted_bg = hex(0x67060c),
+        .markup_deleted_text = hex(0xffdcd7),
+        .markup_heading = hex(0x1f6feb),
+        .markup_ignored_bg = hex(0x1158c7),
+        .markup_ignored_text = hex(0xf0f6fc),
+        .markup_inserted_bg = hex(0x033a16),
+        .markup_inserted_text = hex(0xaff5b4),
+        .markup_italic = hex(0xf0f6fc),
+        .markup_list = hex(0xf2cc60),
+        .meta_diff_range = hex(0xd2a8ff),
+        .storage_modifier_import = hex(0xf0f6fc),
+        .string = hex(0xa5d6ff),
+        .string_regexp = hex(0x7ee787),
+        .sublimelinter_gutter_mark = hex(0x3d444d),
+        .variable = hex(0xffa657),
+    },
+};
+
+pub fn tokens(scheme: Scheme) *const Tokens {
     return switch (scheme) {
-        .light => .{ .r = 0x1f, .g = 0x23, .b = 0x28 },
-        .dark => .{ .r = 0xf0, .g = 0xf6, .b = 0xfc },
+        .light => &light,
+        .dark => &dark,
     };
 }
 
@@ -49,14 +242,104 @@ pub fn resolve(mode: Mode, system_scheme: ?Scheme) Scheme {
     };
 }
 
-test canvasDefault {
-    try std.testing.expectEqual(Rgba8{ .r = 255, .g = 255, .b = 255 }, canvasDefault(.light));
-    try std.testing.expectEqual(Rgba8{ .r = 0x0d, .g = 0x11, .b = 0x17 }, canvasDefault(.dark));
-}
-
 test resolve {
     try std.testing.expectEqual(Scheme.dark, resolve(.system, .dark));
     try std.testing.expectEqual(Scheme.light, resolve(.system, null));
     try std.testing.expectEqual(Scheme.light, resolve(.light, .dark));
     try std.testing.expectEqual(Scheme.dark, resolve(.dark, .light));
+}
+
+/// Tokens whose CSS value we replace with GitHub.com's (ADR-025). The test checks that the pin
+/// still has the gap each one fills, so an upstream fix shows up as a failure to clean up.
+const overrides = [_]struct { css_name: []const u8, undefined_var: []const u8 }{
+    .{ .css_name = "--color-prettylights-syntax-invalid-illegal-bg", .undefined_var = "--bgColor-danger-muted" },
+};
+
+/// The CSS custom property a field mirrors (see the module comment).
+/// Call it at comptime.
+fn cssName(comptime prefix: []const u8, comptime field: []const u8) []const u8 {
+    {
+        @setEvalBranchQuota(10_000);
+        const top = [_]struct { []const u8, []const u8 }{
+            .{ "bg_", "--bgColor-" }, .{ "fg_", "--fgColor-" }, .{ "border_", "--borderColor-" },
+        };
+        var head: []const u8 = prefix;
+        var rest: []const u8 = field;
+        if (std.mem.eql(u8, field, "focus_outline")) return "--focus-outlineColor";
+        for (top) |pair| {
+            if (prefix.len == 0 and std.mem.startsWith(u8, field, pair[0])) {
+                head = pair[1];
+                rest = field[pair[0].len..];
+            }
+        }
+        var buf: [rest.len]u8 = rest[0..rest.len].*;
+        for (&buf) |*c| {
+            if (c.* == '_') c.* = '-';
+        }
+        const tail = buf;
+        return head ++ &tail;
+    }
+}
+
+fn byCssName(t: *const Tokens, name: []const u8) ?Rgba8 {
+    inline for (@typeInfo(Tokens).@"struct".field_names) |field| {
+        if (comptime std.mem.eql(u8, field, "syntax")) continue;
+        if (std.mem.eql(u8, name, comptime cssName("", field))) return @field(t, field);
+    }
+    inline for (@typeInfo(Syntax).@"struct".field_names) |field| {
+        if (std.mem.eql(u8, name, comptime cssName("--color-prettylights-syntax-", field))) return @field(t.syntax, field);
+    }
+    return null;
+}
+
+test cssName {
+    try std.testing.expectEqualStrings("--fgColor-accent", comptime cssName("", "fg_accent"));
+    try std.testing.expectEqualStrings("--borderColor-done-emphasis", comptime cssName("", "border_done_emphasis"));
+    try std.testing.expectEqualStrings("--focus-outlineColor", comptime cssName("", "focus_outline"));
+    try std.testing.expectEqualStrings("--color-prettylights-syntax-markup-inserted-bg", comptime cssName("--color-prettylights-syntax-", "markup_inserted_bg"));
+}
+
+test "the token tables match the pinned github-markdown-css" {
+    const pinned_css = @import("pinned_css.zig");
+    const token_count = @typeInfo(Tokens).@"struct".field_names.len - 1 + @typeInfo(Syntax).@"struct".field_names.len;
+    const schemes = [_]struct { []const u8, *const Tokens }{ .{ "/*light */", &light }, .{ "/*dark */", &dark } };
+    for (schemes) |scheme| {
+        const block = try pinned_css.Block.find(scheme[0]);
+        var seen: usize = 0;
+        var it = block.properties();
+        while (it.next()) |property| : (seen += 1) {
+            const ours = byCssName(scheme[1], property.name) orelse {
+                std.debug.print("{s} {s}: in the CSS but not in the table\n", .{ scheme[0], property.name });
+                return error.TestUnexpectedResult;
+            };
+            switch (try block.color(property.name)) {
+                .color => |css| if (!std.meta.eql(css, ours)) {
+                    std.debug.print("{s} {s}: table {any}, CSS {any}\n", .{ scheme[0], property.name, ours, css });
+                    return error.TestUnexpectedResult;
+                },
+                .undefined_var => |target| {
+                    const listed = for (overrides) |o| {
+                        if (std.mem.eql(u8, o.css_name, property.name) and std.mem.eql(u8, o.undefined_var, target)) break true;
+                    } else false;
+                    if (!listed) {
+                        std.debug.print("{s} {s}: refers to undefined {s}\n", .{ scheme[0], property.name, target });
+                        return error.TestUnexpectedResult;
+                    }
+                },
+            }
+        }
+        // Every table field was matched by exactly one CSS property (names are unique per block).
+        try std.testing.expectEqual(token_count, seen);
+    }
+}
+
+test "the overrides still fill a gap in the pin" {
+    const pinned_css = @import("pinned_css.zig");
+    for ([_][]const u8{ "/*light */", "/*dark */" }) |marker| {
+        const block = try pinned_css.Block.find(marker);
+        for (overrides) |o| {
+            const resolved = try block.color(o.css_name);
+            try std.testing.expectEqualStrings(o.undefined_var, resolved.undefined_var);
+        }
+    }
 }

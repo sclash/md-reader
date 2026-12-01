@@ -3,18 +3,23 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 4 (style tokens from the pinned github-markdown-css, light + dark, version recorded).
-M2 tasks 1–3 are done: cmark-gfm vendored (`md.cmark`), the bridge builds the SoA IR (`md.ir`) and runs the
-passes (`md.passes`: alerts, footnotes, slugs; checkbox + emoji runs come from the bridge, ADR-024);
-`zig build ir-dump -- file.md [--html]` shows the result. IR facts layout will need: an `alert` keeps its kind
-in `Block.attr`; an alert's marker-only first paragraph has `run_len` 0 and renders nothing; a `footnote_ref`
-run's `link` indexes `footnote_defs` (not `links`); a task item's first paragraph starts with a
-`checkbox_*` run; `emoji` runs need a colour-emoji font (fallback, M1 itemizer). Known gaps for M2's
-side-by-side are in DESIGN §18. For M2: `layout/plain.zig` and `lines.Buffers.init` are stand-ins until
-`layoutBlock()`, the layout arena and a paragraph limit exist; `drawVisible` should find the first visible
-block by binary search (§6); the bridge hands layout valid UTF-8 (cmark VALIDATE_UTF8 is on) but white space
-outside `pre` must still be collapsed. `mdr` doesn't link `md` yet, so `zig build size` won't show cmark + the 53 KB of
-pass tables until layout uses it (measure then). Note: pipe rows without a header/delimiter row are a plain paragraph, not a table
+**Next up:** M2 task 5 (layout: headings, paragraphs, inline styles, lists, blockquotes, alerts, code, hr, tables,
+footnotes, line breaks), in a fresh session. M2 tasks 1–4 are done: cmark-gfm vendored (`md.cmark`), the bridge
+builds the SoA IR (`md.ir`) and runs the passes (`md.passes`, ADR-024); `zig build ir-dump -- file.md [--html]`
+shows the result; style = `style.theme.tokens(scheme)` (50 colours) + `style.metrics` (CSS units: `_px` at 1×,
+`_em` of the element's own size, bare ratios), pinned github-markdown-css 5.9.0 + GitHub.com overrides (ADR-025).
+Layout must resolve metrics at the display scale in 1/64 px (decide the rounding by measuring Chromium: its
+LayoutUnit is also 1/64 px). Facts measured for layout (DESIGN §6): `th` centred by default, links underlined at
+offset 3.2 px, hr 1 px, checkbox 13 px at margin-left -1.4em, inline code line-height 20.4 px, pre 19.72 px.
+`g-emoji` (1.25em) applies only to VS16 emoji: the bridge doesn't mark them yet. IR facts: an `alert` keeps its
+kind in `Block.attr`; an alert's marker-only first paragraph has `run_len` 0 and renders nothing; a
+`footnote_ref` run's `link` indexes `footnote_defs` (not `links`); a task item's first paragraph starts with a
+`checkbox_*` run; `emoji` runs need a colour-emoji font (fallback, M1 itemizer). Known gaps for M2's side-by-side
+are in DESIGN §18. `layout/plain.zig` and `lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout
+arena and a paragraph limit exist; `drawVisible` should find the first visible block by binary search (§6); the
+bridge hands layout valid UTF-8 (cmark VALIDATE_UTF8 is on) but white space outside `pre` must still be
+collapsed. `mdr` doesn't link `md` yet, so `zig build size` won't show cmark + the 53 KB of pass tables until
+layout uses it (measure then). Note: pipe rows without a header/delimiter row are a plain paragraph, not a table
 (cmark). Open for M3: rasterising a first scroll through CJK text can pass the frame budget (DESIGN §7 "Glyph
 upload"); a document path swapped for a FIFO between `checkDocument`'s stat and the read blocks startup (M3's
 loader replaces that path).
@@ -215,13 +220,22 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       Measured: tables 53 KB in ReleaseSmall (not yet in `mdr`: md isn't linked until layout uses it);
       README parse + bridge + passes 1.30 ms (1.28 before, noise). 10 new tests (snapshots of every
       GitHub-measured case, lookup/boundary/slug/table-order unit tests).*
-- [ ] Style tokens from the pinned github-markdown-css (light + dark), with the version recorded.
+- [x] Style tokens from the pinned github-markdown-css (light + dark), with the version recorded.
+      *Done (ADR-025): npm tarball 5.9.0 pinned in `build.zig.zon` (`theme.css_version`). Measured first with
+      Chromium computed styles of GitHub's HTML under the pin vs GitHub.com's live stylesheets: 3 differences
+      (links underlined, hr 1 px, `g-emoji` 1.25em) + 1 undefined colour (`--bgColor-danger-muted`); the user
+      chose GitHub.com. `src/style/theme.zig`: 50 colours × light/dark (`theme.tokens(scheme)`), literals
+      produced by a script from the CSS. `src/style/metrics.zig`: type and box metrics in CSS units, each tied to
+      its declaration. Drift tests read the embedded pin (`src/style/pinned_css.zig`, test-only) and name every
+      changed value; both were watched failing on a mutated colour and a mutated metric. `mdr` ReleaseSmall
+      unchanged at 289 632 B; goldens unchanged. 8 new tests (`canvasDefault`'s removed).*
 - [ ] Layout: headings, paragraphs, inline styles (bold, italic, strike, code, links, kbd, sup, sub),
       nested/ordered/task lists (tight and loose), blockquotes, alerts with octicons (vendored SVG paths →
       `path` primitive), code blocks (monospace, h-scroll), hr, tables (auto layout + h-scroll),
       footnotes section, line breaks.
 - [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
-- [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh`. Fill DESIGN §18.
+- [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
+      overrides, DESIGN §16). Fill DESIGN §18.
 
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.

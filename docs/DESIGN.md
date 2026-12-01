@@ -50,6 +50,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 022 | **At a device scale ≤ 1, whole-pixel advances and positions, as Chrome on Linux** (M1 task 5, user's choice), refines ADR-014/§5: `lines.Positioning.forScale`; each glyph's advance is its nominal advance rounded plus its kerning rounded on its own; 1 raster bin. Above 1×: fractional advances, 4 bins below 2× | measured: Chrome turns subpixel positioning on only above 1× ("supercalifragilisticexpialidocious" 247 px at 1×, 242.79 at 1.25×–2×). Fractional advances made 1× lines ~2 % narrower than GitHub-in-Chrome and moved breaks. The rule reproduces 8 of 9 measured words exactly (the 9th is an L–T kerning gap, §18) and the fixture's lines at 900 px |
 | 023 | **cmark-gfm memory: arena through a thread-local `cmark_mem`, size-header realloc, `longjmp` on exhaustion** (M2 task 1) | `cmark_mem` carries no context pointer, and cmark never checks its allocator for failure (it writes through the calloc/realloc result). Measured expansion: 17.6× for the 57 KB README, up to 328× for pathological input (dense tables), so no reservation provably covers 32 MiB of the worst input | `src/md/cmark.zig`: the callbacks read a thread-local arena set for each allocating call; every block carries a 16 B size header (realloc gets no old size); free is a no-op. `parse` and `Iterator.init` call `setjmp` **in their own frame** (jumping into a wrapper frame that already returned is undefined behaviour — observed as garbage return values) and return `error.ArenaCapacity` when the arena exhausts: the explicit "document too complex" limit, `parse_arena_bytes` = 2 GiB. One-time extension registration allocates a few structs with the system allocator, before workers start. Tarball 0.29.0.gfm.14 pinned in `build.zig.zon`, compiled with zig cc; the renderers compile but the linker drops them |
 | 024 | **Task-3 transforms split between the bridge and `passes.zig`; build-time gemoji table; generated Unicode slug tables** (M2 task 3, user's choice of the measured/recommended options) | Emoji splits one text run into several and the checkbox state exists only in the cmark tree (cmark eats `[ ]`), so both are emitted by the bridge as runs are appended (a post-pass would rebuild the SoA run list). Alerts, footnote resolution and slugs only read or narrow the IR → `src/md/passes.zig`, run at the end of `bridge.build`. Shortcodes: gemoji v4.1.0 pinned in `build.zig.zon`, turned into a packed sorted table by the host tool `tools/gen_gemoji.zig` at build time (comptime JSON parse rejected for build time; ≈ 42 KB). Slugs: exact GitHub `\\p{Word}` + simple lowercase from a checked-in generated `src/md/unicode_word.zig` (`tools/gen_unicode_word.zig`, Unicode 17; ≈ 9 KB) so `md` needs no C library. Both tables measured together at 53 KB in ReleaseSmall. |
+| 025 | **Style = pinned github-markdown-css 5.9.0 + the GitHub.com overrides; hand-readable tables checked against the pin by tests** (M2 task 4, user's choice of the recommended options) | The npm stylesheet is a generated snapshot of GitHub's CSS. Chromium computed styles of the same GitHub HTML (≈ 140 properties, 2026-12-01) under the pin and under GitHub.com's live stylesheets (`primer`, `global`, `github`, in page order) differ in exactly 3 places: GitHub.com **underlines links** (`<html data-a11y-link-underlines="true">` is the default, also on Gist; the generator drops that attribute selector, so the pin's later `a { text-decoration: none }` wins), **hr is 1 px** (pin: `.25em`), and **`g-emoji` is 1.25em** (pin: 1em; GitHub wraps only VS16 emoji in `<g-emoji>`). Colours: 49 of 50 tokens per scheme equal GitHub.com's resolved values; the pin's `--color-prettylights-syntax-invalid-illegal-bg` refers to a `--bgColor-danger-muted` it never defines (GitHub.com: light `#ffebe9`, dark `#f851491a`). "GitHub's rendering is the spec" → GitHub.com wins those 4 | npm tarball pinned in `build.zig.zon`; `src/style/theme.zig` (50 colours × light/dark, `css_version`) and `src/style/metrics.zig` (CSS units: `_px`, `_em`, ratios; layout resolves them because the em base changes in footnotes and headings) are literals. Tests read the embedded pin (`src/style/pinned_css.zig`, test-only, so `mdr` doesn't grow) and fail naming every colour or declaration that differs, and also fail if an overridden pin value changes (the override may then be redundant). A pin bump = edit the URL/hash, fix what the tests name, re-check the 4 overrides against GitHub.com. `tools/gh-reference.sh` (M2 task 7) must apply the same overrides so references match GitHub.com |
 
 ---
 
@@ -396,16 +397,22 @@ rasterises a mixed paragraph at 1×, 1.25× and 2× and writes the pages and a C
 
 ## 6. Layout
 
-**Style tokens** are transcribed from a **pinned github-markdown-css** release (vendored, with its version
-recorded). Starting metrics *(verify against the pinned CSS)*:
+**Style tokens** come from the pinned **github-markdown-css 5.9.0** plus GitHub.com's overrides (ADR-025):
+colours in `src/style/theme.zig`, metrics in `src/style/metrics.zig` (CSS units, checked against the pin by
+tests). Summary (all verified against Chromium computed styles of GitHub's HTML):
 - content max-width 980 px, padding 45 px (window ≥ 768 px) / 15 px; base 16 px, line-height 1.5
 - h1 2em / h2 1.5em with padding-bottom .3em + 1 px bottom border; h3 1.25em; h4 1em; h5 .875em; h6 .85em (muted);
   headings weight 600, line-height 1.25, margin 24 px top / 16 px bottom
-- p, blockquote, ul, ol, dl, table, pre, details: margin-bottom 16 px; first/last child margins zeroed
-- inline code 85 %, padding .2em .4em, radius 6 px, muted background; pre padding 16 px, 85 %, line-height 1.45, radius 6 px
-- blockquote: padding 0 1em, .25em left border, muted fg; alerts: .25em colored left border + octicon title row
-- lists: padding-left 2em, `li + li` margin-top .25em; tables: cell padding 6 px 13 px, 1 px borders, zebra rows
-- hr: height .25em filled with the border color; images: max-width 100 %
+- p, blockquote, ul, ol, dl, table, code blocks, details, alerts: margin-bottom 16 px; first/last child margins zeroed
+- inline code 85 %, padding .2em .4em, radius 6 px, muted background (line-height inherits the 1.5 ratio:
+  20.4 px); pre padding 16 px, 85 %, line-height 1.45 (19.72 px), radius 6 px
+- blockquote: padding 0 1em, .25em left border, muted fg; alerts: padding 8 px 16 px, .25em coloured left border,
+  title row weight 500, line-height 1, 16 px octicon + 8 px gap, then a paragraph's 16 px margin
+- lists: padding-left 2em, `li + li` margin-top .25em, task items 4 px; checkbox 13 px (UA), margin 0 .2em .25em -1.4em
+- tables: cell padding 6 px 13 px, 1 px borders, zebra rows; **header cells are centred** unless the column has
+  an alignment (UA `th` default; GitHub doesn't override it)
+- **links underlined** (offset .2rem); **hr 1 px** filled with the border colour, margin 24 px; VS16 emoji
+  (`g-emoji`) 1.25em; footnotes 12 px muted with a 1 px top rule; images: max-width 100 %
 
 **Box model:** vertical stacking with simplified CSS margin collapsing (adjacent siblings → max).
 
@@ -615,9 +622,11 @@ Modes: `system` (default), `light`, `dark`. At startup, `SDL_GetSystemTheme()`; 
 color-scheme` over D-Bus. Verified in M0: on the dev machine the portal answers 1 and SDL reports dark at startup
 (a live switch is checked by hand, see ROADMAP M0). If SDL reports unknown → light. A pinned mode ignores theme
 events. Switching back to `system` (M4) asks `SDL_GetSystemTheme()` again, which returns SDL's cached value.
-Tokens (`src/style/theme.zig`): canvas default/subtle, fg default/muted, border default/muted, accent,
-neutral muted, the 5 alert colours, and the prettylights syntax palette, for both light and dark, transcribed
-from the pinned github-markdown-css. Colours are applied at draw time only.
+Tokens (`src/style/theme.zig`, `theme.tokens(scheme)`): all 50 colours github-markdown-css 5.9.0 defines
+per scheme: 20 UI colours (`bg_*`, `fg_*`, `border_*`, `focus_outline`, incl. the alert pairs) and the 30-colour
+prettylights syntax palette (`syntax.*`). Names mirror the CSS custom properties; a test checks every value
+against the pin (ADR-025). Stored sRGB-encoded with straight alpha (`border_muted` and `bg_neutral_muted` are
+translucent). Colours are applied at draw time only.
 Theme-conditional content (`#gh-dark-mode-only`, `#gh-light-mode-only`,
 `<picture><source media="(prefers-color-scheme: dark)">`) is resolved during layout; those blocks include the
 theme bit in their key.
@@ -747,8 +756,9 @@ centred block (very common in READMEs).
 - **Goldens:** `tests/fixtures/` holds commonmark, gfm, tables, alerts, footnotes, code, math, mermaid-*,
   images, html, a set of real-world READMEs (license-compatible), and a generated 1 MB `huge.md` for benches.
   Fonts are pinned by the Nix shell (`FONTCONFIG_FILE`) so renders are reproducible.
-- **GitHub references:** `tools/gh-reference.sh` → `gh api markdown -f mode=gfm` → wrapped in the pinned CSS →
-  screenshot via Playwright MCP. Differences we accept are listed in §18.
+- **GitHub references:** `tools/gh-reference.sh` → `gh api markdown -f mode=gfm` → wrapped in the pinned CSS plus the
+  ADR-025 overrides (link underline, 1 px hr, 1.25em `g-emoji`, `--bgColor-danger-muted`) on an
+  `<html data-a11y-link-underlines="true">` page → screenshot via Playwright MCP (or headless chromium). Differences we accept are listed in §18.
 - **Benchmarks:** parse MB/s, IR build, shaping MB/s, layout µs per block, frame CPU, cold start
   (`--first-frame-and-exit`), edit-to-photon (inject `BUFFER`, timestamp → present), binary size, RSS.
   Since M1 (`tools/bench*.zig`, on `tests/bench/nixpkgs-readme.md`): core micro-benchmarks, the text stages
@@ -770,6 +780,7 @@ theme_toggle:    "<leader>t", cycles system → dark → light → system
 hint_alphabet:   "fjdkslaghrueiwoqp" (Vimium default)
 smooth_scroll:   on, 120 ms for C-d/C-u/C-f/C-b/gg/G (configurable; 0 = off)
 leader:          "<Space>" (so Space/S-Space are not page keys)
+style_spec:      GitHub.com wins where it disagrees with the pinned github-markdown-css (2026-12-01, ADR-025)
 ```
 
 ---

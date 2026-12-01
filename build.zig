@@ -259,6 +259,11 @@ fn createModules(
         .optimize = optimize,
         .strip = strip,
     });
+    // The pinned github-markdown-css, `@embedFile`d only by tests (src/style/pinned_css.zig), which
+    // check the token and metric tables against it. Nothing in `mdr` references it.
+    style.addAnonymousImport("github-markdown.css", .{
+        .root_source_file = b.dependency("github_markdown_css", .{}).path("github-markdown.css"),
+    });
     const layout = b.createModule(.{
         .root_source_file = b.path("src/layout/layout.zig"),
         .target = target,

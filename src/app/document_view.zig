@@ -163,7 +163,7 @@ pub const DocumentView = struct {
     /// `shortfall` and drawn as nothing; the rest of the frame is still drawn.
     pub fn buildFrame(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, shortfall: *Shortfall) gpu.Frame {
         view.drawVisible(system, list, viewport, shortfall);
-        const canvas = style.theme.canvasDefault(viewport.scheme);
+        const canvas = style.theme.tokens(viewport.scheme).bg_default;
         return .{
             .instances = list.items(),
             .pages = .{ view.takeDirty(system, .mask), view.takeDirty(system, .color) },
@@ -195,7 +195,7 @@ pub const DocumentView = struct {
             .subpixel = viewport.scale > 1 and viewport.scale < 2,
             .viewport_height_px = @intCast(viewport.size.height_px),
         };
-        const ink = style.theme.textDefault(viewport.scheme);
+        const ink = style.theme.tokens(viewport.scheme).fg_default;
         const color: render.draw_list.Rgba8 = .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = ink.a };
         for (0..view.document.laidCount()) |index| {
             const paragraph, const top_64 = view.document.paragraph(index);

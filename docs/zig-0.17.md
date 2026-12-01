@@ -199,6 +199,14 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `field_types: []const type`, `field_attrs` (default values, alignment), `decl_names`. There is no `.fields`.
   `inline for (@typeInfo(T).@"struct".field_names) |name| @field(value, name)` (std/lang.zig:750).
   `&.{}` coerces to an empty mutable slice of any type.
+- **[compiled]** `std.meta.fields` is a `@compileError("deprecated in favor of @typeInfo")` (std/meta.zig:248);
+  use `@typeInfo(T).@"struct".field_names` or `std.meta.fieldNames(T)` (meta.zig:309).
+- **[src]** `std.mem.indexOf*` are aliases of the new `find*` names: `find(T, haystack, needle)`,
+  `findPos(T, haystack, start, needle)`, `findScalar(T, slice, value)`, `findScalarPos(T, slice, start, value)`,
+  `findAny`, `findNone` (std/mem.zig:1284–1604). Prefer the `find*` names in new code.
+- **[compiled]** A function whose body is a `comptime { … return … }` block fails when called at runtime
+  ("function called at runtime cannot return value at comptime"): call it as `comptime f(…)`. Comptime string
+  loops hit the 1000-backwards-branch quota fast (50 field names × ~30 chars): `@setEvalBranchQuota(10_000)`.
 - **[compiled]** `std.math.IntFittingRange(0, 3)` is `u2`, and `zig build test -Dtest-filter=… -Doptimize=ReleaseFast`
   runs one test optimised (handy for a scratch timing test).
 
@@ -311,6 +319,11 @@ const sdl: Translator = .init(translate_c, .{
 - **[compiled]** Embedding a generated file: `module.addAnonymousImport("quad.vert.spv", .{ .root_source_file =
   generated })`, then `@embedFile("quad.vert.spv")` in that module works (the import name, not a path). Copy it
   into an aligned constant when the consumer needs alignment: `const spirv align(4) = @embedFile("…").*;`.
+- **[compiled]** Embedding a file of a dependency: `module.addAnonymousImport("github-markdown.css", .{
+  .root_source_file = b.dependency("github_markdown_css", .{}).path("github-markdown.css") })`, then
+  `@embedFile("github-markdown.css")`. Only binaries that reference it pay for it: imported from `test` blocks
+  only, `mdr` stayed byte-identical (measured with `zig build size`). `zig fetch` of an npm `.tgz` strips the
+  tarball's `package/` root like it strips a GitHub archive's root.
 - **[observed]** `zig fetch` stores packages as `~/.cache/zig/p/<hash>.tar.gz` (not unpacked).
   `zig build` unpacks dependencies into a **project-local `zig-pkg/`**: keep it in `.gitignore`.
 - **[observed]** A test that writes to stderr (`std.debug.print`) makes `zig build test` report the test step as
