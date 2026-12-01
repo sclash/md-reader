@@ -64,8 +64,8 @@ threadlocal var current_arena: ?*BoundedArena = null;
 /// Where an exhausted arena jumps back to (set by `parse` and `Iterator.init`). glibc's jmp_buf
 /// is 200 bytes on x86_64 and 320 on aarch64; 512 covers both. Linux-first (AGENTS.md); revisit
 /// on a new libc.
-const JmpBuf = extern struct { bytes: [512]u8 align(16) };
-extern "c" fn setjmp(env: *JmpBuf) c_int;
+pub const JmpBuf = extern struct { bytes: [512]u8 align(16) };
+pub extern "c" fn setjmp(env: *JmpBuf) c_int;
 extern "c" fn longjmp(env: *JmpBuf, val: c_int) noreturn;
 
 threadlocal var current_jmp: ?*JmpBuf = null;
@@ -76,26 +76,29 @@ threadlocal var current_jmp: ?*JmpBuf = null;
 /// jump is undefined behaviour (the C standard requires the setjmp frame to still be active).
 /// The caller registers `defer scope.end()` before calling setjmp, so it runs on both paths.
 /// Nesting is a bug (asserted).
-const JmpScope = struct {
+pub const JmpScope = struct {
     env: JmpBuf = undefined,
 
-    fn arm(self: *JmpScope) void {
+    pub fn arm(self: *JmpScope) void {
         assert(current_jmp == null);
         current_jmp = &self.env;
     }
 
-    fn end(self: *JmpScope) void {
+    pub fn end(self: *JmpScope) void {
         assert(current_jmp == &self.env);
         current_jmp = null;
     }
 };
 
-fn enter(arena: *BoundedArena) void {
+/// Set the arena for the duration of a run of allocating cmark calls. cmark's getters
+/// (`url`, `title`, footnote labels, …) lazily allocate a null-terminated copy through the
+/// arena, so any tree walk that calls them must run inside `enter`/`leave` (and a jump scope).
+pub fn enter(arena: *BoundedArena) void {
     assert(current_arena == null); // one parse per thread at a time
     current_arena = arena;
 }
 
-fn leave() void {
+pub fn leave() void {
     assert(current_arena != null);
     current_arena = null;
 }
@@ -252,6 +255,49 @@ pub const Node = struct {
         assert(self.kind() == .item);
         return c.cmark_gfm_extensions_get_tasklist_item_checked(self.raw);
     }
+
+    /// Link/image node: the (resolved, unescaped) destination. Borrows the arena.
+    pub fn url(self: Node) []const u8 {
+        const ptr = c.cmark_node_get_url(self.raw) orelse return "";
+        return std.mem.span(ptr);
+    }
+
+    /// Link/image node: the title, or empty. Borrows the arena.
+    pub fn title(self: Node) []const u8 {
+        const ptr = c.cmark_node_get_title(self.raw) orelse return "";
+        return std.mem.span(ptr);
+    }
+
+    /// Code-block node: the fence info string (empty for indented code). Borrows the arena.
+    pub fn fenceInfo(self: Node) []const u8 {
+        assert(self.kind() == .code_block);
+        const ptr = c.cmark_node_get_fence_info(self.raw) orelse return "";
+        return std.mem.span(ptr);
+    }
+
+    /// List node: start ordinal, tightness, ordered/bullet, delimiter.
+    pub fn listInfo(self: Node) ListInfo {
+        assert(self.kind() == .list);
+        const ordered = c.cmark_node_get_list_type(self.raw) == c.CMARK_ORDERED_LIST;
+        const delim: u8 = switch (c.cmark_node_get_list_delim(self.raw)) {
+            c.CMARK_PERIOD_DELIM => '.',
+            c.CMARK_PAREN_DELIM => ')',
+            else => 0,
+        };
+        return .{
+            .start = @intCast(@max(0, c.cmark_node_get_list_start(self.raw))),
+            .tight = c.cmark_node_get_list_tight(self.raw) != 0,
+            .ordered = ordered,
+            .delim = delim,
+        };
+    }
+};
+
+pub const ListInfo = struct {
+    start: u32,
+    tight: bool,
+    ordered: bool,
+    delim: u8,
 };
 
 pub const Kind = enum {
@@ -313,13 +359,16 @@ pub const Iterator = struct {
     };
 
     pub fn init(arena: *BoundedArena, root: Node) error{ArenaCapacity}!Iterator {
-        enter(arena);
-        defer leave();
+        // Reuse an active arena/scope (e.g. the bridge walk) instead of nesting a new one.
+        const nested = current_arena != null;
+        if (!nested) enter(arena);
+        defer if (!nested) leave();
         var scope: JmpScope = .{};
-        scope.arm();
-        defer scope.end();
+        const scoped = current_jmp != null;
+        if (!scoped) scope.arm();
+        defer if (!scoped) scope.end();
         // setjmp in this frame (see JmpScope); iter_new writes through a null calloc too.
-        if (setjmp(&scope.env) != 0) return error.ArenaCapacity;
+        if (!scoped and setjmp(&scope.env) != 0) return error.ArenaCapacity;
         const raw = c.cmark_iter_new(root.raw) orelse return error.ArenaCapacity;
         return .{ .raw = raw };
     }

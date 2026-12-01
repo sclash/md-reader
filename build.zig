@@ -138,6 +138,18 @@ pub fn build(b: *std.Build) void {
     atlas_dump_run.has_side_effects = true;
     b.step("atlas-dump", "Rasterise a paragraph and dump the glyph atlases as PNG (dev-only)").dependOn(&atlas_dump_run.step);
 
+    // zig build ir-dump -- <file.md> [--html]: dev-only IR text dump / debug HTML of the bridge.
+    const ir_dump_tool = addTool(b, "ir-dump", "tools/ir_dump.zig", .ReleaseSafe, &.{
+        .{ .name = "core", .module = fast.core },
+        .{ .name = "limits", .module = fast.limits },
+        .{ .name = "md", .module = fast.md },
+    });
+    const ir_dump_run = b.addRunArtifact(ir_dump_tool);
+    ir_dump_run.addPassthruArgs();
+    ir_dump_run.setCwd(b.path("."));
+    ir_dump_run.has_side_effects = true;
+    b.step("ir-dump", "Parse + bridge a document and print its IR dump or debug HTML (dev-only)").dependOn(&ir_dump_run.step);
+
     // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
     const small = createModules(b, target, .ReleaseSmall, true, shaders);
     const exe_small = b.addExecutable(.{ .name = "mdr", .root_module = small.main });

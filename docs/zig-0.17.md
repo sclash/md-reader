@@ -260,6 +260,14 @@ const sdl: Translator = .init(translate_c, .{
   that calls setjmp and returns before the longjmp is undefined behaviour (observed: the call after the
   jump returned garbage — a `bool` reinterpreted as a pointer). Register the cleanup defer *before* the
   setjmp call so it runs on the jump path too (`src/md/cmark.zig` `JmpScope`).
+- **[observed]** cmark-gfm iterator semantics (0.29.0.gfm.14, iterator.c): a **leaf** node (code_block,
+  thematic_break, html_block, and all inline leaves) emits `ENTER` with **no matching `EXIT`**. Its getters
+  `cmark_node_get_url`, `cmark_node_get_title` and some footnote getters **allocate** (`cmark_chunk_to_cstr`
+  → `mem->calloc`) on every call, through the tree's `cmark_mem`: any walk calling them must be inside the
+  arena `enter`/`leave` and a jump scope.
+- **[observed]** `std.hash.XxHash3` (`std.hash.XxHash3.init(seed)`, `.update(bytes)`, `.final()`) is the
+  §4.5 memo key hash. `std.MultiArrayList(T).get(i) T` returns a value: to change one field, read, mutate,
+  `set(i, whole)` (there is no per-field `set`; a struct-literal `set` zeroes unlisted fields).
 
 ## Build system (0.17)
 - **[notes]** `zig build` runs `build.zig` in a separate *configurer*; a separate *maker* runs the graph.

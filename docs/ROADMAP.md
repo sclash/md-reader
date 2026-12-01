@@ -3,13 +3,15 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 2 (bridge → SoA IR with block keys, IR dump + debug-HTML printer), in a fresh session.
-M2 task 1 is done (cmark-gfm 0.29.0.gfm.14 vendored, arena memory + longjmp fault model, ADR-023; the wrapper
-is `md.cmark`: `parse`, `Tree`, `Node`, `Iterator`). M1 is closed. Known gaps for M2's side-by-side are in
-DESIGN §18 (L–T kerning, kerned pairs at 2×, glyph tops, tab stops in `pre`). For M2: `layout/plain.zig` and
+**Next up:** M2 task 3 (passes: alerts, footnotes, task items, heading slugs, emoji shortcodes), in a fresh
+session. M2 tasks 1–2 are done: cmark-gfm 0.29.0.gfm.14 vendored (`md.cmark`), and the bridge (`md.bridge`)
+builds the SoA IR (`md.ir`) with top-level memo keys; `zig build ir-dump -- file.md [--html]` dumps it. The
+passes run on the IR and fill fields the bridge leaves empty: `Heading.slug_*`, `FootnoteDef.ordinal`,
+`Item`/checkbox runs, `Alert` blocks. M1 is closed. Known gaps for M2's side-by-side are in DESIGN §18
+(L–T kerning, kerned pairs at 2×, glyph tops, tab stops in `pre`). For M2: `layout/plain.zig` and
 `lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout arena and a paragraph limit exist;
-`drawVisible` should find the first visible block by binary search (§6); the bridge must hand layout valid
-UTF-8 (cmark does, VALIDATE_UTF8 is on) and collapse white space outside `pre`. Note: pipe rows without a
+`drawVisible` should find the first visible block by binary search (§6); the bridge hands layout valid UTF-8
+(cmark VALIDATE_UTF8 is on) but white space outside `pre` must still be collapsed. Note: pipe rows without a
 header/delimiter row are a plain paragraph, not a table (cmark). Open for M3: rasterising a first scroll
 through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO
 between `checkDocument`'s stat and the read blocks startup (M3's loader replaces that path).
@@ -186,7 +188,19 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       Measured (`zig build bench`, new parse section + 10 expansion probes): README parse+warm walk
       0.83 ms / 70.7 MB/s / 17.6× expansion; worst probe 328× (dense tables). 11 tests, including both
       exhaustion paths watched crash first (a setjmp-in-a-wrapper-frame UB found and fixed on the way).*
-- [ ] Bridge → SoA IR (§4.4) with block keys (§4.5). IR text dump + debug-HTML printer.
+- [x] Bridge → SoA IR (§4.4) with block keys (§4.5). IR text dump + debug-HTML printer.
+      *Done: `src/md/ir.zig` (MultiArrayLists + two arenas: IR structures, text copies; `strings_flag`
+      distinguishes source slices from copies; explicit `ir_*_max` caps → `error.DocumentTooComplex`).
+      `bridge.zig`: one pre-order walk, children contiguous, inline nesting → style bits + link index,
+      sourcepos→byte offsets via a line-start table, top-level xxh3 keys (list context included,
+      `defs_hash` folded in for blocks using links/footnote refs), link classification, image alt text
+      collected, code lang/info + fenced. Found on the way: cmark's iterator emits **no EXIT for leaf
+      nodes**; its getters (`url`, `title`, footnote labels) **lazily allocate through the arena**, so the
+      walk runs under the same enter/leave + jump scope; cmark reports an HTML block's end column one before
+      its start on the same line (README) → `src_end = max(start, end)`. `dump.zig` + `debug_html.zig`
+      (snapshot-tested; debug HTML matches GitHub's structure) and `zig build ir-dump -- file.md [--html]`.
+      Measured: parse + bridge → IR of the 57 KB README 1.28 ms (45.9 MB/s, 896 blocks, 1 642 runs).
+      20 new tests (15 bridge + 3 dump/html + 2 wrapper). Gaps until task 3/M5, listed in §18.*
 - [ ] Passes: alerts, footnotes, task items, heading slugs, emoji shortcodes (comptime gemoji table).
 - [ ] Style tokens from the pinned github-markdown-css (light + dark), with the version recorded.
 - [ ] Layout: headings, paragraphs, inline styles (bold, italic, strike, code, links, kbd, sup, sub),

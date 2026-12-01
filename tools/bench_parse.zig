@@ -57,6 +57,45 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         @as(f64, @floatFromInt(used_bytes)) / @as(f64, @floatFromInt(source.len)),
     }));
 
+    // Full parse → SoA IR bridge (what layout will consume).
+    var ir_arena = try core.BoundedArena.init(limits.ir_arena_bytes);
+    defer ir_arena.deinit();
+    var strings = try core.BoundedArena.init(limits.ir_strings_bytes);
+    defer strings.deinit();
+    const Bridge = struct {
+        pa: *core.BoundedArena,
+        ia: *core.BoundedArena,
+        sa: *core.BoundedArena,
+        source: []const u8,
+        blocks: usize = 0,
+        runs: usize = 0,
+
+        fn stage_run(s: *@This()) !u64 {
+            s.pa.reset(std.math.maxInt(usize));
+            const tree = try cmark.parse(s.pa, s.source);
+            var doc = try md.bridge.build(s.ia, s.sa, s.source, tree);
+            s.blocks = doc.blocks.len;
+            s.runs = doc.runs.len;
+            const n = doc.blocks.len + doc.runs.len;
+            doc.deinit();
+            s.ia.reset(std.math.maxInt(usize));
+            s.sa.reset(std.math.maxInt(usize));
+            return n;
+        }
+    };
+    var bstage: Bridge = .{ .pa = &parse_arena, .ia = &ir_arena, .sa = &strings, .source = source };
+    _ = try bstage.stage_run();
+    var bsamples: [passes]u64 = undefined;
+    for (&bsamples) |*sample| {
+        const start_ns = core.trace.nowNs(io);
+        std.mem.doNotOptimizeAway(try bstage.stage_run());
+        sample.* = core.trace.nowNs(io) - start_ns;
+    }
+    std.mem.sortUnstable(u64, &bsamples, {}, std.sort.asc(u64));
+    try row(out, "parse + bridge → IR, warm", ms(bsamples[passes / 2]), "ms", try note(arena, "{d} blocks, {d} runs, {d:.1} MB/s", .{
+        bstage.blocks, bstage.runs, mbPerS(source.len, bsamples[passes / 2]),
+    }));
+
     // Worst-case expansion probes: ~1 MiB each, one cold parse apiece. The largest factor
     // times doc_bytes_max, with margin, is what parse_arena_bytes must reserve.
     try out.print("parse expansion probes (arena bytes per source byte, cold):\n", .{});

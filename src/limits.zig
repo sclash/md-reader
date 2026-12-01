@@ -54,6 +54,21 @@ pub const shape_cache_bytes: u64 = 8 * MiB;
 /// pathological ones past ~6 MiB. Reserved with MAP_NORESERVE: only touched pages commit.
 pub const parse_arena_bytes: u64 = 2 * 1024 * MiB;
 
+// Markdown IR (the SoA document the bridge builds; DESIGN §4.4).
+/// Address space for one IR arena: blocks, runs, links and the side tables (MultiArrayLists,
+/// grown geometrically, ≤ 2× final). Sized for a 32 MiB prose document (~250 MiB) with room.
+pub const ir_arena_bytes: u64 = 1 * 1024 * MiB;
+/// Text copies (cmark unescapes entities and drops escapes, so literals are not source slices):
+/// run text, link hrefs/titles, code info, footnote labels. A 32 MiB source copies ≤ 32 MiB.
+pub const ir_strings_bytes: u64 = 64 * MiB;
+/// Explicit count caps; hitting one is `error.DocumentTooComplex`, never silent growth. The
+/// densest accepted source (~12 MiB of 3-byte paragraphs, refused past that by the parse arena)
+/// stays well under these. Side tables are bounded by `ir_blocks_max`.
+pub const ir_blocks_max: u32 = 8_000_000;
+pub const ir_runs_max: u32 = 16_000_000;
+pub const ir_links_max: u32 = 2_000_000;
+pub const ir_headings_max: u32 = 512_000;
+
 // Images.
 pub const image_cache_bytes: u64 = 256 * MiB;
 pub const gpu_texture_bytes: u64 = 256 * MiB;

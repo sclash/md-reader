@@ -90,6 +90,8 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `windows_max` / `tabs_per_window_max` | 16 / 64 | |
 | `doc_bytes_max` | 32 MiB | larger files are refused with a message |
 | `parse_arena_bytes` | 2 GiB | one cmark parse arena (ADR-023); exhaustion is a clean "too complex" error. The README expands 17.6×, the worst bench probe 328× |
+| `ir_arena_bytes` / `ir_strings_bytes` | 1 GiB / 64 MiB | the IR's MultiArrayLists, and the text copies (run text, links, code info, labels) |
+| `ir_blocks_max` / `ir_runs_max` / `ir_links_max` / `ir_headings_max` | 8 M / 16 M / 2 M / 512 k | explicit IR count caps: hitting one is `error.DocumentTooComplex` |
 | `ipc_clients_max` | 16 | |
 | `job_ring_capacity` / `result_ring_capacity` | 256 / 256 | |
 | `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction by shelf |
@@ -188,6 +190,25 @@ Doc
   side tables: heading, list(start, tight, marker, depth), code(lang, info), table(aligns), alert(kind), html(tag, attrs)
 ```
 Flattening inline nesting into style bits plus a link index makes shaping one linear pass over `runs`.
+
+**Implemented as `src/md/ir.zig`** (task 2). Notes on the choices left open above:
+- **Text copies.** cmark unescapes entities (`&amp;` → `&`) and handles backslash escapes, so most
+  literal runs are *not* source slices. Every run's text is copied into the `strings` arena and referenced
+  with the `strings_flag` bit (source-slice zero-copy remains possible for a future fast path). Unknown
+  blocks (`unknown` cmark node types) are dropped by the bridge with their children reparented.
+- **Line starts.** `line_starts` (byte offset of each line) turns cmark's 1-based line/column sourcepos
+  into byte offsets, so `src_start..src_end` are exact block offsets including markers (a heading's span
+  starts at `#`). `src_end = max(src_start, end)` because cmark can report an HTML block's end column one
+  before its start on the same line.
+- **Memo keys.** Top-level blocks only (parent = document). `key = xxh3(kind ‖ source[src_start..src_end] ‖
+  list start/tight/depth for lists ‖ defs_hash if any run in the subtree is a link or footnote reference)`.
+  `defs_hash` = xxh3 over every link href+title and footnote label. `Doc.subtreeEnd(i)` gives the
+  contiguous [i, end) subtree range (first block whose parent is outside).
+- **cmark helpers allocate.** `cmark_node_get_url/_title` and footnote labels lazily `calloc` a copy
+  through the arena, so the whole walk runs under the same `enter`/`leave` + jump scope as `parse`.
+- **Printer.** `md.dump` writes the deterministic text dump (snapshot-tested); `md.debug_html` writes
+  structural HTML (first table row = `<th>`, raw HTML blocks verbatim, inline HTML escaped as text until
+  M5). `zig build ir-dump -- file.md [--html]` runs both.
 
 ### 4.5 Memo keys and incremental updates
 `key = xxh3(kind ‖ block source bytes ‖ list context (ordinal start, tight, depth) ‖ theme bit if
@@ -740,6 +761,14 @@ leader:          "<Space>" (so Space/S-Space are not page keys)
 ---
 
 ## 18. Known differences from GitHub (filled in during M2+)
+
+Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they are not mistaken for bugs):
+- Inline raw HTML (`<kbd>`, `<sup>`, …) is kept as escaped text runs until M5's HTML tokenizer; block HTML
+  is kept verbatim as an `html` block's text run.
+- Images are one run carrying the alt text; the source/title wait for M5.
+- Task-list checkboxes, footnote ordinals and back-references, heading slugs, emoji shortcodes and alerts are
+  the task-3 passes (the bridge leaves `Heading.slug_*`, `FootnoteDef.ordinal` and no checkbox runs).
+- Tables carry columns + alignments; a cell's header-ness and spans wait for the table layout task.
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - A soft hyphen (U+00AD) breaks without showing a hyphen (Chrome shows one).
