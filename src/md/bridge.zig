@@ -6,12 +6,14 @@
 //!
 //! Degradations until later milestones (listed in DESIGN §18): raw inline HTML stays a text run
 //! (M5 tokenizes it); an image's alt text is collected into the image run; tasklist checkboxes
-//! and footnote ordinals/slugs/emoji/alerts are the task-3 passes.
+//! and emoji shortcodes are emitted here (task 3); alerts, footnotes and slugs are `passes.zig`.
 const std = @import("std");
 const core = @import("core");
 const limits = @import("limits");
 const cmark = @import("cmark.zig");
 const ir = @import("ir.zig");
+const emoji = @import("emoji.zig");
+const passes = @import("passes.zig");
 
 const BoundedArena = core.BoundedArena;
 const assert = std.debug.assert;
@@ -37,6 +39,7 @@ pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8
     if (cmark.setjmp(&scope.env) != 0) return error.ArenaCapacity;
     try builder.walk(tree);
     try builder.finishKeys();
+    try passes.run(&doc); // alerts, footnotes, slugs (DESIGN §4.3)
     return doc;
 }
 
@@ -62,6 +65,10 @@ const Builder = struct {
     /// Image alt collection: while set, inline text appends here instead of emitting runs.
     alt: ?std.ArrayList(u8) = null,
     alt_run: u32 = none,
+    /// Task item whose checkbox is still to be emitted (as the first run of its first child
+    /// paragraph), or none. cmark consumed the `[ ]` marker, so only the tree knows the state.
+    task_item: u32 = none,
+    task_checked: bool = false,
 
     fn walk(self: *Builder, tree: cmark.Tree) !void {
         var iter = try tree.iterator();
@@ -126,9 +133,21 @@ const Builder = struct {
         const cmark_leaf = isCmarkLeafBlock(kind);
         if (!cmark_leaf) try self.block_stack.append(self.gpa, .{ .index = index, .last_child = none });
         try self.sideTable(bk, node, index);
+        if (bk == .item and node.isTaskItem()) {
+            self.task_item = index;
+            self.task_checked = node.tasklistChecked();
+        }
         if (isLeafText(bk)) {
             self.cur_leaf = index;
             self.setField(index, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+            if (bk == .paragraph and parent != none and parent == self.task_item) {
+                // GitHub puts the checkbox at the start of the item; an item whose first child
+                // is not a paragraph (e.g. a code block) gets none (DESIGN §18).
+                assert(self.doc.blocks.get(parent).first_child == index);
+                const kind_run: ir.RunKind = if (self.task_checked) .checkbox_checked else .checkbox_unchecked;
+                try self.appendRun(.{ .kind = kind_run, .text_start = 0, .text_len = 0, .style = .{}, .link = none });
+                self.task_item = none;
+            }
             if (bk == .code or bk == .html) try self.emitLeafContent(node);
             if (cmark_leaf) {
                 self.setField(index, .run_len, @as(u32, @intCast(self.doc.runs.len - self.doc.blocks.get(index).run_start)));
@@ -139,6 +158,7 @@ const Builder = struct {
 
     fn exitBlock(self: *Builder, kind: cmark.Kind) !void {
         const frame = self.block_stack.pop().?;
+        if (frame.index == self.task_item) self.task_item = none; // no leading paragraph
         if (isLeafText(blockKind(kind).?)) {
             const start = self.doc.blocks.get(frame.index).run_start;
             self.setField(frame.index, .run_len, @as(u32, @intCast(self.doc.runs.len - start)));
@@ -187,7 +207,7 @@ const Builder = struct {
                 const a: u32 = @intCast(self.doc.footnote_defs.len);
                 const label = node.literal() orelse "";
                 const ref = try self.copyStrings(label);
-                try self.doc.footnote_defs.append(self.gpa, .{ .label_start = ref.start, .label_len = ref.len, .ordinal = 0, .block = index });
+                try self.doc.footnote_defs.append(self.gpa, .{ .label_start = ref.start, .label_len = ref.len, .ordinal = 0, .ref_count = 0, .block = index });
                 break :blk a;
             },
             else => none,
@@ -307,9 +327,23 @@ const Builder = struct {
         }
     }
 
+    /// One cmark text node → text runs, with `:shortcode:`s split out as emoji runs (never in
+    /// code). Splitting here, while runs are appended, avoids rebuilding the SoA run list later.
     fn emitText(self: *Builder, text: []const u8, style: ir.Style) !void {
+        var from: usize = 0;
+        if (!style.code) {
+            while (emoji.findNext(text, from)) |m| : (from = m.end) {
+                assert(m.start >= from and m.end <= text.len);
+                if (m.start > from) try self.emitRun(.text, text[from..m.start], style);
+                try self.emitRun(.emoji, m.emoji, style);
+            }
+        }
+        if (from < text.len or from == 0) try self.emitRun(.text, text[from..], style);
+    }
+
+    fn emitRun(self: *Builder, kind: ir.RunKind, text: []const u8, style: ir.Style) !void {
         const ref = try self.copyStrings(text);
-        try self.appendRun(.{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = style, .link = self.cur_link });
+        try self.appendRun(.{ .kind = kind, .text_start = ref.start, .text_len = ref.len, .style = style, .link = self.cur_link });
     }
 
     fn appendRun(self: *Builder, run: ir.Run) !void {
@@ -337,16 +371,10 @@ const Builder = struct {
 
     // --- helpers ---
 
-    const StrRef = struct { start: u32, len: u32 };
 
     /// Copy bytes into the strings arena, returning a flagged reference.
-    fn copyStrings(self: *Builder, text: []const u8) !StrRef {
-        if (text.len == 0) return .{ .start = ir.strings_flag, .len = 0 };
-        if (self.doc.strings.usedBytes() + text.len > limits.ir_strings_bytes) return error.DocumentTooComplex;
-        const bytes = try self.doc.strings.alloc(text.len, .@"1");
-        @memcpy(bytes, text);
-        const off: u32 = @intCast(@intFromPtr(bytes.ptr) - @intFromPtr(self.doc.strings.memory.ptr));
-        return .{ .start = ir.strings_flag | off, .len = @intCast(text.len) };
+    fn copyStrings(self: *Builder, text: []const u8) !ir.StrRef {
+        return self.doc.copyString(text);
     }
 
     /// sourcepos (1-based line/column) → byte offset. `end` selects the exclusive end convention.

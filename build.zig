@@ -43,7 +43,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     const shaders = compileShaders(b);
-    const mods = createModules(b, target, optimize, null, shaders);
+    const gemoji = generateGemoji(b);
+    const mods = createModules(b, target, optimize, null, shaders, gemoji);
     const exe = b.addExecutable(.{ .name = "mdr", .root_module = mods.main });
     b.installArtifact(exe);
 
@@ -101,7 +102,7 @@ pub fn build(b: *std.Build) void {
 
     // zig build bench: always ReleaseFast, regardless of -Doptimize, so numbers are comparable.
     // The cold-start bench runs a ReleaseFast mdr offscreen; -Dbench-window adds real windows.
-    const fast = createModules(b, target, .ReleaseFast, null, shaders);
+    const fast = createModules(b, target, .ReleaseFast, null, shaders, gemoji);
     const exe_fast = b.addExecutable(.{ .name = "mdr", .root_module = fast.main });
     const bench_window = b.option(bool, "bench-window", "bench: also time cold start with real windows (they flash)") orelse false;
     const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
@@ -151,7 +152,7 @@ pub fn build(b: *std.Build) void {
     b.step("ir-dump", "Parse + bridge a document and print its IR dump or debug HTML (dev-only)").dependOn(&ir_dump_run.step);
 
     // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
-    const small = createModules(b, target, .ReleaseSmall, true, shaders);
+    const small = createModules(b, target, .ReleaseSmall, true, shaders, gemoji);
     const exe_small = b.addExecutable(.{ .name = "mdr", .root_module = small.main });
     const size_tool = addTool(b, "size", "tools/size.zig", .ReleaseSafe, &.{});
     const size_run = b.addRunArtifact(size_tool);
@@ -166,6 +167,7 @@ fn createModules(
     optimize: std.builtin.OptimizeMode,
     strip: ?bool,
     shaders: Shaders,
+    gemoji: std.Build.LazyPath,
 ) Modules {
     const limits = b.createModule(.{
         .root_source_file = b.path("src/limits.zig"),
@@ -210,6 +212,8 @@ fn createModules(
             .{ .name = "c_cmark", .module = c_cmark },
         },
     });
+    // The shortcode table, generated from the pinned gemoji JSON (`src/md/emoji.zig`).
+    md.addAnonymousImport("gemoji_table", .{ .root_source_file = gemoji });
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,
@@ -314,6 +318,23 @@ fn createModules(
 
 /// GLSL 450 → SPIR-V (DESIGN §7), compiled once: the bytecode doesn't depend on the target.
 /// `glslangValidator` comes from the dev shell (flake.nix), found on PATH when the step runs.
+/// gemoji's db/emoji.json → a packed, sorted shortcode table module (DESIGN §4.3). Runs the
+/// host tool `tools/gen_gemoji.zig` once; every module set imports the same output.
+fn generateGemoji(b: *std.Build) std.Build.LazyPath {
+    const gen = b.addExecutable(.{
+        .name = "gen_gemoji",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/gen_gemoji.zig"),
+            .target = b.graph.host,
+            .optimize = .Debug,
+        }),
+    });
+    const run = b.addRunArtifact(gen);
+    run.addFileArg2(b.dependency("gemoji", .{}).path("db/emoji.json"), .{});
+    run.addArg("4.1.0"); // keep in step with build.zig.zon's gemoji URL
+    return run.addOutputFileArg2("gemoji_table.zig", .{});
+}
+
 const Shaders = struct {
     const sources = [_][]const u8{ "quad.vert", "quad.frag" };
     names: [sources.len][]const u8,

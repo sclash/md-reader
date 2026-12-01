@@ -14,6 +14,10 @@
             .url = "https://github.com/github/cmark-gfm/archive/refs/tags/0.29.0.gfm.14.tar.gz",
             .hash = "N-V-__8AAIuGFwCDY5KV5N1dywmWPs03hcME8Qr7iTqVgyTY",
         },
+        .gemoji = .{
+            .url = "https://github.com/github/gemoji/archive/refs/tags/v4.1.0.tar.gz",
+            .hash = "N-V-__8AAHLaDwA6r_qFRpDGVHX7kTSrJDf2CDsNZR7sYHcV",
+        },
     },
     .paths = .{
         "build.zig",

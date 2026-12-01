@@ -45,7 +45,7 @@ test "dump: snapshot" {
     try dump.write(&d.doc, &w);
     const expected =
         \\document [0..54]
-        \\  heading [0..7] level=1 key=df2a6de66151a41b
+        \\  heading [0..7] level=1 slug="title" key=df2a6de66151a41b
         \\    text "Title"
         \\  paragraph [9..45] key=ef75d62f6a1dc85b
         \\    text "Hello "

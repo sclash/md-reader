@@ -3,18 +3,21 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 3 (passes: alerts, footnotes, task items, heading slugs, emoji shortcodes), in a fresh
-session. M2 tasks 1–2 are done: cmark-gfm 0.29.0.gfm.14 vendored (`md.cmark`), and the bridge (`md.bridge`)
-builds the SoA IR (`md.ir`) with top-level memo keys; `zig build ir-dump -- file.md [--html]` dumps it. The
-passes run on the IR and fill fields the bridge leaves empty: `Heading.slug_*`, `FootnoteDef.ordinal`,
-`Item`/checkbox runs, `Alert` blocks. M1 is closed. Known gaps for M2's side-by-side are in DESIGN §18
-(L–T kerning, kerned pairs at 2×, glyph tops, tab stops in `pre`). For M2: `layout/plain.zig` and
-`lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout arena and a paragraph limit exist;
-`drawVisible` should find the first visible block by binary search (§6); the bridge hands layout valid UTF-8
-(cmark VALIDATE_UTF8 is on) but white space outside `pre` must still be collapsed. Note: pipe rows without a
-header/delimiter row are a plain paragraph, not a table (cmark). Open for M3: rasterising a first scroll
-through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO
-between `checkDocument`'s stat and the read blocks startup (M3's loader replaces that path).
+**Next up:** M2 task 4 (style tokens from the pinned github-markdown-css, light + dark, version recorded).
+M2 tasks 1–3 are done: cmark-gfm vendored (`md.cmark`), the bridge builds the SoA IR (`md.ir`) and runs the
+passes (`md.passes`: alerts, footnotes, slugs; checkbox + emoji runs come from the bridge, ADR-024);
+`zig build ir-dump -- file.md [--html]` shows the result. IR facts layout will need: an `alert` keeps its kind
+in `Block.attr`; an alert's marker-only first paragraph has `run_len` 0 and renders nothing; a `footnote_ref`
+run's `link` indexes `footnote_defs` (not `links`); a task item's first paragraph starts with a
+`checkbox_*` run; `emoji` runs need a colour-emoji font (fallback, M1 itemizer). Known gaps for M2's
+side-by-side are in DESIGN §18. For M2: `layout/plain.zig` and `lines.Buffers.init` are stand-ins until
+`layoutBlock()`, the layout arena and a paragraph limit exist; `drawVisible` should find the first visible
+block by binary search (§6); the bridge hands layout valid UTF-8 (cmark VALIDATE_UTF8 is on) but white space
+outside `pre` must still be collapsed. `mdr` doesn't link `md` yet, so `zig build size` won't show cmark + the 53 KB of
+pass tables until layout uses it (measure then). Note: pipe rows without a header/delimiter row are a plain paragraph, not a table
+(cmark). Open for M3: rasterising a first scroll through CJK text can pass the frame budget (DESIGN §7 "Glyph
+upload"); a document path swapped for a FIFO between `checkDocument`'s stat and the read blocks startup (M3's
+loader replaces that path).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -201,7 +204,17 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       (snapshot-tested; debug HTML matches GitHub's structure) and `zig build ir-dump -- file.md [--html]`.
       Measured: parse + bridge → IR of the 57 KB README 1.28 ms (45.9 MB/s, 896 blocks, 1 642 runs).
       20 new tests (15 bridge + 3 dump/html + 2 wrapper). Gaps until task 3/M5, listed in §18.*
-- [ ] Passes: alerts, footnotes, task items, heading slugs, emoji shortcodes (comptime gemoji table).
+- [x] Passes: alerts, footnotes, task items, heading slugs, emoji shortcodes (comptime gemoji table).
+      *Done (ADR-024): checkbox + emoji runs emitted by the bridge (cmark eats `[ ]`; emoji splits runs);
+      `src/md/passes.zig` (alerts, footnotes, slugs) runs at the end of `bridge.build`. Every rule measured
+      against `gh api markdown` first: alerts top-level only, marker alone on its line + content after;
+      footnote ordinals come from cmark (refs carry them, defs pre-sorted), the pass adds `ref_count` and the
+      ref → def index; slugs = GitHub's Ruby regex with exact `\p{Word}` + lowercase (generated
+      `src/md/unicode_word.zig`, Unicode 17) and per-base dedupe; shortcodes from gemoji v4.1.0 (= GitHub's
+      Unicode 14 cutoff), case-sensitive, alnum-boundary rule, packed table built by `tools/gen_gemoji.zig`.
+      Measured: tables 53 KB in ReleaseSmall (not yet in `mdr`: md isn't linked until layout uses it);
+      README parse + bridge + passes 1.30 ms (1.28 before, noise). 10 new tests (snapshots of every
+      GitHub-measured case, lookup/boundary/slug/table-order unit tests).*
 - [ ] Style tokens from the pinned github-markdown-css (light + dark), with the version recorded.
 - [ ] Layout: headings, paragraphs, inline styles (bold, italic, strike, code, links, kbd, sup, sub),
       nested/ordered/task lists (tight and loose), blockquotes, alerts with octicons (vendored SVG paths →

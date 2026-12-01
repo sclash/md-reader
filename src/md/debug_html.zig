@@ -29,9 +29,16 @@ pub fn write(doc: *const ir.Doc, out: *std.Io.Writer, gpa: std.mem.Allocator) !v
                 try out.print("</h{d}>\n", .{level});
             },
             .paragraph => {
+                if (b.run_len == 0) continue; // an alert's marker-only first paragraph
                 try out.print("<p>", .{});
                 try renderRuns(doc, b, out);
                 try out.print("</p>\n", .{});
+            },
+            .alert => {
+                const kind: ir.AlertKind = @enumFromInt(b.attr);
+                const titles = [_][]const u8{ "Note", "Tip", "Important", "Warning", "Caution" };
+                try out.print("<div class=\"markdown-alert markdown-alert-{t}\"><p class=\"markdown-alert-title\">{s}</p>\n", .{ kind, titles[@intFromEnum(kind)] });
+                try stack.append(gpa, .{ .end = end, .close = "</div>\n" });
             },
             .quote => {
                 try out.print("<blockquote>\n", .{});
@@ -118,6 +125,8 @@ fn renderRuns(doc: *const ir.Doc, b: ir.Block, out: *std.Io.Writer) !void {
             .footnote_ref => {
                 try out.print("<sup class=\"footnote-ref\">{s}</sup>", .{doc.runText(@intCast(r))});
             },
+            .checkbox_unchecked => try out.print("<input type=\"checkbox\" disabled> ", .{}),
+            .checkbox_checked => try out.print("<input type=\"checkbox\" disabled checked> ", .{}),
             .text => try renderText(doc, run, out),
             else => try renderText(doc, run, out),
         }

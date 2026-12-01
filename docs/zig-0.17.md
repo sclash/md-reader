@@ -86,6 +86,13 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** Sleep: `try io.sleep(.fromMilliseconds(2), .awake)` (`Io.Duration.fromMilliseconds(i64)`).
   Sorting: `std.mem.sortUnstable(T, items, {}, std.sort.asc(T))`.
 
+- **[src]** JSON: `std.json.parseFromSliceLeaky(comptime T, allocator, s, options) !T` (json/static.zig:89; use an
+  arena), `parseFromSlice` → `Parsed(T){ arena, value }` + `deinit()` (:74, :57). `ParseOptions.ignore_unknown_fields`
+  (default false → `error.UnknownField`). Struct fields with defaults may be absent. [compiled in tools/gen_gemoji.zig]
+- **[src]** `std.StringHashMapUnmanaged(V)` (hash_map.zig:70): `ensureTotalCapacity(gpa, n)`,
+  `getOrPutAssumeCapacity(key)` → `{ key_ptr, value_ptr, found_existing }`, `deinit(gpa)`. Keys are borrowed
+  slices: overwrite `key_ptr.*` with a stable copy when the lookup key was a scratch buffer.
+
 ## Threads and synchronisation
 - **[src]** `std.Thread.spawn(config, function, args)` still exists. **`std.Thread.Pool` is gone**,
   so we write our own fixed worker set (which our static-allocation rules want anyway).
@@ -194,6 +201,11 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `&.{}` coerces to an empty mutable slice of any type.
 - **[compiled]** `std.math.IntFittingRange(0, 3)` is `u2`, and `zig build test -Dtest-filter=… -Doptimize=ReleaseFast`
   runs one test optimised (handy for a scratch timing test).
+
+- **[compiled]** The array-repeat operator `**` is gone (`"a" ** 64` → "binary operator '*' has whitespace on
+  one side"). Use `@as([64]u8, @splat('a'))` (concatenates with `++`).
+- **[compiled]** `@typeInfo(E).@"enum"` is struct-of-arrays too: `field_names: []const [:0]const u8`,
+  `field_values: []const comptime_int` (std/lang.zig:807); `inline for (info.field_names, info.field_values)`.
 
 ## C interop (translate-c package)
 ```sh
@@ -331,6 +343,11 @@ const sdl: Translator = .init(translate_c, .{
   (an `Io.Dir`), with `std.testing.io` as the `io`. Other helpers used: `std.meta.eql`, `std.meta.stringToEnum`,
   `std.EnumArray(E, T).initFill(v)`, `std.mem.sortUnstable(T, items, {}, lessThan)`,
   `var list: std.ArrayList(T) = .empty; try list.append(gpa, x);`.
+
+- **[compiled]** Build-time generated Zig module (M2 task 3): host tool via `b.addExecutable(.{ .root_module =
+  b.createModule(.{ .target = b.graph.host, … }) })`, `run.addFileArg2(b.dependency("gemoji", .{}).path("db/emoji.json"), .{})`,
+  `const out = run.addOutputFileArg2("gemoji_table.zig", .{})`, then `md.addAnonymousImport("gemoji_table",
+  .{ .root_source_file = out })` → `@import("gemoji_table")` works as a module.
 
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer invocation in 0.17 (`zig build test --fuzz`?).

@@ -1,0 +1,132 @@
+//! Passes over the IR after the bridge (DESIGN §4.3): alerts, footnote resolution, heading
+//! slugs. (Task checkboxes and emoji shortcodes are emitted by the bridge itself, because
+//! one needs the cmark tree and the other splits runs.) Pure over `doc`; allocations: the slug
+//! dedupe map and scratch buffer in `ir_arena`, the slugs in the strings arena.
+//!
+//! The passes don't touch memo keys: alert-ness is a function of the block's own source and
+//! footnote resolution of `defs_hash`, both already in the key (§4.5). Slugs depend on earlier
+//! headings (dedupe), so two `# Foo` share a key but not a slug; that's fine because keys index
+//! the layout cache and a slug is never drawn (it is navigation data, read from `headings`).
+const std = @import("std");
+const ir = @import("ir.zig");
+const slug = @import("slug.zig");
+
+const assert = std.debug.assert;
+const none = ir.none;
+
+pub const Error = error{ DocumentTooComplex, OutOfMemory };
+
+pub fn run(doc: *ir.Doc) Error!void {
+    alerts(doc);
+    footnotes(doc);
+    try slugs(doc);
+}
+
+/// `> [!NOTE]` + content → `alert`. Rules measured on GitHub (gh api markdown, 2026-12-01):
+/// top-level blockquotes only (one inside a list item stays a quote); the marker is the whole
+/// first line, unstyled, any case; something must follow it: either more lines in the same
+/// paragraph (after a soft or hard break) or more blocks. `> [!NOTE] text` on one line, a bare
+/// `> [!WARNING]`, and `> **[!NOTE]**` all stay blockquotes.
+pub fn alerts(doc: *ir.Doc) void {
+    if (doc.blocks.len == 0) return;
+    const blocks = doc.blocks.slice();
+    const kinds = blocks.items(.kind);
+    assert(kinds[0] == .document);
+    var quote = blocks.items(.first_child)[0];
+    while (quote != none) : (quote = blocks.items(.next_sibling)[quote]) {
+        if (kinds[quote] != .quote) continue;
+        const para = blocks.items(.first_child)[quote];
+        if (para == none or kinds[para] != .paragraph) continue;
+        const run_start = blocks.items(.run_start)[para];
+        const run_len = blocks.items(.run_len)[para];
+        if (run_len == 0) continue;
+        const marker = doc.runs.get(run_start);
+        if (marker.kind != .text or @as(u16, @bitCast(marker.style)) != 0 or marker.link != none) continue;
+        const kind = alertKind(doc.str(marker.text_start, marker.text_len)) orelse continue;
+        if (run_len >= 3 and isBreak(doc.runs.items(.kind)[run_start + 1])) {
+            // Narrow the paragraph past marker + break: no run moves (the two stay unreferenced).
+            blocks.items(.run_start)[para] = run_start + 2;
+            blocks.items(.run_len)[para] = run_len - 2;
+        } else if (run_len == 1 and blocks.items(.next_sibling)[para] != none) {
+            blocks.items(.run_len)[para] = 0; // an empty paragraph renders nothing
+        } else continue;
+        kinds[quote] = .alert;
+        blocks.items(.attr)[quote] = @intFromEnum(kind);
+    }
+}
+
+fn isBreak(kind: ir.RunKind) bool {
+    return kind == .soft_break or kind == .hard_break;
+}
+
+/// `[!NOTE]` … `[!CAUTION]`, ASCII case-insensitive, exact.
+pub fn alertKind(text: []const u8) ?ir.AlertKind {
+    if (text.len < 4 or !std.mem.startsWith(u8, text, "[!") or text[text.len - 1] != ']') return null;
+    const name = text[2 .. text.len - 1];
+    const info = @typeInfo(ir.AlertKind).@"enum"; // 0.17: field_names / field_values
+    inline for (info.field_names, info.field_values) |field_name, value| {
+        if (std.ascii.eqlIgnoreCase(name, field_name)) return @enumFromInt(value);
+    }
+    return null;
+}
+
+/// Ordinals and back-link counts. cmark-gfm already numbered each reference by first use
+/// (the run's text is "1", "2", …), moved the definitions into that order and dropped
+/// unreferenced ones, so definition k has ordinal k + 1. Each `footnote_ref` run gets
+/// `link` = its definition's index. A reference whose number doesn't name a definition (not
+/// produced by cmark, but the IR is not trusted here) keeps `link = none`.
+pub fn footnotes(doc: *ir.Doc) void {
+    const defs = doc.footnote_defs.slice();
+    for (defs.items(.ordinal), defs.items(.ref_count), 0..) |*ordinal, *count, k| {
+        ordinal.* = @intCast(k + 1);
+        count.* = 0;
+    }
+    const runs = doc.runs.slice();
+    for (runs.items(.kind), runs.items(.link), 0..) |kind, *link, i| {
+        if (kind != .footnote_ref) continue;
+        const r = runs.get(i);
+        const number = std.fmt.parseInt(u32, doc.str(r.text_start, r.text_len), 10) catch continue;
+        if (number == 0 or number > defs.len) continue;
+        link.* = number - 1;
+        defs.items(.ref_count)[number - 1] += 1;
+    }
+}
+
+/// Slug for every heading, deduplicated like GitHub: the n-th repeat of a base slug gets
+/// `-n`, counted per base only (so `Foo`, `Foo`, `Foo 1` → foo, foo-1, foo-1, as on GitHub).
+/// Text comes from text, emoji, and footnote-ref runs (an image's alt is not heading text).
+pub fn slugs(doc: *ir.Doc) Error!void {
+    const n_headings: u32 = @intCast(doc.headings.len);
+    if (n_headings == 0) return;
+    const gpa = doc.ir_arena.allocator();
+    var seen: std.StringHashMapUnmanaged(u32) = .empty;
+    defer seen.deinit(gpa);
+    try seen.ensureTotalCapacity(gpa, n_headings); // bounded by limits.ir_headings_max
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+
+    for (0..n_headings) |h| {
+        const block = doc.blocks.get(doc.headings.items(.block)[h]);
+        assert(block.kind == .heading);
+        buf.clearRetainingCapacity();
+        for (block.run_start..block.run_start + block.run_len) |i| {
+            const r = doc.runs.get(i);
+            if (r.kind != .text and r.kind != .emoji and r.kind != .footnote_ref) continue;
+            try slug.appendBase(&buf, gpa, doc.str(r.text_start, r.text_len));
+        }
+        const gop = seen.getOrPutAssumeCapacity(buf.items);
+        const ref = if (gop.found_existing) blk: {
+            gop.value_ptr.* += 1;
+            var suffix: [11]u8 = undefined;
+            try buf.appendSlice(gpa, std.fmt.bufPrint(&suffix, "-{d}", .{gop.value_ptr.*}) catch unreachable); // ≤ "-" + 10 digits
+            break :blk try doc.copyString(buf.items);
+        } else blk: {
+            gop.value_ptr.* = 0;
+            const r = try doc.copyString(buf.items);
+            gop.key_ptr.* = doc.str(r.start, r.len); // the scratch buffer is reused: key the copy
+            break :blk r;
+        };
+        doc.headings.items(.slug_start)[h] = ref.start;
+        doc.headings.items(.slug_len)[h] = ref.len;
+    }
+}

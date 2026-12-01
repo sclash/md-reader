@@ -4,6 +4,9 @@
 pub const cmark = @import("cmark.zig");
 pub const ir = @import("ir.zig");
 pub const bridge = @import("bridge.zig");
+pub const emoji = @import("emoji.zig");
+pub const passes = @import("passes.zig");
+pub const slug = @import("slug.zig");
 pub const dump = @import("dump.zig");
 pub const debug_html = @import("debug_html.zig");
 
@@ -11,6 +14,10 @@ test {
     _ = cmark;
     _ = ir;
     _ = bridge;
+    _ = emoji;
+    _ = passes;
+    _ = slug;
+    _ = @import("passes_test.zig");
     _ = dump;
     _ = debug_html;
     _ = @import("bridge_test.zig");

@@ -11,6 +11,7 @@ const core = @import("core");
 const limits = @import("limits");
 
 const BoundedArena = core.BoundedArena;
+const assert = std.debug.assert;
 
 /// No parent / child / sibling / link.
 pub const none: u32 = std.math.maxInt(u32);
@@ -46,9 +47,23 @@ pub const RunKind = enum(u8) {
     hard_break,
     math_inline, // M7
     image,
+    /// `text` = the ordinal cmark assigned ("1", "2", …); `link` = index into `footnote_defs`
+    /// (`none` until the footnote pass resolves it).
     footnote_ref,
-    checkbox, // task 3 pass
-    emoji, // task 3 pass
+    /// Task-list checkbox, the first run of a task item's first paragraph. No text.
+    checkbox_unchecked,
+    checkbox_checked,
+    /// A `:shortcode:` replaced by its emoji; `text` = the emoji's UTF-8 bytes.
+    emoji,
+};
+
+/// GitHub alert kinds (`> [!NOTE]` …); an `alert` block stores its kind in `Block.attr`.
+pub const AlertKind = enum(u8) {
+    note,
+    tip,
+    important,
+    warning,
+    caution,
 };
 
 pub const LinkKind = enum(u8) {
@@ -84,7 +99,8 @@ pub const Block = struct {
     run_start: u32,
     run_len: u32,
     /// Index into the kind-specific side table (`headings`, `lists`, `codes`, `tables`,
-    /// `footnote_defs`); `none` when the kind has no side table.
+    /// `footnote_defs`); for `alert`, the `AlertKind` value itself (no side table for one
+    /// byte); `none` when the kind has no side table.
     attr: u32,
     /// Memo key (DESIGN §4.5); top-level blocks only, 0 otherwise.
     key: u64,
@@ -143,10 +159,16 @@ pub const TableAttr = struct {
 pub const FootnoteDef = struct {
     label_start: u32,
     label_len: u32,
-    /// Order of first reference, filled by the task-3 pass (0 until then).
+    /// Order of first reference (1-based), filled by the footnote pass (0 until then). cmark
+    /// already sorted the definitions by it and dropped unreferenced ones.
     ordinal: u32,
+    /// References to this definition: the back-links GitHub renders as `↩ ↩² …`.
+    ref_count: u32,
     block: u32,
 };
+
+/// A (start, len) pair into `source` or, with `strings_flag`, the strings arena.
+pub const StrRef = struct { start: u32, len: u32 };
 
 pub const Doc = struct {
     source: []const u8,
@@ -178,6 +200,18 @@ pub const Doc = struct {
         self.footnote_defs.deinit(gpa);
         self.table_aligns.deinit(gpa);
         self.line_starts.deinit(gpa);
+    }
+
+    /// Copies `text` into the strings arena (`error.DocumentTooComplex` past
+    /// `limits.ir_strings_bytes`, the explicit cap; the arena never moves, so refs stay valid).
+    pub fn copyString(self: *Doc, text: []const u8) error{DocumentTooComplex}!StrRef {
+        if (text.len == 0) return .{ .start = strings_flag, .len = 0 };
+        if (self.strings.usedBytes() + text.len > limits.ir_strings_bytes) return error.DocumentTooComplex;
+        const bytes = self.strings.alloc(text.len, .@"1") catch return error.DocumentTooComplex;
+        @memcpy(bytes, text);
+        const off: u32 = @intCast(@intFromPtr(bytes.ptr) - @intFromPtr(self.strings.memory.ptr));
+        assert(off & strings_flag == 0);
+        return .{ .start = strings_flag | off, .len = @intCast(text.len) };
     }
 
     /// Resolve a (start, len) pair with the strings flag into a byte slice.

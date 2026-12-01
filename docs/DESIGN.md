@@ -49,6 +49,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 021 | **Blend in sRGB-encoded space** (M1 task 5, user's choice), amends §5/§7's "linear-light blending": targets are UNORM (`SDR` swapchain, `R8G8B8A8_UNORM` offscreen), colours stay encoded end to end, the quad shader outputs premultiplied encoded values | measured against Chromium 158 on the same paragraph: linear blending drew 17–20 % less ink per line on white; encoded blending, which is how Chrome composites, is within +2–4 % on light and −3–4 % on dark. Deletes the shader's decode paths |
 | 022 | **At a device scale ≤ 1, whole-pixel advances and positions, as Chrome on Linux** (M1 task 5, user's choice), refines ADR-014/§5: `lines.Positioning.forScale`; each glyph's advance is its nominal advance rounded plus its kerning rounded on its own; 1 raster bin. Above 1×: fractional advances, 4 bins below 2× | measured: Chrome turns subpixel positioning on only above 1× ("supercalifragilisticexpialidocious" 247 px at 1×, 242.79 at 1.25×–2×). Fractional advances made 1× lines ~2 % narrower than GitHub-in-Chrome and moved breaks. The rule reproduces 8 of 9 measured words exactly (the 9th is an L–T kerning gap, §18) and the fixture's lines at 900 px |
 | 023 | **cmark-gfm memory: arena through a thread-local `cmark_mem`, size-header realloc, `longjmp` on exhaustion** (M2 task 1) | `cmark_mem` carries no context pointer, and cmark never checks its allocator for failure (it writes through the calloc/realloc result). Measured expansion: 17.6× for the 57 KB README, up to 328× for pathological input (dense tables), so no reservation provably covers 32 MiB of the worst input | `src/md/cmark.zig`: the callbacks read a thread-local arena set for each allocating call; every block carries a 16 B size header (realloc gets no old size); free is a no-op. `parse` and `Iterator.init` call `setjmp` **in their own frame** (jumping into a wrapper frame that already returned is undefined behaviour — observed as garbage return values) and return `error.ArenaCapacity` when the arena exhausts: the explicit "document too complex" limit, `parse_arena_bytes` = 2 GiB. One-time extension registration allocates a few structs with the system allocator, before workers start. Tarball 0.29.0.gfm.14 pinned in `build.zig.zon`, compiled with zig cc; the renderers compile but the linker drops them |
+| 024 | **Task-3 transforms split between the bridge and `passes.zig`; build-time gemoji table; generated Unicode slug tables** (M2 task 3, user's choice of the measured/recommended options) | Emoji splits one text run into several and the checkbox state exists only in the cmark tree (cmark eats `[ ]`), so both are emitted by the bridge as runs are appended (a post-pass would rebuild the SoA run list). Alerts, footnote resolution and slugs only read or narrow the IR → `src/md/passes.zig`, run at the end of `bridge.build`. Shortcodes: gemoji v4.1.0 pinned in `build.zig.zon`, turned into a packed sorted table by the host tool `tools/gen_gemoji.zig` at build time (comptime JSON parse rejected for build time; ≈ 42 KB). Slugs: exact GitHub `\\p{Word}` + simple lowercase from a checked-in generated `src/md/unicode_word.zig` (`tools/gen_unicode_word.zig`, Unicode 17; ≈ 9 KB) so `md` needs no C library. Both tables measured together at 53 KB in ReleaseSmall. |
 
 ---
 
@@ -158,13 +159,26 @@ so `tagfilter` and `unsafe` don't matter. Raw HTML nodes go to our HTML-subset t
 Only block-level sourcepos is relied on (cmark-gfm's inline positions are unreliable).
 
 ### 4.3 Passes (on our IR)
-- **Alerts:** a blockquote whose first line is exactly `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or
-  `[!CAUTION]` (case-insensitive) → `alert` block with that kind.
-- **Footnotes:** numbered in order of first reference. Back-references are kept.
-- **Heading slugs**, GitHub algorithm: lowercase; drop characters that are not letters, numbers, spaces,
-  `-` or `_`; spaces → `-`; duplicates get `-1`, `-2`, …
-- **Emoji shortcodes** `:rocket:` → a table generated at comptime from vendored gemoji JSON (MIT).
-- **Task items**: checked/unchecked state. Read-only in v1.
+Placement (ADR-024): checkboxes and emoji are emitted by the bridge; the rest is `src/md/passes.zig`,
+run at the end of `bridge.build`. Rules below were measured against `gh api markdown` (2026-12-01).
+- **Alerts:** a *top-level* blockquote whose first paragraph starts with an unstyled text run that is exactly
+  `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]` or `[!CAUTION]` (ASCII case-insensitive), followed either
+  by a soft/hard break and more text, or by more blocks. → `alert` with `Block.attr` = `AlertKind`; the
+  paragraph is narrowed past marker + break (no run moves), or emptied (`run_len` 0, renders nothing) when the
+  marker was its only line. Stay blockquotes: `> [!TIP] text` on one line, a bare `> [!WARNING]`,
+  `> **[!NOTE]**`, and any alert inside a list item.
+- **Footnotes:** cmark-gfm already numbers references by first use (the `footnote_ref` run text is the
+  ordinal), sorts definitions in that order and drops unreferenced ones. The pass sets
+  `FootnoteDef.ordinal` (k + 1) and `ref_count` (GitHub's `↩ ↩² …` back-links), and points each reference
+  run's `link` at its definition index. A reference without a definition stays literal text (cmark).
+- **Heading slugs**, GitHub's TOC filter: `downcase.gsub(/[^\p{Word}\- ]/u, '').tr(' ', '-')`, then the n-th
+  repeat of a base gets `-n` (counted per base: `Foo`, `Foo`, `Foo 1` → foo, foo-1, foo-1). Text comes from
+  text, emoji and footnote-ref runs (not image alt). `\p{Word}` = Alphabetic ∪ M ∪ Nd ∪ Pc ∪ Join_Control,
+  from the generated `unicode_word.zig`. Slugs are not in memo keys (never drawn).
+- **Emoji shortcodes** `:rocket:` → an `emoji` run, gemoji v4.1.0 (Unicode 14, MIT), case-sensitive; an
+  ASCII letter/digit touching either colon blocks the match (`a:smile:b`); never in code.
+- **Task items**: a `checkbox_unchecked`/`checkbox_checked` run first in the item's first paragraph (cmark's
+  `tasklist` type string). Read-only in v1.
 
 ### 4.4 IR schema (data-oriented, indices not pointers)
 ```
@@ -766,8 +780,13 @@ Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they a
 - Inline raw HTML (`<kbd>`, `<sup>`, …) is kept as escaped text runs until M5's HTML tokenizer; block HTML
   is kept verbatim as an `html` block's text run.
 - Images are one run carrying the alt text; the source/title wait for M5.
-- Task-list checkboxes, footnote ordinals and back-references, heading slugs, emoji shortcodes and alerts are
-  the task-3 passes (the bridge leaves `Heading.slug_*`, `FootnoteDef.ordinal` and no checkbox runs).
+
+Passes (M2 task 3):
+- GitHub's custom image emoji (`:octocat:`, `:shipit:`, …) stay literal text (not in gemoji's JSON).
+- Emoji newer than Unicode 14 (gemoji v4.1.0): same as GitHub today (`:face_with_bags_under_eyes:` stays text).
+- The emoji boundary check sees one cmark text node, so `*a*:smile:` converts (GitHub not verified).
+- Slugs use the simple lowercase mapping: `İ` (U+0130) → `i`, where Ruby's full mapping gives `i̇`.
+- A task item whose first child is not a paragraph (e.g. a code block) shows no checkbox.
 - Tables carry columns + alignments; a cell's header-ness and spans wait for the table layout task.
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):

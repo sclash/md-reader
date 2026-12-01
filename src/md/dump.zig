@@ -21,7 +21,9 @@ pub fn write(doc: *const ir.Doc, out: *std.Io.Writer) !void {
                 try indent(out, depth(doc, index) + 1);
                 try out.print("{t}", .{run.kind});
                 try styleSummary(run.style, out);
-                if (run.link != none) try out.print(" link={d}({t})", .{ run.link, doc.links.get(run.link).kind });
+                if (run.kind == .footnote_ref) {
+                    if (run.link != none) try out.print(" def={d}", .{run.link}); // into footnote_defs
+                } else if (run.link != none) try out.print(" link={d}({t})", .{ run.link, doc.links.get(run.link).kind });
                 if (run.text_len > 0) try out.print(" \"{s}\"", .{doc.runText(@intCast(r))});
                 try out.print("\n", .{});
             }
@@ -62,8 +64,9 @@ fn sideSummary(doc: *const ir.Doc, b: ir.Block, out: *std.Io.Writer) !void {
         },
         .footnote_def => {
             const f = doc.footnote_defs.get(b.attr);
-            try out.print(" label=\"{s}\" ordinal={d}", .{ doc.str(f.label_start, f.label_len), f.ordinal });
+            try out.print(" label=\"{s}\" ordinal={d} refs={d}", .{ doc.str(f.label_start, f.label_len), f.ordinal, f.ref_count });
         },
+        .alert => try out.print(" kind={t}", .{@as(ir.AlertKind, @enumFromInt(b.attr))}),
         else => {},
     }
 }

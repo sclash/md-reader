@@ -250,6 +250,14 @@ pub const Node = struct {
         return c.cmark_gfm_extensions_get_table_row_is_header(self.raw) != 0;
     }
 
+    /// Item node: whether the tasklist extension claimed it (`- [ ] …`). The type string is a
+    /// static C string ("tasklist" for task items, "item" otherwise): no allocation.
+    pub fn isTaskItem(self: Node) bool {
+        assert(self.kind() == .item);
+        const name = c.cmark_node_get_type_string(self.raw) orelse return false;
+        return std.mem.eql(u8, std.mem.span(name), "tasklist");
+    }
+
     /// Item node of a task list: whether its checkbox is checked.
     pub fn tasklistChecked(self: Node) bool {
         assert(self.kind() == .item);
