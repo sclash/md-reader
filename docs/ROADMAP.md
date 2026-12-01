@@ -3,14 +3,16 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 1 (vendor cmark-gfm), in a fresh session. M1 is closed: tasks 1–6 done, the M1 review's findings
-fixed (see the M1 "Review" entry). Known gaps for M2's side-by-side are in DESIGN §18 (L–T kerning, kerned pairs at
-2×, glyph tops, tab stops in `pre`). For M2: `layout/plain.zig` and `lines.Buffers.init` are stand-ins until
-`layoutBlock()`, the layout arena and a paragraph limit exist; `drawVisible` should find the first visible block by
-binary search (§6); the bridge must hand layout valid UTF-8 (cmark does) and collapse white space outside `pre`.
-Open for M3: rasterising a first scroll through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a
-document path swapped for a FIFO between `checkDocument`'s stat and the read blocks startup (M3's loader replaces
-that path).
+**Next up:** M2 task 2 (bridge → SoA IR with block keys, IR dump + debug-HTML printer), in a fresh session.
+M2 task 1 is done (cmark-gfm 0.29.0.gfm.14 vendored, arena memory + longjmp fault model, ADR-023; the wrapper
+is `md.cmark`: `parse`, `Tree`, `Node`, `Iterator`). M1 is closed. Known gaps for M2's side-by-side are in
+DESIGN §18 (L–T kerning, kerned pairs at 2×, glyph tops, tab stops in `pre`). For M2: `layout/plain.zig` and
+`lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout arena and a paragraph limit exist;
+`drawVisible` should find the first visible block by binary search (§6); the bridge must hand layout valid
+UTF-8 (cmark does, VALIDATE_UTF8 is on) and collapse white space outside `pre`. Note: pipe rows without a
+header/delimiter row are a plain paragraph, not a table (cmark). Open for M3: rasterising a first scroll
+through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO
+between `checkDocument`'s stat and the read blocks startup (M3's loader replaces that path).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -173,8 +175,17 @@ fixes"). Its 14 findings were fixed in the M0 review-fix commit, and a second fr
 inspected) · frame building does zero allocations (asserted) · cold-start number recorded against its budget.
 
 ## M2: Markdown core + GitHub look
-- [ ] Vendor cmark-gfm through `build.zig.zon` and compile it with zig. `cmark_mem` → arena. Extensions:
+- [x] Vendor cmark-gfm through `build.zig.zon` and compile it with zig. `cmark_mem` → arena. Extensions:
       table, strikethrough, autolink, tasklist.
+      *Done: tarball 0.29.0.gfm.14 pinned (the Nov 2026 release: autolink overflow + footnote fixes),
+      compiled with zig cc as one static library; CMake's three generated headers written by the build;
+      renderers compile but the linker drops them (no cmark symbols in the binary until task 2 wires it).
+      `src/md/cmark.zig` wraps parse/tree/iterator: arena callbacks through a thread-local (cmark_mem has
+      no ctx), 16 B size headers for realloc, and a longjmp fault model — cmark never checks its allocator,
+      so exhaustion returns `error.ArenaCapacity` instead of crashing (ADR-023; `parse_arena_bytes` 2 GiB).
+      Measured (`zig build bench`, new parse section + 10 expansion probes): README parse+warm walk
+      0.83 ms / 70.7 MB/s / 17.6× expansion; worst probe 328× (dense tables). 11 tests, including both
+      exhaustion paths watched crash first (a setjmp-in-a-wrapper-frame UB found and fixed on the way).*
 - [ ] Bridge → SoA IR (§4.4) with block keys (§4.5). IR text dump + debug-HTML printer.
 - [ ] Passes: alerts, footnotes, task items, heading slugs, emoji shortcodes (comptime gemoji table).
 - [ ] Style tokens from the pinned github-markdown-css (light + dark), with the version recorded.

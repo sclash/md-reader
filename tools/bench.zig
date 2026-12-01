@@ -3,7 +3,10 @@
 //! Usage (wired by build.zig): bench <mdr-exe> <document.md> [--window]
 //!
 //! Sections, in order:
-//! - core micro-benchmarks (ns/op) and the text pipeline's stages on the document
+//! - core micro-benchmarks (ns/op);
+//! - cmark-gfm parse of the document and adversarial expansion probes (bench_parse.zig):
+//!   no budgets, the probes size `limits.parse_arena_bytes`;
+//! - the text pipeline's stages on the document
 //!   (bench_text.zig): no budgets, tracked by eye against each module's header estimates;
 //! - frame CPU while scrolling the document at 4K (bench_frame.zig): AGENTS.md budget, enforced;
 //! - cold start: runs `mdr --first-frame-and-exit <document>` several times and enforces the
@@ -16,6 +19,7 @@ const core = @import("core");
 const limits = @import("limits");
 const bench_text = @import("bench_text.zig");
 const bench_frame = @import("bench_frame.zig");
+const bench_parse = @import("bench_parse.zig");
 
 const Bench = struct {
     name: []const u8,
@@ -68,6 +72,7 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(2);
     };
     try out.print("document: {s} ({d} bytes)\n", .{ document_path, document.len });
+    try bench_parse.run(io, arena, out, document);
     try bench_text.run(io, arena, out, document);
     if (try bench_frame.run(io, arena, out, document) == .over_budget) over_budget += 1;
     const cold_start: ColdStart = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document_path = document_path };
@@ -154,6 +159,7 @@ test parseTotalMs {
 test {
     _ = bench_text;
     _ = bench_frame;
+    _ = bench_parse;
 }
 
 fn benchSpsc(operations: u64) u64 {

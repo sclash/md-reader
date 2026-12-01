@@ -16,6 +16,9 @@ const Modules = struct {
     c_hb: *std.Build.Module,
     c_ub: *std.Build.Module,
     c_ft: *std.Build.Module,
+    c_cmark: *std.Build.Module,
+    /// Data plane: the cmark-gfm bridge (DESIGN §4), the only importer of `c_cmark`.
+    md: *std.Build.Module,
     /// The only importer of `c_sdl` (SDL now; inotify, IPC, xdg-open later).
     platform: *std.Build.Module,
     /// fontconfig wrapper (`src/platform/fonts.zig`), the only importer of `c_fc`. Its own module,
@@ -57,6 +60,7 @@ pub fn build(b: *std.Build) void {
     const test_roots = [_]struct { []const u8, *std.Build.Module }{
         .{ "limits", mods.limits },
         .{ "core", mods.core },
+        .{ "md", mods.md },
         .{ "platform", mods.platform },
         .{ "fonts", mods.fonts },
         .{ "text", mods.text },
@@ -103,6 +107,7 @@ pub fn build(b: *std.Build) void {
     const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
         .{ .name = "core", .module = fast.core },
         .{ .name = "limits", .module = fast.limits },
+        .{ .name = "md", .module = fast.md },
         .{ .name = "text", .module = fast.text },
         .{ .name = "layout", .module = fast.layout },
         .{ .name = "render", .module = fast.render },
@@ -179,6 +184,20 @@ fn createModules(
     const c_hb = translateC(b, target, optimize, "src/c/harfbuzz.h", "harfbuzz");
     const c_ub = translateC(b, target, optimize, "src/c/unibreak.h", "libunibreak");
     const c_ft = translateC(b, target, optimize, "src/c/freetype.h", "freetype2");
+    const cmark = vendoredCmark(b, target, optimize, strip);
+    const c_cmark = translateCmark(b, target, optimize, cmark);
+    const md = b.createModule(.{
+        .root_source_file = b.path("src/md/md.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "c_cmark", .module = c_cmark },
+        },
+    });
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,
@@ -268,6 +287,8 @@ fn createModules(
         .c_hb = c_hb,
         .c_ub = c_ub,
         .c_ft = c_ft,
+        .c_cmark = c_cmark,
+        .md = md,
         .platform = platform,
         .fonts = fonts,
         .text = text,
@@ -318,6 +339,122 @@ fn translateC(
             .options = .{ .use_pkg_config = .yes },
         }},
     });
+    return translator.mod;
+}
+
+/// Vendored cmark-gfm (pinned tarball in build.zig.zon), compiled with zig cc as one static
+/// library: core + all five core extensions. We attach only table, strikethrough, autolink and
+/// tasklist (DESIGN §4.2); tagfilter compiles but is never attached, and the renderers (html,
+/// latex, man, commonmark, plaintext, xml) compile but the linker drops them: nothing references
+/// `cmark_render_*`. CMake normally generates three headers; `vendoredCmark` writes them for this
+/// pinned version and a static build. The source list mirrors src/CMakeLists.txt LIBRARY_SOURCES
+/// (minus main.c, the CLI) and extensions/CMakeLists.txt LIBRARY_SOURCES.
+const VendoredCmark = struct {
+    lib: *std.Build.Step.Compile,
+    /// The WriteFiles directory holding the generated headers (also an include path for translate-c).
+    generated_dir: std.Build.LazyPath,
+    dep: *std.Build.Dependency,
+};
+
+/// Must match the tag pinned in build.zig.zon (the tarball has no build.zig.zon of its own).
+const cmark_version = .{ .major = 0, .minor = 29, .patch = 0, .gfm = 14 };
+
+fn vendoredCmark(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
+) VendoredCmark {
+    const dep = b.dependency("cmark_gfm", .{});
+    const gen = b.addWriteFiles();
+    // config.h.in with the three feature tests true (zig cc on Linux has all of them).
+    _ = gen.add("config.h",
+        \\#ifndef CMARK_CONFIG_H
+        \\#define CMARK_CONFIG_H
+        \\#define HAVE_STDBOOL_H 1
+        \\#include <stdbool.h>
+        \\#define HAVE___BUILTIN_EXPECT 1
+        \\#define HAVE___ATTRIBUTE__ 1
+        \\#define CMARK_ATTRIBUTE(list) __attribute__ (list)
+        \\#ifndef CMARK_INLINE
+        \\#define CMARK_INLINE inline
+        \\#endif
+        \\#endif
+    );
+    _ = gen.add("cmark-gfm_version.h", b.fmt(
+        \\#ifndef CMARK_GFM_VERSION_H
+        \\#define CMARK_GFM_VERSION_H
+        \\#define CMARK_GFM_VERSION (({d} << 24) | ({d} << 16) | ({d} << 8) | {d})
+        \\#define CMARK_GFM_VERSION_STRING "{d}.{d}.{d}.gfm.{d}"
+        \\#endif
+        \\
+    , .{
+        cmark_version.major, cmark_version.minor, cmark_version.patch, cmark_version.gfm,
+        cmark_version.major, cmark_version.minor, cmark_version.patch, cmark_version.gfm,
+    }));
+    // generate_export_header output, reduced to the one macro the headers use.
+    _ = gen.add("cmark-gfm_export.h",
+        \\#ifndef CMARK_GFM_EXPORT_H
+        \\#define CMARK_GFM_EXPORT_H
+        \\#ifdef CMARK_GFM_STATIC_DEFINE
+        \\#define CMARK_GFM_EXPORT
+        \\#else
+        \\#define CMARK_GFM_EXPORT __attribute__((visibility("default")))
+        \\#endif
+        \\#endif
+    );
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+    });
+    mod.addIncludePath(dep.path("src"));
+    mod.addIncludePath(dep.path("extensions"));
+    mod.addIncludePath(gen.getDirectory());
+    mod.addCSourceFiles(.{
+        .root = dep.path(""),
+        .files = &.{
+            "src/cmark.c",               "src/node.c",            "src/iterator.c",
+            "src/blocks.c",              "src/inlines.c",         "src/scanners.c",
+            "src/utf8.c",                "src/buffer.c",          "src/references.c",
+            "src/footnotes.c",           "src/map.c",             "src/render.c",
+            "src/man.c",                 "src/xml.c",             "src/html.c",
+            "src/commonmark.c",          "src/plaintext.c",       "src/latex.c",
+            "src/houdini_href_e.c",      "src/houdini_html_e.c",  "src/houdini_html_u.c",
+            "src/cmark_ctype.c",         "src/arena.c",           "src/linked_list.c",
+            "src/syntax_extension.c",    "src/registry.c",        "src/plugin.c",
+            "extensions/core-extensions.c", "extensions/table.c", "extensions/strikethrough.c",
+            "extensions/autolink.c",     "extensions/tagfilter.c", "extensions/ext_scanners.c",
+            "extensions/tasklist.c",
+        },
+        .flags = &.{ "-std=c99", "-DCMARK_GFM_STATIC_DEFINE", "-DCMARK_GFM_EXTENSIONS_STATIC_DEFINE" },
+    });
+    return .{
+        .lib = b.addLibrary(.{ .name = "cmark-gfm", .root_module = mod, .linkage = .static }),
+        .generated_dir = gen.getDirectory(),
+        .dep = dep,
+    };
+}
+
+/// Like `translateC`, but for the vendored library: include paths into the tarball and the
+/// generated headers, the static-define macro, and our own static lib instead of a system one.
+fn translateCmark(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    cmark: VendoredCmark,
+) *std.Build.Module {
+    const translator: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/cmark.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translator.addIncludePath(cmark.dep.path("src"));
+    translator.addIncludePath(cmark.dep.path("extensions"));
+    translator.addIncludePath(cmark.generated_dir);
+    translator.defineCMacro("CMARK_GFM_STATIC_DEFINE", null);
+    translator.linkLibrary(cmark.lib);
     return translator.mod;
 }
 

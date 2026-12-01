@@ -143,6 +143,8 @@ notes · **[unverified]** inferred, so check it before relying on it.
 ## Unicode, enums, vectors, benchmarks
 - **[src]** `std.unicode.utf8Encode(c: u21, out: []u8) error{ Utf8CannotEncodeSurrogateHalf,
   CodepointTooLarge }!u3` (unicode.zig:44): writes the sequence, returns its length.
+  There is **no `utf8Validate`**: `utf8CountCodepoints(s) !usize` (unicode.zig:198) validates as it
+  counts (errors on any malformed sequence) — use it to assert a string is valid UTF-8.
 - **[src]** `std.enums.fromInt(comptime E: type, integer: anytype) ?E` (enums.zig:10): a checked
   integer → enum, `null` when no tag has that value (use it on bytes a C library wrote into an enum array).
 - **[compiled]** SIMD over bytes: `const block: @Vector(16, u8) = text[i..][0..16].*;` then
@@ -247,6 +249,17 @@ const sdl: Translator = .init(translate_c, .{
 - **[observed]** Zig also reads Nix's `NIX_LDFLAGS`/`NIX_CFLAGS_COMPILE`, so a dev-shell build's
   RUNPATH lists every dev-shell lib dir (plus `./outputs/out/lib`). Harmless for dev builds. The
   M9 Nix package builds in a derivation, so check its RUNPATH there.
+- **[compiled]** A string macro (`#define CMARK_GFM_VERSION_STRING "0.29.0.gfm.14"`) translates to
+  `*const [13:0]u8`: it coerces straight to `[]const u8`, but `std.mem.span` rejects it (not a many-pointer).
+  `extern cmark_node_type CMARK_NODE_TABLE, …` becomes extern vars of the enum type: compare them at
+  runtime (extension node types are assigned at registration, not comptime).
+- **[compiled]** `setjmp`/`longjmp` are not in std: declare `extern "c" fn setjmp(env: *JmpBuf) c_int;`
+  and `extern "c" fn longjmp(env: *JmpBuf, val: c_int) noreturn;` with
+  `JmpBuf = extern struct { bytes: [512]u8 align(16) }` (glibc's jmp_buf is 200 B on x86_64, 320 on
+  aarch64). **setjmp must be called directly in the frame that handles the jump**: a wrapper function
+  that calls setjmp and returns before the longjmp is undefined behaviour (observed: the call after the
+  jump returned garbage — a `bool` reinterpreted as a pointer). Register the cleanup defer *before* the
+  setjmp call so it runs on the jump path too (`src/md/cmark.zig` `JmpScope`).
 
 ## Build system (0.17)
 - **[notes]** `zig build` runs `build.zig` in a separate *configurer*; a separate *maker* runs the graph.
@@ -291,6 +304,21 @@ const sdl: Translator = .init(translate_c, .{
   with `fn font`): "capture shadows declaration".
 - **[observed]** A Run step's stdout is shown by `zig build`. A panicking test is reported as a crash and
   the runner goes on with the rest ("2 pass, 9 crash (11 total)"), so one TODO panic doesn't hide other results.
+- **[src]** **Source-only dependencies** (a tarball with no `build.zig`, e.g. a C library) work:
+  `zig fetch --save=<name> <url>` pins it, `b.dependency(name, .{})` returns a `*Dependency` whose
+  `run_build` is null (Build.zig:2007, :2136), and `dep.path("src")` is a LazyPath into the unpacked
+  package (`zig-pkg/<hash>/`). No build.zig needed in the dependency.
+- **[src]** Compiling vendored C: `Module.addCSourceFiles(.{ .root = dep.path(""), .files = &.{…relative…},
+  .flags = &.{…} })` (Module.zig:391; `AddCSourceFilesOptions.root` makes files relative to it),
+  `Module.addIncludePath(LazyPath)` (:476), then `b.addLibrary(.{ .name, .root_module = mod,
+  .linkage = .static })` (Build.zig:637, `LibraryOptions`). Each C file becomes one object in the archive:
+  the linker pulls only what's referenced (cmark's renderers compile but never link into mdr).
+- **[src]** `b.addWriteFiles()` → `*Step.WriteFile`: `.add(sub_path, contents) LazyPath` writes a generated
+  file, `.getDirectory() LazyPath` (WriteFile.zig:163) is the whole directory — usable as an include path.
+  Used for CMake-style generated headers (`build.zig` `vendoredCmark`).
+- **[src]** `Translator` methods verified in use: `addIncludePath(LazyPath)` (Translator.zig:201),
+  `defineCMacro(name, ?value)` (:238), `linkLibrary(*Step.Compile)` (:191) — link our own static lib
+  instead of `link_system_libs` for vendored code.
 - **[src]** Tests: `var tmp = std.testing.tmpDir(.{ .iterate = true }); defer tmp.cleanup();` → `tmp.dir`
   (an `Io.Dir`), with `std.testing.io` as the `io`. Other helpers used: `std.meta.eql`, `std.meta.stringToEnum`,
   `std.EnumArray(E, T).initFill(v)`, `std.mem.sortUnstable(T, items, {}, lessThan)`,

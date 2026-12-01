@@ -44,6 +44,16 @@ pub const shape_glyphs_max: u32 = 2 * shape_item_bytes_max;
 /// words. The 57 KB nixpkgs README needs 2 567 entries, 0.75 MiB (measured). Reserved, committed on touch.
 pub const shape_cache_bytes: u64 = 8 * MiB;
 
+// Markdown parse (cmark-gfm).
+/// Address space reserved for one parse arena (cmark's nodes, buffers and maps; DESIGN §3).
+/// An exhausted arena is a clean `error.ArenaCapacity` from `md.cmark.parse` (longjmp fault
+/// model, ADR-023): cmark never checks its allocator, so this is the explicit "document too
+/// complex" limit. Sized for realistic documents: the bench probes measure 17.6x for the
+/// 57 KB README and up to 328 arena bytes per source byte for pathological input (dense
+/// tables); 2 GiB parses a 32 MiB prose document (~560 MiB) with headroom, and refuses
+/// pathological ones past ~6 MiB. Reserved with MAP_NORESERVE: only touched pages commit.
+pub const parse_arena_bytes: u64 = 2 * 1024 * MiB;
+
 // Images.
 pub const image_cache_bytes: u64 = 256 * MiB;
 pub const gpu_texture_bytes: u64 = 256 * MiB;
