@@ -52,6 +52,25 @@ pub const Span = struct {
     format: itemize.Format,
     /// Font size in 1/64 px.
     size_64: u32,
+    /// The caller's name for how the span is painted (layout: an index into its paint table).
+    /// Runs never mix tags, so each run draws in one paint.
+    tag: u32 = 0,
+};
+
+/// A font's content area at a size, as Chrome computes it: ascent and descent each rounded to a
+/// whole pixel. Text fragments (and their backgrounds) span it.
+pub const ContentArea = struct {
+    ascent_64: i32,
+    descent_64: i32,
+
+    pub fn init(font: *const hb.Font, size_64: u32) ContentArea {
+        assert(size_64 > 0);
+        const extents = font.extents();
+        return .{
+            .ascent_64 = roundToPixel(extents.ascender, font.upem, size_64),
+            .descent_64 = roundToPixel(-extents.descender, font.upem, size_64),
+        };
+    }
 };
 
 /// The CSS strut: the line box every line of the paragraph gets.
@@ -60,16 +79,16 @@ pub const Strut = struct {
     /// From the top of the line box.
     baseline_64: i32,
 
-    /// Chrome's line box for a font: ascent and descent rounded to whole pixels, half the leading
-    /// floored to a whole pixel above them, the rest below.
+    /// Chrome's line box for a font: the content area, with half the leading above it. Blink
+    /// halves the leading in LayoutUnits (C++ division, toward zero), then floors that to a whole
+    /// pixel (`FontHeight::AddLeading`). Measured: an h6 at 1× (13.6 px Noto Sans, line height
+    /// 16.984375 px, leading -2.015625 px) puts its text 1 px above the line box, not 2.
     pub fn init(font: *const hb.Font, size_64: u32, line_height_64: i32) Strut {
         assert(size_64 > 0 and line_height_64 > 0);
-        const extents = font.extents();
-        const ascent_64 = roundToPixel(extents.ascender, font.upem, size_64);
-        const descent_64 = roundToPixel(-extents.descender, font.upem, size_64);
-        const leading_64 = line_height_64 - (ascent_64 + descent_64);
-        const above_64 = @divFloor(@divFloor(leading_64, 2), 64) * 64;
-        return .{ .line_height_64 = line_height_64, .baseline_64 = above_64 + ascent_64 };
+        const area: ContentArea = .init(font, size_64);
+        const leading_64 = line_height_64 - (area.ascent_64 + area.descent_64);
+        const above_64 = @divFloor(@divTrunc(leading_64, 2), 64) * 64;
+        return .{ .line_height_64 = line_height_64, .baseline_64 = above_64 + area.ascent_64 };
     }
 };
 
@@ -87,11 +106,13 @@ pub const Glyph = struct {
     pub const hidden: u32 = std.math.maxInt(u32);
 };
 
-/// Consecutive glyphs of one line with one face and size.
+/// Consecutive glyphs of one line with one face, size and span tag.
 pub const Run = struct {
     glyph_start: u32,
     glyph_end: u32,
     size_64: u32,
+    /// The `Span.tag` of the glyphs.
+    tag: u32,
     face: fonts.FaceId,
 };
 
@@ -103,8 +124,9 @@ pub const Line = struct {
     /// The line's text, hanging spaces and hard breaks included.
     byte_start: u32,
     byte_end: u32,
-    /// Without the hanging spaces. Wider than the paragraph only when the line is a single
-    /// grapheme (or ligature) that doesn't fit on its own.
+    /// Without the hanging spaces, rounded up to 1/64 px as Blink sizes a text fragment (measured:
+    /// Chromium's line widths at 1.25× and 2× are the exact sum rounded up). Wider than the
+    /// paragraph only when the line is a single grapheme (or ligature) that doesn't fit on its own.
     width_64: i32,
     /// From the paragraph's top.
     baseline_64: i32,
@@ -170,6 +192,7 @@ pub const Buffers = struct {
 pub const Piece = struct {
     glyph_end: u32,
     size_64: u32,
+    tag: u32,
     face: fonts.FaceId,
 };
 
@@ -231,7 +254,7 @@ pub fn layout(
             .run_end = run_count,
             .byte_start = if (start == 0) 0 else pass.glyphs[start].cluster,
             .byte_end = if (end == shaped.glyph_count) @intCast(text.len) else pass.glyphs[end].cluster,
-            .width_64 = to64(pass.visibleWidth(start, end)),
+            .width_64 = to64Ceil(pass.visibleWidth(start, end)),
             .baseline_64 = @as(i32, @intCast(line_count)) * strut.line_height_64 + strut.baseline_64,
         };
         pass.place(start, end);
@@ -295,10 +318,10 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                 count += 1;
             }
             const last = if (piece_count > 0) &buffers.pieces[piece_count - 1] else null;
-            if (last != null and last.?.face == word.face and last.?.size_64 == span.size_64) {
+            if (last != null and last.?.face == word.face and last.?.size_64 == span.size_64 and last.?.tag == span.tag) {
                 last.?.glyph_end = count;
             } else {
-                buffers.pieces[piece_count] = .{ .glyph_end = count, .size_64 = span.size_64, .face = word.face };
+                buffers.pieces[piece_count] = .{ .glyph_end = count, .size_64 = span.size_64, .tag = span.tag, .face = word.face };
                 piece_count += 1;
             }
         }
@@ -318,7 +341,7 @@ fn cutRuns(buffers: *Buffers, pieces: []const Piece, piece: *u32, start: u32, en
         const current = pieces[piece.*];
         assert(current.glyph_end > glyph);
         const run_end = @min(current.glyph_end, end);
-        buffers.runs[count] = .{ .glyph_start = glyph, .glyph_end = run_end, .size_64 = current.size_64, .face = current.face };
+        buffers.runs[count] = .{ .glyph_start = glyph, .glyph_end = run_end, .size_64 = current.size_64, .tag = current.tag, .face = current.face };
         count += 1;
         glyph = run_end;
         if (run_end == current.glyph_end) piece.* += 1;
@@ -465,6 +488,10 @@ fn to64(value_16: i64) i32 {
     return @intCast(@divFloor(value_16 + 512, 1024));
 }
 
+fn to64Ceil(value_16: i64) i32 {
+    return @intCast(@divFloor(value_16 + 1023, 1024));
+}
+
 const testing = std.testing;
 
 const body: itemize.Format = .{ .family = .body, .style = .regular };
@@ -543,6 +570,13 @@ test "Strut: Chrome's half-leading for Noto Sans at 1×, 1.25× and 2×" {
     try testing.expectEqual(@as(i32, 22 * 64), Strut.init(font, 20 * 64, 30 * 64).baseline_64);
     // 32 px: 34.2 → 34, 9.38 → 9, leading 5, 2 above: 36.
     try testing.expectEqual(@as(i32, 36 * 64), Strut.init(font, 32 * 64, 48 * 64).baseline_64);
+    // Negative leading (headings), measured in Chromium. h1 at 1×: 32 px in a 40 px line, content
+    // 43 px, leading -3 → -1.5 → floor -2: baseline 34 - 2 = 32.
+    try testing.expectEqual(@as(i32, 32 * 64), Strut.init(font, 32 * 64, 40 * 64).baseline_64);
+    // h6 at 1×: 13.6 px (870/64) in a 16.984375 px line (1087/64), content 15 + 4 = 19 px; the
+    // leading -129/64 halves toward zero to -64/64 = -1 px, so the text sits 1 px up (not 2).
+    try testing.expectEqual(ContentArea{ .ascent_64 = 15 * 64, .descent_64 = 4 * 64 }, ContentArea.init(font, 870));
+    try testing.expectEqual(@as(i32, 14 * 64), Strut.init(font, 870, 1087).baseline_64);
 }
 
 test "layout: a line takes the last opportunity that fits; trailing spaces hang" {
@@ -558,7 +592,8 @@ test "layout: a line takes the last opportunity that fits; trailing spaces hang"
     // Fits within 1/64 px, without counting the space after it: the space hangs.
     const fits = try f.run(text, fit_64 + 1);
     try expectLines(text, fits, &.{ "aaa aaa ", "aaa" });
-    try testing.expectEqual(fit_64, fits.lines[0].width_64);
+    // The width rounds up to 1/64 px, a glyph position to the nearest: they differ by at most 1.
+    try testing.expect(fits.lines[0].width_64 - fit_64 >= 0 and fits.lines[0].width_64 - fit_64 <= 1);
     try testing.expectEqual(@as(i32, 0), fits.glyphs[fits.lines[1].glyph_start].x_64);
     try testing.expectEqual(fits.lines[0].baseline_64 + 24 * 64, fits.lines[1].baseline_64);
     try testing.expectEqual(@as(i32, 2 * 24 * 64), fits.height_64);
@@ -592,7 +627,8 @@ test "layout: hard breaks end lines and hide their glyph" {
     const one = try f.run("a\nb", unbounded);
     try expectLines("a\nb", one, &.{ "a\n", "b" });
     try testing.expectEqual(Glyph.hidden, one.glyphs[1].id);
-    try testing.expectEqual(one.glyphs[1].x_64, one.lines[0].width_64); // The newline adds no width.
+    // The newline adds no width (the width rounds up, the position to the nearest 1/64 px).
+    try testing.expect(one.lines[0].width_64 - one.glyphs[1].x_64 >= 0 and one.lines[0].width_64 - one.glyphs[1].x_64 <= 1);
 
     const two = try f.run("a\r\n\nb", unbounded);
     try expectLines("a\r\n\nb", two, &.{ "a\r\n", "\n", "b" });
@@ -648,6 +684,13 @@ test "layout: runs follow faces and sizes across spans and lines" {
     // Two spans with the same format and size merge into one run.
     const same = [_]Span{ .{ .end = 3, .format = body, .size_64 = size_16px }, .{ .end = 10, .format = body, .size_64 = size_16px } };
     try testing.expectEqual(@as(usize, 1), (try layout(f.pipeline(), &f.buffers, text, &same, unbounded, f.strut(), .subpixel)).runs.len);
+    // Unless their tags differ (a link next to plain text): each run keeps its span's tag.
+    const tagged = [_]Span{ .{ .end = 3, .format = body, .size_64 = size_16px, .tag = 7 }, .{ .end = 10, .format = body, .size_64 = size_16px } };
+    const split = try layout(f.pipeline(), &f.buffers, text, &tagged, unbounded, f.strut(), .subpixel);
+    try testing.expectEqual(@as(usize, 2), split.runs.len);
+    try testing.expectEqual(@as(u32, 7), split.runs[0].tag);
+    try testing.expectEqual(@as(u32, 3), split.runs[1].glyph_start);
+    try testing.expectEqual(@as(u32, 0), split.runs[1].tag);
 }
 
 /// What any greedy fill must satisfy, checked line by line: lines tile the glyphs and end at cut

@@ -21,9 +21,9 @@ Must-haves (from `PROMPT.md`, do not drop any):
 ## Current status
 M0 done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
 `--render-png` and golden diffs exist. M1 done: the text pipeline draws plain-text paragraphs through the
-quad shader (window and headless, 1×/1.25×/2× goldens). M2 in progress: cmark-gfm → IR → passes, and GitHub's
-style tokens are done; block layout is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All
-commands below work.
+quad shader (window and headless, 1×/1.25×/2× goldens). M2 in progress: cmark-gfm → IR → passes, GitHub's
+style tokens and the block layout skeleton (task 5a: Chrome's rounding, checked box by box against Chromium) are
+done; inline boxes (5b) are next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
@@ -84,10 +84,12 @@ zig build bench -Dbench-window       # also time cold start with real windows (t
 zig build size                       # ReleaseSmall + strip, print binary size
 zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)
+zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes + text lines, chrome-boxes format (dev-only)
+tools/chrome-boxes.sh --width 1125 --scale 1.25 file.md      # Chromium's boxes for GitHub's HTML (inside nix develop)
 tools/gen-ascii-breaks.sh > src/text/ascii_breaks.zig   # regenerate Chrome's ASCII line-break table (dev-only, needs chromium)
 zig run tools/gen_unicode_word.zig -- $U/UnicodeData.txt $U/DerivedCoreProperties.txt > src/md/unicode_word.zig   # slug tables; U = unicode-character-database share/unicode (see the tool header)
 zig-out/bin/mdr --render-png out.png --width 900 [--scale 1.25] file.md   # headless render (Vulkan via lavapipe ok)
-tools/gh-reference.sh file.md        # GitHub's own HTML for side-by-side comparison
+tools/gh-reference.sh [--theme dark] [--refresh] file.md > page.html   # GitHub's HTML in the pinned CSS (cached in tests/reference/)
 ```
 
 ## Workflow for every task

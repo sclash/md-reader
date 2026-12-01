@@ -86,7 +86,7 @@ const Scene = struct {
         scene.scale = scale;
         try scene.system.init();
         errdefer scene.system.deinit();
-        scene.view = try .init(source);
+        try scene.view.init(source);
         errdefer scene.view.deinit();
         scene.list = try .init(scene.counting.allocator());
         errdefer scene.list.deinit(scene.counting.allocator());

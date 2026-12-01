@@ -56,7 +56,7 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** In-memory I/O: `var w: std.Io.Writer = .fixed(buf)` (full buffer → `error.WriteFailed`),
   `w.buffered()` = bytes written; `std.Io.Writer.Allocating.init(gpa)` → `.writer`, `.written()`, `deinit()`.
   `var r: std.Io.Reader = .fixed(bytes)`; `r.readSliceAll(dest)`. Writer helpers: `writeAll`, `writeByte`,
-  `writeInt(T, value, .big)`. `std.mem.writeInt(u32, buf[0..4], v, .big)` / `readInt` for arrays.
+  `writeInt(T, value, .big)`, `splatByteAll(w, byte, n)` (n copies of a byte: indentation; Io/Writer.zig:859). `std.mem.writeInt(u32, buf[0..4], v, .big)` / `readInt` for arrays.
 - **[compiled]** Format specifiers: `{t}` prints an enum tag or error name; `{f}` calls
   `pub fn format(value: T, writer: *std.Io.Writer) std.Io.Writer.Error!void`. `{s:>12}`, `{d:7.2}` work.
 - **[compiled]** `std.log.scoped(.name).err/warn/info/debug(fmt, args)`. Debug builds print `debug`;

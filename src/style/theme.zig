@@ -232,6 +232,51 @@ pub fn tokens(scheme: Scheme) *const Tokens {
     };
 }
 
+/// A colour role as layout names it (DESIGN §6: layout never reads colours, so a theme switch
+/// only redraws). One tag per `Tokens` colour field, same name; `palette` resolves them.
+pub const Paint = enum(u8) {
+    bg_attention_muted,
+    bg_default,
+    bg_muted,
+    bg_neutral_muted,
+    border_accent_emphasis,
+    border_attention_emphasis,
+    border_danger_emphasis,
+    border_default,
+    border_done_emphasis,
+    border_muted,
+    border_neutral_muted,
+    border_success_emphasis,
+    fg_accent,
+    fg_attention,
+    fg_danger,
+    fg_default,
+    fg_done,
+    fg_muted,
+    fg_success,
+    focus_outline,
+};
+
+pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
+
+/// Every paint's colour in `scheme`, indexed by `@intFromEnum(paint)`.
+pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
+    const t = tokens(scheme);
+    var colors: [paint_count]Rgba8 = undefined;
+    inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| colors[index] = @field(t, name);
+    return colors;
+}
+
+test "Paint names every colour token once" {
+    // Every Tokens field but the syntax palette (M6) is a paint, in declaration order.
+    const fields = @typeInfo(Tokens).@"struct".field_names;
+    try std.testing.expectEqual(fields.len - 1, paint_count);
+    inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
+        try std.testing.expectEqualStrings(fields[index], name);
+    }
+    try std.testing.expectEqual(dark.fg_muted, palette(.dark)[@intFromEnum(Paint.fg_muted)]);
+}
+
 /// Resolves the mode to a scheme. `system_scheme` is null when the desktop doesn't report one;
 /// DESIGN §10 says unknown → light.
 pub fn resolve(mode: Mode, system_scheme: ?Scheme) Scheme {

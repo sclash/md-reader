@@ -2,11 +2,12 @@
 //! output, looks glyphs up in the `GlyphCache` (rasterising misses into the CPU atlas pages) and
 //! pushes instances. The upload of what it rasterised is the caller's job (`Atlas.takeDirty`).
 //!
-//! Placement, exactly as tools/atlas_dump.zig draws on the CPU: the pen x is snapped to the
-//! nearest subpixel bin (a quarter pixel when `subpixel`, else a whole pixel), the glyph's
-//! baseline is the paragraph top + `line.baseline_64` + `glyph.y_64` rounded to a pixel, and the
-//! bitmap's top-left is pen + (left, -top). Hidden glyphs (hard breaks) and empty bitmaps (spaces)
-//! push nothing. Nothing allocates.
+//! Placement, as Chrome paints text: the paragraph's origin stays in 1/64 px (layout positions are
+//! fractional at fractional scales), the pen x (origin + glyph x) is snapped to the nearest
+//! subpixel bin (a quarter pixel when `subpixel`, else a whole pixel), the glyph's baseline is
+//! origin + `line.baseline_64` + `glyph.y_64` rounded once to a pixel, and the bitmap's top-left is
+//! pen + (left, -top). Each run draws in `colors[run.tag]` (layout tags runs with their paint).
+//! Hidden glyphs (hard breaks) and empty bitmaps (spaces) push nothing. Nothing allocates.
 //!
 //! A full atlas page (`error.AtlasFull`: the frame needs more distinct glyphs than a page holds,
 //! ≈ 3 500–4 000 distinct 32 px CJK glyphs) skips only the glyphs that miss: glyphs already in the
@@ -32,24 +33,26 @@ pub const Target = struct {
     viewport_height_px: i32,
 };
 
-/// Draws `paragraph` with its top-left at (`x_px`, `top_px`) in the target's pixels. Returns how
-/// many glyphs a full atlas page left out.
-pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_px: i32, top_px: i32, color: draw_list.Rgba8) Error!u32 {
+/// Draws `paragraph` with its top-left at (`x_64`, `top_64`), in the target's physical 1/64 px.
+/// `colors` is indexed by run tag. Returns how many glyphs a full atlas page left out.
+pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_64: i32, colors: []const draw_list.Rgba8) Error!u32 {
     assert(target.epoch >= 1);
     assert(target.viewport_height_px >= 0);
     if (paragraph.lines.len == 0) return 0;
     var skipped: u32 = 0;
-    // M1: one strut per paragraph, so every line box has the same height.
+    // One strut per paragraph, so every line box has the same height.
     const line_height_64 = @divExact(paragraph.height_64, @as(i32, @intCast(paragraph.lines.len)));
     for (paragraph.lines) |line| {
         // Cull with a line height of margin each side: glyphs may overflow their box (emoji).
-        const baseline_px = top_px + roundDiv64(line.baseline_64);
+        const baseline_px = roundDiv64(top_64 + line.baseline_64);
         const margin_px = ceilDiv64(line_height_64);
         if (baseline_px + margin_px <= 0 or baseline_px - margin_px >= target.viewport_height_px) continue;
         for (paragraph.runs[line.run_start..line.run_end]) |run| {
+            assert(run.tag < colors.len);
+            const color = colors[run.tag];
             for (paragraph.glyphs[run.glyph_start..run.glyph_end]) |placed| {
                 if (placed.id == lines.Glyph.hidden) continue;
-                drawGlyph(target, run, placed, x_px, top_px + roundDiv64(line.baseline_64 + placed.y_64), color) catch |err| switch (err) {
+                drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64), color) catch |err| switch (err) {
                     error.AtlasFull => skipped += 1,
                     error.DrawListFull => return error.DrawListFull,
                 };
@@ -59,9 +62,9 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_px: i32, top_
     return skipped;
 }
 
-fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_px: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {
+fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_64: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {
     const bin_64: i32 = if (target.subpixel) 16 else 64;
-    const snapped_64 = @divFloor(placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
+    const snapped_64 = @divFloor(x_64 + placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
     const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
     assert(target.subpixel or bin == 0);
     const glyph = try target.glyphs.get(target.faces, .{
@@ -72,7 +75,7 @@ fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_px: i32, bas
     }, target.epoch);
     const bitmap = glyph.placed;
     if (bitmap.width == 0 or bitmap.height == 0) return;
-    const left_px = x_px + @divFloor(snapped_64, 64) + bitmap.left;
+    const left_px = @divFloor(snapped_64, 64) + bitmap.left;
     const top_px = baseline_px - bitmap.top;
     try target.list.push(.{
         .x_px = @floatFromInt(left_px),
@@ -91,7 +94,7 @@ fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_px: i32, bas
     });
 }
 
-fn roundDiv64(value_64: i32) i32 {
+pub fn roundDiv64(value_64: i32) i32 {
     return @divFloor(value_64 + 32, 64);
 }
 

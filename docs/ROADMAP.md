@@ -3,26 +3,23 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 5 (layout: headings, paragraphs, inline styles, lists, blockquotes, alerts, code, hr, tables,
-footnotes, line breaks), in a fresh session. M2 tasks 1–4 are done: cmark-gfm vendored (`md.cmark`), the bridge
-builds the SoA IR (`md.ir`) and runs the passes (`md.passes`, ADR-024); `zig build ir-dump -- file.md [--html]`
-shows the result; style = `style.theme.tokens(scheme)` (50 colours) + `style.metrics` (CSS units: `_px` at 1×,
-`_em` of the element's own size, bare ratios), pinned github-markdown-css 5.9.0 + GitHub.com overrides (ADR-025).
-Layout must resolve metrics at the display scale in 1/64 px (decide the rounding by measuring Chromium: its
-LayoutUnit is also 1/64 px). Facts measured for layout (DESIGN §6): `th` centred by default, links underlined at
-offset 3.2 px, hr 1 px, checkbox 13 px at margin-left -1.4em, inline code line-height 20.4 px, pre 19.72 px.
-`g-emoji` (1.25em) applies only to VS16 emoji: the bridge doesn't mark them yet. IR facts: an `alert` keeps its
-kind in `Block.attr`; an alert's marker-only first paragraph has `run_len` 0 and renders nothing; a
-`footnote_ref` run's `link` indexes `footnote_defs` (not `links`); a task item's first paragraph starts with a
-`checkbox_*` run; `emoji` runs need a colour-emoji font (fallback, M1 itemizer). Known gaps for M2's side-by-side
-are in DESIGN §18. `layout/plain.zig` and `lines.Buffers.init` are stand-ins until `layoutBlock()`, the layout
-arena and a paragraph limit exist; `drawVisible` should find the first visible block by binary search (§6); the
-bridge hands layout valid UTF-8 (cmark VALIDATE_UTF8 is on) but white space outside `pre` must still be
-collapsed. `mdr` doesn't link `md` yet, so `zig build size` won't show cmark + the 53 KB of pass tables until
-layout uses it (measure then). Note: pipe rows without a header/delimiter row are a plain paragraph, not a table
-(cmark). Open for M3: rasterising a first scroll through CJK text can pass the frame budget (DESIGN §7 "Glyph
-upload"); a document path swapped for a FIFO between `checkDocument`'s stat and the read blocks startup (M3's
-loader replaces that path).
+**Next up:** M2 task 5b (inline boxes), in a fresh session. Task 5 is split into 5a–5e (see M2); 5a is done:
+`src/layout/` lays out the IR with Chrome's LayoutUnit rounding (ADR-026, `units.zig`) into flat `Box`/`Rect`/`Text`
+arrays per top-level block (`document.zig`; colours as `style.theme.Paint`, a run's `tag` is its paint), drawn by
+`render/block_draw.zig`. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
+900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`), compare in `src/layout/layout_test.zig`
+(boxes exact, line widths ± 1/8 px), `zig build layout-dump` to diff by hand, then goldens and a screenshot of
+`tools/gh-reference.sh`'s page. For 5b: inline code needs horizontal padding (0.4em) and a background on each line
+fragment, which `lines.layout` can't express yet (add per-span start/end padding to the pen, and a per-span baseline
+shift for sup/sub); `kbd`/`sup`/`sub` style bits only come from inline HTML (M5), except footnote refs (sup). Facts
+measured for layout (DESIGN §6): links underlined at offset 3.2 px, checkbox 13 px at margin-left -1.4em, inline code
+line-height 20.4 px (verify with the probe: the line-height rule predicts 20.390625), pre 19.72 px (the rule predicts
+19.703125 at 1×). `g-emoji` (1.25em) applies only to VS16 emoji: the bridge doesn't mark them yet. IR facts: an
+`alert` keeps its kind in `Block.attr`; its marker-only first paragraph is skipped by layout; a `footnote_ref` run's
+`link` indexes `footnote_defs`; a task item's first paragraph starts with a `checkbox_*` run. Headless renders stop at
+16 384 px (the README is 29 984 px at 1×: tiling is still open for M2). Open for M3: rasterising a first scroll
+through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO between
+`checkDocument`'s stat and the read blocks startup; cmark's extension registration moves before the workers start.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -229,10 +226,35 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       its declaration. Drift tests read the embedded pin (`src/style/pinned_css.zig`, test-only) and name every
       changed value; both were watched failing on a mutated colour and a mutated metric. `mdr` ReleaseSmall
       unchanged at 289 632 B; goldens unchanged. 8 new tests (`canvasDefault`'s removed).*
-- [ ] Layout: headings, paragraphs, inline styles (bold, italic, strike, code, links, kbd, sup, sub),
-      nested/ordered/task lists (tight and loose), blockquotes, alerts with octicons (vendored SVG paths →
-      `path` primitive), code blocks (monospace, h-scroll), hr, tables (auto layout + h-scroll),
-      footnotes section, line breaks.
+- Layout (headings, paragraphs, inline styles, lists, blockquotes, alerts with octicons, code blocks, hr, tables,
+  footnotes, line breaks), split into five sub-tasks (user's choice, 2026-12-01), one commit each:
+  - [x] 5a. Block skeleton: fragment types, the document stack (prefix sums + binary search), the layout arena;
+        paragraphs, headings, hr, blockquotes, margin collapsing, line breaks; bold/italic/monospace fonts and link
+        colour; `render/block_draw.zig`; `mdr` links `md`. Chromium box probe for the rounding.
+        *Done (ADR-026: Chrome's LayoutUnit rounding, user's choice of the measured option). `tools/chrome-boxes.sh`
+        + `chrome_boxes.js` dump Chromium's boxes and lines (GitHub's HTML, pinned CSS, 1/64 physical px);
+        `tools/gh-reference.sh` (task 7's script, started early) works around `mode=gfm` turning soft breaks into
+        `<br>`. `src/layout/`: `units.zig`, `page.zig` (readme wrapper), `inline.zig` (run assembly, `Collapse`
+        written by Claude at the user's request), `document.zig` (box styles per kind, collapsing flows, nesting
+        limit, flat fragment arrays), `dump.zig` + `zig build layout-dump`; `plain.zig` removed. `lines`: span tags
+        → runs (paint per run), half-leading toward zero (h6 at 1×), widths rounded up. `style.theme.Paint` +
+        `palette`. Result: **at 1× our dump of `m2-blocks.md` is identical to Chromium's; at 1.25× and 2× every box and
+        line position matches to 1/64 px**, widths within 5/64 px (kerning); pixel diff at 1× 0.28 %, glyph edges
+        only. Bench: warm layout of the README 1.99 ms (2.2 µs/block), frame p99 0.42 ms, 0 allocations, cold start
+        45.7 ms; `mdr` ReleaseSmall 588 008 B (was 289 632: cmark, pass tables and layout now linked). 9 new tests,
+        including the Chromium comparison at three scales, the height limit and 128-deep quotes (that test found an
+        exponential margin recursion, fixed). Goldens: `m2-blocks` added; `empty` and `m1-mixed-scripts` changed
+        (page padding 32 → 45 px, autolinks coloured), inspected.*
+  - [ ] 5b. Inline boxes: inline code background and padding, link underline (offset 3.2 px), strike, footnote
+        refs as `sup` `[n]`, kbd, sub, VS16 emoji at 1.25em (the bridge must mark them). Needs inline padding and
+        baseline shifts in `text/lines.zig`.
+  - [ ] 5c. Lists: disc/circle/square bullets (Chrome paints them as shapes), decimal/roman/alpha numbers,
+        tight and loose (`li > p` margins collapse through `li`), nesting, task checkboxes.
+  - [ ] 5d. Code blocks (no wrap, tab stops, horizontal scroll: needs clipping, the quad pipeline has none),
+        alerts with the title row and octicons (decide: `path` pipeline vs rasterising into the mask atlas),
+        footnotes section (12 px, rule, back-links `↩`).
+  - [ ] 5e. Tables: auto layout (min/max-content per column), horizontal scroll, zebra rows, borders, centred
+        headers.
 - [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
 - [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
       overrides, DESIGN §16). Fill DESIGN §18.

@@ -1,11 +1,12 @@
-//! One open document and what it takes to draw it (M1: one window, plain-text paragraphs).
-//! The control plane's side of rendering: it owns the text system and the laid-out document,
-//! decides when to lay out again (width or scale changed) and asks the data plane
-//! (`layout.plain`, `render.text_draw`) to do the work. M2 replaces the plain document with the
-//! IR; M4 splits this into `Doc` and `View` (DESIGN §9).
+//! One open document and what it takes to draw it (M2: one window). The control plane's side of
+//! rendering: it owns the text system, the document's IR and its layout, decides when to lay out
+//! again (width or scale changed) and asks the data plane (`md`, `layout`, `render.block_draw`) to
+//! do the work. M3 moves parsing to workers; M4 splits this into `Doc` and `View` (DESIGN §9).
 const std = @import("std");
 const limits = @import("limits");
+const core = @import("core");
 const fonts = @import("fonts");
+const md = @import("md");
 const text = @import("text");
 const layout = @import("layout");
 const render = @import("render");
@@ -15,12 +16,6 @@ const platform = @import("platform");
 const gpu = platform.gpu;
 const assert = std.debug.assert;
 const log = std.log.scoped(.view);
-
-/// GitHub's body text: 16 px at line-height 1.5, 16 px between paragraphs. M1 margins: 32 px.
-const body_css_px = 16;
-const line_height_css_px = 24;
-const paragraph_gap_css_px = 16;
-pub const margin_css_px = 32;
 
 /// The text pipeline's long-lived state (DESIGN §5), created once at startup. It must not move
 /// after `init`: the face table points at the font set.
@@ -74,7 +69,7 @@ pub const Footprint = struct {
 
     pub fn of(system: *const TextSystem, view: *const DocumentView) Footprint {
         var arena_bytes = system.memo.arena.usedBytes() + system.shapes.arena.usedBytes() + system.glyphs.arena.usedBytes() +
-            view.document.arena.usedBytes();
+            view.document.arena.usedBytes() + view.ir_arena.usedBytes() + view.strings.usedBytes() + view.parse_arena.usedBytes();
         for (&system.glyphs.pages) |*page| arena_bytes += page.arena.usedBytes();
         return .{ .arena_bytes = arena_bytes, .faces_opened = system.faces.openedCount() };
     }
@@ -98,64 +93,76 @@ pub const Shortfall = struct {
 const dirty_rects_max = limits.glyph_atlas_px / 4;
 
 pub const DocumentView = struct {
-    document: layout.plain.Document,
-    /// The width (physical px) and scale of the current layout; 0 before the first one.
+    /// cmark's tree for one parse; reset once the bridge has copied it into the IR.
+    parse_arena: core.BoundedArena,
+    ir_arena: core.BoundedArena,
+    strings: core.BoundedArena,
+    /// Points at the arenas above: the view must not move after `init`.
+    doc: md.ir.Doc,
+    document: layout.Document,
+    /// The window width (physical px) and scale of the current layout; 0 before the first one.
     laid_width_px: u32 = 0,
     laid_scale: f32 = 0,
+    page: layout.Page = undefined,
     /// Frame number, the atlas epoch: ≥ 1 once a frame was built.
     epoch: u32 = 0,
     dirty_atlas: [2][dirty_rects_max]text.atlas.Rect = undefined,
     dirty_gpu: [2][dirty_rects_max]gpu.Rect = undefined,
 
-    pub fn init(source: []const u8) layout.plain.Document.InitError!DocumentView {
-        return .{ .document = try .init(source) };
+    pub const InitError = core.BoundedArena.InitError || error{ ArenaCapacity, DocumentTooComplex, OutOfMemory };
+
+    /// Parses `source` (which must outlive the view) into the IR and reserves its layout, in place.
+    pub fn init(view: *DocumentView, source: []const u8) InitError!void {
+        view.* = .{ .parse_arena = undefined, .ir_arena = undefined, .strings = undefined, .doc = undefined, .document = undefined };
+        view.parse_arena = try .init(limits.parse_arena_bytes);
+        errdefer view.parse_arena.deinit();
+        view.ir_arena = try .init(limits.ir_arena_bytes);
+        errdefer view.ir_arena.deinit();
+        view.strings = try .init(limits.ir_strings_bytes);
+        errdefer view.strings.deinit();
+        // Idempotent; cmark's registry isn't thread-safe, and this is the only parsing thread until
+        // M3's workers (which must register before they start).
+        md.cmark.registerExtensions();
+        const tree = try md.cmark.parse(&view.parse_arena, source);
+        view.doc = try md.bridge.build(&view.ir_arena, &view.strings, source, tree);
+        errdefer view.doc.deinit();
+        // The IR copied what it needs: cmark's tree goes, and its pages go back to the OS.
+        view.parse_arena.reset(0);
+        view.document = try .init(&view.doc);
     }
 
     pub fn deinit(view: *DocumentView) void {
         view.document.deinit();
+        view.doc.deinit();
+        view.strings.deinit();
+        view.ir_arena.deinit();
+        view.parse_arena.deinit();
         view.* = undefined;
     }
 
     pub const LayoutError = error{ ShapeFailed, TooManyGlyphs };
 
-    /// Lays the document out again if the content width or the scale changed. Returns the
-    /// height of what was laid out, including both margins, in physical px. A document taller than
-    /// `limits.layout_height_px_max` at this width is laid out up to there and the rest is left
+    /// Lays the document out again if the window width or the scale changed. Returns the height of
+    /// the page (the laid-out blocks and the wrapper's padding), in physical px. A document taller
+    /// than `limits.layout_height_px_max` at this width is laid out up to there and the rest is left
     /// out, with a warning (a limit is never silent); the view still draws what fits.
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
         if (width_px != view.laid_width_px or scale != view.laid_scale) {
-            const margin_px = marginPx(scale);
-            // At least one pixel of text width, however narrow the window.
-            const content_px = @max(@as(i64, width_px) - 2 * @as(i64, margin_px), 1);
-            view.document.layout(system.pipeline(), @intCast(content_px * 64), bodyStyle(system, scale)) catch |err| switch (err) {
-                error.DocumentTooTall => log.warn("the document is taller than {d} px at {d} px wide: the last {d} of its {d} paragraphs are left out", .{
-                    limits.layout_height_px_max,           width_px,
-                    view.document.paragraphCount() - view.document.laidCount(), view.document.paragraphCount(),
+            view.page = .init(width_px, scale);
+            view.document.layout(&view.doc, system.pipeline(), view.page.content_width_64, scale) catch |err| switch (err) {
+                error.DocumentTooTall => log.warn("the document is taller than {d} px at {d} px wide: the last {d} of its {d} top-level blocks are left out", .{
+                    limits.layout_height_px_max,                                     width_px,
+                    layout.Document.topLevelCount(&view.doc) - view.document.laid_count, layout.Document.topLevelCount(&view.doc),
                 }),
-                error.ParagraphTooTall => unreachable, // `Document.layout` maps it to DocumentTooTall.
                 error.ShapeFailed, error.TooManyGlyphs => |other| return other,
             };
             view.laid_width_px = width_px;
             view.laid_scale = scale;
         }
         assert(view.document.height_64 <= @as(i64, limits.layout_height_px_max) * 64);
-        return 2 * marginPx(view.laid_scale) + @as(u32, @intCast(@divFloor(view.document.height_64 + 63, 64)));
-    }
-
-    /// GitHub's body text at `scale` (physical px), as every paragraph is laid out in M1.
-    pub fn bodyStyle(system: *TextSystem, scale: f32) layout.plain.Style {
-        assert(scale > 0);
-        const size_64 = to64(body_css_px, scale);
-        const line_height_64: i32 = @intCast(to64(line_height_css_px, scale));
-        const body_font = system.faces.font(fonts.FontSet.primaryId(.body, .regular));
-        return .{
-            .size_64 = size_64,
-            .line_height_64 = line_height_64,
-            .gap_64 = @intCast(to64(paragraph_gap_css_px, scale)),
-            .strut = .init(body_font, size_64, line_height_64),
-            .positioning = .forScale(scale),
-        };
+        const page_64: i64 = 2 * @as(i64, view.page.padding_64) + view.document.height_64;
+        return @intCast(@divFloor(page_64 + 63, 64));
     }
 
     /// Builds the frame's draw list and collects the atlas rectangles it rasterised. Nothing
@@ -185,7 +192,6 @@ pub const DocumentView = struct {
         view.epoch += 1;
         list.reset();
         shortfall.* = .{};
-        const margin_px: i32 = @intCast(marginPx(viewport.scale));
         const target: render.text_draw.Target = .{
             .list = list,
             .glyphs = &system.glyphs,
@@ -195,18 +201,12 @@ pub const DocumentView = struct {
             .subpixel = viewport.scale > 1 and viewport.scale < 2,
             .viewport_height_px = @intCast(viewport.size.height_px),
         };
-        const ink = style.theme.tokens(viewport.scheme).fg_default;
-        const color: render.draw_list.Rgba8 = .{ .r = ink.r, .g = ink.g, .b = ink.b, .a = ink.a };
-        for (0..view.document.laidCount()) |index| {
-            const paragraph, const top_64 = view.document.paragraph(index);
-            const top_px = margin_px + @divFloor(top_64, 64) - viewport.scroll_px;
-            if (top_px >= target.viewport_height_px) break;
-            if (top_px + @divFloor(paragraph.height_64 + 63, 64) <= 0) continue;
-            shortfall.glyphs_skipped += render.text_draw.drawParagraph(target, paragraph, margin_px, top_px, color) catch {
-                shortfall.draw_list_full = true;
-                break;
-            };
-        }
+        const colors = paletteOf(viewport.scheme);
+        const origin_y_64 = view.page.padding_64 - viewport.scroll_px * 64;
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, &view.document, view.page.content_x_64, origin_y_64, &colors) catch blk: {
+            shortfall.draw_list_full = true;
+            break :blk 0;
+        };
     }
 
     fn takeDirty(view: *DocumentView, system: *TextSystem, which: text.glyph_cache.Page) gpu.Page {
@@ -225,36 +225,23 @@ pub const DocumentView = struct {
     }
 };
 
-pub fn marginPx(scale: f32) u32 {
-    return @intFromFloat(@round(margin_css_px * scale));
+/// The theme's colour for every layout paint, as the draw list stores colours.
+fn paletteOf(scheme: style.theme.Scheme) [style.theme.paint_count]render.draw_list.Rgba8 {
+    var colors: [style.theme.paint_count]render.draw_list.Rgba8 = undefined;
+    for (style.theme.palette(scheme), &colors) |from, *to| to.* = .{ .r = from.r, .g = from.g, .b = from.b, .a = from.a };
+    return colors;
 }
 
-/// CSS px at `scale` in physical 1/64 px.
-fn to64(css_px: comptime_int, scale: f32) u32 {
-    return @intFromFloat(@round(@as(f32, css_px) * scale * 64));
-}
-
-test "a document taller than the layout limit keeps the paragraphs that fit" {
+test "the page height covers the laid-out blocks and the wrapper's padding" {
     var system: TextSystem = undefined;
     try system.init();
     defer system.deinit();
-    var view: DocumentView = try .init("one\n\ntwo\n\nthree");
+    var view: DocumentView = undefined;
+    try view.init("one\n\ntwo\n\nthree");
     defer view.deinit();
-    var tall = DocumentView.bodyStyle(&system, 1);
-    // Line boxes of 40 % of the limit: two paragraphs fit, the third would pass it.
-    tall.strut.line_height_64 = @intCast(@as(i64, limits.layout_height_px_max) * 64 * 2 / 5);
-    tall.gap_64 = 0;
-    try std.testing.expectError(error.DocumentTooTall, view.document.layout(system.pipeline(), 900 * 64, tall));
-    try std.testing.expectEqual(@as(usize, 2), view.document.laidCount());
-    try std.testing.expectEqual(2 * tall.strut.line_height_64, view.document.height_64);
-    // A normal layout lays out all three again.
-    try view.document.layout(system.pipeline(), 900 * 64, DocumentView.bodyStyle(&system, 1));
-    try std.testing.expectEqual(@as(usize, 3), view.document.laidCount());
-}
-
-test to64 {
-    try std.testing.expectEqual(@as(u32, 1024), to64(16, 1));
-    try std.testing.expectEqual(@as(u32, 1280), to64(16, 1.25));
-    try std.testing.expectEqual(@as(u32, 3072), to64(24, 2));
-    try std.testing.expectEqual(@as(u32, 40), marginPx(1.25));
+    // Three 24 px paragraphs with 16 px between them, 45 px of padding above and below.
+    try std.testing.expectEqual(@as(u32, 45 + 3 * 24 + 2 * 16 + 45), try view.ensureLayout(&system, 900, 1));
+    try std.testing.expectEqual(@as(u32, 3), view.document.laid_count);
+    // At 1.25× (56.25 px padding, 30 px lines, 20 px gaps): 112.5 + 130 = 242.5 → 243.
+    try std.testing.expectEqual(@as(u32, 243), try view.ensureLayout(&system, 1125, 1.25));
 }

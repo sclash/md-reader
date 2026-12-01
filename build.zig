@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "limits", .module = fast.limits },
         .{ .name = "md", .module = fast.md },
         .{ .name = "text", .module = fast.text },
+        .{ .name = "fonts", .module = fast.fonts },
         .{ .name = "layout", .module = fast.layout },
         .{ .name = "render", .module = fast.render },
         .{ .name = "platform", .module = fast.platform },
@@ -150,6 +151,19 @@ pub fn build(b: *std.Build) void {
     ir_dump_run.setCwd(b.path("."));
     ir_dump_run.has_side_effects = true;
     b.step("ir-dump", "Parse + bridge a document and print its IR dump or debug HTML (dev-only)").dependOn(&ir_dump_run.step);
+
+    // zig build layout-dump -- <file.md> [--width 900] [--scale 1]: dev-only, our boxes in the
+    // format of tools/chrome-boxes.sh, to diff against Chromium's.
+    const layout_dump_tool = addTool(b, "layout-dump", "tools/layout_dump.zig", .ReleaseSafe, &.{
+        .{ .name = "limits", .module = fast.limits },
+        .{ .name = "layout", .module = fast.layout },
+        .{ .name = "app", .module = fast.app },
+    });
+    const layout_dump_run = b.addRunArtifact(layout_dump_tool);
+    layout_dump_run.addPassthruArgs();
+    layout_dump_run.setCwd(b.path("."));
+    layout_dump_run.has_side_effects = true;
+    b.step("layout-dump", "Lay out a document and print its boxes like tools/chrome-boxes.sh (dev-only)").dependOn(&layout_dump_run.step);
 
     // zig build size: ReleaseSmall + strip, print the size against the 3 MB budget.
     const small = createModules(b, target, .ReleaseSmall, true, shaders, gemoji);
@@ -228,31 +242,6 @@ fn createModules(
             .{ .name = "c_ft", .module = c_ft },
         },
     });
-    const render = b.createModule(.{
-        .root_source_file = b.path("src/render/render.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{
-            .{ .name = "limits", .module = limits },
-            .{ .name = "text", .module = text },
-        },
-    });
-    const platform = b.createModule(.{
-        .root_source_file = b.path("src/platform/platform.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "limits", .module = limits },
-            .{ .name = "core", .module = core },
-            .{ .name = "c_sdl", .module = c_sdl },
-            .{ .name = "render", .module = render },
-        },
-    });
-    // SPIR-V embedded with `@embedFile("<name>")`: each anonymous import's root is a generated .spv.
-    for (shaders.names, shaders.spirv) |name, spirv| platform.addAnonymousImport(name, .{ .root_source_file = spirv });
     const style = b.createModule(.{
         .root_source_file = b.path("src/style/style.zig"),
         .target = target,
@@ -272,9 +261,45 @@ fn createModules(
         .imports = &.{
             .{ .name = "limits", .module = limits },
             .{ .name = "core", .module = core },
+            .{ .name = "md", .module = md },
+            .{ .name = "fonts", .module = fonts },
             .{ .name = "text", .module = text },
+            .{ .name = "style", .module = style },
         },
     });
+    // Test-only: a fixture and Chromium's boxes for it (src/layout/layout_test.zig).
+    for ([_][2][]const u8{
+        .{ "m2-blocks.md", "tests/fixtures/m2-blocks.md" },
+        .{ "m2-blocks@1x.boxes", "tests/reference/m2-blocks@1x.boxes" },
+        .{ "m2-blocks@1.25x.boxes", "tests/reference/m2-blocks@1.25x.boxes" },
+        .{ "m2-blocks@2x.boxes", "tests/reference/m2-blocks@2x.boxes" },
+    }) |file| layout.addAnonymousImport(file[0], .{ .root_source_file = b.path(file[1]) });
+    const render = b.createModule(.{
+        .root_source_file = b.path("src/render/render.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "text", .module = text },
+            .{ .name = "layout", .module = layout },
+        },
+    });
+    const platform = b.createModule(.{
+        .root_source_file = b.path("src/platform/platform.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "c_sdl", .module = c_sdl },
+            .{ .name = "render", .module = render },
+        },
+    });
+    // SPIR-V embedded with `@embedFile("<name>")`: each anonymous import's root is a generated .spv.
+    for (shaders.names, shaders.spirv) |name, spirv| platform.addAnonymousImport(name, .{ .root_source_file = spirv });
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/app.zig"),
         .target = target,
@@ -288,6 +313,7 @@ fn createModules(
             .{ .name = "style", .module = style },
             .{ .name = "render", .module = render },
             .{ .name = "fonts", .module = fonts },
+            .{ .name = "md", .module = md },
             .{ .name = "text", .module = text },
             .{ .name = "layout", .module = layout },
         },

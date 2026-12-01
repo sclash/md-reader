@@ -51,6 +51,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 023 | **cmark-gfm memory: arena through a thread-local `cmark_mem`, size-header realloc, `longjmp` on exhaustion** (M2 task 1) | `cmark_mem` carries no context pointer, and cmark never checks its allocator for failure (it writes through the calloc/realloc result). Measured expansion: 17.6× for the 57 KB README, up to 328× for pathological input (dense tables), so no reservation provably covers 32 MiB of the worst input | `src/md/cmark.zig`: the callbacks read a thread-local arena set for each allocating call; every block carries a 16 B size header (realloc gets no old size); free is a no-op. `parse` and `Iterator.init` call `setjmp` **in their own frame** (jumping into a wrapper frame that already returned is undefined behaviour — observed as garbage return values) and return `error.ArenaCapacity` when the arena exhausts: the explicit "document too complex" limit, `parse_arena_bytes` = 2 GiB. One-time extension registration allocates a few structs with the system allocator, before workers start. Tarball 0.29.0.gfm.14 pinned in `build.zig.zon`, compiled with zig cc; the renderers compile but the linker drops them |
 | 024 | **Task-3 transforms split between the bridge and `passes.zig`; build-time gemoji table; generated Unicode slug tables** (M2 task 3, user's choice of the measured/recommended options) | Emoji splits one text run into several and the checkbox state exists only in the cmark tree (cmark eats `[ ]`), so both are emitted by the bridge as runs are appended (a post-pass would rebuild the SoA run list). Alerts, footnote resolution and slugs only read or narrow the IR → `src/md/passes.zig`, run at the end of `bridge.build`. Shortcodes: gemoji v4.1.0 pinned in `build.zig.zon`, turned into a packed sorted table by the host tool `tools/gen_gemoji.zig` at build time (comptime JSON parse rejected for build time; ≈ 42 KB). Slugs: exact GitHub `\\p{Word}` + simple lowercase from a checked-in generated `src/md/unicode_word.zig` (`tools/gen_unicode_word.zig`, Unicode 17; ≈ 9 KB) so `md` needs no C library. Both tables measured together at 53 KB in ReleaseSmall. |
 | 025 | **Style = pinned github-markdown-css 5.9.0 + the GitHub.com overrides; hand-readable tables checked against the pin by tests** (M2 task 4, user's choice of the recommended options) | The npm stylesheet is a generated snapshot of GitHub's CSS. Chromium computed styles of the same GitHub HTML (≈ 140 properties, 2026-12-01) under the pin and under GitHub.com's live stylesheets (`primer`, `global`, `github`, in page order) differ in exactly 3 places: GitHub.com **underlines links** (`<html data-a11y-link-underlines="true">` is the default, also on Gist; the generator drops that attribute selector, so the pin's later `a { text-decoration: none }` wins), **hr is 1 px** (pin: `.25em`), and **`g-emoji` is 1.25em** (pin: 1em; GitHub wraps only VS16 emoji in `<g-emoji>`). Colours: 49 of 50 tokens per scheme equal GitHub.com's resolved values; the pin's `--color-prettylights-syntax-invalid-illegal-bg` refers to a `--bgColor-danger-muted` it never defines (GitHub.com: light `#ffebe9`, dark `#f851491a`). "GitHub's rendering is the spec" → GitHub.com wins those 4 | npm tarball pinned in `build.zig.zon`; `src/style/theme.zig` (50 colours × light/dark, `css_version`) and `src/style/metrics.zig` (CSS units: `_px`, `_em`, ratios; layout resolves them because the em base changes in footnotes and headings) are literals. Tests read the embedded pin (`src/style/pinned_css.zig`, test-only, so `mdr` doesn't grow) and fail naming every colour or declaration that differs, and also fail if an overridden pin value changes (the override may then be redundant). A pin bump = edit the URL/hash, fix what the tests name, re-check the 4 overrides against GitHub.com. `tools/gh-reference.sh` (M2 task 7) must apply the same overrides so references match GitHub.com |
+| 026 | **Layout in Blink's LayoutUnits: Chrome's rounding at every display scale** (M2 task 5a, user's choice of the measured option), settles §6's "decide the rounding by measuring Chromium" | Measured with `tools/chrome-boxes.sh` (GitHub's HTML under the pinned CSS, Chromium 158) on `m2-blocks.md` at 1×, 1.25× and 2×: positions stay fractional in 1/64 *physical* px (page padding 56.25 px at 1.25×); a length truncates to 1/64 (h1's .3em padding at 2× = 19.1875, not 19.203125); a font size rounds to 1/64 and a unitless line height truncates size × ratio (h6 = 16.984375 px at 1× but 34 at 2×); border widths snap to whole device px (floor, ≥ 1); half-leading divides toward zero, then floors (h6 at 1×: −1 px, not −2); a text fragment's width rounds up. Whole-pixel rounding instead drifts ≈ 1.9 px by the end of that fixture at 1.25×, ≈ 0.25 px more per h3. Both cost the same integer ops | `src/layout/units.zig`, `lines.Strut` (half-leading), `lines.Line.width_64` (rounded up). Rect edges and glyph baselines round only when drawn (`render/block_draw.zig`, `text_draw.zig`), as Chrome snaps when painting. `layout_test.zig` checks our dump against Chromium's at the three scales: every box and every line's y, height and x equal to 1/64 px, widths within 1/8 px (kerning, §18). At 1× the dumps are identical |
 
 ---
 
@@ -104,6 +105,7 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `shape_item_bytes_max` / `shape_glyphs_max` | 4096 / 8192 | one shaped word; longer words and clusters are cut |
 | `shape_cache_bytes` | 8 MiB | shape cache ring, ≈ 28 k Latin words (the 57 KB README needs 0.75 MiB) |
 | `layout_height_px_max` | 2²⁴ px | a laid-out document (and a paragraph): positions are i32 in 1/64 px. Past it the rest isn't laid out, with a warning (M1 review: an `a\n\n` × 900 000 file overflowed at 900 px) |
+| `layout_nesting_max` | 64 | containers nested deeper are laid out flat (their leaf blocks stacked at that depth): layout recurses once per level and cmark doesn't limit `>` nesting |
 | `image_cache_bytes` / `gpu_texture_bytes` | 256 MiB / 256 MiB | LRU |
 | `image_encoded_bytes_max` / `image_pixels_max` | 32 MiB / 64 MP | downscale on decode |
 | `display_scale_min` / `display_scale_max` | 0.25 / 4 | `--scale` outside is refused; a desktop scale outside is clamped, with a warning |
@@ -416,6 +418,32 @@ tests). Summary (all verified against Chromium computed styles of GitHub's HTML)
 
 **Box model:** vertical stacking with simplified CSS margin collapsing (adjacent siblings → max).
 
+**Implemented (M2 task 5a, `src/layout/`).** Units and rounding are Blink's (ADR-026, `units.zig`): every length is
+CSS px × scale in 1/64 physical px. `page.zig` is the readme wrapper (980 px max, centred, 45/15 px padding at
+768 CSS px). `document.zig` lays out each top-level block relative to its own top-left (x from the content box), into
+flat arrays: `Box` (every laid IR block: hit-testing later, the dump now), `Rect` (backgrounds, borders, rules: a
+`Paint` and an optional radius), `Text` (a leaf block's lines; each run's tag is its `Paint`), `Laid` (a top-level
+block's prefix-summed `top_64` and its slices). Per kind, `boxStyle` resolves margins, padding, borders and the
+inherited colour/size from `style.metrics`. A flow stacks children with collapsing margins: siblings take the larger
+margin; a first child's top (last child's bottom) margin passes through a parent without padding or border on that
+side (`edgeMargin` walks the chain of first/last children; a recursion into both chains was exponential); GitHub's
+`>:first-child`/`>:last-child` zeroing applies in the document, quotes and alerts; the page padding keeps the root's
+edge margins inside. `inline.zig` assembles a leaf block's text from its runs: CSS `white-space: normal` collapsing
+(`Collapse`: a sequence keeps its first space, so the space stays in the earlier run; dropped at the start and after a
+hard break; NBSP is text), soft break → space, hard break → LF, `footnote_ref` → `[n]`; one span per change of font
+(body/mono × bold/italic), size (inline code 85 %, except in headings) or paint (links → `fg_accent`). Fonts per
+run, then `lines.layout` with the block's strut. Exact in 5a: paragraphs, headings (sizes, weight 600, h1/h2 padding
+and 1 px `border_muted` rule, h6 muted), hr, blockquotes (nested; border and padding in em, muted text), line breaks.
+Stand-ins until 5b–5e: lists (indent, no markers), code blocks (muted rounded box, monospace, preformatted but
+wrapped), alerts (coloured rule and padding, no title), tables (rows and cells stacked), footnote definitions, HTML
+blocks (their source as a paragraph, M5). Memory: one arena per document, every bound computed by `init` from the IR
+(glyphs ≤ 2 per assembled byte + one shaped word, runs ≤ bytes + glyphs, ≤ 3 rects per block); `layout` reuses it.
+Measured (`zig build bench`, 57 KB README at 830 px): warm layout 1.99 ms at 1×, 1.95 ms at 1.25× (40 ns/byte,
+2.2 µs per block; M1's plain paragraphs took 2.0–2.4 ms). `render/block_draw.zig` finds the first block in view by
+binary search (`Document.firstBelow`), draws its rects with edges rounded to pixels (Chrome's `ToPixelSnappedRect`)
+and its text from a 1/64 px origin (the baseline rounds once), colours from `style.theme.palette(scheme)` indexed by
+`Paint`.
+
 **`layoutBlock(ir, block, content_width_px, scale, style, caches) → LayoutBlock`** is pure, deterministic and
 thread-safe. Output: `height_px`, lines, fragments (glyph runs, rects, images, paths, math boxes), and a hit index.
 Layout never reads colours, so a theme change only redraws (§10).
@@ -464,8 +492,8 @@ background. The scroll anchor keeps the view stable while refining.
   used bytes of every arena of the text system and the document, and the faces opened), since none of those
   structures holds an allocator (M1 review: the counter alone couldn't fail). FreeType's own mallocs while
   rasterising a new glyph are ADR-005's flagged exception. `zig build bench` checks the same while scrolling.
-  `drawVisible` walks the paragraphs from the top (§6 asks for a binary search: M2's block layout; measured fine
-  for M1, 0.9 ms p99 at 4K on 380 000 paragraphs). A full atlas page skips only the glyphs that miss (cached ones still draw) and
+  `drawVisible` finds the first block in view by binary search on the prefix-summed tops (M2 task 5a; M1 walked
+  the paragraphs from the top: 0.9 ms p99 at 4K on 380 000 paragraphs). A full atlas page skips only the glyphs that miss (cached ones still draw) and
   logs the count (user's choice: skip and report; measured: a page holds 3 500–4 000 distinct 32 px CJK glyphs in
   one frame, a 4K screen at 2× ≈ 4 900 CJK positions, so only near-all-distinct screens overflow).
 - **Frame CPU (M1 task 6, `zig build bench`, enforced):** in-process on the boot GPU, a 3840×2160 offscreen target,
@@ -759,6 +787,14 @@ centred block (very common in READMEs).
 - **GitHub references:** `tools/gh-reference.sh` → `gh api markdown -f mode=gfm` → wrapped in the pinned CSS plus the
   ADR-025 overrides (link underline, 1 px hr, 1.25em `g-emoji`, `--bgColor-danger-muted`) on an
   `<html data-a11y-link-underlines="true">` page → screenshot via Playwright MCP (or headless chromium). Differences we accept are listed in §18.
+  Only `mode=gfm` has task lists, alerts and GitHub's footnotes markup, but it is the *comment* renderer: every soft
+  break becomes `<br>` (`mode=markdown` keeps them as spaces but drops task lists and alerts). So the script first
+  rewrites real hard breaks as a literal `<br>`, then turns every `<br>` GitHub puts at a line end back into a
+  newline (rule and limits in the script). GitHub's HTML is cached in `tests/reference/<name>.gh.html` (`--refresh`).
+- **Box comparisons (M2):** `tools/chrome-boxes.sh` dumps Chromium's block boxes and text lines (`chrome_boxes.js`:
+  physical px at 1/64, the body sized to `--width` because headless windows come out a few px off) and
+  `zig build layout-dump` prints ours in the same format. Committed dumps (`tests/reference/<name>@<scale>x.boxes`)
+  are compared by `src/layout/layout_test.zig`: boxes exact, text lines exact but for width (1/8 px).
 - **Benchmarks:** parse MB/s, IR build, shaping MB/s, layout µs per block, frame CPU, cold start
   (`--first-frame-and-exit`), edit-to-photon (inject `BUFFER`, timestamp → present), binary size, RSS.
   Since M1 (`tools/bench*.zig`, on `tests/bench/nixpkgs-readme.md`): core micro-benchmarks, the text stages
@@ -799,6 +835,17 @@ Passes (M2 task 3):
 - Slugs use the simple lowercase mapping: `İ` (U+0130) → `i`, where Ruby's full mapping gives `i̇`.
 - A task item whose first child is not a paragraph (e.g. a code block) shows no checkbox.
 - Tables carry columns + alignments; a cell's header-ness and spans wait for the table layout task.
+
+Layout (M2 task 5a, against `tools/chrome-boxes.sh` and screenshots of the reference page):
+- Boxes and line positions match Chromium to 1/64 px at 1×, 1.25× and 2× (ADR-026). Line widths differ by up to
+  5/64 px at 1.25× and 2× on lines with many kerned pairs or font switches (the kerning items below).
+- Glyph anti-aliasing differs at the edges: 0.28 % of the pixels of `m2-blocks.md` at 1×, all on glyphs (ADR-021).
+- Not yet drawn (task 5b): link underlines, strike, inline code backgrounds and padding, kbd boxes, sup/sub
+  (footnote references show `[n]` at body size). Stand-ins until 5c–5e: lists without markers or checkboxes, code
+  blocks that wrap (no tab stops, no horizontal scroll), alerts without their title row, tables as stacked cells, the
+  footnotes section without its rule and back-links. HTML blocks show their source as a paragraph and images their
+  alt text (M5).
+- A line feed between two CJK characters becomes a space (CSS Text 3 removes some; Chrome not compared yet).
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - A soft hyphen (U+00AD) breaks without showing a hyphen (Chrome shows one).

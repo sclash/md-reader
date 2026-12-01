@@ -1,6 +1,18 @@
-//! Layout (DESIGN §6). M1 holds only the plain-text stand-in; M2 adds `layoutBlock()` over the IR.
-pub const plain = @import("plain.zig");
+//! Layout (DESIGN §6): the IR → boxes, rects and laid-out text in physical 1/64 px, with Chrome's
+//! rounding. Pure data plane: `app/` decides when to lay out, `render/` draws the result.
+pub const units = @import("units.zig");
+pub const Units = units.Units;
+pub const inline_text = @import("inline.zig");
+pub const document = @import("document.zig");
+pub const Document = document.Document;
+pub const Page = @import("page.zig").Page;
+pub const dump = @import("dump.zig");
 
 test {
-    _ = plain;
+    _ = units;
+    _ = inline_text;
+    _ = document;
+    _ = @import("page.zig");
+    _ = dump;
+    _ = @import("layout_test.zig");
 }

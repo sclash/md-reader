@@ -82,6 +82,11 @@ pub const image_pixels_max: u64 = 64_000_000;
 /// ≈ 700 k lines of 24 px: a 32 MiB document of short paragraphs, or a window 1 px wide, can pass it;
 /// what's past it isn't laid out, and the view says so.
 pub const layout_height_px_max: u32 = 1 << 24;
+/// Containers (quotes, lists, alerts) nested deeper than this are laid out flat: the leaf blocks of
+/// their subtree stack at that depth, without more indents (as Chromium's HTML parser reparents
+/// elements past 512 levels). Layout recurses once per level, so this bounds its stack (each level
+/// ≈ 0.5 KB). cmark puts no limit on `>` nesting.
+pub const layout_nesting_max: u32 = 64;
 
 // Rendering.
 /// Device pixel ratio, from the desktop or `--scale`. Below 1/4 a 16 px body would be under 4 px

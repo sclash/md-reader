@@ -1,12 +1,14 @@
-//! `zig build bench`, text section: each stage of the text pipeline (DESIGN §5) timed over a
-//! whole document, laid out as M1 does (`layout.plain`: collapsed paragraphs of body text) at a
-//! fixed content width, so the numbers don't depend on a window. Each row is the median of
+//! `zig build bench`, text section: each stage of the text pipeline (DESIGN §5) timed over the
+//! text of every leaf block of a document (assembled from the IR as layout does, set as body
+//! text), then the whole block layout (`layout.Document`) at a fixed content width, so the
+//! numbers don't depend on a window. Each row is the median of
 //! `passes` passes over the document. No budgets: the rows track the estimates in each module's
 //! header comment (AGENTS.md budgets cover cold start and frames, in bench_frame.zig).
 //! Dev-only, never shipped.
 const std = @import("std");
 const core = @import("core");
 const text = @import("text");
+const fonts = @import("fonts");
 const layout = @import("layout");
 const app = @import("app");
 const limits = @import("limits");
@@ -24,31 +26,33 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     var system: TextSystem = undefined;
     try system.init();
     defer system.deinit();
-    var document: layout.plain.Document = try .init(source);
-    defer document.deinit();
-    const paragraphs = try arena.alloc([]const u8, document.paragraphCount());
-    var start: u32 = 0;
-    for (document.ends, paragraphs) |end, *paragraph| {
-        paragraph.* = document.text[start..end];
-        start = end;
+    const view = try arena.create(DocumentView);
+    try view.init(source);
+    defer view.deinit();
+    const paragraphs = try leafTexts(arena, view);
+    var longest: u32 = 1;
+    var bytes: usize = 0;
+    for (paragraphs) |paragraph| {
+        longest = @max(longest, @as(u32, @intCast(paragraph.len)));
+        bytes += paragraph.len;
     }
-    const bytes = document.text.len;
+    var scratch_buffers: text.lines.Buffers = try .init(arena, longest, 2 * longest + limits.shape_glyphs_max);
+    const scratch = &scratch_buffers;
     const share = asciiShare(paragraphs, bytes);
-    try out.print("text pipeline: {d} paragraphs, {d} bytes after collapsing ({d:.1} % ASCII, {d:.1} % in all-ASCII " ++
-        "paragraphs), at {d} px; median of {d} passes\n", .{
+    try out.print("text pipeline: {d} leaf blocks, {d} bytes after collapsing ({d:.1} % ASCII, {d:.1} % in all-ASCII " ++
+        "blocks), at {d} px; median of {d} passes\n", .{
         paragraphs.len, bytes, share.ascii_percent, share.all_ascii_percent, content_width_px, passes,
     });
 
     // The first layout pays for opening fallback faces and shaping every distinct word.
-    var stage: Layout = .{ .system = &system, .document = &document, .style = DocumentView.bodyStyle(&system, 1) };
+    var stage: Layout = .{ .system = &system, .view = view, .scale = 1 };
     const cold_ns = try once(io, &stage);
-    const glyphs = stage.glyphCount();
+    const glyphs = view.document.counts.glyphs;
     const shapes = &system.shapes;
     try row(out, "layout, cold (fresh caches)", ms(cold_ns), "ms", try note(arena, "shape cache: {d} words, {d:.2} MiB of ring", .{
         shapes.stats.misses, @as(f64, @floatFromInt(shapes.head - shapes.tail)) / (1024 * 1024),
     }));
 
-    const scratch = &document.scratch;
     const graphemes_ns = try median(io, Graphemes{ .paragraphs = paragraphs, .out = scratch.graphemes, .find = text.unibreak.graphemeBreaks });
     try row(out, "graphemes (ASCII fast path)", perByte(graphemes_ns, bytes), "ns/byte", "");
     const uax_ns = try median(io, Graphemes{ .paragraphs = paragraphs, .out = scratch.graphemes, .find = text.unibreak.graphemeBreaksUax });
@@ -66,12 +70,19 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     const cached_ns = try median(io, ShapeCached{ .system = &system, .words = words, .out = scratch.shaped });
     try row(out, "shaping, ShapeCache hits", mbPerS(word_bytes, cached_ns), "MB/s", try note(arena, "{d:.1} ns per word", .{perUnit(cached_ns, words.len)}));
 
-    stage.style.positioning = .subpixel;
+    // Blocks, margins and inline assembly included: the whole `layout.Document.layout`. At 1.25×
+    // the same CSS width (the same lines) with subpixel advances. One unmeasured pass first, in
+    // case the new sizes need anything the cold pass didn't (shapes are cached in design units).
+    stage.scale = 1.25;
+    _ = try once(io, &stage);
     const subpixel_ns = try median(io, &stage);
-    stage.style.positioning = .whole_pixel;
+    stage.scale = 1;
     const whole_ns = try median(io, &stage);
-    try row(out, "layout, warm (1×: whole-pixel advances)", ms(whole_ns), "ms", try note(arena, "{d:.1} ns/byte, {d} glyphs", .{ perByte(whole_ns, bytes), glyphs }));
-    try row(out, "layout, warm (subpixel advances)", ms(subpixel_ns), "ms", try note(arena, "{d:.1} ns/byte; whole-pixel costs {d:.1} ns/glyph more", .{
+    const blocks = view.doc.blocks.len;
+    try row(out, "layout, warm (1×: whole-pixel advances)", ms(whole_ns), "ms", try note(arena, "{d:.1} ns/byte, {d} glyphs, {d:.2} µs per block", .{
+        perByte(whole_ns, bytes), glyphs, perUnit(whole_ns, blocks) / 1000,
+    }));
+    try row(out, "layout, warm (1.25×: subpixel advances)", ms(subpixel_ns), "ms", try note(arena, "{d:.1} ns/byte; whole-pixel costs {d:.1} ns/glyph more", .{
         perByte(subpixel_ns, bytes),
         (@as(f64, @floatFromInt(whole_ns)) - @as(f64, @floatFromInt(subpixel_ns))) / @as(f64, @floatFromInt(glyphs)),
     }));
@@ -107,7 +118,7 @@ const Spaces = struct {
     }
 
     fn run(stage: *Spaces) !u64 {
-        const strut = DocumentView.bodyStyle(stage.system, 1).strut;
+        const strut: text.lines.Strut = .init(stage.system.faces.font(fonts.FontSet.primaryId(.body, .regular)), 16 * 64, 24 * 64);
         const paragraph = try text.lines.layout(stage.system.pipeline(), &stage.buffers, stage.text, &stage.spans, 100 * 64, strut, .subpixel);
         return paragraph.lines.len;
     }
@@ -217,20 +228,41 @@ const ShapeCached = struct {
 
 const Layout = struct {
     system: *TextSystem,
-    document: *layout.plain.Document,
-    style: layout.plain.Style,
+    view: *DocumentView,
+    scale: f32,
 
     fn run(stage: *Layout) !u64 {
-        try stage.document.layout(stage.system.pipeline(), content_width_px * 64, stage.style);
-        return @intCast(stage.document.height_64);
-    }
-
-    fn glyphCount(stage: *const Layout) usize {
-        var count: usize = 0;
-        for (0..stage.document.paragraphCount()) |index| count += stage.document.paragraph(index)[0].glyphs.len;
-        return count;
+        const width_64: i32 = @intFromFloat(@as(f32, content_width_px * 64) * stage.scale);
+        try stage.view.document.layout(&stage.view.doc, stage.system.pipeline(), width_64, stage.scale);
+        return @intCast(stage.view.document.height_64);
     }
 };
+
+/// Every leaf block's text as layout assembles it (white space collapsed, breaks as spaces and
+/// line feeds), set as body text: the input of the text stages.
+fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView) ![]const []const u8 {
+    const doc = &view.doc;
+    const inline_text = layout.inline_text;
+    var longest: u32 = 1;
+    var count: usize = 0;
+    for (0..doc.blocks.len) |index| {
+        const block = doc.blocks.get(index);
+        if (block.run_len == 0) continue;
+        longest = @max(longest, inline_text.bytesMax(doc, block));
+        count += 1;
+    }
+    const scratch: inline_text.Scratch = .{ .text = try arena.alloc(u8, longest), .spans = try arena.alloc(text.lines.Span, longest) };
+    const style: inline_text.Style = .{ .font_css_px = 16, .line_height = 1.5, .family = .body, .paint = .fg_default };
+    var texts: std.ArrayList([]const u8) = try .initCapacity(arena, count);
+    for (0..doc.blocks.len) |index| {
+        const block = doc.blocks.get(index);
+        if (block.run_len == 0) continue;
+        const assembled = inline_text.assemble(doc, block, style, layout.Units.init(1), scratch);
+        if (assembled.text.len == 0) continue;
+        texts.appendAssumeCapacity(try arena.dupe(u8, assembled.text));
+    }
+    return texts.items;
+}
 
 /// The median of `passes` runs of `stage.run()`, in ns.
 fn median(io: std.Io, stage: anytype) !u64 {

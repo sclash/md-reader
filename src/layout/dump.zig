@@ -1,0 +1,95 @@
+//! Text dump of a laid-out document in the format of `tools/chrome_boxes.js`, so our layout and
+//! Chromium's (GitHub's HTML under the pinned CSS) diff line by line (DESIGN §16). Every value is
+//! physical px at 1/64 precision, from the window's top-left:
+//!   <tag> y= x= w= h=          a block's border box, indented by depth
+//!     line y= h= x= w=         a line of its text: the union of its runs' content areas (each
+//!                              font's rounded ascent + descent), from the left of the line to the
+//!                              end of its last visible glyph
+//! Tags are the HTML elements GitHub renders the blocks as (stand-ins keep their eventual tags).
+const std = @import("std");
+const md = @import("md");
+const text = @import("text");
+const document_zig = @import("document.zig");
+const Page = @import("page.zig").Page;
+
+const assert = std.debug.assert;
+const ir = md.ir;
+const lines = text.lines;
+const Document = document_zig.Document;
+
+pub fn write(document: *const Document, doc: *const ir.Doc, faces: *text.FaceTable, page: Page, out: *std.Io.Writer) !void {
+    for (document.laid[0..document.laid_count]) |laid| {
+        const origin_x_64 = page.content_x_64;
+        const origin_y_64 = page.padding_64 + laid.top_64;
+        for (document.boxes[laid.box_start..laid.box_end]) |box| {
+            const block = doc.blocks.get(box.block);
+            try out.splatByteAll(' ', 2 * @as(usize, box.depth));
+            try out.print("{s} y={f} x={f} w={f} h={f}\n", .{
+                tag(doc, block), px(origin_y_64 + box.y_64), px(origin_x_64 + box.x_64), px(box.width_64), px(box.height_64),
+            });
+            if (box.text == ir.none) continue;
+            const t = document.texts[box.text];
+            const paragraph = document.paragraph(box.text);
+            for (paragraph.lines) |line| {
+                var above_64: i32 = 0;
+                var below_64: i32 = 0;
+                for (paragraph.runs[line.run_start..line.run_end]) |run| {
+                    const area: lines.ContentArea = .init(faces.font(run.face), run.size_64);
+                    above_64 = @max(above_64, area.ascent_64);
+                    below_64 = @max(below_64, area.descent_64);
+                }
+                try out.splatByteAll(' ', 2 * @as(usize, box.depth) + 2);
+                try out.print("line y={f} h={f} x={f} w={f}\n", .{
+                    px(origin_y_64 + t.y_64 + line.baseline_64 - above_64), px(above_64 + below_64), px(origin_x_64 + t.x_64), px(line.width_64),
+                });
+            }
+        }
+    }
+}
+
+fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {
+    return switch (block.kind) {
+        .heading => switch (doc.headings.items(.level)[block.attr]) {
+            1 => "h1",
+            2 => "h2",
+            3 => "h3",
+            4 => "h4",
+            5 => "h5",
+            else => "h6",
+        },
+        .paragraph => "p",
+        .quote => "blockquote",
+        .hr => "hr",
+        .list => if (doc.lists.items(.ordered)[block.attr]) "ol" else "ul",
+        .item, .footnote_def => "li",
+        .code => "pre",
+        .table => "table",
+        .row => "tr",
+        .cell => "td",
+        .alert, .html, .math, .diagram, .image_block => "div",
+        .details => "details",
+        .summary => "summary",
+        .document => "article",
+    };
+}
+
+/// A 1/64 px value printed as JavaScript prints the same double: shortest round trip.
+const Px = struct {
+    value_64: i32,
+
+    pub fn format(p: Px, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        const value: f64 = @as(f64, @floatFromInt(p.value_64)) / 64;
+        try out.print("{d}", .{value});
+    }
+};
+
+fn px(value_64: i32) Px {
+    return .{ .value_64 = value_64 };
+}
+
+test px {
+    var buf: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try w.print("{f} {f} {f} {f}", .{ px(45 * 64), px(7142), px(3600), px(-64) });
+    try std.testing.expectEqualStrings("45 111.59375 56.25 -1", w.buffered());
+}

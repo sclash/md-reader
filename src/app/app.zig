@@ -151,8 +151,8 @@ const Session = struct {
         };
         errdefer gpa.free(session.source);
         assert(session.source.len <= limits.doc_bytes_max);
-        session.view = DocumentView.init(session.source) catch |err| {
-            log.err("cannot reserve memory to lay out {s}: {t}", .{ path, err });
+        session.view.init(session.source) catch |err| {
+            log.err("cannot parse {s}: {t}", .{ path, err });
             return error.OutOfMemory;
         };
         errdefer session.view.deinit();
