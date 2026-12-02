@@ -70,6 +70,9 @@ const Builder = struct {
     /// paragraph), or none. cmark consumed the `[ ]` marker, so only the tree knows the state.
     task_item: u32 = none,
     task_checked: bool = false,
+    /// The `footnotes` section, once the first definition opened it (cmark moves every
+    /// definition to the end of the document, in reference order), or none.
+    footnotes: u32 = none,
 
     fn walk(self: *Builder, tree: cmark.Tree) !void {
         var iter = try tree.iterator();
@@ -100,13 +103,51 @@ const Builder = struct {
 
     fn enterBlock(self: *Builder, bk: ir.BlockKind, kind: cmark.Kind, node: cmark.Node) !void {
         if (self.doc.blocks.len >= limits.ir_blocks_max) return error.DocumentTooComplex;
-        const parent: u32 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].index else none;
-        const index: u32 = @intCast(self.doc.blocks.len);
         const pos = node.sourcepos();
         const src_start = self.offset(pos.start_line, pos.start_column, false);
         // cmark can report an HTML block's end column one before its start column on the same
         // line (e.g. a comment-only block); the IR invariant is src_end >= src_start.
         const src_end = @max(src_start, self.offset(pos.end_line, pos.end_column, true));
+        if (bk == .footnote_def and self.footnotes == none) try self.openFootnotes(src_start);
+        const parent: u32 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].index else none;
+        // Only definitions go straight into the section's list, and they come last.
+        assert((self.footnotes != none and parent == self.footnotes + 1) == (bk == .footnote_def));
+        try self.appendBlock(bk, parent, src_start, src_end);
+        const index: u32 = @intCast(self.doc.blocks.len - 1);
+        // cmark's iterator emits ENTER only (no EXIT) for leaf nodes, so a leaf block is
+        // finished here and never pushed; container blocks are pushed and popped on EXIT.
+        const cmark_leaf = isCmarkLeafBlock(kind);
+        if (!cmark_leaf) try self.block_stack.append(self.gpa, .{ .index = index, .last_child = none });
+        if (bk == .footnote_def) {
+            // The section and its list span the definitions' source, which cmark reorders by
+            // first reference: the earliest start to the latest end.
+            for ([2]u32{ self.footnotes, self.footnotes + 1 }) |wrapper| {
+                const block = self.doc.blocks.get(wrapper);
+                self.setField(wrapper, .src_start, @min(block.src_start, src_start));
+                self.setField(wrapper, .src_end, @max(block.src_end, src_end));
+            }
+        }
+        try self.finishEnter(bk, node, index, cmark_leaf, parent);
+    }
+
+    /// GitHub's `<section class="footnotes"><ol>` around the definitions: a `footnotes` block in
+    /// the document, holding an ordered loose list (GitHub's `li > p` margins, decimal markers).
+    fn openFootnotes(self: *Builder, src_start: u32) !void {
+        assert(self.block_stack.items.len == 1); // the document's direct children
+        if (self.doc.blocks.len + 2 >= limits.ir_blocks_max) return error.DocumentTooComplex;
+        self.footnotes = @intCast(self.doc.blocks.len);
+        try self.appendBlock(.footnotes, 0, src_start, src_start);
+        try self.block_stack.append(self.gpa, .{ .index = self.footnotes, .last_child = none });
+        try self.appendBlock(.list, self.footnotes, src_start, src_start);
+        try self.block_stack.append(self.gpa, .{ .index = self.footnotes + 1, .last_child = none });
+        const attr: u32 = @intCast(self.doc.lists.len);
+        try self.doc.lists.append(self.gpa, .{ .start = 1, .tight = false, .ordered = true, .delim = '.', .depth = 0 });
+        self.setField(self.footnotes + 1, .attr, attr);
+    }
+
+    /// Appends a block under `parent` (the newest child: pre-order), not yet pushed.
+    fn appendBlock(self: *Builder, bk: ir.BlockKind, parent: u32, src_start: u32, src_end: u32) !void {
+        const index: u32 = @intCast(self.doc.blocks.len);
         try self.doc.blocks.append(self.gpa, .{
             .kind = bk,
             .parent = parent,
@@ -122,6 +163,7 @@ const Builder = struct {
         // Link into the parent's child list (pre-order: this is the parent's newest child).
         if (parent != none) {
             const frame = &self.block_stack.items[self.block_stack.items.len - 1];
+            assert(frame.index == parent);
             if (self.doc.blocks.get(parent).first_child == none) {
                 self.setField(parent, .first_child, index);
             } else {
@@ -129,10 +171,9 @@ const Builder = struct {
             }
             frame.last_child = index;
         }
-        // cmark's iterator emits ENTER only (no EXIT) for leaf nodes, so a leaf block is
-        // finished here and never pushed; container blocks are pushed and popped on EXIT.
-        const cmark_leaf = isCmarkLeafBlock(kind);
-        if (!cmark_leaf) try self.block_stack.append(self.gpa, .{ .index = index, .last_child = none });
+    }
+
+    fn finishEnter(self: *Builder, bk: ir.BlockKind, node: cmark.Node, index: u32, cmark_leaf: bool, parent: u32) !void {
         try self.sideTable(bk, node, index);
         if (bk == .item and node.isTaskItem()) {
             self.task_item = index;
@@ -158,6 +199,12 @@ const Builder = struct {
     }
 
     fn exitBlock(self: *Builder, kind: cmark.Kind) !void {
+        if (kind == .document and self.footnotes != none) {
+            // The section's list, then the section, close before the document.
+            const list = self.block_stack.pop().?;
+            const section = self.block_stack.pop().?;
+            assert(list.index == self.footnotes + 1 and section.index == self.footnotes);
+        }
         const frame = self.block_stack.pop().?;
         if (frame.index == self.task_item) self.task_item = none; // no leading paragraph
         if (isLeafText(blockKind(kind).?)) {

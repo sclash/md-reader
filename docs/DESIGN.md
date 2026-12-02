@@ -54,6 +54,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 026 | **Layout in Blink's LayoutUnits: Chrome's rounding at every display scale** (M2 task 5a, user's choice of the measured option), settles §6's "decide the rounding by measuring Chromium" | Measured with `tools/chrome-boxes.sh` (GitHub's HTML under the pinned CSS, Chromium 158) on `m2-blocks.md` at 1×, 1.25× and 2×: positions stay fractional in 1/64 *physical* px (page padding 56.25 px at 1.25×); a length truncates to 1/64 (h1's .3em padding at 2× = 19.1875, not 19.203125); a font size rounds to 1/64 and a unitless line height truncates size × ratio (h6 = 16.984375 px at 1× but 34 at 2×); border widths snap to whole device px (floor, ≥ 1); half-leading divides toward zero, then floors (h6 at 1×: −1 px, not −2); a text fragment's width rounds up. Whole-pixel rounding instead drifts ≈ 1.9 px by the end of that fixture at 1.25×, ≈ 0.25 px more per h3. Both cost the same integer ops | `src/layout/units.zig`, `lines.Strut` (half-leading), `lines.Line.width_64` (rounded up). Rect edges and glyph baselines round only when drawn (`render/block_draw.zig`, `text_draw.zig`), as Chrome snaps when painting. `layout_test.zig` checks our dump against Chromium's at the three scales: every box and every line's y, height and x equal to 1/64 px, widths within 1/8 px (kerning, §18). At 1× the dumps are identical |
 | 027 | **Inline boxes follow Blink, measured at 1×, 1.25× and 2×; inline code keeps `white-space: break-spaces`; `g-emoji` uses the stock-desktop emoji alias; `kbd`/`sub` wait for M5** (M2 task 5b, the user picked the recommended option on the 3 design questions and asked Claude to write `decoration.zig`) | `tools/chrome-boxes.sh` (now dumping every `code`/`a`/`del`/`sup`/`g-emoji` fragment) and screenshot row scans on `m2-inline.md` showed rules ADR-026 didn't cover: each inline box has its own line box (Liberation Mono's descent makes a code line 25.390625 px at 1×); on Linux with subpixel positioning (scale > 1) a descent that rounds down borrows a pixel from the ascent (Blink's `AscentDescentWithHacks`: 5a's 2× baselines were 1 device px low), except in bitmap fonts, which also keep whole-pixel advances; glyphs are sized at FreeType's truncated 26.6 size (27.2 px → 27.1875) while line heights use the rounded size; every inline item ends on the 1/64 grid (rounded up); decorations take the decorating box's font (thickness max(1, size/10), drawn `trunc` rows; underline at baseline + round(3.2 px × scale); line-through at baseline − ascent/3 − thickness/2) and skip padding and `g-emoji`. GitHub's code is `break-spaces` (`two  spaces` is 98.875 px, not 90.875). GitHub's `g-emoji` names fonts the pinned fonts.conf lacked, so Chromium used Liberation Mono metrics (+0.5 px per emoji line at 1×); a stock desktop maps them to Noto Color Emoji. `kbd`/`sub` only come from inline HTML | `lines.Span` gains `box`, `shift_64`, `offset_64`, insets, `preserve_spaces`; `Line` gains its box (`top_64`, `height_64`), text extent (`x_64`) and area; `Run` gains its span, text extent and insets; `ContentArea`/`Strut` take the positioning; `units.glyphSize`; `FontSet.Face.bitmap` (fontconfig `outline`); `md/vs16.zig` + the `g_emoji` style bit; `layout/fragments.zig` (code backgrounds with a per-corner radius: `Instance.corners`, vertex attribute 6), `layout/decoration.zig`. flake.nix's fonts.conf gains three `<alias>` rules (Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol → Noto Color Emoji); mdr's own matching is unchanged. Known gaps in §18 |
 | 028 | **List markers and task checkboxes as Blink paints them; vector paths drawn through the mask atlas by FreeType's rasteriser** (M2 task 5c; the user chose the mask atlas over a shader distance field, and asked Claude to write the marker text) | Measured in Chromium 158 first (box dumps now listing `input`, screenshot pixel scans at 1×, 1.25×, 2×, Blink's source read): bullets are shapes from integer formulas on the font's rounded ascent (`ListMarker::InlineMarginsForOutside`, `RelativeSymbolMarkerRect`, Linux's descent hack included), and the prediction hits every bullet pixel; text markers ("iv. ") end at the content edge; an outside marker aligns its baseline with the item's first line box, pushes taller-ascent content down (an `h6` by 4 px at 1×) and makes an empty item a line tall (`UnpositionedListMarker`). The checkbox is a native control (`NativeThemeBase::PaintCheckbox`), painted in CSS px on a zoomed canvas after `ThemePainter::SnapRectForPaint` rounds its origin and size apart and the unzoomed size truncates (16.25 px at 1.25× → 15 px). Its check mark is a stroked polyline: per-pixel coverage against Chromium's, max error 6 / 14 / 17 % at 1× / 1.25× / 2× for exact area (FreeType), 15 / 18 / 29 % for a shader distance field. The alert octicons of 5d are curve fills, which a distance field can't draw. Bullets stay in the quad shader: a disc's distance-field coverage is as close as exact area (mean 1–2 %) | `text/shapes.zig` (outlines), `ft.fillPolygon` (`FT_Outline_Get_Bitmap`, gray), `GlyphCache.getShape` (atlas face id `maxInt(u14)`, the subpixel offset in the glyph field): rasterised once per size, drawn as a mask glyph; 5d's octicons go the same way. `layout/marker.zig` (styles, text, `Symbol`), `lines.Span.atomic_advance_64` (an atomic inline: M5's images reuse it), `Rect.shape` + border, `style.theme.Controls` (Chrome's native colours, measured; outside the CSS drift test). Rect quads reach 1 px past their edges so fractional edges keep their fringe. Measured: warm README layout 2.20 ms vs 2.17 for 5b (best of 3, A/B), ReleaseSmall +10 000 B |
+| 029 | **Code blocks clipped by scissor segments; alerts and footnotes laid out as GitHub's HTML nests them** (M2 task 5d; the user chose scissor segments, no scrollbar until M4, lists in footnotes deferred to 5e, and asked Claude to write `tabAdvance`) | Measured first: Chromium's boxes for `m2-code.md`, `m2-alerts.md`, `m2-footnotes.md` at 1×, 1.25×, 2×; on the 4K README bench, 41 scissored draws a frame and 64 B instances both cost nothing beyond noise, so the choice is exactness and reach: a scissor clips every primitive of every pipeline (M8's paths too) with no per-instance bytes, where CPU cutting is exact only for 1:1 glyphs and plain rects. Tabs follow Blink's `Font::TabWidth` (stops every 8 spaces from the line's start, half a space minimum) with the pen after a tab rounded up to 1/64 px: all 18 measured tab lines match. The alert title is weight 500, Noto Sans's Medium instance (title widths match only at 500). GitHub's body stack ends with the emoji families, which Blink tries before system fallback: a back-link `↩` is Noto Color Emoji (15 px at 12 px). GitHub's HTML wraps footnotes in `section.footnotes > ol > li` | `DrawList.setClip`/`finish` → `Frame.segments` → `SDL_SetGPUScissor` per segment (`limits.draw_segments_max` 1024); `layout.document.Clip` + `Text.clip` (padding box, scroll width for M4); `lines.Span.tab_size`; `fonts.Style.medium` (body only: mono 500 is mono regular), FaceMemo mask `u10` (emoji face after the body primary); `text/octicons.zig` (GitHub's paths parsed at compile time, arcs → cubics) + `ft.fillOutline` (curves, contours; replaces `fillPolygon`); `Box.alert_title`, `Shape.icon_*`, fragment `svg`; IR kind `footnotes` holding a synthetic ordered loose `list` (the footnote pass folds reference counts into its key); back-links from `ref_count` in `inline.assemble`; `line_breaks` keeps a hard break before spaces (an M1 bug). Measured: warm README layout 2.52 vs 2.38 ms for 5c (best of 3, A/B, inside 5c's own 2.36–2.80 spread), frame p99 ≤ 0.63 ms, 0 allocations, ReleaseSmall +18 800 B |
 
 ---
 
@@ -482,6 +483,23 @@ Measured on `m2-lists.md`: every box, line and `input` matches Chromium to 1/64 
 1/64 px off, kerning); bullets, rings and checkboxes match pixel for pixel in position and size; page pixel diff
 0.7–1.25 %. Warm layout of the README 2.20 ms (5b: 2.17, A/B best of 3); frame p99 0.38 ms, 0 allocations.
 
+**Implemented (M2 task 5d, ADR-029): code blocks, alerts, footnotes.** A `pre` is `white-space: pre`: its spans keep
+spaces and tabs (`preserve_spaces`, `tab_size` 8, CSS's initial value), its text is laid out unbounded (no wrapping), and
+`clipTexts` makes its padding box the clip of its text (`Clip`, with the scroll width M4 needs); a blank line keeps its
+height, an empty block is its padding, the final line feed opens no line. A tab advances to the next stop from its line's
+start (`lines.tabAdvance`, Blink's `Font::TabWidth`, the pen after it rounded up to 1/64 px; positions include the item
+rounding at span boundaries, so M6's highlight spans keep them). An alert's flow starts with its title row
+(`layoutAlertTitle`: a `p` box flagged `alert_title`, 16 px tall with `line-height: 1`; the octicon at the content edge as
+a `Rect` of shape `icon_*` and an `svg` fragment; the kind's name 24 px right of it in Noto Sans Medium and the title
+paint), then the title's 16 px margin. The bridge wraps the footnote definitions in a `footnotes` block (`section`: 12 px,
+`fg_muted`, a 1 px top border, so margins don't collapse through its top) holding an ordered loose `list` (1rem indent),
+so the definitions are items: decimal markers, `li > p` margins, `li + li` 3 px. Back-links come from `ref_count`:
+` ↩`, ` ↩²` … after the last paragraph (`inline.assemble`: the space is the paragraph's, each arrow its own `a`, the
+number a `sup` inside it), or on a line the `li` owns after a last child that isn't a paragraph (an anonymous block: the
+child's bottom margin stays inside). Measured: `m2-code.md`, `m2-alerts.md` and `m2-footnotes.md` match Chromium's
+boxes, lines and fragments at 1×, 1.25× and 2× (`m2-inline.md`'s footnotes too); page pixel diff at 1× 1.5–2.6 %;
+warm README layout 2.52 ms (5c: 2.38, A/B best of 3, inside the noise).
+
 **`layoutBlock(ir, block, content_width_px, scale, style, caches) → LayoutBlock`** is pure, deterministic and
 thread-safe. Output: `height_px`, lines, fragments (glyph runs, rects, images, paths, math boxes), and a hit index.
 Layout never reads colours, so a theme change only redraws (§10).
@@ -524,6 +542,12 @@ background. The scroll anchor keeps the view stable while refining.
   (offscreen, Intel, GPU driver included): 38 MiB empty, 43.6 MiB with the 57 KB README (budget: 60 MB without
   the driver). RSS while scrolling in a window is measured with M3's tracing. Measured: pipeline 0.4 ms (Mesa's shader cache);
   the process's **first texture** costs 14–15 ms (driver set-up, not size: the 16 MiB page after it costs 1.3 ms).
+- **Clipping (M2 task 5d, ADR-029, user's choice):** the draw list is a run of segments, each an instance range and an
+  optional clip rect in whole pixels (`DrawList.setClip`, `finish`); `QuadRenderer.record` issues one draw per segment
+  after `SDL_SetGPUScissor` (the clip clamped to the target; an empty one is skipped). A code block's text is one
+  segment, clipped to its padding box snapped to pixels (`block_draw.snapClip`). A segment with nothing drawn merges back.
+  At most `limits.draw_segments_max` (1024) a frame; past it, `DrawListFull`. Measured: 41 segments a frame on the 4K
+  README bench: submit p50 0.10–0.12 ms, as with one draw.
 - **Frame building (M1, `render/text_draw.zig`, `app/document_view.zig`):** visible paragraphs → glyph quads,
   epoch = frame number. `Session.buildFrame` asserts that it made no allocation: `core.CountingAllocator` wraps
   every allocator the app has, and `document_view.Footprint` covers what frame building reaches without one (the
@@ -565,7 +589,7 @@ background. The scroll anchor keeps the view stable while refining.
 - **Primitives** (one instance format, 48 B): `rect` (SDF rounded rect + border), `glyph` (R8 mask or RGBA
   color page), and from M5 `image` (texture slot + uv; its kind and sampler arrive with the decoder, which decides
   the texture format). Plus `path`: pre-tessellated triangles with per-vertex coverage for AA,
-  used for diagram edges/shapes and octicons.
+  used for diagram edges/shapes (octicons and the check mark go through the mask atlas: ADR-028, ADR-029).
 - **Shaders:** `shaders/quad.{vert,frag}` (one shader that branches on kind) and `shaders/path.{vert,frag}`.
   GLSL 450 → SPIR-V via `glslangValidator` in a build step (`-Os -g0`, 3.3 KB each), embedded with `@embedFile`
   of an anonymous import whose root is the `.spv`.
@@ -855,6 +879,8 @@ hint_alphabet:   "fjdkslaghrueiwoqp" (Vimium default)
 smooth_scroll:   on, 120 ms for C-d/C-u/C-f/C-b/gg/G (configurable; 0 = off)
 leader:          "<Space>" (so Space/S-Space are not page keys)
 style_spec:      GitHub.com wins where it disagrees with the pinned github-markdown-css (2026-12-01, ADR-025)
+code_scrollbar:  none until M4, then a thin overlay thumb over the bottom padding while a code block is scrolled or
+                 focused; never layout space (2026-12-02, ADR-029)
 ```
 
 ---
@@ -878,10 +904,8 @@ Layout (M2 task 5a, against `tools/chrome-boxes.sh` and screenshots of the refer
 - Boxes and line positions match Chromium to 1/64 px at 1×, 1.25× and 2× (ADR-026). Line widths differ by up to
   5/64 px at 1.25× and 2× on lines with many kerned pairs or font switches (the kerning items below).
 - Glyph anti-aliasing differs at the edges: 0.28 % of the pixels of `m2-blocks.md` at 1×, all on glyphs (ADR-021).
-- Stand-ins until 5d–5e: code blocks that wrap (no tab stops, no horizontal
-  scroll), alerts without their title row, tables as stacked cells, the footnotes section without its rule and
-  back-links. HTML blocks show their source as a paragraph and images their alt text (M5); `kbd` and `sub` come with
-  them (M5).
+- Stand-in until 5e: tables as stacked cells. HTML blocks show their source as a paragraph and images their alt text
+  (M5); `kbd` and `sub` come with them (M5).
 
 Inline boxes (M2 task 5b, ADR-027, against `m2-inline.md`):
 - Pixel diff against Chromium 1.8 % at 1×, 1.8 % at 1.25×, 2.2 % at 2× (rows above the footnotes), all on glyph
@@ -904,9 +928,25 @@ Lists (M2 task 5c, ADR-028, against `m2-lists.md`):
 - Checkbox colours are Chrome's native-theme layers composited over the page background, stored opaque: exact on
   GitHub's page, off on another background (GFM puts task lists nowhere else). The frame's corner pixels differ by a
   few levels (one rounded quad instead of Skia's fill + inset stroke).
-- A list in a footnote is `ol ul` on GitHub (circle bullets), and `.footnotes ol` has its own indent; the footnotes
-  section is task 5d's, and `ListAttr.depth` doesn't count it yet.
+- A list in a footnote is `ol ul` on GitHub (circle bullets, depth 1 since 5d's footnotes list); its inline-block
+  display is task 5e's (see the 5d notes).
 - `ol[type]`, `ul.no-list` and lists from inline HTML wait for M5.
+
+Code blocks, alerts, footnotes (M2 task 5d, ADR-029, against `m2-code.md`, `m2-alerts.md`, `m2-footnotes.md`):
+- Pixel diff against Chromium at 1×: 1.50 % (code), 1.63 % (alerts), 1.94 % (footnotes), on glyph edges. Octicon
+  coverage differs by up to ≈ 7 % on anti-aliased edges (FreeType's exact area against Skia's, as for the check mark).
+- No scrollbar on a code block that overflows (user's choice, §17): GitHub on macOS has overlay scrollbars; Chrome on
+  Linux would add a 15 px bar under the block. A code block's rounded corners don't clip its text (scissors are
+  rectangles; 16 px of padding keeps text away from a 6 px radius).
+- A tab in inline code advances a space, where Chrome (`white-space: break-spaces`) uses tab stops from its line's start.
+- A bullet list in a footnote (`.footnotes ol ul`) is an inline-block on GitHub, shrink-wrapped with a 16 px top margin and
+  the back-link beside its last line; until 5e (max-content widths) it is a normal nested list with the back-link below.
+- GitHub highlights fenced code in languages it knows inside `div.highlight` (no `code`, no final line feed): same
+  geometry; colours are M6's.
+- Open (M1 text pipeline, found with these fixtures, left out of them): Chrome on Linux picks another system fallback
+  face for some symbols in body text (`→`, `∑`: a 10 px monospace face where we pick 16 or 14 px faces), and rounds the
+  advances of CFF-outline fallback faces to whole pixels at fractional sizes (Noto Sans Math's `✓` at 1.25×, Noto Sans
+  CJK in code at 2×: 27 px, not 27.1875).
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - A soft hyphen (U+00AD) breaks without showing a hyphen (Chrome shows one).

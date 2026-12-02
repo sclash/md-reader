@@ -104,7 +104,7 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
     if (std.mem.eql(u8, want, got)) return true;
     const want_w = std.mem.lastIndexOf(u8, want, " w=") orelse return false;
     const got_w = std.mem.lastIndexOf(u8, got, " w=") orelse return false;
-    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji ", "input " };
+    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji ", "input ", "svg " };
     for (inline_tags) |inline_tag| {
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, want, " "), inline_tag)) break;
     } else return false;
@@ -114,67 +114,51 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
     return @abs(a - b) <= width_tolerance_px;
 }
 
-test "m2-blocks: boxes and text lines match Chromium's at 1×, 1.25× and 2×" {
+/// Lays fixture `name` out at 1×, 1.25× and 2× and compares each dump with Chromium's
+/// (`tests/reference/<name>@<scale>x.boxes`), up to `stop`.
+fn expectFixture(comptime name: []const u8, stop: ?[]const u8) !void {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     var parsed: Parsed = undefined;
-    try parsed.init(@embedFile("m2-blocks.md"));
+    try parsed.init(@embedFile(name ++ ".md"));
     defer parsed.deinit();
     const cases = .{
-        .{ 1.0, 900, @embedFile("m2-blocks@1x.boxes") },
-        .{ 1.25, 1125, @embedFile("m2-blocks@1.25x.boxes") },
-        .{ 2.0, 1800, @embedFile("m2-blocks@2x.boxes") },
-    };
-    inline for (cases) |case| {
-        var buffer: [16 * 1024]u8 = undefined;
-        var out: std.Io.Writer = .fixed(&buffer);
-        try dump(&f, &parsed, case[1], case[0], &out);
-        // Kerning differences (DESIGN §18) reach 5/64 px on this fixture's longest lines.
-        try expectBoxes(case[2], out.buffered(), 0.125, null);
-    }
-}
-
-test "m2-inline: code, links, strikes, footnote refs and emoji match Chromium's at 1×, 1.25× and 2×" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    var parsed: Parsed = undefined;
-    try parsed.init(@embedFile("m2-inline.md"));
-    defer parsed.deinit();
-    const cases = .{
-        .{ 1.0, 900, @embedFile("m2-inline@1x.boxes") },
-        .{ 1.25, 1125, @embedFile("m2-inline@1.25x.boxes") },
-        .{ 2.0, 1800, @embedFile("m2-inline@2x.boxes") },
-    };
-    inline for (cases) |case| {
-        var buffer: [16 * 1024]u8 = undefined;
-        var out: std.Io.Writer = .fixed(&buffer);
-        try dump(&f, &parsed, case[1], case[0], &out);
-        // The footnotes section is task 5d's.
-        try expectBoxes(case[2], out.buffered(), 0.125, "section ");
-    }
-}
-
-test "m2-lists: markers' boxes, tight and loose items, nesting and task checkboxes match Chromium's at 1×, 1.25× and 2×" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    var parsed: Parsed = undefined;
-    try parsed.init(@embedFile("m2-lists.md"));
-    defer parsed.deinit();
-    const cases = .{
-        .{ 1.0, 900, @embedFile("m2-lists@1x.boxes") },
-        .{ 1.25, 1125, @embedFile("m2-lists@1.25x.boxes") },
-        .{ 2.0, 1800, @embedFile("m2-lists@2x.boxes") },
+        .{ 1.0, 900, @embedFile(name ++ "@1x.boxes") },
+        .{ 1.25, 1125, @embedFile(name ++ "@1.25x.boxes") },
+        .{ 2.0, 1800, @embedFile(name ++ "@2x.boxes") },
     };
     inline for (cases) |case| {
         var buffer: [32 * 1024]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         try dump(&f, &parsed, case[1], case[0], &out);
-        // The code block in an item is task 5d's.
-        try expectBoxes(case[2], out.buffered(), 0.125, null);
+        // Kerning differences (DESIGN §18) reach 5/64 px on the longest lines.
+        try expectBoxes(case[2], out.buffered(), 0.125, stop);
     }
+}
+
+test "m2-blocks: boxes and text lines match Chromium's at 1×, 1.25× and 2×" {
+    try expectFixture("m2-blocks", null);
+}
+
+test "m2-inline: code, links, strikes, footnote refs and emoji match Chromium's at 1×, 1.25× and 2×" {
+    try expectFixture("m2-inline", null);
+}
+
+test "m2-lists: markers' boxes, tight and loose items, nesting and task checkboxes match Chromium's at 1×, 1.25× and 2×" {
+    try expectFixture("m2-lists", null);
+}
+
+test "m2-code: code blocks (no wrap, tab stops, blank lines, empty) match Chromium's at 1×, 1.25× and 2×" {
+    try expectFixture("m2-code", null);
+}
+
+test "m2-footnotes: the section, its list, back-links and a footnote ending in a block match Chromium's at 1×, 1.25× and 2×" {
+    try expectFixture("m2-footnotes", null);
+}
+
+test "m2-alerts: title rows (octicon, medium weight), rules and content match Chromium's at 1×, 1.25× and 2×" {
+    try expectFixture("m2-alerts", null);
 }
 
 test "layout stops at the height limit and keeps the blocks before it" {

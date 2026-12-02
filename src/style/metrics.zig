@@ -70,6 +70,9 @@ pub const code_block = struct {
     pub const line_height = 1.45;
     pub const padding_px = 16;
     pub const radius_px = 6;
+    /// `tab-size`: CSS's initial value (neither the pinned CSS nor GitHub.com sets it); measured
+    /// in Chromium as stops every 8 spaces (64 px at 1×).
+    pub const tab_size = 8;
 };
 
 /// `kbd`: `bg_muted`, 1 px `border_neutral_muted` border plus a 1 px inset bottom shadow of the

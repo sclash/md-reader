@@ -32,7 +32,14 @@ const log = std.log.scoped(.fonts);
 pub const FaceId = u16;
 
 pub const Family = enum(u1) { body, mono };
-pub const Style = enum(u2) { regular, bold, italic, bold_italic };
+/// `medium` (weight 500) is an alert's title (`.markdown-alert-title`, M2 task 5d): Noto Sans has it
+/// as a named instance, and Chromium uses it (measured: "Important" is 79 px at 1×, 78 at 400).
+pub const Style = enum(u3) { regular, bold, italic, bold_italic, medium };
+pub const styles = [_]Style{ .regular, .bold, .italic, .bold_italic, .medium };
+/// Liberation Mono has no medium weight: Chrome draws monospace 500 with the regular face, so mono
+/// medium is mono regular, not a face of its own.
+const mono_styles = styles[0..4];
+const body_styles_len: FaceId = styles.len;
 
 /// A face as FreeType and HarfBuzz want to open it.
 pub const Face = struct {
@@ -82,13 +89,16 @@ pub const FontSet = struct {
         charset: *const c.FcCharSet,
     };
 
-    pub const primaries_len = 10;
-    pub const emoji_id: FaceId = 8;
-    pub const math_id: FaceId = 9;
+    pub const primaries_len = styles.len + mono_styles.len + 2;
+    pub const emoji_id: FaceId = styles.len + mono_styles.len;
+    pub const math_id: FaceId = emoji_id + 1;
 
-    /// The primary face for a family and style: ids 0–7.
+    /// The primary face for a family and style: body 0–4, mono 5–8.
     pub fn primaryId(family: Family, style: Style) FaceId {
-        const id: FaceId = @as(FaceId, @intFromEnum(family)) * 4 + @intFromEnum(style);
+        const id: FaceId = switch (family) {
+            .body => @intFromEnum(style),
+            .mono => body_styles_len + @intFromEnum(if (style == .medium) .regular else style),
+        };
         assert(id < emoji_id);
         return id;
     }
@@ -109,7 +119,11 @@ pub const FontSet = struct {
                 .body => &body_families,
                 .mono => &mono_families,
             };
-            for ([_]Style{ .regular, .bold, .italic, .bold_italic }) |style| {
+            const family_styles: []const Style = switch (family) {
+                .body => &styles,
+                .mono => mono_styles,
+            };
+            for (family_styles) |style| {
                 set.matched[matched_len] = try match(config, try stylePattern(families, style));
                 matched_len += 1;
             }
@@ -195,9 +209,9 @@ pub const FontSet = struct {
 
     fn logResolved(set: *const FontSet) void {
         const names = [primaries_len][]const u8{
-            "body regular", "body bold",   "body italic", "body bold italic",
-            "mono regular", "mono bold",   "mono italic", "mono bold italic",
-            "emoji",        "math",
+            "body regular", "body bold", "body italic", "body bold italic", "body medium",
+            "mono regular", "mono bold", "mono italic", "mono bold italic", "emoji",
+            "math",
         };
         for (names, set.entries[0..primaries_len]) |name, entry| {
             log.debug("{s}: {s} (index {d})", .{ name, std.fs.path.basename(entry.face.path), entry.face.index });
@@ -250,9 +264,10 @@ fn stylePattern(families: []const [:0]const u8, style: Style) Error!*c.FcPattern
     const weight: c_int = switch (style) {
         .regular, .italic => c.FC_WEIGHT_REGULAR,
         .bold, .bold_italic => weight_bold,
+        .medium => c.FC_WEIGHT_MEDIUM,
     };
     const slant: c_int = switch (style) {
-        .regular, .bold => c.FC_SLANT_ROMAN,
+        .regular, .bold, .medium => c.FC_SLANT_ROMAN,
         .italic, .bold_italic => c.FC_SLANT_ITALIC,
     };
     if (c.FcPatternAddInteger(pattern, c.FC_WEIGHT, weight) == c.FcFalse) return error.OutOfMemory;
@@ -321,6 +336,10 @@ test "FontSet resolves GitHub's stacks to the pinned fonts" {
     // Noto Sans is one variable font: bold is the SemiBold named instance, not another file.
     try testing.expectEqual(@as(u32, 0), set.face(FontSet.primaryId(.body, .regular)).index);
     try testing.expect(set.face(FontSet.primaryId(.body, .bold)).index >> 16 != 0);
+    // Medium (an alert's title) is another named instance of it: Thin, ExtraLight, Light, Regular,
+    // then Medium.
+    try expectFile(&set, FontSet.primaryId(.body, .medium), "NotoSans.ttf");
+    try testing.expectEqual(@as(u32, 5 << 16), set.face(FontSet.primaryId(.body, .medium)).index);
     try testing.expect(set.face(FontSet.emoji_id).color);
     try testing.expect(set.face(FontSet.emoji_id).bitmap);
     try testing.expect(!set.face(FontSet.primaryId(.mono, .regular)).bitmap);

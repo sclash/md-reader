@@ -24,7 +24,8 @@ const Paint = style.theme.Paint;
 const Rect = document_zig.Rect;
 
 /// Element kinds, in the order Chrome lists nested ones (outer first) for the same start.
-pub const Kind = enum(u8) { sup, link, strike, code, g_emoji, checkbox };
+/// `svg`: an alert's octicon (document.zig emits it, not `emit`).
+pub const Kind = enum(u8) { sup, link, strike, code, g_emoji, checkbox, svg };
 
 /// One element's box on one line, relative to its top-level block.
 pub const Fragment = struct {
@@ -113,6 +114,7 @@ fn has(ctx: Context, kind: Kind, run: lines.Run) bool {
         .code => info.code,
         .g_emoji => info.g_emoji,
         .checkbox => info.checkbox != null,
+        .svg => false, // an alert's icon: document.zig's, never a run's
     };
 }
 
@@ -125,6 +127,7 @@ fn sameElement(ctx: Context, kind: Kind, a: lines.Run, b: lines.Run) bool {
         // A footnote reference is three spans (`[`, label, `]`) with one key.
         .sup, .link => a_info.link != ir.none and a_info.link == b_info.link,
         .strike => a_info.strike and b_info.strike,
+        .svg => unreachable, // `has` is false for it
     };
 }
 
@@ -133,7 +136,12 @@ fn elementStart(ctx: Context, kind: Kind, index: u32) u32 {
     var start = index;
     switch (kind) {
         .code, .g_emoji, .checkbox => {},
-        .sup, .link => while (start > 0 and ctx.infos[start - 1].link == ctx.infos[index].link) {
+        .svg => unreachable,
+        // A footnote reference's `sup` holds its `a`; a back-link's `a` holds its `sup` (`↩²`).
+        .sup => while (start > 0 and ctx.infos[start - 1].sup and ctx.infos[start - 1].link == ctx.infos[index].link) {
+            start -= 1;
+        },
+        .link => while (start > 0 and ctx.infos[start - 1].link == ctx.infos[index].link) {
             start -= 1;
         },
         .strike => while (start > 0 and ctx.infos[start - 1].strike) {
@@ -165,7 +173,7 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
         else
             .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
         .strike => .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
-        .checkbox => unreachable,
+        .checkbox, .svg => unreachable,
     };
     if (out.fragment_count.* == out.fragments.len) return error.TooManyGlyphs;
     out.fragments[out.fragment_count.*] = .{

@@ -6,7 +6,8 @@
 //! - a hard break (LF, CR, VT, FF, NEL, LS, PS) always ends its line, and its glyph is hidden;
 //! - other C0 controls and DEL are hidden and take no width (Blink's TreatAsZeroWidthSpace; fonts
 //!   map them to `.notdef`, a tofu box); a tab is hidden and takes a space's advance, as it does
-//!   in Chrome's `white-space: normal` (tab stops for `pre` are M2's);
+//!   in Chrome's `white-space: normal`, or in a `Span.tab_size` span (`pre`) advances to the next
+//!   tab stop (`tabAdvance`, Blink's rule);
 //! - when no opportunity on the line fits (an overlong word), the line ends at the last grapheme
 //!   boundary that fits, and it always holds at least one grapheme.
 //! No hyphenation; a soft hyphen breaks without showing a hyphen (HarfBuzz hides U+00AD).
@@ -70,6 +71,10 @@ pub const Span = struct {
     inset_end_64: i32 = 0,
     /// `white-space: break-spaces`: its spaces and tabs don't hang, and a line may end after each.
     preserve_spaces: bool = false,
+    /// `tab-size` in spaces for a text that only breaks at hard breaks (`white-space: pre`): a tab
+    /// advances to the next tab stop from its line's start (`tabAdvance`). 0: a tab takes a
+    /// space's advance (white space that may wrap, where the line's start isn't known yet).
+    tab_size: u8 = 0,
     /// An atomic inline (a replaced element or an inline-block: a task checkbox, M5's images):
     /// the span's text is one placeholder character (U+FFFC, as Blink's text content has), which
     /// isn't shaped. It becomes one hidden glyph that advances the pen by the box's margin-box
@@ -400,6 +405,48 @@ fn preserveBreaks(text: []const u8, spans: []const Span, breaks: []unibreak.Line
 
 const Shaped = struct { glyph_count: u32, piece_count: u32 };
 
+/// Where a tab sits on its line while the text is shaped. Only meaningful for text that breaks
+/// at hard breaks alone (`Span.tab_size`): the line starts after the last hard break, and
+/// `placeLine` will move each span's start onto the 1/64 px grid, which this repeats.
+const TabLine = struct {
+    /// The pen at the line's start.
+    origin_16: i64 = 0,
+    /// What the item rounding at span boundaries added since.
+    grid_16: i64 = 0,
+
+    /// A span (a Blink inline item) ends at `pen_16`: the next one starts on the grid.
+    fn itemEnd(line: *TabLine, pen_16: i64) void {
+        const boundary_16 = line.position(pen_16);
+        line.grid_16 += gridUp(boundary_16) - boundary_16;
+    }
+
+    /// The pen's distance from the line's start, as `placeLine` will place it.
+    fn position(line: TabLine, pen_16: i64) i64 {
+        return pen_16 - line.origin_16 + line.grid_16;
+    }
+};
+
+/// Up to the next 1/64 px (1024 units of 1/65536 px): a Blink LayoutUnit width.
+fn gridUp(value_16: i64) i64 {
+    return @divFloor(value_16 + 1023, 1024) * 1024;
+}
+
+/// The advance of a tab at `position_16` from its line's start, with tab stops every `tab_size`
+/// spaces of `space_16` (Blink's `Font::TabWidth`): to the next stop; a stop nearer than half a
+/// space is skipped, so a tab always shows. The pen after the tab lands on the 1/64 px grid,
+/// rounded up, as Blink sizes it as an item of its own. Measured in Chromium (`m2-code.md`): at 1×
+/// the stops are 64 px (8 spaces of 8 px); at 1.25× and 2× every tab line matches to 1/64 px
+/// only with the stop at the exact position, then the rounding.
+fn tabAdvance(position_16: i64, space_16: i64, tab_size: u8) i64 {
+    assert(position_16 >= 0 and space_16 > 0 and tab_size > 0);
+    const stop_16 = space_16 * tab_size;
+    var distance_16 = stop_16 - @mod(position_16, stop_16);
+    if (2 * distance_16 < space_16) distance_16 += stop_16;
+    const advance_16 = gridUp(position_16 + distance_16) - position_16;
+    assert(advance_16 * 2 >= space_16 and 2 * advance_16 <= 2 * stop_16 + space_16 + 2048);
+    return advance_16;
+}
+
 /// Itemizes and shapes every span into `buffers.glyphs` (x_64/y_64 hold the glyph's offset for
 /// now), the pen positions, what hangs and the pieces. A span's start padding goes before its
 /// first glyph (in that glyph's offset and advance), its end padding after its last.
@@ -408,9 +455,11 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
     var piece_count: u32 = 0;
     var pen_16: i64 = 0;
     var span_start: u32 = 0;
+    var tab_line: TabLine = .{};
     for (spans, 0..) |span, span_index| {
         assert(span.end > span_start and span.size_64 > 0);
         assert(span.inset_start_64 >= 0 and span.inset_end_64 >= 0);
+        if (span_index > 0) tab_line.itemEnd(pen_16);
         const span_text = text[span_start..span.end];
         const first_glyph = count;
         const first_piece = piece_count;
@@ -463,10 +512,15 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                     .tab => !span.preserve_spaces,
                     .visible => text[cluster] == ' ' and !span.preserve_spaces,
                 };
-                if (invisible == .tab) pen_16 += switch (word_positioning) {
-                    .subpixel => scale16(font.space_advance, upem, span.size_64),
-                    .whole_pixel => roundToPixel16(scale16(font.space_advance, upem, span.size_64)),
-                };
+                if (invisible == .tab) {
+                    const space_16 = switch (word_positioning) {
+                        .subpixel => scale16(font.space_advance, upem, span.size_64),
+                        .whole_pixel => roundToPixel16(scale16(font.space_advance, upem, span.size_64)),
+                    };
+                    pen_16 += if (span.tab_size == 0) space_16 else tabAdvance(tab_line.position(pen_16), space_16, span.tab_size);
+                }
+                // A hard break's glyph ends its line: the next line starts at the pen after it.
+                if (invisible == .zero_width and isHardBreak(text[cluster..])) tab_line = .{ .origin_16 = pen_16 };
                 if (invisible == .visible) {
                     const advance_16 = scale16(glyph.x_advance, upem, span.size_64);
                     pen_16 += switch (word_positioning) {
@@ -612,7 +666,7 @@ const Pass = struct {
         for (runs, 0..) |*run, index| {
             if (index > 0 and run.span != runs[index - 1].span) {
                 const boundary_16 = pass.pen_16[run.glyph_start] - origin_16 + grid_16;
-                grid_16 += @divFloor(boundary_16 + 1023, 1024) * 1024 - boundary_16;
+                grid_16 += gridUp(boundary_16) - boundary_16;
             }
             const pens = pass.pen_16[run.glyph_start..run.glyph_end];
             for (pass.glyphs[run.glyph_start..run.glyph_end], pens) |*glyph, pen_16| {
@@ -1136,6 +1190,47 @@ test "layout: a tab draws nothing and takes a space's width; controls take nothi
     const spans = [_]Span{.{ .end = 3, .format = body, .size_64 = size_16px }};
     const tab = (try layout(f.pipeline(), &f.buffers, "a\tb", &spans, unbounded, f.strut(), .whole_pixel)).lines[0].width_64;
     try testing.expectEqual((try layout(f.pipeline(), &f.buffers, "a b", &spans, unbounded, f.strut(), .whole_pixel)).lines[0].width_64, tab);
+}
+
+test tabAdvance {
+    const px: i64 = 65536;
+    // At 1× (8 px spaces): stops every 64 px from the line's start.
+    try testing.expectEqual(64 * px, tabAdvance(0, 8 * px, 8));
+    try testing.expectEqual(56 * px, tabAdvance(8 * px, 8 * px, 8));
+    // Exactly on a stop: the next one (Blink's fmod is 0, a whole tab remains).
+    try testing.expectEqual(64 * px, tabAdvance(64 * px, 8 * px, 8));
+    // Less than half a space before a stop: that stop is skipped.
+    try testing.expectEqual(64 * px + 3 * px, tabAdvance(61 * px, 8 * px, 8));
+    try testing.expectEqual(4 * px, tabAdvance(60 * px, 8 * px, 8));
+    // A fractional stop (1.25×: 81.61328125 px) ends on the 1/64 px grid, rounded up.
+    const space_16: i64 = 668_576; // 10.20166 px
+    try testing.expectEqual(@as(i64, 81 * 65536 + 40960), tabAdvance(0, space_16, 8)); // 81.625 px
+    try testing.expectEqual(@as(i64, 0), @mod(tabAdvance(12_345, space_16, 8) + 12_345, 1024));
+}
+
+test "layout: tabs in `pre` advance to tab stops, as Chromium measured them at 1×, 1.25× and 2×" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // tests/fixtures/m2-code.md's tab block; widths from tests/reference/m2-code@*.boxes.
+    const source = "\tone tab\na\tb\nab\tc\nabcdefg\th\nabcdefgh\ti\nx\t\ttwo tabs";
+    const Case = struct { size_64: u32, positioning: Positioning, widths_64: [6]i32 };
+    const cases = [_]Case{
+        // 13.6 px Liberation Mono at FreeType's 26.6 size: 870/64, 1088/64 and 1740/64 px.
+        .{ .size_64 = 870, .positioning = .whole_pixel, .widths_64 = .{ 120 * 64, 72 * 64, 72 * 64, 72 * 64, 136 * 64, 192 * 64 } },
+        .{ .size_64 = 1088, .positioning = .subpixel, .widths_64 = .{ 9795, 5877, 5877, 5877, 11100, 15671 } },
+        .{ .size_64 = 1740, .positioning = .subpixel, .widths_64 = .{ 15664, 9399, 9399, 9399, 17752, 25061 } },
+    };
+    const mono: itemize.Format = .{ .family = .mono, .style = .regular };
+    for (cases) |case| {
+        const spans = [_]Span{.{ .end = source.len, .format = mono, .size_64 = case.size_64, .preserve_spaces = true, .tab_size = 8 }};
+        const laid_out = try layout(f.pipeline(), &f.buffers, source, &spans, unbounded, f.strut(), case.positioning);
+        try testing.expectEqual(@as(usize, 6), laid_out.lines.len);
+        for (laid_out.lines, case.widths_64) |line, width_64| {
+            try testing.expectEqual(@as(i32, 0), line.x_64);
+            try testing.expectEqual(width_64, line.width_64);
+        }
+    }
 }
 
 test "layout: a run of spaces hangs whole, however long" {

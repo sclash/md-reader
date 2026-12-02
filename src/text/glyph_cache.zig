@@ -107,9 +107,9 @@ pub const GlyphCache = struct {
         const key: atlas.Key = .{ .glyph = request.keyGlyph(), .size_64 = request.size_64, .face = shape_face, .bin = 0 };
         const target = cache.page(.mask);
         if (target.get(key, epoch)) |placed| return placed;
-        var points: [ft.polygon_points_max][2]i32 = undefined;
+        var buffer: shapes.OutlineBuffer = undefined;
         const side = request.bitmapSide();
-        const image: atlas.Image = if (ft.fillPolygon(&faces.library, shapes.polygon(request, &points), side, side, cache.scratch)) |bitmap| .{
+        const image: atlas.Image = if (ft.fillOutline(&faces.library, shapes.outline(request, &buffer), side, side, cache.scratch)) |bitmap| .{
             .width = bitmap.width,
             .height = bitmap.height,
             .left = 0,

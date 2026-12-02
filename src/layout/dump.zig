@@ -32,13 +32,16 @@ pub fn write(document: *const Document, doc: *const ir.Doc, page: Page, out: *st
             if (!anonymous) {
                 try out.splatByteAll(' ', 2 * @as(usize, box.depth));
                 try out.print("{s} y={f} x={f} w={f} h={f}\n", .{
-                    tag(doc, block), px(origin_y_64 + box.y_64), px(origin_x_64 + box.x_64), px(box.width_64), px(box.height_64),
+                    if (box.alert_title) "p" else tag(doc, block), px(origin_y_64 + box.y_64), px(origin_x_64 + box.x_64), px(box.width_64), px(box.height_64),
                 });
             }
             if (box.text == ir.none) continue;
             const t = document.texts[box.text];
             const paragraph = document.paragraph(box.text);
             for (paragraph.lines) |line| {
+                // Chromium reports text rects only where there is text: a blank line in a `pre`
+                // (or a line of atomic inlines alone) has none.
+                if (line.width_64 == 0) continue;
                 try out.splatByteAll(' ', indent);
                 try out.print("line y={f} h={f} x={f} w={f}\n", .{
                     px(origin_y_64 + t.y_64 + line.area_top_64), px(line.area_bottom_64 - line.area_top_64), px(origin_x_64 + t.x_64 + line.x_64), px(line.width_64),
@@ -63,6 +66,7 @@ fn fragmentTag(kind: @import("fragments.zig").Kind) []const u8 {
         .code => "code",
         .g_emoji => "g-emoji",
         .checkbox => "input",
+        .svg => "svg",
     };
 }
 
@@ -86,6 +90,7 @@ fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {
         .row => "tr",
         .cell => "td",
         .alert, .html, .math, .diagram, .image_block => "div",
+        .footnotes => "section",
         .details => "details",
         .summary => "summary",
         .document => "article",

@@ -94,6 +94,11 @@ pub const layout_nesting_max: u32 = 64;
 pub const display_scale_min: f32 = 0.25;
 pub const display_scale_max: f32 = 4;
 pub const draw_instances_max: u32 = 262_144;
+/// Draw segments per frame (`render.draw_list.Segment`: a run of instances and its clip). A code
+/// block in view takes two (its clipped text, then the unclipped rest): a 4K screen at 1× holds
+/// ≈ 2160 / 68 px ≈ 32 one-line blocks, 65 segments; headless renders the whole document in one
+/// frame (≤ 16 384 px: ≈ 240 blocks). Past the limit the frame reports `DrawListFull`.
+pub const draw_segments_max: u32 = 1024;
 /// Headless `--render-png` size. One offscreen texture: Vulkan guarantees only 4096 per side,
 /// but every desktop driver and lavapipe give 16384. Taller documents need tiling (M2).
 /// Readback memory at the maximum: 8192 × 16384 × 4 B = 512 MiB, allocated only in that mode.

@@ -1,9 +1,10 @@
 //! Vector shapes drawn from the glyph mask atlas (ADR-028): their outlines are filled by FreeType's
-//! anti-aliasing rasteriser (`ft.fillPolygon`, exact-area coverage like Skia's) once per size and
+//! anti-aliasing rasteriser (`ft.fillOutline`, exact-area coverage like Skia's) once per size and
 //! subpixel offset, then cached and drawn like glyphs (`GlyphCache.getShape`). M2 task 5c: the
-//! check mark of a checked task checkbox. Task 5d adds the alert octicons. Pure geometry here.
+//! check mark of a checked task checkbox; 5d: the alert octicons (`octicons.zig`). Pure geometry.
 const std = @import("std");
 const ft = @import("ft.zig");
+const octicons = @import("octicons.zig");
 
 const assert = std.debug.assert;
 
@@ -12,6 +13,16 @@ pub const Shape = enum(u4) {
     /// polyline (0.2s, 0.5s) → (0.4s, 0.7s) → (0.8s, 0.2s) stroked 0.16s wide, with Skia's default
     /// butt caps and miter join.
     check,
+    /// The alert octicons (`octicons.Icon`, same order), their 16 × 16 view box scaled to the side.
+    octicon_info,
+    octicon_light_bulb,
+    octicon_report,
+    octicon_alert,
+    octicon_stop,
+
+    pub fn octicon(icon: octicons.Icon) Shape {
+        return @enumFromInt(@intFromEnum(Shape.octicon_info) + @intFromEnum(icon));
+    }
 };
 
 pub const Request = struct {
@@ -35,11 +46,46 @@ pub const Request = struct {
     }
 };
 
+/// Room for one shape's outline (`outline` fills it).
+pub const OutlineBuffer = struct {
+    points: [ft.outline_points_max][2]i32,
+    cubic: [ft.outline_points_max]bool,
+    contour_ends: [ft.outline_contours_max]u16,
+};
+
 /// The shape's outline in 26.6 px, y down, from the top-left of its bitmap (`bitmapSide`).
-pub fn polygon(request: Request, out: *[ft.polygon_points_max][2]i32) []const [2]i32 {
+pub fn outline(request: Request, out: *OutlineBuffer) ft.Outline {
     assert(request.size_64 > 0);
-    return switch (request.shape) {
-        .check => check(request, out),
+    switch (request.shape) {
+        .check => {
+            const points = check(request, out.points[0..6]);
+            @memset(out.cubic[0..points.len], false);
+            out.contour_ends[0] = @intCast(points.len - 1);
+            return .{ .points = points, .cubic = out.cubic[0..points.len], .contour_ends = out.contour_ends[0..1] };
+        },
+        .octicon_info, .octicon_light_bulb, .octicon_report, .octicon_alert, .octicon_stop => {
+            const icon: octicons.Icon = @enumFromInt(@intFromEnum(request.shape) - @intFromEnum(Shape.octicon_info));
+            return octicon(octicons.outline(icon), request, out);
+        },
+    }
+}
+
+/// An octicon's view box mapped onto the square of side `size_64` at the request's offset (Blink
+/// paints an SVG root into its pixel-snapped border box: `SVGRootPainter`).
+fn octicon(icon: octicons.Outline, request: Request, out: *OutlineBuffer) ft.Outline {
+    comptime assert(octicons.points_max <= ft.outline_points_max and octicons.contours_max <= ft.outline_contours_max);
+    const scale = @as(f32, @floatFromInt(request.size_64)) / octicons.view_box;
+    const x_64: f32 = @floatFromInt(request.x_64);
+    const y_64: f32 = @floatFromInt(request.y_64);
+    for (icon.points, icon.tags, out.points[0..icon.points.len], out.cubic[0..icon.points.len]) |point, tag, *to, *cubic| {
+        to.* = .{ @intFromFloat(@round(x_64 + point[0] * scale)), @intFromFloat(@round(y_64 + point[1] * scale)) };
+        cubic.* = tag == .cubic;
+    }
+    @memcpy(out.contour_ends[0..icon.contour_ends.len], icon.contour_ends);
+    return .{
+        .points = out.points[0..icon.points.len],
+        .cubic = out.cubic[0..icon.points.len],
+        .contour_ends = out.contour_ends[0..icon.contour_ends.len],
     };
 }
 
@@ -78,7 +124,7 @@ fn intersect(p: Vec, d: Vec, q: Vec, e: Vec) Vec {
 /// The stroke of the two segments as one hexagon: each side's offset lines, cut at the caps and
 /// joined where they meet (the miter tip outside, the inner corner inside). The join's miter
 /// ratio is 1/sin(41.8°) ≈ 1.5, under Skia's limit of 4, so the tip isn't bevelled.
-fn check(request: Request, out: *[ft.polygon_points_max][2]i32) []const [2]i32 {
+fn check(request: Request, out: *[6][2]i32) []const [2]i32 {
     const s = @as(f64, @floatFromInt(request.size_64)) / 64;
     const origin: Vec = .{ .x = @as(f64, @floatFromInt(request.x_64)) / 64, .y = @as(f64, @floatFromInt(request.y_64)) / 64 };
     const a = origin.add(.{ .x = 0.2 * s, .y = 0.5 * s });
@@ -107,9 +153,9 @@ const testing = std.testing;
 
 test "check: Chrome's polyline stroked into a hexagon with a miter tip" {
     // 13 px at 1×: the polyline (2.6, 6.5) → (5.2, 9.1) → (10.4, 2.6), 2.08 px wide.
-    var buffer: [ft.polygon_points_max][2]i32 = undefined;
+    var buffer: OutlineBuffer = undefined;
     const request: Request = .{ .shape = .check, .size_64 = 13 * 64 };
-    const points = polygon(request, &buffer);
+    const points = outline(request, &buffer).points;
     try testing.expectEqual(@as(usize, 6), points.len);
     try testing.expectEqual(@as(u16, 14), request.bitmapSide());
     // The caps are square to their segments, 1.04 px each side of the ends.
@@ -123,15 +169,15 @@ test "check: Chrome's polyline stroked into a hexagon with a miter tip" {
     for (points) |point| try testing.expect(point[0] >= 0 and point[1] >= 0 and point[0] <= 14 * 64 and point[1] <= 14 * 64);
 }
 
-test "fillPolygon: a check mark's coverage is the exact area Chrome's Skia paints" {
+test "fillOutline: a check mark's coverage is the exact area Chrome's Skia paints" {
     var library: ft.Library = try .init();
     defer library.deinit();
     const scratch = try testing.allocator.alloc(u8, ft.scratch_bytes);
     defer testing.allocator.free(scratch);
-    var buffer: [ft.polygon_points_max][2]i32 = undefined;
+    var buffer: OutlineBuffer = undefined;
     const request: Request = .{ .shape = .check, .size_64 = 13 * 64 };
     const side = request.bitmapSide();
-    const bitmap = try ft.fillPolygon(&library, polygon(request, &buffer), side, side, scratch);
+    const bitmap = try ft.fillOutline(&library, outline(request, &buffer), side, side, scratch);
     try testing.expectEqual(side, bitmap.width);
     // Chromium 158 at 1× (light, a checked box at whole pixels: #ededed over #d1d1d1, so coverage
     // = (v − 0xd1) · 255 / 0x1c), its rows and columns 2–10, where only the mark varies.

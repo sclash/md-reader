@@ -26,6 +26,9 @@ pub fn find(text: []const u8, out: []LineBreak) void {
     const simple = isSimpleAscii(text);
     if (!simple) unibreak.lineBreaks(text, out);
     for (0..text.len - 1) |i| {
+        // A hard break stays one whatever follows (UAX #14 LB4–LB6 come before every other rule):
+        // libunibreak's, after NEL, LS or PS, too. Code blocks have hard breaks before spaces.
+        if (!simple and out[i] == .must) continue;
         if (pair(text, i, simple)) |decision| out[i] = decision;
     }
     out[text.len - 1] = .must;
@@ -36,6 +39,7 @@ fn pair(text: []const u8, i: usize, simple: bool) ?LineBreak {
     assert(i + 1 < text.len);
     const a = text[i];
     const b = text[i + 1];
+    if (isAsciiHardBreak(a)) return if (a == '\r' and b == '\n') .no else .must;
     if (isSpace(a)) return if (isSpace(b) or isAsciiHardBreak(b)) .no else .allow;
     if (isSpace(b)) return .no;
     if (isPrintable(a) and isPrintable(b)) {
@@ -46,12 +50,9 @@ fn pair(text: []const u8, i: usize, simple: bool) ?LineBreak {
         return if (row >> @intCast(b - ascii_breaks.first) & 1 != 0) .allow else .no;
     }
     if (!simple) return null;
-    // Only hard breaks are left in a simple text (UAX #14 LB4–LB6).
-    return switch (a) {
-        '\n', 0x0B, 0x0C => .must,
-        '\r' => if (b == '\n') .no else .must,
-        else => .no, // `b` is a hard break: never break before one.
-    };
+    // Only a hard break after a printable is left in a simple text: never break before one.
+    assert(isAsciiHardBreak(b));
+    return .no;
 }
 
 fn isSpace(byte: u8) bool {
@@ -102,6 +103,8 @@ test "find: Chrome's ASCII rules" {
     try expectBreaks("ab-1 (-1", &.{ "ab-", "1 ", "(-1" });
     // Hard breaks, CR LF as one, never a break between a space and a hard break.
     try expectBreaks("a\r\nb \nc", &.{ "a\r\n", "b \n", "c" });
+    // A hard break before spaces or a tab (a code block's indented line) is still one.
+    try expectBreaks("{\n    x\n\ty", &.{ "{\n", "    ", "x\n", "\t", "y" });
 }
 
 test "find: non-ASCII pairs from libunibreak, ASCII pairs still from Chrome's table" {
@@ -109,6 +112,8 @@ test "find: non-ASCII pairs from libunibreak, ASCII pairs still from Chrome's ta
     // An em dash breaks on both sides (UAX #14 B2; Chrome agrees).
     try expectBreaks("日本 a/b—c", &.{ "日", "本 ", "a/b", "—", "c" });
     try expectBreaks("é https://a/b", &.{ "é ", "https://a/b" });
+    // libunibreak's hard breaks before a space survive Chrome's space rule (LF, and LS U+2028).
+    try expectBreaks("é\n  a\u{2028} b", &.{ "é\n", "  ", "a\u{2028}", " ", "b" });
 }
 
 test "find: the ASCII path and the libunibreak path agree on ASCII pairs" {

@@ -48,6 +48,8 @@ pub const Page = struct {
 
 pub const Frame = struct {
     instances: []const Instance,
+    /// Consecutive runs of `instances` and their clips (`DrawList.finish`): one draw each.
+    segments: []const render.draw_list.Segment,
     /// Mask (R8), then colour (RGBA8): the order of the fragment shader's samplers.
     pages: [2]Page,
     /// sRGB-encoded, straight alpha.
@@ -170,8 +172,30 @@ pub const QuadRenderer = struct {
         var samplers: [2]c.SDL_GPUTextureSamplerBinding = undefined;
         for (&samplers, renderer.pages) |*binding, page| binding.* = .{ .texture = @ptrCast(page), .sampler = @ptrCast(renderer.sampler) };
         c.SDL_BindGPUFragmentSamplers(pass, 0, &samplers, samplers.len);
-        // A 4-vertex triangle strip per instance (shaders/quad.vert builds the corners).
-        c.SDL_DrawGPUPrimitives(pass, 4, @intCast(frame.instances.len), 0, 0);
+        assert(frame.segments.len > 0 and frame.segments[frame.segments.len - 1].end == frame.instances.len);
+        var first: u32 = 0;
+        for (frame.segments) |segment| {
+            assert(segment.end > first);
+            defer first = segment.end;
+            const scissor = scissorRect(segment.clip, size) orelse continue;
+            c.SDL_SetGPUScissor(pass, &scissor);
+            // A 4-vertex triangle strip per instance (shaders/quad.vert builds the corners).
+            c.SDL_DrawGPUPrimitives(pass, 4, segment.end - first, 0, first);
+        }
+    }
+
+    /// A segment's scissor: its clip within the target (the whole target without one), or null
+    /// when nothing of it is on the target.
+    fn scissorRect(clip: ?render.draw_list.ClipRect, size: sdl.SizePx) ?c.SDL_Rect {
+        const width: i64 = size.width_px;
+        const height: i64 = size.height_px;
+        const box = clip orelse return .{ .x = 0, .y = 0, .w = @intCast(width), .h = @intCast(height) };
+        const x0 = std.math.clamp(@as(i64, box.x_px), 0, width);
+        const y0 = std.math.clamp(@as(i64, box.y_px), 0, height);
+        const x1 = std.math.clamp(@as(i64, box.x_px) + box.width_px, 0, width);
+        const y1 = std.math.clamp(@as(i64, box.y_px) + box.height_px, 0, height);
+        if (x1 <= x0 or y1 <= y0) return null;
+        return .{ .x = @intCast(x0), .y = @intCast(y0), .w = @intCast(x1 - x0), .h = @intCast(y1 - y0) };
     }
 
     /// The copy pass: instances, then each page's dirty rectangles packed row by row. `record`

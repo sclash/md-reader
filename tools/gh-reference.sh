@@ -73,6 +73,8 @@ $(cat "$css")
 .markdown-body a { text-decoration: underline; }
 .markdown-body hr { height: 1px; }
 .markdown-body g-emoji { font-size: 1.25em; }
+/* Primer's .sr-only (GitHub.com): the footnotes section's "Footnotes" heading is for screen readers only. */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip: rect(0, 0, 0, 0); word-wrap: normal; border: 0; }
 /* The readme's wrapper; the page is the window. */
 html, body { margin: 0; background-color: $canvas; }
 .markdown-body { box-sizing: border-box; min-width: 200px; max-width: 980px; margin: 0 auto; padding: 45px; }

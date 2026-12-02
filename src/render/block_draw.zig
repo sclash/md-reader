@@ -7,7 +7,8 @@
 //! nearest pixel, so a 1.25 px rule at y = 736.125 covers row 736 only, and adjacent boxes never
 //! overlap or leave a gap. A circle bullet's ring is stroked centred on its snapped rect's edge
 //! (Skia's hairline), and a task checkbox is painted as Chrome's native theme paints it (M2 task
-//! 5c, `drawCheckbox`).
+//! 5c, `drawCheckbox`). A code block's text is drawn inside its clip (`snapClip`, a draw segment);
+//! an alert's octicon from the mask atlas (`drawIcon`).
 const std = @import("std");
 const text = @import("text");
 const layout = @import("layout");
@@ -19,9 +20,6 @@ const roundDiv64 = text_draw.roundDiv64;
 
 pub const Error = draw_list.DrawList.Error;
 
-/// Draws the blocks of `document` that meet the target, with the document's content box at
-/// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up).
-/// Returns how many glyphs a full atlas page left out.
 const Snapped = struct { x0: i32, y0: i32, x1: i32, y1: i32 };
 
 /// A disabled task checkbox as Chrome paints it (`ThemePainterDefault::ApplyZoomToRect`, then
@@ -74,6 +72,51 @@ fn drawCheckbox(target: text_draw.Target, box: Snapped, checked: bool, zoom: f32
     return 0;
 }
 
+/// An alert's octicon as Blink paints an SVG root: the view box mapped onto the pixel-snapped
+/// border box (`SVGRootPainter`; `xMidYMid meet` centres a square in it), filled from the mask
+/// atlas (`text.shapes`, ADR-028). Returns 1 when a full atlas page left it out.
+fn drawIcon(target: text_draw.Target, box: Snapped, icon: text.octicons.Icon, color: draw_list.Rgba8) Error!u32 {
+    const width = box.x1 - box.x0;
+    const height = box.y1 - box.y0;
+    const side = @min(width, height);
+    if (side <= 0) return 0;
+    const placed = target.glyphs.getShape(target.faces, .{
+        .shape = .octicon(icon),
+        .size_64 = @intCast(side * 64),
+    }, target.epoch) catch |err| switch (err) {
+        error.AtlasFull => return 1,
+    };
+    if (placed.width == 0) return 0;
+    try target.list.push(.{
+        .x_px = @floatFromInt(box.x0 + @divFloor(width - side, 2)),
+        .y_px = @floatFromInt(box.y0 + @divFloor(height - side, 2)),
+        .width_px = @floatFromInt(placed.width),
+        .height_px = @floatFromInt(placed.height),
+        .texel_x = placed.x,
+        .texel_y = placed.y,
+        .texel_width = placed.width,
+        .texel_height = placed.height,
+        .color = color,
+        .kind = .mask_glyph,
+    });
+    return 0;
+}
+
+/// A scroll container's clip in target pixels: its padding box with each edge rounded, as Chrome
+/// snaps the overflow clip (`PixelSnappedIntRect`). Its rounded corners don't clip: text never
+/// reaches them (16 px of padding against a 6 px radius).
+fn snapClip(clip: layout.document.Clip, origin_x_64: i32, top_64: i32) draw_list.ClipRect {
+    const x0 = roundDiv64(origin_x_64 + clip.x_64);
+    const y0 = roundDiv64(top_64 + clip.y_64);
+    const x1 = roundDiv64(origin_x_64 + clip.x_64 + clip.width_64);
+    const y1 = roundDiv64(top_64 + clip.y_64 + clip.height_64);
+    assert(x1 >= x0 and y1 >= y0);
+    return .{ .x_px = x0, .y_px = y0, .width_px = x1 - x0, .height_px = y1 - y0 };
+}
+
+/// Draws the blocks of `document` that meet the target, with the document's content box at
+/// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up).
+/// Returns how many glyphs a full atlas page left out.
 pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8) Error!u32 {
     assert(target.epoch >= 1);
     // Glyphs (emoji, descenders) can spill a little past their block: a block is drawn if its box
@@ -118,11 +161,20 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                     .x1 = x0 + roundDiv64(rect.width_64),
                     .y1 = y0 + roundDiv64(rect.height_64),
                 }, rect.shape == .checkbox_checked, document.scale, colors),
+                .icon_info, .icon_light_bulb, .icon_report, .icon_alert, .icon_stop => skipped += try drawIcon(target, .{
+                    .x0 = x0,
+                    .y0 = y0,
+                    .x1 = x1,
+                    .y1 = y1,
+                }, rect.shape.octicon().?, colors[@intFromEnum(rect.fill)]),
             }
         }
         for (laid.text_start..laid.text_end) |text_index| {
             const t = document.texts[text_index];
+            const clipped = t.clip != layout.document.Text.no_clip;
+            if (clipped) try target.list.setClip(snapClip(document.clips[t.clip], origin_x_64, top_64));
             skipped += try text_draw.drawParagraph(target, document.paragraph(@intCast(text_index)), origin_x_64 + t.x_64, top_64 + t.y_64, colors);
+            if (clipped) try target.list.setClip(null);
         }
     }
     return skipped;

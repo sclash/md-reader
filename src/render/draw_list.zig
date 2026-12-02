@@ -6,6 +6,12 @@
 //! sRGB-encoded with straight alpha, as the theme stores them, and stay encoded to the UNORM target
 //! (ADR-021: nothing decodes them; blending happens on encoded values, as in Chrome).
 //!
+//! Clipping (M2 task 5d, user's choice: scissor segments): the instances form consecutive
+//! segments, each drawn with an optional clip rectangle (a scroll container's padding box), which
+//! the GPU code turns into one scissored draw per segment. Exact for every primitive and pipeline.
+//! Measured on the 4K README bench: 41 segments a frame cost nothing beyond noise (submit p50
+//! 0.10–0.12 ms against 0.12 with one draw).
+//!
 //! Fault model: a full list returns `error.DrawListFull` and keeps what it has, so the frame
 //! still draws everything pushed before the limit. The caller reports it (a limit is never silent).
 const std = @import("std");
@@ -54,27 +60,87 @@ pub const Instance = extern struct {
     }
 };
 
+/// A clip rectangle in whole physical px, from the target's top-left (a scroll container's padding
+/// box, snapped as Chrome snaps it). It may reach past the target: the GPU code clamps it.
+pub const ClipRect = struct {
+    x_px: i32,
+    y_px: i32,
+    width_px: i32,
+    height_px: i32,
+};
+
+/// The instances from the previous segment's `end` to this `end`, drawn inside `clip` (null: the
+/// whole target).
+pub const Segment = struct {
+    end: u32,
+    clip: ?ClipRect,
+};
+
 pub const DrawList = struct {
     instances: []Instance,
     len: u32 = 0,
     /// Pushes refused since the last `reset` because the list was full.
     dropped: u32 = 0,
+    segments: []Segment,
+    segment_len: u32 = 0,
+    /// The clip of the instances pushed from here on.
+    clip: ?ClipRect = null,
 
     pub const Error = error{DrawListFull};
 
-    /// Startup allocation: `limits.draw_instances_max` instances (12 MiB).
+    /// Startup allocation: `limits.draw_instances_max` instances (12 MiB) and
+    /// `limits.draw_segments_max` segments (24 KiB).
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!DrawList {
-        return .{ .instances = try allocator.alloc(Instance, limits.draw_instances_max) };
+        const instances = try allocator.alloc(Instance, limits.draw_instances_max);
+        errdefer allocator.free(instances);
+        return .{ .instances = instances, .segments = try allocator.alloc(Segment, limits.draw_segments_max) };
     }
 
     pub fn deinit(list: *DrawList, allocator: std.mem.Allocator) void {
         allocator.free(list.instances);
+        allocator.free(list.segments);
         list.* = undefined;
     }
 
     pub fn reset(list: *DrawList) void {
         list.len = 0;
         list.dropped = 0;
+        list.segment_len = 0;
+        list.clip = null;
+    }
+
+    /// Instances pushed from here on are drawn inside `clip` (null: unclipped). Closes the current
+    /// segment if it holds instances; if it holds none (a code block whose lines were all culled),
+    /// the segment before it goes on when it has the same clip. One segment is always kept free
+    /// for `finish`.
+    pub fn setClip(list: *DrawList, clip: ?ClipRect) Error!void {
+        if (std.meta.eql(clip, list.clip)) return;
+        if (list.len > list.segmentStart()) {
+            if (list.segment_len + 1 >= list.segments.len) {
+                list.dropped += 1;
+                return error.DrawListFull;
+            }
+            list.segments[list.segment_len] = .{ .end = list.len, .clip = list.clip };
+            list.segment_len += 1;
+        } else if (list.segment_len > 0 and std.meta.eql(list.segments[list.segment_len - 1].clip, clip)) {
+            list.segment_len -= 1;
+        }
+        list.clip = clip;
+    }
+
+    /// Closes the last segment and returns them all: they cover `items()` in order.
+    pub fn finish(list: *DrawList) []const Segment {
+        if (list.len > list.segmentStart()) {
+            assert(list.segment_len < list.segments.len); // `setClip` kept one free.
+            list.segments[list.segment_len] = .{ .end = list.len, .clip = list.clip };
+            list.segment_len += 1;
+        }
+        assert(list.segment_len == 0 or list.segments[list.segment_len - 1].end == list.len);
+        return list.segments[0..list.segment_len];
+    }
+
+    fn segmentStart(list: *const DrawList) u32 {
+        return if (list.segment_len == 0) 0 else list.segments[list.segment_len - 1].end;
     }
 
     pub fn items(list: *const DrawList) []const Instance {
@@ -120,7 +186,8 @@ pub const DrawList = struct {
 
 test "DrawList: pushes up to its capacity, then refuses and counts" {
     var backing: [3]Instance = undefined;
-    var list: DrawList = .{ .instances = &backing };
+    var segments: [2]Segment = undefined;
+    var list: DrawList = .{ .instances = &backing, .segments = &segments };
     const ink: Rgba8 = .{ .r = 1, .g = 2, .b = 3 };
     try list.rect(0, 0, 10, 10, ink, .{});
     try list.rect(5, 5, 1, 1, ink, .{ .radius_px = 2, .border_px = 1 });
@@ -132,4 +199,45 @@ test "DrawList: pushes up to its capacity, then refuses and counts" {
     list.reset();
     try std.testing.expectEqual(@as(usize, 0), list.items().len);
     try std.testing.expectEqual(@as(u32, 0), list.dropped);
+}
+
+test "DrawList: clips split the instances into segments, empty ones left out" {
+    var backing: [8]Instance = undefined;
+    var segments: [4]Segment = undefined;
+    var list: DrawList = .{ .instances = &backing, .segments = &segments };
+    const ink: Rgba8 = .{ .r = 1, .g = 2, .b = 3 };
+    const box: ClipRect = .{ .x_px = 10, .y_px = 20, .width_px = 30, .height_px = 40 };
+    try list.setClip(box); // nothing before it: no empty segment
+    try list.rect(0, 0, 1, 1, ink, .{});
+    try list.rect(0, 0, 1, 1, ink, .{});
+    try list.setClip(box); // the same clip: the segment goes on
+    try list.setClip(null);
+    try list.rect(0, 0, 1, 1, ink, .{});
+    try list.setClip(.{ .x_px = 0, .y_px = 0, .width_px = 1, .height_px = 1 });
+    try list.setClip(null); // a clip with nothing drawn in it leaves no segment
+    try list.rect(0, 0, 1, 1, ink, .{});
+    const done = list.finish();
+    try std.testing.expectEqual(@as(usize, 2), done.len);
+    try std.testing.expectEqual(Segment{ .end = 2, .clip = box }, done[0]);
+    try std.testing.expectEqual(Segment{ .end = 4, .clip = null }, done[1]);
+    try std.testing.expectEqual(@as(usize, 2), list.finish().len); // idempotent
+    list.reset();
+    try std.testing.expectEqual(@as(usize, 0), list.finish().len);
+}
+
+test "DrawList: a full segment list refuses a new clip and keeps one segment for finish" {
+    var backing: [8]Instance = undefined;
+    var segments: [2]Segment = undefined;
+    var list: DrawList = .{ .instances = &backing, .segments = &segments };
+    const ink: Rgba8 = .{ .r = 1, .g = 2, .b = 3 };
+    const box: ClipRect = .{ .x_px = 0, .y_px = 0, .width_px = 1, .height_px = 1 };
+    try list.rect(0, 0, 1, 1, ink, .{});
+    try list.setClip(box);
+    try list.rect(0, 0, 1, 1, ink, .{});
+    try std.testing.expectError(error.DrawListFull, list.setClip(null));
+    try std.testing.expectEqual(@as(u32, 1), list.dropped);
+    try std.testing.expectEqual(@as(?ClipRect, box), list.clip);
+    const done = list.finish();
+    try std.testing.expectEqual(@as(usize, 2), done.len);
+    try std.testing.expectEqual(Segment{ .end = 2, .clip = box }, done[1]);
 }

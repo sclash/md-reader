@@ -176,31 +176,45 @@ pub const Face = struct {
     }
 };
 
-/// Corners `fillPolygon` takes at most.
-pub const polygon_points_max = 16;
+/// Points and contours `fillOutline` takes at most (an alert octicon: ≤ 101 points, 4 contours).
+pub const outline_points_max = 128;
+pub const outline_contours_max = 8;
 
-/// Fills one polygon (nonzero winding) with FreeType's anti-aliasing rasteriser: exact-area
-/// coverage, as Skia draws Chrome's native controls (ADR-028). `points` are in 26.6 px, y down,
-/// from the top-left of a `width` × `height` bitmap written into `out`.
-pub fn fillPolygon(library: *const Library, points: []const [2]i32, width: u16, height: u16, out: []u8) Error!Bitmap {
-    assert(points.len >= 3 and points.len <= polygon_points_max);
+/// A vector outline in 26.6 px, y down, from the top-left of its bitmap. `contour_ends[i]` is the
+/// index of contour i's last point (each contour closes back to its first). A point is on the
+/// outline, or one of a cubic Bézier's two control points (`cubic`).
+pub const Outline = struct {
+    points: []const [2]i32,
+    cubic: []const bool,
+    contour_ends: []const u16,
+};
+
+/// Fills an outline (nonzero winding, as SVG and Skia fill) with FreeType's anti-aliasing
+/// rasteriser: exact-area coverage, as Skia draws Chrome's native controls and SVG icons
+/// (ADR-028), into a `width` × `height` bitmap written into `out`.
+pub fn fillOutline(library: *const Library, outline: Outline, width: u16, height: u16, out: []u8) Error!Bitmap {
+    const len = outline.points.len;
+    assert(len >= 3 and len <= outline_points_max and outline.cubic.len == len);
+    assert(outline.contour_ends.len > 0 and outline.contour_ends.len <= outline_contours_max);
+    assert(outline.contour_ends[outline.contour_ends.len - 1] == len - 1);
     if (width > limits.glyph_bitmap_px_max or height > limits.glyph_bitmap_px_max) return error.GlyphTooLarge;
     assert(out.len >= scratch_bytes);
-    var vectors: [polygon_points_max]c.FT_Vector = undefined;
-    var tags: [polygon_points_max]u8 = undefined;
-    for (points, vectors[0..points.len], tags[0..points.len]) |point, *vector, *tag| {
+    var vectors: [outline_points_max]c.FT_Vector = undefined;
+    var tags: [outline_points_max]u8 = undefined;
+    for (outline.points, outline.cubic, vectors[0..len], tags[0..len]) |point, cubic, *vector, *tag| {
         // FreeType's bitmap has y up from its bottom edge.
         vector.* = .{ .x = point[0], .y = @as(c.FT_Pos, height) * 64 - point[1] };
-        tag.* = c.FT_CURVE_TAG_ON;
+        tag.* = if (cubic) c.FT_CURVE_TAG_CUBIC else c.FT_CURVE_TAG_ON;
     }
-    var contour_ends = [1]std.meta.Child(@FieldType(c.FT_Outline, "contours")){@intCast(points.len - 1)};
-    var outline: c.FT_Outline = std.mem.zeroes(c.FT_Outline);
-    outline.n_contours = 1;
-    outline.n_points = @intCast(points.len);
-    outline.points = &vectors;
-    outline.tags = @ptrCast(&tags);
-    outline.contours = &contour_ends;
-    outline.flags = c.FT_OUTLINE_NONE;
+    var contour_ends: [outline_contours_max]std.meta.Child(@FieldType(c.FT_Outline, "contours")) = undefined;
+    for (outline.contour_ends, contour_ends[0..outline.contour_ends.len]) |end, *slot| slot.* = @intCast(end);
+    var ft_outline: c.FT_Outline = std.mem.zeroes(c.FT_Outline);
+    ft_outline.n_contours = @intCast(outline.contour_ends.len);
+    ft_outline.n_points = @intCast(len);
+    ft_outline.points = &vectors;
+    ft_outline.tags = @ptrCast(&tags);
+    ft_outline.contours = &contour_ends;
+    ft_outline.flags = c.FT_OUTLINE_NONE;
     const pixels = out[0 .. @as(usize, width) * height];
     @memset(pixels, 0);
     var bitmap: c.FT_Bitmap = std.mem.zeroes(c.FT_Bitmap);
@@ -210,7 +224,7 @@ pub fn fillPolygon(library: *const Library, points: []const [2]i32, width: u16, 
     bitmap.buffer = pixels.ptr;
     bitmap.num_grays = 256;
     bitmap.pixel_mode = c.FT_PIXEL_MODE_GRAY;
-    if (c.FT_Outline_Get_Bitmap(library.handle, &outline, &bitmap) != 0) return error.GlyphLoad;
+    if (c.FT_Outline_Get_Bitmap(library.handle, &ft_outline, &bitmap) != 0) return error.GlyphLoad;
     return .{ .width = width, .height = height, .left = 0, .top = 0, .pixels = pixels };
 }
 

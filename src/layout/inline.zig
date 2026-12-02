@@ -77,7 +77,8 @@ pub const Style = struct {
     code_em: f32 = style.metrics.code_inline.size_em,
     code_padding_x_em: f32 = style.metrics.code_inline.padding_x_em,
     code_padding_y_em: f32 = style.metrics.code_inline.padding_y_em,
-    /// Keep white space and line feeds as they are (the code-block stand-in until task 5d).
+    /// `white-space: pre` (a code block): spaces, tabs and line feeds kept, no wrapping (the
+    /// caller lays it out unbounded), tab stops every `tab-size` spaces.
     preformatted: bool = false,
 };
 
@@ -143,7 +144,20 @@ pub const Info = struct {
 
     /// Footnote references key their `a` apart from links (`Run.link` indexes footnote defs).
     pub const footnote_key_bit: u32 = 1 << 31;
+    /// A footnote's back-links key theirs by number (1, 2, …).
+    pub const backlink_key_bit: u32 = 1 << 30;
 };
+
+/// A footnote's back-link (cmark-gfm's `a.data-footnote-backref`): the arrow, plain text that
+/// Chrome draws with the colour emoji font (measured: 15 px wide at 12 px).
+const backlink_arrow = "\u{21A9}";
+
+/// Bytes `assemble` writes for `count` back-links: a space and the arrow each, and from the second
+/// on its number (`↩<sup>2</sup>`).
+pub fn backlinkBytesMax(count: u32) u32 {
+    const per_link: u32 = 1 + backlink_arrow.len + 10;
+    return count * per_link;
+}
 
 /// Scratch for one leaf block's text and spans, sized by `bytesMax` of the largest block.
 pub const Scratch = struct {
@@ -167,8 +181,8 @@ pub const Fonts = struct {
 
 /// Builds `block`'s text from its runs and one span per change of font, size, paint or element.
 /// The text may be empty (an empty heading, an alert's marker paragraph).
-pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f: Fonts, scratch: Scratch) Assembled {
-    assert(scratch.text.len >= bytesMax(doc, block));
+pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f: Fonts, scratch: Scratch, backlinks: u32) Assembled {
+    assert(scratch.text.len >= bytesMax(doc, block) + backlinkBytesMax(backlinks));
     var collapse: Collapse = .{};
     var span_count: u32 = 0;
     for (block.run_start..block.run_start + block.run_len) |index| {
@@ -218,21 +232,61 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
             },
         }
         if (collapse.len == start) continue;
-        const styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
-        const merge = span_count > 0 and sameLook(scratch.spans[span_count - 1], scratch.infos[span_count - 1], styled.span, styled.info);
-        if (merge) {
-            scratch.spans[span_count - 1].end = styled.span.end;
-        } else {
-            scratch.spans[span_count] = styled.span;
-            scratch.infos[span_count] = styled.info;
-            span_count += 1;
-        }
+        push(scratch, &span_count, spanOf(run, @intCast(index), s, u, f, collapse.len));
+    }
+    // A footnote's back-links, after its last paragraph's text (cmark-gfm: ` <a>↩</a>`, then
+    // ` <a>↩<sup>2</sup></a>` …): the space is the paragraph's, the rest one link each.
+    for (1..@as(usize, backlinks) + 1) |number| {
+        const key = Info.backlink_key_bit | @as(u32, @intCast(number));
+        const space_start = collapse.len;
+        collapse.append(scratch.text, " ");
+        if (collapse.len > space_start) push(scratch, &span_count, plainSpan(s, u, s.paint, collapse.len, .{}));
+        collapse.append(scratch.text, backlink_arrow);
+        push(scratch, &span_count, plainSpan(s, u, .fg_accent, collapse.len, .{ .link = key }));
+        if (number < 2) continue;
+        var digits: [10]u8 = undefined;
+        collapse.append(scratch.text, std.fmt.bufPrint(&digits, "{d}", .{number}) catch unreachable); // ≤ 10 digits
+        push(scratch, &span_count, supSpan(s, u, f, collapse.len, key));
     }
     assert(span_count == 0 or scratch.spans[span_count - 1].end == collapse.len);
     return .{ .text = scratch.text[0..collapse.len], .spans = scratch.spans[0..span_count], .infos = scratch.infos[0..span_count] };
 }
 
 const Styled = struct { span: lines.Span, info: Info };
+
+/// Appends a span, merged into the previous one when they look the same.
+fn push(scratch: Scratch, span_count: *u32, styled: Styled) void {
+    const count = span_count.*;
+    if (count > 0 and sameLook(scratch.spans[count - 1], scratch.infos[count - 1], styled.span, styled.info)) {
+        scratch.spans[count - 1].end = styled.span.end;
+        return;
+    }
+    scratch.spans[count] = styled.span;
+    scratch.infos[count] = styled.info;
+    span_count.* = count + 1;
+}
+
+/// Text in the block's own font and size, painted `paint`.
+fn plainSpan(s: Style, u: units.Units, paint: Paint, end: u32, info: Info) Styled {
+    return .{ .span = .{
+        .end = end,
+        .format = .{ .family = s.family, .style = fontStyle(s.bold, false) },
+        .size_64 = u.glyphSize(s.font_css_px),
+        .tag = @intFromEnum(paint),
+    }, .info = info };
+}
+
+/// `sup` in link `key`: 75 %, `line-height: 0` (never grows a line), raised .5em after line
+/// layout (GitHub's `sup`, as for a footnote reference).
+fn supSpan(s: Style, u: units.Units, f: Fonts, end: u32, key: u32) Styled {
+    const size_css_px = s.font_css_px * style.metrics.script.size_em;
+    const font = f.faces.font(fonts.FontSet.primaryId(s.family, fontStyle(s.bold, false)));
+    var styled = plainSpan(s, u, .fg_accent, end, .{ .sup = true, .link = key });
+    styled.span.size_64 = u.glyphSize(size_css_px);
+    styled.span.box = .init(font, u.fontSize(size_css_px), 0, f.positioning);
+    styled.span.offset_64 = -u.em(style.metrics.script.sup_raise_em, size_css_px);
+    return styled;
+}
 
 /// A run's span: its font, size and paint, and the inline box of its element (DESIGN §6).
 fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: u32) Styled {
@@ -248,6 +302,10 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         .tag = @intFromEnum(paint),
     };
     var info: Info = .{ .strike = bits.strike, .link = if (bits.link) run.link else ir.none };
+    if (s.preformatted) {
+        span.preserve_spaces = true;
+        span.tab_size = style.metrics.code_block.tab_size;
+    }
     if (bits.code) {
         // `code`: monospace, its own line box (the inherited line-height ratio), padded.
         const size_css_px = s.font_css_px * s.code_em;

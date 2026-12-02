@@ -267,21 +267,16 @@ fn createModules(
             .{ .name = "style", .module = style },
         },
     });
-    // Test-only: a fixture and Chromium's boxes for it (src/layout/layout_test.zig).
-    for ([_][2][]const u8{
-        .{ "m2-blocks.md", "tests/fixtures/m2-blocks.md" },
-        .{ "m2-blocks@1x.boxes", "tests/reference/m2-blocks@1x.boxes" },
-        .{ "m2-blocks@1.25x.boxes", "tests/reference/m2-blocks@1.25x.boxes" },
-        .{ "m2-blocks@2x.boxes", "tests/reference/m2-blocks@2x.boxes" },
-        .{ "m2-inline.md", "tests/fixtures/m2-inline.md" },
-        .{ "m2-inline@1x.boxes", "tests/reference/m2-inline@1x.boxes" },
-        .{ "m2-inline@1.25x.boxes", "tests/reference/m2-inline@1.25x.boxes" },
-        .{ "m2-inline@2x.boxes", "tests/reference/m2-inline@2x.boxes" },
-        .{ "m2-lists.md", "tests/fixtures/m2-lists.md" },
-        .{ "m2-lists@1x.boxes", "tests/reference/m2-lists@1x.boxes" },
-        .{ "m2-lists@1.25x.boxes", "tests/reference/m2-lists@1.25x.boxes" },
-        .{ "m2-lists@2x.boxes", "tests/reference/m2-lists@2x.boxes" },
-    }) |file| layout.addAnonymousImport(file[0], .{ .root_source_file = b.path(file[1]) });
+    // Test-only: each fixture and Chromium's boxes for it at 1×, 1.25× and 2×, imported as
+    // "<name>.md" and "<name>@<scale>x.boxes" (src/layout/layout_test.zig).
+    for ([_][]const u8{ "m2-blocks", "m2-inline", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes" }) |name| {
+        const md_name = b.fmt("{s}.md", .{name});
+        layout.addAnonymousImport(md_name, .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{md_name})) });
+        for ([_][]const u8{ "1", "1.25", "2" }) |scale| {
+            const boxes_name = b.fmt("{s}@{s}x.boxes", .{ name, scale });
+            layout.addAnonymousImport(boxes_name, .{ .root_source_file = b.path(b.fmt("tests/reference/{s}", .{boxes_name})) });
+        }
+    }
     const render = b.createModule(.{
         .root_source_file = b.path("src/render/render.zig"),
         .target = target,

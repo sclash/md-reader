@@ -3,25 +3,22 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 5d (code blocks, alerts, footnotes), in a fresh session. 5a–5c are done:
-`src/layout/` lays out the IR with Chrome's LayoutUnit rounding (ADR-026), Blink's inline rules (ADR-027) and list
-markers (ADR-028) into flat `Box`/`Rect`/`Text`/`Fragment` arrays per top-level block (`document.zig`; inline boxes in
-`fragments.zig`, markers in `marker.zig`), drawn by `render/block_draw.zig`. The check loop for every sub-task: write a
-fixture, `tools/chrome-boxes.sh --scale S --width 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix
-develop`), compare in `src/layout/layout_test.zig` (boxes, positions and heights exact, widths ± 1/8 px; `stop` skips
-what a later sub-task lays out), `zig build layout-dump` to diff by hand, then goldens, and a pixel diff against a
-Chromium screenshot of `tools/gh-reference.sh`'s page (`mdr --render-png --width` takes CSS px). Blink's source:
-`curl https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d` (GitHub's mirror
-rate-limits and times out). For 5d: octicons go through the mask atlas like the check mark (ADR-028, decided:
-`text/shapes.zig` + `ft.fillPolygon`, which needs curve segments for them); a code block in a list item already aligns
-its marker (`m2-lists.md`); the footnotes section is an `ol` (12 px, decimal markers through `placeMarker`, `padding-left:
-1rem`), so a list inside a footnote is `ol ul` (circle) and `ListAttr.depth` must count the section; it has an `sr-only`
-"Footnotes" `h2` (hidden on GitHub, shown by the pinned CSS) and back-links `↩` (GitHub styles a `g-emoji` there as
-monospace). IR facts: an `alert` keeps its kind in `Block.attr`; its marker-only first paragraph is skipped by layout;
-a `footnote_ref` run's `link` indexes `footnote_defs`; VS16 emoji are `g_emoji` runs. Headless renders stop at 16 384
-px (the README is 29 984 px at 1×: tiling is still open for M2). Open for M3: rasterising a first scroll through CJK
-text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO between
-`checkDocument`'s stat and the read blocks startup; cmark's extension registration moves before the workers start.
+**Next up:** M2 task 5e (tables, then lists in footnotes), in a fresh session. 5a–5d are done (5d: ADR-029; code
+blocks clipped by scissor segments: `layout.document.Clip`, `DrawList.setClip`; alerts with Medium titles and octicons
+from `text/octicons.zig`; footnotes as an IR `footnotes` section around a synthetic list). The check loop for every
+sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width 900·S fixture.md > tests/reference/<name>@Sx.boxes`
+(inside `nix develop`), add its name to `build.zig`'s fixture list and a one-line `expectFixture` test in
+`src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then goldens and a pixel diff against a Chromium
+screenshot of `tools/gh-reference.sh`'s page. Blink's source: `curl
+https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. For 5e: a table is a scroll
+container like a `pre` (`clipTexts` sets a `Clip`; cell rects and borders then need the clip too: give `Rect` a clip
+index or draw a table's rects inside its segment); header cells are centred (UA `th`); the cell paints are
+`bg_default`/`bg_muted` (zebra) and `border_default`. **Open finding for the user (fidelity, M1 text pipeline, not yet
+asked):** Chrome on Linux picks other system-fallback faces for some symbols in body text (`→`, `∑`: a 10 px monospace
+face; we pick 16/14 px faces) and rounds the advances of CFF-outline fallback faces to whole pixels (Noto Sans Math `✓`
+at 1.25×, Noto Sans CJK in code at 2×); DESIGN §18 has the numbers; deciding needs Skia's FreeType advance rule and
+Chrome's `font_fallback_linux.cc` query read first. Still open: headless renders stop at 16 384 px (tiling); M3 items
+(CJK first-scroll rasterisation, FIFO document path, cmark extension registration before workers).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -283,11 +280,30 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
         allocations, cold start 44.6 ms; ReleaseSmall 610 696 B (+10 000). 9 new tests (marker text/styles/geometry,
         atomic span, check polygon, check coverage vs Chromium, the Chromium comparison at 3 scales). Goldens:
         `m2-lists` added; the other 24 unchanged.*
-  - [ ] 5d. Code blocks (no wrap, tab stops, horizontal scroll: needs clipping, the quad pipeline has none),
+  - [x] 5d. Code blocks (no wrap, tab stops, horizontal scroll: needs clipping, the quad pipeline has none),
         alerts with the title row and octicons (decide: `path` pipeline vs rasterising into the mask atlas),
         footnotes section (12 px, rule, back-links `↩`).
+        *Done (ADR-029). Measured first: Chromium boxes for three new fixtures (`m2-code`, `m2-alerts`, `m2-footnotes`) at
+        1×, 1.25×, 2× (`chrome_boxes.js` dumps `svg`; `gh-reference.sh` gains Primer's `.sr-only`, ADR-025's rule), and a
+        bench of the clipping options (41 scissored draws a frame and 64 B instances both within noise). Four questions,
+        recommended option each: scissor segments, no scrollbar until M4 (§17), lists in footnotes deferred to 5e, Claude
+        writes `tabAdvance`. Code blocks: `white-space: pre` unbounded, Blink's tab stops (`lines.tabAdvance`, all 18 tab
+        lines exact), `Clip` + `DrawList.setClip`/`finish` → one scissored draw per segment. Alerts: title row (Noto Sans
+        Medium, a new `fonts.Style.medium`: widths match only at 500), octicons parsed from GitHub's SVG at compile time
+        (`text/octicons.zig`, arcs → cubics) and filled by `ft.fillOutline` (curves, contours). Footnotes: IR kind
+        `footnotes` + a synthetic ordered loose list (the pass folds reference counts into its key), back-links from
+        `ref_count` (` ↩`, ` ↩²`; a line of their own after a non-paragraph), body text tries the emoji face before the
+        system fallback (GitHub's stack ends with the emoji families: `↩` is 15 px). Fixed on the way: `line_breaks`
+        dropped the forced break after LF before spaces (M1). Result: the three fixtures and `m2-inline`'s footnotes match
+        Chromium's boxes at 1×, 1.25×, 2×; pixel diff at 1× 1.5–2.6 %. Bench (A/B with 5c, best of 3): warm README layout
+        2.52 vs 2.38 ms (inside 5c's own 2.36–2.80 spread), frame p99 ≤ 0.63 ms, 0 allocations, cold start 46.5–50 ms;
+        ReleaseSmall 629 496 B (+18 800). New tests: tabAdvance + Chromium tab widths, line breaks after LF, draw segments
+        (2), octicon outlines (2), the medium face, the emoji face in body fallback, the section key, three fixtures at
+        3 scales. Goldens: 18 added, `m2-inline`'s 6 changed (footnotes section), inspected; the other 24 unchanged.*
   - [ ] 5e. Tables: auto layout (min/max-content per column), horizontal scroll, zebra rows, borders, centred
-        headers.
+        headers. Also a bullet list in a footnote (`.footnotes ol ul`: an inline-block, shrink-wrapped, `margin-top:
+        1rem`, the back-link beside its last line), which needs the same max-content widths: add the case back to
+        `m2-footnotes.md`.
 - [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
 - [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
       overrides, DESIGN §16). Fill DESIGN §18.

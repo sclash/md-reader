@@ -174,14 +174,32 @@ test "slugs, checkboxes, emoji and footnotes" {
         \\    text " then b again"
         \\    footnote_ref def=0 "1"
         \\    text " and missing[^zz]."
-        \\  footnote_def [194..196] label="b" ordinal=1 refs=2
-        \\    paragraph [194..196]
-        \\      text "B."
-        \\  footnote_def [185..187] label="a" ordinal=2 refs=1
-        \\    paragraph [185..187]
-        \\      text "A."
+        \\  footnotes [185..196]
+        \\    list [185..196] ordered start=1 tight=false depth=0
+        \\      footnote_def [194..196] label="b" ordinal=1 refs=2
+        \\        paragraph [194..196]
+        \\          text "B."
+        \\      footnote_def [185..187] label="a" ordinal=2 refs=1
+        \\        paragraph [185..187]
+        \\          text "A."
         \\
     );
+}
+
+test "the footnotes section's key changes with its references' count (its back-links)" {
+    // Same section source; the second document references the footnote twice, which draws `↩²`.
+    const sources = [2][]const u8{ "One[^n].\n\nTwo.\n\n[^n]: Note.\n", "One[^n].\n\nTwo[^n].\n\n[^n]: Note.\n" };
+    var keys: [2]u64 = undefined;
+    for (sources, &keys) |source, *key| {
+        var d: Doc = undefined;
+        try d.init(source);
+        defer d.deinit();
+        const section = d.doc.blocks.items(.parent)[d.doc.blocks.items(.parent)[d.doc.footnote_defs.items(.block)[0]]];
+        try testing.expectEqual(ir.BlockKind.footnotes, d.doc.blocks.items(.kind)[section]);
+        try testing.expectEqual(@as(u32, 0), d.doc.blocks.items(.parent)[section]); // top-level
+        key.* = d.doc.blocks.items(.key)[section];
+    }
+    try testing.expect(keys[0] != keys[1]);
 }
 
 test "debug HTML: alert and checkbox match GitHub's structure" {

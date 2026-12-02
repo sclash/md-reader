@@ -262,7 +262,7 @@ fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView, faces: *text.F
     for (0..doc.blocks.len) |index| {
         const block = doc.blocks.get(index);
         if (block.run_len == 0) continue;
-        const assembled = inline_text.assemble(doc, block, style, layout.Units.init(1), fonts_in, scratch);
+        const assembled = inline_text.assemble(doc, block, style, layout.Units.init(1), fonts_in, scratch, 0);
         if (assembled.text.len == 0) continue;
         texts.appendAssumeCapacity(try arena.dupe(u8, assembled.text));
     }

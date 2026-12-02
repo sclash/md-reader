@@ -376,5 +376,20 @@ const sdl: Translator = .init(translate_c, .{
   the array C expects whatever the header's integer type. `@TypeOf(@as(T, undefined).field[0])` is rejected
   at comptime ("use of undefined value here causes illegal behavior").
 
+- **[compiled]** Compile-time parsing (M2 task 5d, `text/octicons.zig`): a `comptime { … }` block in a function
+  may build arrays in a local `var` and return slices of `const` copies (`const points = builder.points[0..n].*;
+  return .{ .points = &points };`): pointers to comptime `var` memory must not escape. `@sin`, `@cos`, `@tan`,
+  `@sqrt` and `std.math.atan2` work on `f64` at comptime; `std.fmt.parseFloat(f64, s)` too. Mixing literals errors:
+  `std.math.pi / 2` → "ambiguous coercion of division operands 'comptime_float' and 'comptime_int'" when the result
+  feeds a runtime-typed expression: name it (`const quarter: f64 = std.math.pi / 2.0;`). Needed
+  `@setEvalBranchQuota(1_000_000)` for ≈ 2 KB of SVG path data.
+- **[compiled]** Signed integers reject `/` and `%` with a non-literal operand (`i64 / 2` where the left side is
+  runtime: "signed integers must use @divTrunc, @divFloor, @divCeil, or @divExact"); `@mod` for a modulo.
+- **[compiled]** `std.hash.XxHash3.hash(seed: u64, bytes) u64` (one shot), used to fold data into an existing key;
+  `std.mem.sliceAsBytes` for a typed slice. `std.meta.eql` compares optionals of structs (`?ClipRect`).
+- **[compiled]** SDL_GPU scissor (M2 task 5d, `platform/quad.zig`): `c.SDL_SetGPUScissor(pass, &c.SDL_Rect{ .x, .y,
+  .w, .h })` inside a render pass, then `c.SDL_DrawGPUPrimitives(pass, 4, count, 0, first_instance)`; the rect is
+  clamped to the target by the caller.
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer invocation in 0.17 (`zig build test --fuzz`?).

@@ -173,6 +173,7 @@ pub const DocumentView = struct {
         const canvas = style.theme.tokens(viewport.scheme).bg_default;
         return .{
             .instances = list.items(),
+            .segments = list.finish(),
             .pages = .{ view.takeDirty(system, .mask), view.takeDirty(system, .color) },
             .clear_srgba = .{ canvas.r, canvas.g, canvas.b, canvas.a },
         };

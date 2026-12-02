@@ -39,6 +39,10 @@ pub const BlockKind = enum(u8) {
     summary, // M5
     footnote_def,
     image_block, // M5
+    /// GitHub's `section.footnotes` (M2 task 5d): the bridge wraps the footnote definitions in it,
+    /// as one ordered loose `list` whose items are the `footnote_def`s. Last of the document's
+    /// children; one top-level block, so its key covers every definition.
+    footnotes,
 };
 
 pub const RunKind = enum(u8) {

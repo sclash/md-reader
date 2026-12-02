@@ -85,10 +85,16 @@ pub fn write(doc: *const ir.Doc, out: *std.Io.Writer, gpa: std.mem.Allocator) !v
                 try renderRuns(doc, b, out);
                 try out.print("</{s}>", .{tag});
             },
+            // GitHub's `<section class="footnotes"><ol><li id="user-content-fn-…">` (its `h2` is
+            // `sr-only`; back-links are layout's, from `ref_count`).
+            .footnotes => {
+                try out.print("<section class=\"footnotes\">\n", .{});
+                try stack.append(gpa, .{ .end = end, .close = "</section>\n" });
+            },
             .footnote_def => {
                 const f = doc.footnote_defs.get(b.attr);
-                try out.print("<div class=\"footnote\" id=\"fn-{s}\">\n", .{doc.str(f.label_start, f.label_len)});
-                try stack.append(gpa, .{ .end = end, .close = "</div>\n" });
+                try out.print("<li id=\"fn-{s}\">\n", .{doc.str(f.label_start, f.label_len)});
+                try stack.append(gpa, .{ .end = end, .close = "</li>\n" });
             },
             else => {
                 try out.print("<p>", .{});

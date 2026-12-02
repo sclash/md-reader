@@ -3,8 +3,10 @@
 //! one needs the cmark tree and the other splits runs.) Pure over `doc`; allocations: the slug
 //! dedupe map and scratch buffer in `ir_arena`, the slugs in the strings arena.
 //!
-//! The passes don't touch memo keys: alert-ness is a function of the block's own source and
-//! footnote resolution of `defs_hash`, both already in the key (§4.5). Slugs depend on earlier
+//! The passes leave memo keys alone, but one: alert-ness is a function of the block's own source
+//! and footnote resolution of `defs_hash`, both already in the key (§4.5), but the footnotes
+//! section draws a back-link per reference, so `footnotes` folds the counts into its key (a second
+//! reference elsewhere adds `↩²` without touching the section's source). Slugs depend on earlier
 //! headings (dedupe), so two `# Foo` share a key but not a slug; that's fine because keys index
 //! the layout cache and a slug is never drawn (it is navigation data, read from `headings`).
 const std = @import("std");
@@ -90,6 +92,11 @@ pub fn footnotes(doc: *ir.Doc) void {
         link.* = number - 1;
         defs.items(.ref_count)[number - 1] += 1;
     }
+    if (defs.len == 0) return;
+    const section = doc.blocks.items(.parent)[doc.blocks.items(.parent)[defs.items(.block)[0]]];
+    assert(doc.blocks.items(.kind)[section] == .footnotes);
+    const key = &doc.blocks.items(.key)[section];
+    key.* = std.hash.XxHash3.hash(key.*, std.mem.sliceAsBytes(defs.items(.ref_count)));
 }
 
 /// Slug for every heading, deduplicated like GitHub: the n-th repeat of a base slug gets

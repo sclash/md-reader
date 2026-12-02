@@ -43,8 +43,9 @@
   }
 
   // Inline elements that draw something of their own (a background, a decoration, a shift or a
-  // size): one entry per fragment (`getClientRects`: per line, border box), in document order.
-  const inlines = new Set(['CODE', 'A', 'DEL', 'SUP', 'SUB', 'KBD', 'G-EMOJI', 'INPUT']);
+  // size, an alert's octicon `svg`): one entry per fragment (`getClientRects`: per line, border
+  // box), in document order.
+  const inlines = new Set(['CODE', 'A', 'DEL', 'SUP', 'SUB', 'KBD', 'G-EMOJI', 'INPUT', 'svg']);
 
   function inlineBoxes(el) {
     const found = [];
