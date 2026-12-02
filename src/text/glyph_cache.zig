@@ -14,6 +14,7 @@ const core = @import("core");
 const fonts = @import("fonts");
 const ft = @import("ft.zig");
 const atlas = @import("atlas.zig");
+const shapes = @import("shapes.zig");
 const FaceTable = @import("faces.zig").FaceTable;
 
 const assert = std.debug.assert;
@@ -95,6 +96,31 @@ pub const GlyphCache = struct {
         };
         return .{ .page = which, .placed = try target.insert(key, image, epoch) };
     }
+
+    /// The atlas key's face for vector shapes (`shapes.zig`): above every font's id.
+    pub const shape_face = std.math.maxInt(@FieldType(atlas.Key, "face"));
+
+    /// A vector shape's place in the mask page, filled on a miss (ADR-028). Its bitmap's top-left
+    /// is the pixel holding the shape's square's top-left (`left`/`top` are 0).
+    pub fn getShape(cache: *GlyphCache, faces: *FaceTable, request: shapes.Request, epoch: u32) atlas.Atlas.InsertError!atlas.Placed {
+        comptime assert(shape_face >= limits.font_faces_max);
+        const key: atlas.Key = .{ .glyph = request.keyGlyph(), .size_64 = request.size_64, .face = shape_face, .bin = 0 };
+        const target = cache.page(.mask);
+        if (target.get(key, epoch)) |placed| return placed;
+        var points: [ft.polygon_points_max][2]i32 = undefined;
+        const side = request.bitmapSide();
+        const image: atlas.Image = if (ft.fillPolygon(&faces.library, shapes.polygon(request, &points), side, side, cache.scratch)) |bitmap| .{
+            .width = bitmap.width,
+            .height = bitmap.height,
+            .left = 0,
+            .top = 0,
+            .pixels = bitmap.pixels,
+        } else |err| blk: {
+            log.warn("shape {t} at {d}/64 px: {t}; drawn as nothing", .{ request.shape, request.size_64, err });
+            break :blk .{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = &.{} };
+        };
+        return target.insert(key, image, epoch);
+    }
 };
 
 const testing = std.testing;
@@ -115,8 +141,8 @@ test "GlyphCache: a mixed paragraph rasterises once per glyph, emoji go to the c
     defer faces.deinit();
     var shaper: hb.Shaper = try .init();
     defer shaper.deinit();
-    var shapes: ShapeCache = try .init(.{});
-    defer shapes.deinit();
+    var shape_cache: ShapeCache = try .init(.{});
+    defer shape_cache.deinit();
     var cache: GlyphCache = try .init();
     defer cache.deinit();
     const scratch = try testing.allocator.alloc(hb.Glyph, limits.shape_glyphs_max);
@@ -129,7 +155,7 @@ test "GlyphCache: a mixed paragraph rasterises once per glyph, emoji go to the c
     var color_glyphs: usize = 0;
     for (1..3) |epoch| {
         for (words) |word| {
-            for (try itemize.shapeWord(&shapes, &shaper, &faces, text, word, scratch)) |shaped| {
+            for (try itemize.shapeWord(&shape_cache, &shaper, &faces, text, word, scratch)) |shaped| {
                 const glyph = try cache.get(&faces, .{ .face = word.face, .glyph = shaped.id, .size_64 = 20 * 64, .bin = 1 }, @intCast(epoch));
                 if (glyph.page == .color) {
                     color_glyphs += 1;

@@ -370,5 +370,11 @@ const sdl: Translator = .init(translate_c, .{
   `const out = run.addOutputFileArg2("gemoji_table.zig", .{})`, then `md.addAnonymousImport("gemoji_table",
   .{ .root_source_file = out })` → `@import("gemoji_table")` works as a module.
 
+- **[compiled]** Types of translate-c struct fields without a value (M2 task 5c, `text/ft.zig`):
+  `@FieldType(c.FT_Outline, "contours")` is the field's type (`[*c]c_short` here), and
+  `std.meta.Child(...)` its pointee, so `[1]std.meta.Child(@FieldType(c.FT_Outline, "contours")){n}` builds
+  the array C expects whatever the header's integer type. `@TypeOf(@as(T, undefined).field[0])` is rejected
+  at comptime ("use of undefined value here causes illegal behavior").
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer invocation in 0.17 (`zig build test --fuzz`?).

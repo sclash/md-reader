@@ -1,0 +1,158 @@
+<h1>Lists</h1>
+<p>A tight bullet list right after a paragraph:</p>
+<ul>
+<li>one</li>
+<li>two, an item long enough to wrap onto a second line in the window this fixture is measured in, so the second line starts at the item's content edge, not under the bullet</li>
+<li>an item with <code class="notranslate">code</code> on its first line only, long enough to wrap onto a second line that has none, so its two line boxes differ in height</li>
+<li>three
+<ul>
+<li>nested: a circle
+<ul>
+<li>twice nested: a square
+<ul>
+<li>three times: still a square</li>
+</ul>
+</li>
+</ul>
+</li>
+<li>back to a circle</li>
+</ul>
+</li>
+<li>four</li>
+</ul>
+<p>A loose bullet list:</p>
+<ul>
+<li>
+<p>first paragraph of a loose item</p>
+<p>its second paragraph</p>
+</li>
+<li>
+<p>another loose item</p>
+</li>
+</ul>
+<ul>
+<li>a new list, because the bullet character changed</li>
+</ul>
+<ol>
+<li>one</li>
+<li>two</li>
+<li>three</li>
+</ol>
+<p>Starting at nine, so the markers grow a digit:</p>
+<ol start="9">
+<li>nine</li>
+<li>ten</li>
+<li>eleven</li>
+</ol>
+<p>Nested ordered lists switch to roman, then to alpha:</p>
+<ol>
+<li>first
+<ol>
+<li>roman one</li>
+<li>roman two
+<ol>
+<li>alpha one</li>
+<li>alpha two</li>
+</ol>
+</li>
+<li>roman three</li>
+</ol>
+</li>
+<li>second
+<ul>
+<li>a bullet inside an ordered list
+<ol>
+<li>ordered inside both: alpha</li>
+</ol>
+</li>
+</ul>
+<ol start="4000">
+<li>past roman's range: decimal</li>
+</ol>
+</li>
+</ol>
+<ul>
+<li>a bullet
+<ol>
+<li>ordered inside a bullet: roman</li>
+</ol>
+</li>
+</ul>
+<ol start="0">
+<li>starts at zero</li>
+</ol>
+<ol>
+<li>a parenthesis delimiter starts a new list</li>
+</ol>
+<ol start="123456789">
+<li>a marker wider than the indent</li>
+</ol>
+<p>A loose ordered list, whose innermost list starts at 26:</p>
+<ol>
+<li>
+<p>one</p>
+<ol>
+<li>
+<p>roman one</p>
+<ol start="26">
+<li>alpha z</li>
+<li>alpha aa</li>
+</ol>
+</li>
+</ol>
+</li>
+</ol>
+<p>Task lists:</p>
+<ul class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Incomplete task"> unchecked</li>
+<li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Completed task" checked=""> checked</li>
+<li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Incomplete task"> a task item long enough to wrap onto a second line in the window this fixture is measured in, so we see where its second line starts
+<ul class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Incomplete task"> a nested task</li>
+<li>a plain nested bullet</li>
+</ul>
+</li>
+<li>a plain item between tasks</li>
+</ul>
+<ol class="contains-task-list">
+<li class="task-list-item"><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Completed task" checked=""> an ordered task</li>
+</ol>
+<ul class="contains-task-list">
+<li class="task-list-item">
+<p><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Incomplete task"> a loose task</p>
+</li>
+<li class="task-list-item">
+<p><input type="checkbox" id="" disabled="" class="task-list-item-checkbox" aria-label="Completed task" checked=""> another loose task</p>
+</li>
+</ul>
+<p>Items holding other blocks:</p>
+<ul>
+<li>
+<h3>a heading in an item</h3>
+</li>
+<li>
+<h6>a small heading: the marker's taller ascent pushes it down</h6>
+</li>
+<li>
+<blockquote>
+<p>a quote in an item</p>
+</blockquote>
+</li>
+<li>
+<pre class="notranslate"><code class="notranslate">a code block in an item
+</code></pre>
+</li>
+<li></li>
+<li>the item above is empty</li>
+<li>
+<ul>
+<li>a list as the first thing in an item</li>
+</ul>
+</li>
+</ul>
+<blockquote>
+<ul>
+<li>a list in a quote</li>
+<li>its second item</li>
+</ul>
+</blockquote>

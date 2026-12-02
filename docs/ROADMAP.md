@@ -3,18 +3,20 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 5c (lists), in a fresh session. Task 5 is split into 5a–5e (see M2); 5a and 5b are done:
-`src/layout/` lays out the IR with Chrome's LayoutUnit rounding (ADR-026) and Blink's inline rules (ADR-027) into flat
-`Box`/`Rect`/`Text`/`Fragment` arrays per top-level block (`document.zig`; inline boxes in `fragments.zig`), drawn by
-`render/block_draw.zig`. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
-900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; the probe now also prints inline fragments),
-compare in `src/layout/layout_test.zig` (boxes, positions and heights exact, widths ± 1/8 px; `stop` skips what a
-later sub-task lays out), `zig build layout-dump` to diff by hand, then goldens, and a pixel diff against a Chromium
-screenshot of `tools/gh-reference.sh`'s page (`mdr --render-png --width` takes CSS px). For 5c: bullets are painted
-shapes (disc/circle/square by depth), numbers decimal/roman/alpha; `li + li` .25em, task items 4 px; a loose item's
-`p` margins collapse through `li`; the task checkbox is 13 px at margin-left -1.4em (a `checkbox_*` run starts the
-item's first paragraph; `inline.zig` skips it today). Known for 5d: the footnotes section has an `sr-only` "Footnotes"
-`h2` (hidden on GitHub, shown by the pinned CSS) and its back-links `↩` (GitHub styles a `g-emoji` there as
+**Next up:** M2 task 5d (code blocks, alerts, footnotes), in a fresh session. 5a–5c are done:
+`src/layout/` lays out the IR with Chrome's LayoutUnit rounding (ADR-026), Blink's inline rules (ADR-027) and list
+markers (ADR-028) into flat `Box`/`Rect`/`Text`/`Fragment` arrays per top-level block (`document.zig`; inline boxes in
+`fragments.zig`, markers in `marker.zig`), drawn by `render/block_draw.zig`. The check loop for every sub-task: write a
+fixture, `tools/chrome-boxes.sh --scale S --width 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix
+develop`), compare in `src/layout/layout_test.zig` (boxes, positions and heights exact, widths ± 1/8 px; `stop` skips
+what a later sub-task lays out), `zig build layout-dump` to diff by hand, then goldens, and a pixel diff against a
+Chromium screenshot of `tools/gh-reference.sh`'s page (`mdr --render-png --width` takes CSS px). Blink's source:
+`curl https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d` (GitHub's mirror
+rate-limits and times out). For 5d: octicons go through the mask atlas like the check mark (ADR-028, decided:
+`text/shapes.zig` + `ft.fillPolygon`, which needs curve segments for them); a code block in a list item already aligns
+its marker (`m2-lists.md`); the footnotes section is an `ol` (12 px, decimal markers through `placeMarker`, `padding-left:
+1rem`), so a list inside a footnote is `ol ul` (circle) and `ListAttr.depth` must count the section; it has an `sr-only`
+"Footnotes" `h2` (hidden on GitHub, shown by the pinned CSS) and back-links `↩` (GitHub styles a `g-emoji` there as
 monospace). IR facts: an `alert` keeps its kind in `Block.attr`; its marker-only first paragraph is skipped by layout;
 a `footnote_ref` run's `link` indexes `footnote_defs`; VS16 emoji are `g_emoji` runs. Headless renders stop at 16 384
 px (the README is 29 984 px at 1×: tiling is still open for M2). Open for M3: rasterising a first scroll through CJK
@@ -263,8 +265,24 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
         0 allocations, cold start 46.8 ms; `mdr` ReleaseSmall 600 632 B (+12.6 KB). 8 new tests (Strut, units, fonts
         extended). Goldens: `m2-inline` added; `m2-blocks`, `m1-mixed-scripts` changed (underlines, 2× baselines,
         emoji advances), inspected.*
-  - [ ] 5c. Lists: disc/circle/square bullets (Chrome paints them as shapes), decimal/roman/alpha numbers,
+  - [x] 5c. Lists: disc/circle/square bullets (Chrome paints them as shapes), decimal/roman/alpha numbers,
         tight and loose (`li > p` margins collapse through `li`), nesting, task checkboxes.
+        *Done (ADR-028). Measured first: `chrome_boxes.js` now lists `input`; screenshot pixel scans at 1×, 1.25×, 2×;
+        Blink's marker, theme-painter and native-theme source read (googlesource; GitHub's mirror rate-limits). Two
+        questions: vector paths through the mask atlas with FreeType's rasteriser (picked over a shader distance field:
+        6–17 % vs 15–29 % max per-pixel error on Chromium's check mark), and `marker.text` written by Claude. New:
+        `layout/marker.zig` (styles, counters with Chrome's range fallbacks, Blink's bullet geometry), `text/shapes.zig`
+        + `ft.fillPolygon` + `GlyphCache.getShape` (the check mark, 5d's octicons), atomic inlines in `text/lines.zig`
+        (the checkbox; M5's images), `placeMarker` (first-baseline alignment, push-down, empty items), tight/loose
+        margins, `Rect` shapes and borders, `style.theme.Controls` (Chrome's native checkbox colours, measured), quad
+        rects padded 1 px for fractional edges. Fixed on the way: a paragraph whose lines differ in height (inline code
+        on one line only, since 5b) panicked in `text_draw` (`@divExact`); `m2-lists.md` now holds one. Result: on
+        `m2-lists.md` every box, line and `input` matches Chromium to 1/64 px at 1×, 1.25×, 2× (three widths 1/64 off);
+        bullets and checkboxes match in position and size, pixel for pixel on the check mark (±2 levels); page pixel
+        diff 0.7–1.25 %. Bench A/B with 5b (best of 3): warm README layout 2.20 vs 2.17 ms, frame p99 0.38 ms, 0
+        allocations, cold start 44.6 ms; ReleaseSmall 610 696 B (+10 000). 9 new tests (marker text/styles/geometry,
+        atomic span, check polygon, check coverage vs Chromium, the Chromium comparison at 3 scales). Goldens:
+        `m2-lists` added; the other 24 unchanged.*
   - [ ] 5d. Code blocks (no wrap, tab stops, horizontal scroll: needs clipping, the quad pipeline has none),
         alerts with the title row and octicons (decide: `path` pipeline vs rasterising into the mask atlas),
         footnotes section (12 px, rule, back-links `↩`).

@@ -225,6 +225,42 @@ pub const dark: Tokens = .{
     },
 };
 
+/// Form controls Chrome paints with its own native theme (`ui::NativeThemeBase`), not with
+/// GitHub's CSS: the disabled task-list checkbox. Measured in Chromium 158 on GitHub's HTML, as
+/// opaque colours over the page background (Chrome blends translucent layers; task lists only sit
+/// on it). Light: `rgba(118,118,118,.3)` frame and fill over a near-white control.
+pub const Controls = struct {
+    /// An unchecked box's 1 px frame.
+    control_border: Rgba8,
+    /// An unchecked box's inside.
+    control_fill: Rgba8,
+    /// A checked box (no frame).
+    control_accent: Rgba8,
+    /// The check mark.
+    control_check: Rgba8,
+};
+
+pub const light_controls: Controls = .{
+    .control_border = hex(0xd1d1d1),
+    .control_fill = hex(0xf8f8f8),
+    .control_accent = hex(0xd1d1d1),
+    .control_check = hex(0xededed),
+};
+
+pub const dark_controls: Controls = .{
+    .control_border = hex(0x626262),
+    .control_fill = hex(0x3b3b3b),
+    .control_accent = hex(0x757575),
+    .control_check = hex(0x3b3b3b),
+};
+
+pub fn controls(scheme: Scheme) *const Controls {
+    return switch (scheme) {
+        .light => &light_controls,
+        .dark => &dark_controls,
+    };
+}
+
 pub fn tokens(scheme: Scheme) *const Tokens {
     return switch (scheme) {
         .light => &light,
@@ -233,7 +269,8 @@ pub fn tokens(scheme: Scheme) *const Tokens {
 }
 
 /// A colour role as layout names it (DESIGN §6: layout never reads colours, so a theme switch
-/// only redraws). One tag per `Tokens` colour field, same name; `palette` resolves them.
+/// only redraws). One tag per `Tokens` colour field, then one per `Controls` field, same names;
+/// `palette` resolves them.
 pub const Paint = enum(u8) {
     bg_attention_muted,
     bg_default,
@@ -255,6 +292,10 @@ pub const Paint = enum(u8) {
     fg_muted,
     fg_success,
     focus_outline,
+    control_border,
+    control_fill,
+    control_accent,
+    control_check,
 };
 
 pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
@@ -262,18 +303,24 @@ pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
 /// Every paint's colour in `scheme`, indexed by `@intFromEnum(paint)`.
 pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
     const t = tokens(scheme);
+    const native = controls(scheme);
     var colors: [paint_count]Rgba8 = undefined;
-    inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| colors[index] = @field(t, name);
+    inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
+        colors[index] = if (@hasField(Controls, name)) @field(native, name) else @field(t, name);
+    }
     return colors;
 }
 
 test "Paint names every colour token once" {
-    // Every Tokens field but the syntax palette (M6) is a paint, in declaration order.
-    const fields = @typeInfo(Tokens).@"struct".field_names;
-    try std.testing.expectEqual(fields.len - 1, paint_count);
+    // Every Tokens field but the syntax palette (M6) is a paint, in declaration order, then
+    // every Controls field.
+    const fields = @typeInfo(Tokens).@"struct".field_names[0 .. @typeInfo(Tokens).@"struct".field_names.len - 1] ++
+        @typeInfo(Controls).@"struct".field_names;
+    try std.testing.expectEqual(fields.len, paint_count);
     inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
         try std.testing.expectEqualStrings(fields[index], name);
     }
+    try std.testing.expectEqual(dark_controls.control_accent, palette(.dark)[@intFromEnum(Paint.control_accent)]);
     try std.testing.expectEqual(dark.fg_muted, palette(.dark)[@intFromEnum(Paint.fg_muted)]);
 }
 

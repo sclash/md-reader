@@ -53,6 +53,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 025 | **Style = pinned github-markdown-css 5.9.0 + the GitHub.com overrides; hand-readable tables checked against the pin by tests** (M2 task 4, user's choice of the recommended options) | The npm stylesheet is a generated snapshot of GitHub's CSS. Chromium computed styles of the same GitHub HTML (≈ 140 properties, 2026-12-01) under the pin and under GitHub.com's live stylesheets (`primer`, `global`, `github`, in page order) differ in exactly 3 places: GitHub.com **underlines links** (`<html data-a11y-link-underlines="true">` is the default, also on Gist; the generator drops that attribute selector, so the pin's later `a { text-decoration: none }` wins), **hr is 1 px** (pin: `.25em`), and **`g-emoji` is 1.25em** (pin: 1em; GitHub wraps only VS16 emoji in `<g-emoji>`). Colours: 49 of 50 tokens per scheme equal GitHub.com's resolved values; the pin's `--color-prettylights-syntax-invalid-illegal-bg` refers to a `--bgColor-danger-muted` it never defines (GitHub.com: light `#ffebe9`, dark `#f851491a`). "GitHub's rendering is the spec" → GitHub.com wins those 4 | npm tarball pinned in `build.zig.zon`; `src/style/theme.zig` (50 colours × light/dark, `css_version`) and `src/style/metrics.zig` (CSS units: `_px`, `_em`, ratios; layout resolves them because the em base changes in footnotes and headings) are literals. Tests read the embedded pin (`src/style/pinned_css.zig`, test-only, so `mdr` doesn't grow) and fail naming every colour or declaration that differs, and also fail if an overridden pin value changes (the override may then be redundant). A pin bump = edit the URL/hash, fix what the tests name, re-check the 4 overrides against GitHub.com. `tools/gh-reference.sh` (M2 task 7) must apply the same overrides so references match GitHub.com |
 | 026 | **Layout in Blink's LayoutUnits: Chrome's rounding at every display scale** (M2 task 5a, user's choice of the measured option), settles §6's "decide the rounding by measuring Chromium" | Measured with `tools/chrome-boxes.sh` (GitHub's HTML under the pinned CSS, Chromium 158) on `m2-blocks.md` at 1×, 1.25× and 2×: positions stay fractional in 1/64 *physical* px (page padding 56.25 px at 1.25×); a length truncates to 1/64 (h1's .3em padding at 2× = 19.1875, not 19.203125); a font size rounds to 1/64 and a unitless line height truncates size × ratio (h6 = 16.984375 px at 1× but 34 at 2×); border widths snap to whole device px (floor, ≥ 1); half-leading divides toward zero, then floors (h6 at 1×: −1 px, not −2); a text fragment's width rounds up. Whole-pixel rounding instead drifts ≈ 1.9 px by the end of that fixture at 1.25×, ≈ 0.25 px more per h3. Both cost the same integer ops | `src/layout/units.zig`, `lines.Strut` (half-leading), `lines.Line.width_64` (rounded up). Rect edges and glyph baselines round only when drawn (`render/block_draw.zig`, `text_draw.zig`), as Chrome snaps when painting. `layout_test.zig` checks our dump against Chromium's at the three scales: every box and every line's y, height and x equal to 1/64 px, widths within 1/8 px (kerning, §18). At 1× the dumps are identical |
 | 027 | **Inline boxes follow Blink, measured at 1×, 1.25× and 2×; inline code keeps `white-space: break-spaces`; `g-emoji` uses the stock-desktop emoji alias; `kbd`/`sub` wait for M5** (M2 task 5b, the user picked the recommended option on the 3 design questions and asked Claude to write `decoration.zig`) | `tools/chrome-boxes.sh` (now dumping every `code`/`a`/`del`/`sup`/`g-emoji` fragment) and screenshot row scans on `m2-inline.md` showed rules ADR-026 didn't cover: each inline box has its own line box (Liberation Mono's descent makes a code line 25.390625 px at 1×); on Linux with subpixel positioning (scale > 1) a descent that rounds down borrows a pixel from the ascent (Blink's `AscentDescentWithHacks`: 5a's 2× baselines were 1 device px low), except in bitmap fonts, which also keep whole-pixel advances; glyphs are sized at FreeType's truncated 26.6 size (27.2 px → 27.1875) while line heights use the rounded size; every inline item ends on the 1/64 grid (rounded up); decorations take the decorating box's font (thickness max(1, size/10), drawn `trunc` rows; underline at baseline + round(3.2 px × scale); line-through at baseline − ascent/3 − thickness/2) and skip padding and `g-emoji`. GitHub's code is `break-spaces` (`two  spaces` is 98.875 px, not 90.875). GitHub's `g-emoji` names fonts the pinned fonts.conf lacked, so Chromium used Liberation Mono metrics (+0.5 px per emoji line at 1×); a stock desktop maps them to Noto Color Emoji. `kbd`/`sub` only come from inline HTML | `lines.Span` gains `box`, `shift_64`, `offset_64`, insets, `preserve_spaces`; `Line` gains its box (`top_64`, `height_64`), text extent (`x_64`) and area; `Run` gains its span, text extent and insets; `ContentArea`/`Strut` take the positioning; `units.glyphSize`; `FontSet.Face.bitmap` (fontconfig `outline`); `md/vs16.zig` + the `g_emoji` style bit; `layout/fragments.zig` (code backgrounds with a per-corner radius: `Instance.corners`, vertex attribute 6), `layout/decoration.zig`. flake.nix's fonts.conf gains three `<alias>` rules (Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol → Noto Color Emoji); mdr's own matching is unchanged. Known gaps in §18 |
+| 028 | **List markers and task checkboxes as Blink paints them; vector paths drawn through the mask atlas by FreeType's rasteriser** (M2 task 5c; the user chose the mask atlas over a shader distance field, and asked Claude to write the marker text) | Measured in Chromium 158 first (box dumps now listing `input`, screenshot pixel scans at 1×, 1.25×, 2×, Blink's source read): bullets are shapes from integer formulas on the font's rounded ascent (`ListMarker::InlineMarginsForOutside`, `RelativeSymbolMarkerRect`, Linux's descent hack included), and the prediction hits every bullet pixel; text markers ("iv. ") end at the content edge; an outside marker aligns its baseline with the item's first line box, pushes taller-ascent content down (an `h6` by 4 px at 1×) and makes an empty item a line tall (`UnpositionedListMarker`). The checkbox is a native control (`NativeThemeBase::PaintCheckbox`), painted in CSS px on a zoomed canvas after `ThemePainter::SnapRectForPaint` rounds its origin and size apart and the unzoomed size truncates (16.25 px at 1.25× → 15 px). Its check mark is a stroked polyline: per-pixel coverage against Chromium's, max error 6 / 14 / 17 % at 1× / 1.25× / 2× for exact area (FreeType), 15 / 18 / 29 % for a shader distance field. The alert octicons of 5d are curve fills, which a distance field can't draw. Bullets stay in the quad shader: a disc's distance-field coverage is as close as exact area (mean 1–2 %) | `text/shapes.zig` (outlines), `ft.fillPolygon` (`FT_Outline_Get_Bitmap`, gray), `GlyphCache.getShape` (atlas face id `maxInt(u14)`, the subpixel offset in the glyph field): rasterised once per size, drawn as a mask glyph; 5d's octicons go the same way. `layout/marker.zig` (styles, text, `Symbol`), `lines.Span.atomic_advance_64` (an atomic inline: M5's images reuse it), `Rect.shape` + border, `style.theme.Controls` (Chrome's native colours, measured; outside the CSS drift test). Rect quads reach 1 px past their edges so fractional edges keep their fringe. Measured: warm README layout 2.20 ms vs 2.17 for 5b (best of 3, A/B), ReleaseSmall +10 000 B |
 
 ---
 
@@ -412,7 +413,8 @@ tests). Summary (all verified against Chromium computed styles of GitHub's HTML)
   so a line with code grows to 25.390625 px; pre padding 16 px, 85 %, line-height 1.45 (19.72 px), radius 6 px
 - blockquote: padding 0 1em, .25em left border, muted fg; alerts: padding 8 px 16 px, .25em coloured left border,
   title row weight 500, line-height 1, 16 px octicon + 8 px gap, then a paragraph's 16 px margin
-- lists: padding-left 2em, `li + li` margin-top .25em, task items 4 px; checkbox 13 px (UA), margin 0 .2em .25em -1.4em
+- lists: padding-left 2em, no margins when nested, `li + li` margin-top .25em, task items 4 px, `li > p` 16 px;
+  checkbox 13 px (UA), margin 0 .2em .25em -1.4em, `vertical-align: middle`
 - tables: cell padding 6 px 13 px, 1 px borders, zebra rows; **header cells are centred** unless the column has
   an alignment (UA `th` default; GitHub doesn't override it)
 - **links underlined** (offset .2rem); **hr 1 px** filled with the border colour, margin 24 px; VS16 emoji
@@ -460,6 +462,25 @@ M4, and the dump), sorted in document order. `render/block_draw.zig` draws decor
 `floor(y + 0.5)`), backgrounds with a corner mask. Measured on `m2-inline.md`: every box, line and fragment matches
 Chromium to 1/64 px at 1× and 2× (one line width 1/64 px off at 1.25×); warm layout of the README 2.1–2.3 ms
 (+10–15 % over 5a: per-line boxes, item rounding, fragments).
+
+**Implemented (M2 task 5c, ADR-028): lists.** `boxStyle` gives a list `padding-left: 2em` and, nested in another list
+(`ListAttr.depth` > 0), no margins; an item `li + li`'s .25em, or 4 px between two task items; a paragraph in an item of a
+tight list no margins (cmark writes no `<p>`, and the dump prints its lines as the item's), in a loose one `li > p`'s
+16 px top margin, which collapses through the item. `placeMarker` runs after an item's content: the marker style by
+nesting (`marker.styleOf`: disc, circle, square; decimal, lower-roman, lower-alpha; none for a task item), its line box
+the item's font (`inline.strut`), its baseline on the first line laid out in the item (`firstBaseline`, markers
+skipped), the content shifted down when the marker's ascent is taller (`shiftSince`), and at least one line of height
+without any line box. A bullet is a `Rect` (`marker.Symbol`: disc and square in the quad shader, circle a `.ring`
+stroked one device px wide, centred on the snapped edge); a counter is a one-line `Text` laid out with `preserve_spaces`
+(the trailing space counts, `white-space: pre`), flagged `marker`, ending at the content edge (wide ones hang into the
+page padding, as in Chrome). A task checkbox is an atomic inline (`lines.Span.atomic_advance_64`): U+FFFC in the text,
+one hidden glyph advancing by the margin box (−22.390625 + 13 + 3.1875 px at 1×, so the text after it starts left of the
+content edge), `vertical-align: middle` from the parent's x-height (`hb.Font.xHeight`, rounded to 1/64 as Blink does),
+and the space GitHub's HTML puts after it; `fragments.zig` emits its `input` fragment and a `checkbox_*` rect, which
+`render/block_draw.zig` paints as Chrome's native theme does (`drawCheckbox`; the check mark from the mask atlas, ADR-028).
+Measured on `m2-lists.md`: every box, line and `input` matches Chromium to 1/64 px at 1×, 1.25× and 2× (three line widths
+1/64 px off, kerning); bullets, rings and checkboxes match pixel for pixel in position and size; page pixel diff
+0.7–1.25 %. Warm layout of the README 2.20 ms (5b: 2.17, A/B best of 3); frame p99 0.38 ms, 0 allocations.
 
 **`layoutBlock(ir, block, content_width_px, scale, style, caches) → LayoutBlock`** is pure, deterministic and
 thread-safe. Output: `height_px`, lines, fragments (glyph runs, rects, images, paths, math boxes), and a hit index.
@@ -857,7 +878,7 @@ Layout (M2 task 5a, against `tools/chrome-boxes.sh` and screenshots of the refer
 - Boxes and line positions match Chromium to 1/64 px at 1×, 1.25× and 2× (ADR-026). Line widths differ by up to
   5/64 px at 1.25× and 2× on lines with many kerned pairs or font switches (the kerning items below).
 - Glyph anti-aliasing differs at the edges: 0.28 % of the pixels of `m2-blocks.md` at 1×, all on glyphs (ADR-021).
-- Stand-ins until 5c–5e: lists without markers or checkboxes, code blocks that wrap (no tab stops, no horizontal
+- Stand-ins until 5d–5e: code blocks that wrap (no tab stops, no horizontal
   scroll), alerts without their title row, tables as stacked cells, the footnotes section without its rule and
   back-links. HTML blocks show their source as a paragraph and images their alt text (M5); `kbd` and `sub` come with
   them (M5).
@@ -874,6 +895,18 @@ Inline boxes (M2 task 5b, ADR-027, against `m2-inline.md`):
 - The reference page needs fontconfig's emoji alias (flake.nix): without it Chromium sizes `g-emoji` with Liberation
   Mono (an emoji line 24.5 px at 1×, not 24).
 - A line feed between two CJK characters becomes a space (CSS Text 3 removes some; Chrome not compared yet).
+
+Lists (M2 task 5c, ADR-028, against `m2-lists.md`):
+- Pixel diff against Chromium 1.08 % at 1×, 0.69–0.76 % at 1.25×, 1.23 % at 2× (both themes), on glyph edges; three
+  line widths are 1/64 px off (kerning).
+- Bullet anti-aliasing: a disc's corner pixels get ≤ 9 % less coverage than Skia gives them (mean 1–2 %); a circle's
+  ring is a little softer on the diagonals (Skia's hairline; mean 8 %). Positions and sizes are exact.
+- Checkbox colours are Chrome's native-theme layers composited over the page background, stored opaque: exact on
+  GitHub's page, off on another background (GFM puts task lists nowhere else). The frame's corner pixels differ by a
+  few levels (one rounded quad instead of Skia's fill + inset stroke).
+- A list in a footnote is `ol ul` on GitHub (circle bullets), and `.footnotes ol` has its own indent; the footnotes
+  section is task 5d's, and `ListAttr.depth` doesn't count it yet.
+- `ol[type]`, `ul.no-list` and lists from inline HTML wait for M5.
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - A soft hyphen (U+00AD) breaks without showing a hyphen (Chrome shows one).

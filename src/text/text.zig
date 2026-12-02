@@ -15,6 +15,7 @@ pub const glyph_cache = @import("glyph_cache.zig");
 pub const GlyphCache = glyph_cache.GlyphCache;
 pub const line_breaks = @import("line_breaks.zig");
 pub const lines = @import("lines.zig");
+pub const shapes = @import("shapes.zig");
 
 test {
     _ = fallback;
@@ -28,4 +29,5 @@ test {
     _ = glyph_cache;
     _ = line_breaks;
     _ = lines;
+    _ = shapes;
 }

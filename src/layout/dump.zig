@@ -8,6 +8,8 @@
 //!     code y= h= x= w=         an inline element's fragment on a line (sup, a, del, code,
 //!                              g-emoji), as `getClientRects` gives it, in document order
 //! Tags are the HTML elements GitHub renders the blocks as (stand-ins keep their eventual tags).
+//! A tight list item's paragraph has no element (cmark writes its text straight into the `li`), so
+//! its lines and fragments print as the item's. List markers are pseudo-elements: not dumped.
 const std = @import("std");
 const md = @import("md");
 const text = @import("text");
@@ -25,21 +27,25 @@ pub fn write(document: *const Document, doc: *const ir.Doc, page: Page, out: *st
         const origin_y_64 = page.padding_64 + laid.top_64;
         for (document.boxes[laid.box_start..laid.box_end]) |box| {
             const block = doc.blocks.get(box.block);
-            try out.splatByteAll(' ', 2 * @as(usize, box.depth));
-            try out.print("{s} y={f} x={f} w={f} h={f}\n", .{
-                tag(doc, block), px(origin_y_64 + box.y_64), px(origin_x_64 + box.x_64), px(box.width_64), px(box.height_64),
-            });
+            const anonymous = document_zig.tightParagraph(doc, box.block);
+            const indent = 2 * @as(usize, box.depth) + @as(usize, if (anonymous) 0 else 2);
+            if (!anonymous) {
+                try out.splatByteAll(' ', 2 * @as(usize, box.depth));
+                try out.print("{s} y={f} x={f} w={f} h={f}\n", .{
+                    tag(doc, block), px(origin_y_64 + box.y_64), px(origin_x_64 + box.x_64), px(box.width_64), px(box.height_64),
+                });
+            }
             if (box.text == ir.none) continue;
             const t = document.texts[box.text];
             const paragraph = document.paragraph(box.text);
             for (paragraph.lines) |line| {
-                try out.splatByteAll(' ', 2 * @as(usize, box.depth) + 2);
+                try out.splatByteAll(' ', indent);
                 try out.print("line y={f} h={f} x={f} w={f}\n", .{
                     px(origin_y_64 + t.y_64 + line.area_top_64), px(line.area_bottom_64 - line.area_top_64), px(origin_x_64 + t.x_64 + line.x_64), px(line.width_64),
                 });
             }
             for (document.fragments[t.fragment_start..t.fragment_end]) |fragment| {
-                try out.splatByteAll(' ', 2 * @as(usize, box.depth) + 2);
+                try out.splatByteAll(' ', indent);
                 try out.print("{s} y={f} h={f} x={f} w={f}\n", .{
                     fragmentTag(fragment.kind), px(origin_y_64 + fragment.y_64), px(fragment.height_64), px(origin_x_64 + fragment.x_64), px(fragment.width_64),
                 });
@@ -56,6 +62,7 @@ fn fragmentTag(kind: @import("fragments.zig").Kind) []const u8 {
         .strike => "del",
         .code => "code",
         .g_emoji => "g-emoji",
+        .checkbox => "input",
     };
 }
 

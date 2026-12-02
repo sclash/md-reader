@@ -9,9 +9,9 @@
 //! border on that side; GitHub zeroes the first child's top and the last child's bottom margin in
 //! the document, quotes and alerts).
 //!
-//! Task 5a lays out paragraphs, headings, hr and blockquotes exactly; lists, code blocks, alerts,
-//! tables, footnotes and HTML blocks get plain stand-ins (their text, stacked, roughly boxed) until
-//! tasks 5b–5e and M5.
+//! Task 5a lays out paragraphs, headings, hr and blockquotes exactly, 5c lists (markers, tight and
+//! loose items, task checkboxes); code blocks, alerts, tables, footnotes and HTML blocks get plain
+//! stand-ins (their text, stacked, roughly boxed) until tasks 5d–5e and M5.
 //!
 //! Memory: one `BoundedArena` per document, reserved by `init` from the IR (every array's bound is
 //! computed there) and committed on touch. `layout` reuses the arrays: nothing allocates after
@@ -28,12 +28,13 @@ const style = @import("style");
 const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
 const fragments = @import("fragments.zig");
+const marker = @import("marker.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
 const ir = md.ir;
 const metrics = style.metrics;
-const Paint = style.theme.Paint;
+pub const Paint = style.theme.Paint;
 const Units = units_zig.Units;
 
 /// A laid-out IR block's border box, relative to its top-level block.
@@ -49,17 +50,35 @@ pub const Box = struct {
     text: u32 = ir.none,
 };
 
-/// A filled rectangle (backgrounds, borders, rules, decoration lines), relative to its top-level
-/// block. Drawn with its edges rounded to pixels, as Chrome snaps boxes when painting.
+/// A filled rectangle (backgrounds, borders, rules, decoration lines, bullets, checkboxes),
+/// relative to its top-level block. Drawn with its edges rounded to pixels, as Chrome snaps boxes
+/// when painting.
 pub const Rect = struct {
     x_64: i32,
     y_64: i32,
     width_64: i32,
     height_64: i32,
     fill: Paint,
+    /// Clamped to half the shorter side when drawn, so a large radius makes an ellipse (a disc).
     radius_64: i32 = 0,
     /// Which corners `radius_64` rounds (a wrapped code span's fragments are square inside).
     corners: Corners = .{},
+    /// A border inside the edge (`.ring`: centred on it), in `border_paint`.
+    border_64: i32 = 0,
+    border_paint: Paint = .border_default,
+    shape: Shape = .box,
+};
+
+pub const Shape = enum(u8) {
+    /// A rectangle, rounded by `radius_64`.
+    box,
+    /// An ellipse's outline (a circle bullet): Skia strokes the snapped rect's inscribed ellipse
+    /// with `border_64`, centred on it; nothing inside.
+    ring,
+    /// A task checkbox's border box, painted by Chrome's native theme (`render/block_draw.zig`:
+    /// whole CSS px, the `control_*` paints, a check mark when checked).
+    checkbox_unchecked,
+    checkbox_checked,
 };
 
 pub const Corners = packed struct(u4) {
@@ -87,6 +106,8 @@ pub const Text = struct {
     /// Its inline elements' fragments (`Document.fragments`), in document order.
     fragment_start: u32,
     fragment_end: u32,
+    /// A list item's marker ("1. "), not a block's text: no box points at it.
+    marker: bool = false,
 };
 
 /// A top-level block: where it sits in the document and its slices of the fragment arrays.
@@ -153,6 +174,8 @@ pub const Document = struct {
     laid_count: u32 = 0,
     /// Of the laid-out blocks, from the first's top to the last's bottom.
     height_64: i32 = 0,
+    /// The display scale of the last `layout` (Chrome paints native controls in CSS px).
+    scale: f32 = 1,
 
     const Counts = struct {
         boxes: u32 = 0,
@@ -222,6 +245,7 @@ pub const Document = struct {
         document.counts = .{};
         document.laid_count = 0;
         document.height_64 = 0;
+        document.scale = scale;
         if (doc.blocks.len == 0) return;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
@@ -243,7 +267,7 @@ pub const Document = struct {
             const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else edges.top_64;
             const top_64 = cursor_64 + gap_64;
             const mark = document.counts;
-            const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0);
+            const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
             if (top_64 + height_64 > ctx.height_max_64) {
                 document.counts = mark;
                 return error.DocumentTooTall;
@@ -308,8 +332,9 @@ const Context = struct {
     height_max_64: i64,
 
     /// Lays out block `index` with its border box's top-left at (x, y), `width_64` wide; returns
-    /// its border-box height. `depth` is its level below the top-level block.
-    fn layoutBox(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16) Document.LayoutError!i32 {
+    /// its border-box height. `depth` is its level below the top-level block; `ordinal` its place
+    /// among the children its parent shows (a list item's counter).
+    fn layoutBox(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16, ordinal: u32) Document.LayoutError!i32 {
         const document = ctx.document;
         const doc = ctx.doc;
         const block = doc.blocks.get(index);
@@ -324,6 +349,7 @@ const Context = struct {
         if (content_y_64 > ctx.height_max_64) return error.DocumentTooTall;
         var content_64: i64 = 0;
         const text_before = document.counts.texts;
+        const content_mark = document.counts;
         if (s.content) |content| {
             content_64 = try ctx.layoutInline(block, content_x_64, @intCast(content_y_64), content_width_64, content);
         } else if (s.fixed_height_64) |fixed_64| {
@@ -334,6 +360,7 @@ const Context = struct {
         } else {
             content_64 = try ctx.layoutFlow(index, content_x_64, content_y_64, content_width_64, s, depth);
         }
+        if (block.kind == .item) content_64 = try ctx.placeMarker(index, ordinal, content_x_64, content_y_64, content_64, s.inherited, content_mark);
         const height: i64 = s.padding_top_64 + content_64 + s.padding_bottom_64 + s.border_bottom_64;
         if (y_64 + height > ctx.height_max_64) return error.DocumentTooTall;
         const height_64: i32 = @intCast(height);
@@ -354,12 +381,14 @@ const Context = struct {
         const through_bottom = s.padding_bottom_64 == 0 and s.border_bottom_64 == 0;
         var cursor_64 = y_64;
         var previous_bottom_64: ?i32 = null;
+        var ordinal: u32 = 0;
         var child = doc.blocks.items(.first_child)[parent];
         while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
             if (skipped(doc, child)) continue;
             const edges = ctx.edgeMargins(child, s, previous_bottom_64 == null, depth + 1);
             const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else if (through_top) 0 else edges.top_64;
-            const height_64 = try ctx.layoutBox(child, x_64, cursor_64 + gap_64, width_64, s.inherited, depth + 1);
+            const height_64 = try ctx.layoutBox(child, x_64, cursor_64 + gap_64, width_64, s.inherited, depth + 1, ordinal);
+            ordinal += 1;
             cursor_64 += gap_64 + height_64;
             if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
             previous_bottom_64 = edges.bottom_64;
@@ -460,9 +489,29 @@ const Context = struct {
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
         const counts = &document.counts;
+        var t = try ctx.storeText(laid_out, x_64, y_64);
+        try fragments.emit(ctx.fragmentContext(assembled, strut, s), laid_out, x_64, y_64, .{
+            .rects = document.rects,
+            .rect_count = &counts.rects,
+            .inline_rects = &counts.inline_rects,
+            .inline_rects_max = document.inline_rects_max,
+            .fragments = document.fragments,
+            .fragment_count = &counts.fragments,
+        });
+        t.fragment_end = counts.fragments;
+        document.texts[counts.texts] = t;
+        counts.texts += 1;
+        return laid_out.height_64;
+    }
+
+    /// Copies a laid-out paragraph into the document's arrays, as a text at (x, y) with no
+    /// fragments yet (the caller stores it in `texts`).
+    fn storeText(ctx: *Context, laid_out: lines.Paragraph, x_64: i32, y_64: i32) Document.LayoutError!Text {
+        const document = ctx.document;
+        const counts = &document.counts;
         if (counts.glyphs + laid_out.glyphs.len > document.glyphs.len) return error.TooManyGlyphs;
         assert(counts.runs + laid_out.runs.len <= document.runs.len and counts.lines + laid_out.lines.len <= document.lines.len);
-        var t: Text = .{
+        const t: Text = .{
             .x_64 = x_64,
             .y_64 = y_64,
             .glyph_start = counts.glyphs,
@@ -482,18 +531,97 @@ const Context = struct {
         counts.glyphs = t.glyph_end;
         counts.runs = t.run_end;
         counts.lines = t.line_end;
-        try fragments.emit(ctx.fragmentContext(assembled, strut, s), laid_out, x_64, y_64, .{
-            .rects = document.rects,
-            .rect_count = &counts.rects,
-            .inline_rects = &counts.inline_rects,
-            .inline_rects_max = document.inline_rects_max,
-            .fragments = document.fragments,
-            .fragment_count = &counts.fragments,
-        });
-        t.fragment_end = counts.fragments;
-        document.texts[counts.texts] = t;
-        counts.texts += 1;
-        return laid_out.height_64;
+        return t;
+    }
+
+    /// Places list item `index`'s outside marker beside its content (laid out from
+    /// `content_y_64`; `mark` is the counts before it) and returns the content height, grown as
+    /// Blink grows it (`UnpositionedListMarker`, measured in Chromium): the marker's baseline meets
+    /// the first line box in the item's content (however deep); when the marker's ascent is the
+    /// taller, the content moves down (an `h6` by 4 px at 1×); with no line box at all (an empty
+    /// item) the marker sits at the top and the item is at least its line tall.
+    fn placeMarker(ctx: *Context, index: u32, ordinal: u32, content_x_64: i32, content_y_64: i64, content_64: i64, inherited: Inherited, mark: Document.Counts) Document.LayoutError!i64 {
+        const doc = ctx.doc;
+        const list = doc.lists.get(doc.blocks.items(.attr)[doc.blocks.items(.parent)[index]]);
+        const s = marker.styleOf(list.ordered, list.depth, isTaskItem(doc, index));
+        if (s == .none) return content_64;
+        // `::marker` inherits the item's font: body text in its size and colour.
+        const text_style: inline_.Style = .{ .font_css_px = inherited.font_css_px, .line_height = inherited.line_height, .family = .body, .paint = inherited.paint };
+        const strut = inline_.strut(ctx.pipeline.faces, text_style, ctx.units, ctx.positioning);
+        var height_64 = content_64;
+        var top_64 = content_y_64;
+        if (ctx.firstBaseline(mark)) |baseline_64| {
+            const adjust_64 = baseline_64 - content_y_64 - strut.baseline_64;
+            if (adjust_64 >= 0) {
+                top_64 += adjust_64;
+            } else {
+                ctx.shiftSince(mark, @intCast(-adjust_64));
+                height_64 -= adjust_64;
+            }
+        } else height_64 = @max(height_64, strut.line_height_64);
+        if (top_64 + strut.line_height_64 > ctx.height_max_64) return error.DocumentTooTall;
+        const marker_top_64: i32 = @intCast(top_64);
+        if (s.isSymbol()) {
+            const symbol: marker.Symbol = .of(@divExact(strut.area.ascent_64, 64));
+            const size_64 = symbol.size_px * 64;
+            _ = ctx.pushRect(.{
+                .x_64 = content_x_64 + symbol.x_px * 64,
+                .y_64 = marker_top_64 + strut.baseline_64 - strut.area.ascent_64 + symbol.y_px * 64,
+                .width_64 = size_64,
+                .height_64 = size_64,
+                .fill = inherited.paint,
+                .radius_64 = if (s == .square) 0 else size_64,
+                // Skia's hairline: one device pixel at every scale.
+                .border_64 = if (s == .circle) 64 else 0,
+                .border_paint = inherited.paint,
+                .shape = if (s == .circle) .ring else .box,
+            });
+            return height_64;
+        }
+        // A text marker ends at the content edge, its trailing space included (`white-space: pre`).
+        var buffer: [marker.text_bytes_max]u8 = undefined;
+        const label = marker.text(list.start +| ordinal, s, &buffer);
+        const spans = [1]lines.Span{.{
+            .end = @intCast(label.len),
+            .format = .{ .family = .body, .style = .regular },
+            .size_64 = ctx.units.glyphSize(inherited.font_css_px),
+            .tag = @intFromEnum(inherited.paint),
+            .preserve_spaces = true,
+        }};
+        const unbounded_64: i32 = @as(i32, limits.layout_height_px_max) * 64;
+        const laid_out = lines.layout(ctx.pipeline, &ctx.document.lines_scratch, label, &spans, unbounded_64, strut, ctx.positioning) catch |err| switch (err) {
+            error.ParagraphTooTall => return error.DocumentTooTall,
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        assert(laid_out.lines.len == 1);
+        const line = laid_out.lines[0];
+        var t = try ctx.storeText(laid_out, content_x_64 - (line.x_64 + line.width_64), marker_top_64);
+        t.marker = true;
+        ctx.document.texts[ctx.document.counts.texts] = t;
+        ctx.document.counts.texts += 1;
+        return height_64;
+    }
+
+    /// The baseline of the first line laid out since `mark` (markers aside), from the top-level
+    /// block's top: what an item's marker aligns with.
+    fn firstBaseline(ctx: *const Context, mark: Document.Counts) ?i64 {
+        const document = ctx.document;
+        for (document.texts[mark.texts..document.counts.texts]) |t| {
+            if (t.marker or t.line_end == t.line_start) continue;
+            return @as(i64, t.y_64) + document.lines[t.line_start].baseline_64;
+        }
+        return null;
+    }
+
+    /// Moves everything laid out since `mark` down by `delta_64`.
+    fn shiftSince(ctx: *Context, mark: Document.Counts, delta_64: i32) void {
+        assert(delta_64 > 0);
+        const document = ctx.document;
+        const counts = document.counts;
+        for (document.boxes[mark.boxes..counts.boxes]) |*box| box.y_64 += delta_64;
+        for (document.rects[mark.rects..counts.rects]) |*rect| rect.y_64 += delta_64;
+        for (document.texts[mark.texts..counts.texts]) |*t| t.y_64 += delta_64;
+        for (document.fragments[mark.fragments..counts.fragments]) |*fragment| fragment.y_64 += delta_64;
     }
 
     fn fragmentContext(ctx: *const Context, assembled: inline_.Assembled, strut: lines.Strut, s: inline_.Style) fragments.Context {
@@ -528,7 +656,15 @@ const Context = struct {
         const paragraph_margin_64 = u.length(metrics.block.margin_bottom_px);
         const body_text: inline_.Style = .{ .font_css_px = font, .line_height = inherited.line_height, .family = .body, .paint = inherited.paint };
         return switch (block.kind) {
-            .paragraph, .html, .cell => .{ .margin_bottom_64 = if (block.kind == .cell) 0 else paragraph_margin_64, .inherited = inherited, .content = body_text },
+            .paragraph, .html, .cell => blk: {
+                var margins: Margins = .{ .top_64 = 0, .bottom_64 = if (block.kind == .cell) 0 else paragraph_margin_64 };
+                // A tight item's text has no `<p>` (cmark), a loose item's has `li > p`'s top margin.
+                if (block.kind == .paragraph and inItem(doc, index)) margins = if (tightParagraph(doc, index))
+                    .{ .top_64 = 0, .bottom_64 = 0 }
+                else
+                    .{ .top_64 = u.length(metrics.list.paragraph_margin_top_px), .bottom_64 = paragraph_margin_64 };
+                break :blk .{ .margin_top_64 = margins.top_64, .margin_bottom_64 = margins.bottom_64, .inherited = inherited, .content = body_text };
+            },
             .heading => blk: {
                 const level = doc.headings.items(.level)[block.attr];
                 assert(level >= 1 and level <= 6);
@@ -598,9 +734,13 @@ const Context = struct {
                     .preformatted = true,
                 },
             },
-            // Task 5c stand-in: indented, no markers.
-            .list => .{ .margin_bottom_64 = paragraph_margin_64, .padding_left_64 = u.em(metrics.list.indent_em, font), .inherited = inherited },
-            .item => .{ .margin_top_64 = if (firstShown(doc, block.parent) == index) 0 else u.em(metrics.list.item_gap_em, font), .inherited = inherited },
+            // A list inside another (`ul ul`, `ol ul` …) has no margins. Markers: `placeMarker`.
+            .list => .{
+                .margin_bottom_64 = if (doc.lists.items(.depth)[block.attr] > 0) 0 else paragraph_margin_64,
+                .padding_left_64 = u.em(metrics.list.indent_em, font),
+                .inherited = inherited,
+            },
+            .item => .{ .margin_top_64 = itemGap(doc, index, u, font), .inherited = inherited },
             // Task 5e stand-in: rows and cells stacked.
             .table => .{ .margin_bottom_64 = paragraph_margin_64, .inherited = inherited },
             .document, .row, .footnote_def, .details, .summary, .math, .diagram, .image_block => .{
@@ -610,6 +750,52 @@ const Context = struct {
         };
     }
 };
+
+/// `li + li { margin-top: .25em }`, or `.task-list-item + .task-list-item`'s 4 px (a px value:
+/// they differ where the font isn't 16 px, in footnotes).
+fn itemGap(doc: *const ir.Doc, index: u32, u: Units, font_css_px: f32) i32 {
+    const previous = previousSibling(doc, index);
+    if (previous == ir.none) return 0;
+    if (isTaskItem(doc, previous) and isTaskItem(doc, index)) return u.length(metrics.list.task_item_gap_px);
+    return u.em(metrics.list.item_gap_em, font_css_px);
+}
+
+/// The sibling before `index`, or `ir.none`. Pre-order with contiguous subtrees: `index − 1` is
+/// the previous sibling or its last descendant, so walking up from it is bounded by the nesting.
+fn previousSibling(doc: *const ir.Doc, index: u32) u32 {
+    const parents = doc.blocks.items(.parent);
+    const parent = parents[index];
+    if (parent == ir.none or doc.blocks.items(.first_child)[parent] == index) return ir.none;
+    var sibling = index - 1;
+    while (parents[sibling] != parent) sibling = parents[sibling];
+    assert(doc.blocks.items(.next_sibling)[sibling] == index);
+    return sibling;
+}
+
+/// GitHub's `li.task-list-item`: its first child is a paragraph that starts with a checkbox.
+pub fn isTaskItem(doc: *const ir.Doc, item: u32) bool {
+    assert(doc.blocks.items(.kind)[item] == .item);
+    const first = doc.blocks.items(.first_child)[item];
+    if (first == ir.none) return false;
+    const block = doc.blocks.get(first);
+    if (block.kind != .paragraph or block.run_len == 0) return false;
+    const kind = doc.runs.items(.kind)[block.run_start];
+    return kind == .checkbox_unchecked or kind == .checkbox_checked;
+}
+
+fn inItem(doc: *const ir.Doc, index: u32) bool {
+    const parent = doc.blocks.items(.parent)[index];
+    return parent != ir.none and doc.blocks.items(.kind)[parent] == .item;
+}
+
+/// A paragraph directly in an item of a tight list: cmark renders its text without `<p>`, so it
+/// has no margins and its lines are the item's (the dump prints them so).
+pub fn tightParagraph(doc: *const ir.Doc, index: u32) bool {
+    if (doc.blocks.items(.kind)[index] != .paragraph or !inItem(doc, index)) return false;
+    const list = doc.blocks.items(.parent)[doc.blocks.items(.parent)[index]];
+    assert(list != ir.none and doc.blocks.items(.kind)[list] == .list);
+    return doc.lists.items(.tight)[doc.blocks.items(.attr)[list]];
+}
 
 fn alertPaint(kind: ir.AlertKind) Paint {
     return switch (kind) {
@@ -659,6 +845,11 @@ const Sizes = struct {
         var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0 };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
+            if (block.kind == .item) {
+                // A marker's text ("mmmdccclxxxviii. "), laid out like a paragraph's.
+                sizes.bytes += marker.text_bytes_max;
+                sizes.longest = @max(sizes.longest, marker.text_bytes_max);
+            }
             if (block.run_len == 0) continue;
             const bytes = inline_.bytesMax(doc, block);
             sizes.bytes += bytes;

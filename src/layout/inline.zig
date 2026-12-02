@@ -3,7 +3,9 @@
 //! scratch. Each span carries the font, size and paint of its runs, the inline box of the element
 //! it is in (inline code, a footnote reference's `sup`, a VS16 emoji's `g-emoji`), and an `Info`
 //! saying what `fragments.zig` draws around it (code background, underline, strike). M2 task 5b.
-//! `kbd` and `sub` wait for M5's inline HTML (user's choice): they only come from it.
+//! `kbd` and `sub` wait for M5's inline HTML (user's choice): they only come from it. A task item's
+//! checkbox is an atomic inline (`lines.Span.atomic_advance_64`), followed by the space GitHub's
+//! HTML puts after it (M2 task 5c).
 //!
 //! White space follows CSS `white-space: normal` (`Collapse`): cmark keeps runs of spaces inside a
 //! text node and gives soft breaks as their own runs, and GitHub's HTML leaves both to the browser.
@@ -92,6 +94,7 @@ fn generatedBytes(kind: ir.RunKind) u32 {
     return switch (kind) {
         .soft_break, .hard_break => 1,
         .footnote_ref => 2, // "[" and "]"
+        .checkbox_unchecked, .checkbox_checked => lines.Span.atomic_text.len + 1, // the box, a space
         else => 0,
     };
 }
@@ -109,7 +112,8 @@ pub fn decoratedBytesMax(doc: *const ir.Doc, block: ir.Block) u32 {
 
 fn decorated(run: ir.Run) bool {
     const bits = run.style;
-    return bits.code or bits.link or bits.strike or bits.g_emoji or run.kind == .footnote_ref;
+    return bits.code or bits.link or bits.strike or bits.g_emoji or run.kind == .footnote_ref or
+        run.kind == .checkbox_unchecked or run.kind == .checkbox_checked;
 }
 
 /// What a span's text is inside, for the boxes and lines drawn around it (`fragments.zig`).
@@ -126,6 +130,16 @@ pub const Info = struct {
     sup: bool = false,
     /// A VS16 emoji (`g-emoji`): an inline-block, so no decoration reaches into it.
     g_emoji: bool = false,
+    /// A task checkbox (`input.task-list-item-checkbox`): the span is its atomic inline.
+    checkbox: ?Checkbox = null,
+
+    pub const Checkbox = struct {
+        checked: bool,
+        /// From the margin box's left edge (the run's pen) to the border box's (negative).
+        margin_left_64: i32,
+        /// Its border box is this square.
+        size_64: i32,
+    };
 
     /// Footnote references key their `a` apart from links (`Run.link` indexes footnote defs).
     pub const footnote_key_bit: u32 = 1 << 31;
@@ -189,7 +203,19 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
                 }
                 continue;
             },
-            .checkbox_unchecked, .checkbox_checked => {}, // Task 5c draws the box.
+            // `<input type=checkbox> ` at the start of a task item: an atomic inline, then a
+            // space that the box keeps from collapsing (a span of its own, so text merges into it).
+            .checkbox_unchecked, .checkbox_checked => {
+                collapse.raw(scratch.text, lines.Span.atomic_text);
+                scratch.spans[span_count] = checkboxSpan(s, u, f, collapse.len);
+                scratch.infos[span_count] = .{ .checkbox = .{
+                    .checked = run.kind == .checkbox_checked,
+                    .margin_left_64 = -u.em(-style.metrics.checkbox.margin_left_em, s.font_css_px),
+                    .size_64 = u.length(style.metrics.checkbox.size_px),
+                } };
+                span_count += 1;
+                collapse.append(scratch.text, " ");
+            },
         }
         if (collapse.len == start) continue;
         const styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
@@ -260,6 +286,34 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         info.g_emoji = true;
     }
     return .{ .span = span, .info = info };
+}
+
+/// The span of a task checkbox (DESIGN §6): 13 px (UA), `margin: 0 .2em .25em -1.4em`,
+/// `vertical-align: middle`. Its baseline is its margin box's bottom edge (a replaced element), so
+/// `middle` moves it down by half its margin box less half the parent's x-height, which Blink
+/// rounds to 1/64 px (`LayoutUnit::FromFloatRound`; measured: 549/64 px at 2×, where truncating
+/// gives 548). The advance is the margin box: −22.390625 + 13 + 3.1875 px at 1×, backwards.
+fn checkboxSpan(s: Style, u: units.Units, f: Fonts, end: u32) lines.Span {
+    const metrics = style.metrics.checkbox;
+    const size_64 = u.length(metrics.size_px);
+    const margin_left_64 = -u.em(-metrics.margin_left_em, s.font_css_px); // toward zero, as Blink
+    const margin_box_height_64 = size_64 + u.em(metrics.margin_bottom_em, s.font_css_px);
+    const font = f.faces.font(fonts.FontSet.primaryId(s.family, if (s.bold) .bold else .regular));
+    const x_height_px = @as(f32, @floatFromInt(font.xHeight())) * @as(f32, @floatFromInt(u.fontSize(s.font_css_px))) / 64 / @as(f32, @floatFromInt(font.upem));
+    const half_x_height_64: i32 = @intFromFloat(@round(x_height_px / 2 * 64));
+    return .{
+        .end = end,
+        .format = .{ .family = s.family, .style = .regular },
+        .size_64 = u.glyphSize(s.font_css_px),
+        .tag = @intFromEnum(s.paint),
+        .box = .{
+            .line_height_64 = margin_box_height_64,
+            .baseline_64 = margin_box_height_64,
+            .area = .{ .ascent_64 = margin_box_height_64, .descent_64 = 0 },
+        },
+        .shift_64 = @divTrunc(margin_box_height_64, 2) - half_x_height_64,
+        .atomic_advance_64 = margin_left_64 + size_64 + u.em(metrics.margin_right_em, s.font_css_px),
+    };
 }
 
 fn fontStyle(bold: bool, italic: bool) fonts.Style {

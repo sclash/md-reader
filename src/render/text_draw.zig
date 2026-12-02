@@ -40,12 +40,11 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
     assert(target.viewport_height_px >= 0);
     if (paragraph.lines.len == 0) return 0;
     var skipped: u32 = 0;
-    // One strut per paragraph, so every line box has the same height.
-    const line_height_64 = @divExact(paragraph.height_64, @as(i32, @intCast(paragraph.lines.len)));
     for (paragraph.lines) |line| {
-        // Cull with a line height of margin each side: glyphs may overflow their box (emoji).
+        // Cull with the line's height of margin each side: glyphs may overflow their box (emoji).
+        // Lines differ in height since inline boxes grow them (a line with code is taller).
         const baseline_px = roundDiv64(top_64 + line.baseline_64);
-        const margin_px = ceilDiv64(line_height_64);
+        const margin_px = ceilDiv64(line.height_64);
         if (baseline_px + margin_px <= 0 or baseline_px - margin_px >= target.viewport_height_px) continue;
         for (paragraph.runs[line.run_start..line.run_end]) |run| {
             assert(run.tag < colors.len);

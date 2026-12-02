@@ -70,6 +70,14 @@ pub const Span = struct {
     inset_end_64: i32 = 0,
     /// `white-space: break-spaces`: its spaces and tabs don't hang, and a line may end after each.
     preserve_spaces: bool = false,
+    /// An atomic inline (a replaced element or an inline-block: a task checkbox, M5's images):
+    /// the span's text is one placeholder character (U+FFFC, as Blink's text content has), which
+    /// isn't shaped. It becomes one hidden glyph that advances the pen by the box's margin-box
+    /// width, negative margins included (so it may be negative), and `box` places it vertically.
+    /// It isn't text: a line's text extent and content area leave it out.
+    atomic_advance_64: ?i32 = null,
+
+    pub const atomic_text = "\u{FFFC}";
 };
 
 /// A font's content area at a size, as Chrome computes it: ascent and descent each rounded to a
@@ -294,6 +302,7 @@ pub fn layout(
         .hangs = buffers.hangs[0..shaped.glyph_count],
         .graphemes = buffers.graphemes[0..text.len],
         .line_breaks = buffers.line_breaks[0..text.len],
+        .spans = spans,
         .width_16 = @as(i64, width_64) * 1024,
     };
     var line_count: u32 = 0;
@@ -359,19 +368,21 @@ fn lineBox(runs: []const Run, spans: []const Span, strut: Strut) Extent {
     return extent;
 }
 
-/// The union of the content areas of a line's runs (top and bottom, from the paragraph's top).
+/// The union of the content areas of a line's text runs (top and bottom, from the paragraph's
+/// top). A line of atomic inlines alone has the strut's.
 fn areaOf(runs: []const Run, spans: []const Span, strut: Strut, baseline_64: i32) Extent {
     assert(runs.len > 0);
     var top_64: i32 = std.math.maxInt(i32);
     var bottom_64: i32 = std.math.minInt(i32);
     for (runs) |run| {
         const span = spans[run.span];
+        if (span.atomic_advance_64 != null) continue;
         const area = if (span.box) |box| box.area else strut.area;
         const y_64 = baseline_64 + span.shift_64 + span.offset_64;
         top_64 = @min(top_64, y_64 - area.ascent_64);
         bottom_64 = @max(bottom_64, y_64 + area.descent_64);
     }
-    assert(top_64 <= bottom_64);
+    if (top_64 > bottom_64) return .{ .above_64 = baseline_64 - strut.area.ascent_64, .below_64 = baseline_64 + strut.area.descent_64 };
     return .{ .above_64 = top_64, .below_64 = bottom_64 };
 }
 
@@ -403,6 +414,28 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
         const span_text = text[span_start..span.end];
         const first_glyph = count;
         const first_piece = piece_count;
+        if (span.atomic_advance_64) |advance_64| {
+            assert(std.mem.eql(u8, span_text, Span.atomic_text) and span.box != null);
+            if (count == buffers.glyphs.len) return error.TooManyGlyphs;
+            unibreak.graphemeBreaks(span_text, buffers.graphemes[span_start..span.end]);
+            buffers.pen_16[count] = pen_16;
+            buffers.glyphs[count] = .{ .id = Glyph.hidden, .cluster = span_start, .x_64 = 0, .y_64 = span.shift_64 + span.offset_64 };
+            buffers.hangs[count] = false;
+            pen_16 += @as(i64, advance_64) * 1024;
+            count += 1;
+            buffers.pieces[piece_count] = .{
+                .glyph_end = count,
+                .size_64 = span.size_64,
+                .tag = span.tag,
+                .face = fonts.FontSet.primaryId(span.format.family, span.format.style),
+                .span = @intCast(span_index),
+                .opens = true,
+                .closes = true,
+            };
+            piece_count += 1;
+            span_start = span.end;
+            continue;
+        }
         const words = itemize.itemize(pipeline.memo, pipeline.set, span.format, span_text, buffers.graphemes[span_start..span.end], buffers.words);
         for (words) |word| {
             const shaped = try itemize.shapeWord(pipeline.cache, pipeline.shaper, pipeline.faces, span_text, word, buffers.shaped);
@@ -528,6 +561,7 @@ const Pass = struct {
     hangs: []const bool,
     graphemes: []const u8,
     line_breaks: []const unibreak.LineBreak,
+    spans: []const Span,
     width_16: i64,
 
     fn cutBefore(pass: *const Pass, glyph: u32) Cut {
@@ -559,7 +593,8 @@ const Pass = struct {
 
     /// Places line [start, end): turns its glyphs' offsets in `x_64` into positions from the line's
     /// left edge, sets its runs' text extents and returns the line's (from its first visible glyph
-    /// to the end of its last, padding at either end excluded).
+    /// to the end of its last, padding at either end and atomic inlines excluded). An atomic run's
+    /// extent starts at its pen: its margin box's left edge.
     ///
     /// Each span's part of the line ends on the 1/64 px grid: Blink sizes every inline item in
     /// LayoutUnits, rounded up, and places the next one after it. Measured at 1.25× and 2×: without
@@ -594,7 +629,7 @@ const Pass = struct {
             // An item's end rounds up (its LayoutUnit width), and so does the element's fragment.
             run.x_64 = to64(x_16);
             run.width_64 = @max(to64Ceil(end_16) - run.x_64, 0);
-            if (last > first) {
+            if (last > first and pass.spans[run.span].atomic_advance_64 == null) {
                 if (left_16 == null) left_16 = x_16;
                 right_16 = end_16;
             }
@@ -699,6 +734,8 @@ const Fixture = struct {
     shaper: hb.Shaper,
     cache: ShapeCache,
     buffers: Buffers,
+    /// `run`'s one span, kept for `pass`.
+    body_span: [1]Span = undefined,
 
     fn init(f: *Fixture) !void {
         unibreak.init();
@@ -729,8 +766,8 @@ const Fixture = struct {
 
     /// Body text at 16 px.
     fn run(f: *Fixture, text: []const u8, width_64: i32) !Paragraph {
-        const spans = [_]Span{.{ .end = @intCast(text.len), .format = body, .size_64 = size_16px }};
-        return layout(f.pipeline(), &f.buffers, text, &spans, width_64, f.strut(), .subpixel);
+        f.body_span = .{.{ .end = @intCast(text.len), .format = body, .size_64 = size_16px }};
+        return layout(f.pipeline(), &f.buffers, text, &f.body_span, width_64, f.strut(), .subpixel);
     }
 
     /// The pass `layout` just ran (its scratch is still in the buffers), for the checks.
@@ -743,6 +780,7 @@ const Fixture = struct {
             .hangs = f.buffers.hangs[0..count],
             .graphemes = f.buffers.graphemes[0..text.len],
             .line_breaks = f.buffers.line_breaks[0..text.len],
+            .spans = &f.body_span,
             .width_16 = @as(i64, width_64) * 1024,
         };
     }
@@ -982,6 +1020,38 @@ test "layout: a line grows for a taller inline box; text offsets move glyphs onl
     try testing.expectEqual(@as(i32, 24 * 64), two.lines[0].height_64);
     try testing.expectEqual(@as(i32, 24 * 64), two.lines[1].top_64);
     try testing.expectEqual(@as(i32, (24 + 18 + 9) * 64), two.height_64);
+}
+
+test "layout: an atomic inline advances by its margin box, even backwards, and isn't text" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const strut = f.strut(); // 24 px, baseline 18
+    // GitHub's task checkbox at 1×: 13 px with margins -22.390625 / 3.1875 px, so the pen moves
+    // back 6.203125 px; `vertical-align: middle` puts its 17 px margin box 12.78125 px above the
+    // baseline (measured in Chromium: the text after it starts 6.203125 px left of the content).
+    const checkbox: Strut = .{ .line_height_64 = 17 * 64, .baseline_64 = 17 * 64, .area = .{ .ascent_64 = 17 * 64, .descent_64 = 0 } };
+    const text = Span.atomic_text ++ " done";
+    const spans = [_]Span{
+        .{ .end = Span.atomic_text.len, .format = body, .size_64 = size_16px, .box = checkbox, .shift_64 = 274, .atomic_advance_64 = -397 },
+        .{ .end = text.len, .format = body, .size_64 = size_16px },
+    };
+    const paragraph = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, strut, .whole_pixel);
+    try testing.expectEqual(@as(usize, 1), paragraph.lines.len);
+    const line = paragraph.lines[0];
+    // One hidden glyph for the box, then the space and the word.
+    try testing.expectEqual(Glyph.hidden, paragraph.glyphs[0].id);
+    try testing.expectEqual(@as(u32, Span.atomic_text.len), paragraph.glyphs[1].cluster);
+    // The box doesn't grow the line (12.78 px above the baseline, 4.22 below, within the strut).
+    try testing.expectEqual(@as(i32, 24 * 64), line.height_64);
+    // The line's text starts at the space, where the box left the pen; its area is the text's.
+    try testing.expectEqual(@as(i32, -397), line.x_64);
+    try testing.expectEqual(paragraph.glyphs[1].x_64, line.x_64);
+    try testing.expectEqual(@as(i32, (18 - 17) * 64), line.area_top_64);
+    try testing.expectEqual(@as(i32, (18 + 5) * 64), line.area_bottom_64);
+    // The box's run starts at its pen (its margin box's left edge); the text run after it.
+    try testing.expectEqual(@as(i32, 0), paragraph.runs[0].x_64);
+    try testing.expectEqual(@as(i32, -397), paragraph.runs[1].x_64);
 }
 
 /// What any greedy fill must satisfy, checked line by line: lines tile the glyphs and end at cut

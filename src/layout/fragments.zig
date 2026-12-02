@@ -1,7 +1,7 @@
 //! The inline boxes of a laid-out paragraph (DESIGN §6): code backgrounds, link underlines and
-//! strikes as rects, and one fragment per element per line (`sup`, `a`, `del`, `code`,
-//! `g-emoji`), the rects Chrome's `getClientRects` gives for them: for hit-testing (M4's hints)
-//! and the layout dump. Pure: reads the paragraph and its spans, writes caller-owned arrays.
+//! strikes as rects, task checkboxes, and one fragment per element per line (`sup`, `a`, `del`,
+//! `code`, `g-emoji`, `input`), the rects Chrome's `getClientRects` gives for them: for
+//! hit-testing (M4's hints) and the layout dump. Pure: reads the paragraph and its spans, writes caller-owned arrays.
 //!
 //! Geometry, as measured in Chromium (M2 task 5b): a fragment spans its runs with the element's
 //! padding at the ends it starts or finishes on the line (`box-decoration-break: slice`), and its
@@ -24,7 +24,7 @@ const Paint = style.theme.Paint;
 const Rect = document_zig.Rect;
 
 /// Element kinds, in the order Chrome lists nested ones (outer first) for the same start.
-pub const Kind = enum(u8) { sup, link, strike, code, g_emoji };
+pub const Kind = enum(u8) { sup, link, strike, code, g_emoji, checkbox };
 
 /// One element's box on one line, relative to its top-level block.
 pub const Fragment = struct {
@@ -112,6 +112,7 @@ fn has(ctx: Context, kind: Kind, run: lines.Run) bool {
         .strike => info.strike,
         .code => info.code,
         .g_emoji => info.g_emoji,
+        .checkbox => info.checkbox != null,
     };
 }
 
@@ -120,7 +121,7 @@ fn sameElement(ctx: Context, kind: Kind, a: lines.Run, b: lines.Run) bool {
     const a_info = ctx.infos[a.span];
     const b_info = ctx.infos[b.span];
     return switch (kind) {
-        .code, .g_emoji => a.span == b.span,
+        .code, .g_emoji, .checkbox => a.span == b.span,
         // A footnote reference is three spans (`[`, label, `]`) with one key.
         .sup, .link => a_info.link != ir.none and a_info.link == b_info.link,
         .strike => a_info.strike and b_info.strike,
@@ -131,7 +132,7 @@ fn sameElement(ctx: Context, kind: Kind, a: lines.Run, b: lines.Run) bool {
 fn elementStart(ctx: Context, kind: Kind, index: u32) u32 {
     var start = index;
     switch (kind) {
-        .code, .g_emoji => {},
+        .code, .g_emoji, .checkbox => {},
         .sup, .link => while (start > 0 and ctx.infos[start - 1].link == ctx.infos[index].link) {
             start -= 1;
         },
@@ -147,6 +148,7 @@ fn elementStart(ctx: Context, kind: Kind, index: u32) u32 {
 fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i32, baseline_64: i32, out: Out) Error!void {
     const span = ctx.spans[first.span];
     const info = ctx.infos[first.span];
+    if (kind == .checkbox) return checkbox(span, info.checkbox.?, first, x_64, baseline_64, out);
     const left_64 = x_64 + first.x_64 - first.inset_start_64;
     const right_64 = x_64 + last.x_64 + last.width_64 + last.inset_end_64;
     assert(right_64 >= left_64);
@@ -163,6 +165,7 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
         else
             .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
         .strike => .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
+        .checkbox => unreachable,
     };
     if (out.fragment_count.* == out.fragments.len) return error.TooManyGlyphs;
     out.fragments[out.fragment_count.*] = .{
@@ -189,6 +192,24 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
             .top_right = last.inset_end_64 > 0,
             .bottom_right = last.inset_end_64 > 0,
         },
+    });
+}
+
+/// A task checkbox: its border box (the margin box's top, `margin_left` in from the run's pen) as
+/// the `input` fragment, and the rect `render` paints the native control in.
+fn checkbox(span: lines.Span, box: inline_.Info.Checkbox, run: lines.Run, x_64: i32, baseline_64: i32, out: Out) Error!void {
+    const left_64 = x_64 + run.x_64 + box.margin_left_64;
+    const top_64 = baseline_64 + span.shift_64 - span.box.?.baseline_64;
+    if (out.fragment_count.* == out.fragments.len) return error.TooManyGlyphs;
+    out.fragments[out.fragment_count.*] = .{ .kind = .checkbox, .element = run.span, .x_64 = left_64, .y_64 = top_64, .width_64 = box.size_64, .height_64 = box.size_64 };
+    out.fragment_count.* += 1;
+    _ = try push(out, .{
+        .x_64 = left_64,
+        .y_64 = top_64,
+        .width_64 = box.size_64,
+        .height_64 = box.size_64,
+        .fill = if (box.checked) .control_accent else .control_fill,
+        .shape = if (box.checked) .checkbox_checked else .checkbox_unchecked,
     });
 }
 

@@ -104,7 +104,7 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
     if (std.mem.eql(u8, want, got)) return true;
     const want_w = std.mem.lastIndexOf(u8, want, " w=") orelse return false;
     const got_w = std.mem.lastIndexOf(u8, got, " w=") orelse return false;
-    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji " };
+    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji ", "input " };
     for (inline_tags) |inline_tag| {
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, want, " "), inline_tag)) break;
     } else return false;
@@ -153,6 +153,27 @@ test "m2-inline: code, links, strikes, footnote refs and emoji match Chromium's 
         try dump(&f, &parsed, case[1], case[0], &out);
         // The footnotes section is task 5d's.
         try expectBoxes(case[2], out.buffered(), 0.125, "section ");
+    }
+}
+
+test "m2-lists: markers' boxes, tight and loose items, nesting and task checkboxes match Chromium's at 1×, 1.25× and 2×" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init(@embedFile("m2-lists.md"));
+    defer parsed.deinit();
+    const cases = .{
+        .{ 1.0, 900, @embedFile("m2-lists@1x.boxes") },
+        .{ 1.25, 1125, @embedFile("m2-lists@1.25x.boxes") },
+        .{ 2.0, 1800, @embedFile("m2-lists@2x.boxes") },
+    };
+    inline for (cases) |case| {
+        var buffer: [32 * 1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        try dump(&f, &parsed, case[1], case[0], &out);
+        // The code block in an item is task 5d's.
+        try expectBoxes(case[2], out.buffered(), 0.125, null);
     }
 }
 

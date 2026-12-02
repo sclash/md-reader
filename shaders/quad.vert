@@ -32,11 +32,16 @@ vec4 premultiply(vec4 straight) {
 
 void main() {
     vec2 corner = vec2(float(gl_VertexIndex & 1), float(gl_VertexIndex >> 1));
-    vec2 position_px = in_rect_px.xy + corner * in_rect_px.zw;
+    // A rect's quad reaches 1 px past its edges, so the anti-aliased fringe of a fractional edge
+    // (a circle bullet's ring, a checkbox at 1.25×) is drawn: the rasteriser only shades pixels
+    // whose centre is inside the quad. Whole-pixel edges give the pad zero coverage.
+    float pad_px = in_kind == 0u ? 1.0 : 0.0;
+    vec2 extent_px = in_rect_px.zw + 2.0 * pad_px;
+    vec2 position_px = in_rect_px.xy - pad_px + corner * extent_px;
     // SDL_GPU's NDC has y up: the window's top edge is +1.
     vec2 ndc = position_px / frame.viewport_px * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-    out_local_px = corner * in_rect_px.zw;
+    out_local_px = corner * extent_px - pad_px;
     out_texel = vec2(in_texel.xy) + corner * vec2(in_texel.zw);
     out_color = premultiply(in_color);
     out_border_color = premultiply(in_border_color);

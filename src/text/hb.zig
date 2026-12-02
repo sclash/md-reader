@@ -81,6 +81,15 @@ pub const Font = struct {
         return .{ .ascender = raw.ascender, .descender = raw.descender, .line_gap = raw.line_gap };
     }
 
+    /// The x-height in design units: OS/2 `sxHeight`, as Skia reports it to Chrome (for
+    /// `vertical-align: middle`); HarfBuzz measures the 'x' glyph when the table lacks it.
+    pub fn xHeight(font: *const Font) i32 {
+        var position: c.hb_position_t = 0;
+        c.hb_ot_metrics_get_position_with_fallback(font.font, c.HB_OT_METRICS_TAG_X_HEIGHT, &position);
+        assert(position >= 0);
+        return position;
+    }
+
     /// The whole font file, mapped read-only. Valid until `close`.
     pub fn bytes(font: *const Font) []const u8 {
         var len: c_uint = 0;
