@@ -42,6 +42,33 @@
     return lines;
   }
 
+  // Inline elements that draw something of their own (a background, a decoration, a shift or a
+  // size): one entry per fragment (`getClientRects`: per line, border box), in document order.
+  const inlines = new Set(['CODE', 'A', 'DEL', 'SUP', 'SUB', 'KBD', 'G-EMOJI']);
+
+  function inlineBoxes(el) {
+    const found = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_ELEMENT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (!inlines.has(node.tagName)) continue;
+      let parent = node.parentElement;
+      while (parent !== el && !blocks.has(parent.tagName)) parent = parent.parentElement;
+      if (parent !== el) continue;
+      // A footnote reference's `::before`/`::after` brackets come back as rects of their own:
+      // touching rects on the same line are one fragment.
+      let last = null;
+      for (const r of node.getClientRects()) {
+        if (last && r.top === last.top && r.height === last.height && Math.abs(r.left - last.right) < 1 / 128) {
+          last.right = r.right;
+          continue;
+        }
+        last = { tag: node.tagName.toLowerCase(), top: r.top, height: r.height, left: r.left, right: r.right };
+        found.push(last);
+      }
+    }
+    return found;
+  }
+
   function walk(el, depth) {
     for (const child of el.children) {
       if (!blocks.has(child.tagName) || child.classList.contains('sr-only')) continue;
@@ -50,6 +77,11 @@
       out.push(`${pad}${child.tagName.toLowerCase()} y=${px(r.top)} x=${px(r.left)} w=${px(r.width)} h=${px(r.height)}`);
       for (const l of textLines(child)) {
         out.push(`${pad}  line y=${px(l.top)} h=${px(l.bottom - l.top)} x=${px(l.left)} w=${px(l.right - l.left)}`);
+      }
+      if (child.tagName !== 'PRE') {
+        for (const b of inlineBoxes(child)) {
+          out.push(`${pad}  ${b.tag} y=${px(b.top)} h=${px(b.height)} x=${px(b.left)} w=${px(b.right - b.left)}`);
+        }
       }
       walk(child, depth + 1);
     }

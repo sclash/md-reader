@@ -144,7 +144,9 @@ fn renderText(doc: *const ir.Doc, run: ir.Run, out: *std.Io.Writer) !void {
     if (s.italic) try out.print("<em>", .{});
     if (s.strike) try out.print("<del>", .{});
     if (s.code) try out.print("<code>", .{});
+    if (s.g_emoji) try out.print("<g-emoji>", .{});
     try escape(out, doc.str(run.text_start, run.text_len));
+    if (s.g_emoji) try out.print("</g-emoji>", .{});
     if (s.code) try out.print("</code>", .{});
     if (s.strike) try out.print("</del>", .{});
     if (s.italic) try out.print("</em>", .{});

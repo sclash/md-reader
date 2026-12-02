@@ -1,8 +1,9 @@
 //! Layout against Chromium (DESIGN §16): a fixture laid out at 1×, 1.25× and 2× must dump the same
 //! boxes as `tools/chrome-boxes.sh` measured on GitHub's HTML for it (tests/reference/*.boxes, from
-//! `tools/chrome-boxes.sh --scale S --width 900·S`). Blocks and the vertical position, height and
-//! left edge of every text line match to 1/64 px. Line widths differ by kerning (DESIGN §18) and get
-//! a 1/8 px tolerance. Needs the pinned fonts (`nix develop`), like every text test.
+//! `tools/chrome-boxes.sh --scale S --width 900·S`). Blocks, inline fragments and the vertical
+//! position, height and left edge of every text line match to 1/64 px. Widths differ by kerning
+//! (DESIGN §18) and get a 1/8 px tolerance. Needs the pinned fonts (`nix develop`), like every text
+//! test.
 const std = @import("std");
 const limits = @import("limits");
 const core = @import("core");
@@ -72,19 +73,25 @@ fn dump(f: *Fixture, parsed: *const Parsed, width_px: u32, scale: f32, out: *std
     const page: layout.Page = .init(width_px, scale);
     try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, scale);
     try out.print("dpr {d} width {d}\n", .{ scale, width_px });
-    try layout.dump.write(&document, &parsed.doc, &f.faces, page, out);
+    try layout.dump.write(&document, &parsed.doc, page, out);
 }
 
-/// Compares two dumps: every line equal, except a text line's `w=`, which may differ by up to
-/// `width_tolerance_px`. Prints every difference before failing.
-fn expectBoxes(expected: []const u8, actual: []const u8, width_tolerance_px: f64) !void {
+/// Compares two dumps: every line equal, except the `w=` of a text line or an inline fragment,
+/// which may differ by up to `width_tolerance_px`. With `stop`, the comparison ends at the first
+/// expected line that starts with it (what a later task lays out), on both sides. Prints every
+/// difference before failing.
+fn expectBoxes(expected: []const u8, actual: []const u8, width_tolerance_px: f64, stop: ?[]const u8) !void {
     var expected_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, expected, "\n"), '\n');
     var actual_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, actual, "\n"), '\n');
     var differences: u32 = 0;
     var number: u32 = 1;
     while (true) : (number += 1) {
-        const want = expected_lines.next();
-        const got = actual_lines.next();
+        var want = expected_lines.next();
+        var got = actual_lines.next();
+        if (stop != null and want != null and std.mem.startsWith(u8, want.?, stop.?)) {
+            want = null;
+            got = null;
+        }
         if (want == null and got == null) break;
         if (want != null and got != null and sameBox(want.?, got.?, width_tolerance_px)) continue;
         std.debug.print("line {d}:\n  chromium: {s}\n  ours:     {s}\n", .{ number, want orelse "(none)", got orelse "(none)" });
@@ -97,7 +104,10 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
     if (std.mem.eql(u8, want, got)) return true;
     const want_w = std.mem.lastIndexOf(u8, want, " w=") orelse return false;
     const got_w = std.mem.lastIndexOf(u8, got, " w=") orelse return false;
-    if (!std.mem.startsWith(u8, std.mem.trimStart(u8, want, " "), "line ")) return false;
+    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji " };
+    for (inline_tags) |inline_tag| {
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, want, " "), inline_tag)) break;
+    } else return false;
     if (!std.mem.eql(u8, want[0..want_w], got[0..got_w])) return false;
     const a = std.fmt.parseFloat(f64, want[want_w + 3 ..]) catch return false;
     const b = std.fmt.parseFloat(f64, got[got_w + 3 ..]) catch return false;
@@ -121,7 +131,28 @@ test "m2-blocks: boxes and text lines match Chromium's at 1×, 1.25× and 2×" {
         var out: std.Io.Writer = .fixed(&buffer);
         try dump(&f, &parsed, case[1], case[0], &out);
         // Kerning differences (DESIGN §18) reach 5/64 px on this fixture's longest lines.
-        try expectBoxes(case[2], out.buffered(), 0.125);
+        try expectBoxes(case[2], out.buffered(), 0.125, null);
+    }
+}
+
+test "m2-inline: code, links, strikes, footnote refs and emoji match Chromium's at 1×, 1.25× and 2×" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init(@embedFile("m2-inline.md"));
+    defer parsed.deinit();
+    const cases = .{
+        .{ 1.0, 900, @embedFile("m2-inline@1x.boxes") },
+        .{ 1.25, 1125, @embedFile("m2-inline@1.25x.boxes") },
+        .{ 2.0, 1800, @embedFile("m2-inline@2x.boxes") },
+    };
+    inline for (cases) |case| {
+        var buffer: [16 * 1024]u8 = undefined;
+        var out: std.Io.Writer = .fixed(&buffer);
+        try dump(&f, &parsed, case[1], case[0], &out);
+        // The footnotes section is task 5d's.
+        try expectBoxes(case[2], out.buffered(), 0.125, "section ");
     }
 }
 

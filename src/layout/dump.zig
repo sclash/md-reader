@@ -3,8 +3,10 @@
 //! physical px at 1/64 precision, from the window's top-left:
 //!   <tag> y= x= w= h=          a block's border box, indented by depth
 //!     line y= h= x= w=         a line of its text: the union of its runs' content areas (each
-//!                              font's rounded ascent + descent), from the left of the line to the
-//!                              end of its last visible glyph
+//!                              span's font, rounded ascent + descent), from its first visible
+//!                              glyph to the end of its last (padding excluded)
+//!     code y= h= x= w=         an inline element's fragment on a line (sup, a, del, code,
+//!                              g-emoji), as `getClientRects` gives it, in document order
 //! Tags are the HTML elements GitHub renders the blocks as (stand-ins keep their eventual tags).
 const std = @import("std");
 const md = @import("md");
@@ -17,7 +19,7 @@ const ir = md.ir;
 const lines = text.lines;
 const Document = document_zig.Document;
 
-pub fn write(document: *const Document, doc: *const ir.Doc, faces: *text.FaceTable, page: Page, out: *std.Io.Writer) !void {
+pub fn write(document: *const Document, doc: *const ir.Doc, page: Page, out: *std.Io.Writer) !void {
     for (document.laid[0..document.laid_count]) |laid| {
         const origin_x_64 = page.content_x_64;
         const origin_y_64 = page.padding_64 + laid.top_64;
@@ -31,20 +33,30 @@ pub fn write(document: *const Document, doc: *const ir.Doc, faces: *text.FaceTab
             const t = document.texts[box.text];
             const paragraph = document.paragraph(box.text);
             for (paragraph.lines) |line| {
-                var above_64: i32 = 0;
-                var below_64: i32 = 0;
-                for (paragraph.runs[line.run_start..line.run_end]) |run| {
-                    const area: lines.ContentArea = .init(faces.font(run.face), run.size_64);
-                    above_64 = @max(above_64, area.ascent_64);
-                    below_64 = @max(below_64, area.descent_64);
-                }
                 try out.splatByteAll(' ', 2 * @as(usize, box.depth) + 2);
                 try out.print("line y={f} h={f} x={f} w={f}\n", .{
-                    px(origin_y_64 + t.y_64 + line.baseline_64 - above_64), px(above_64 + below_64), px(origin_x_64 + t.x_64), px(line.width_64),
+                    px(origin_y_64 + t.y_64 + line.area_top_64), px(line.area_bottom_64 - line.area_top_64), px(origin_x_64 + t.x_64 + line.x_64), px(line.width_64),
+                });
+            }
+            for (document.fragments[t.fragment_start..t.fragment_end]) |fragment| {
+                try out.splatByteAll(' ', 2 * @as(usize, box.depth) + 2);
+                try out.print("{s} y={f} h={f} x={f} w={f}\n", .{
+                    fragmentTag(fragment.kind), px(origin_y_64 + fragment.y_64), px(fragment.height_64), px(origin_x_64 + fragment.x_64), px(fragment.width_64),
                 });
             }
         }
     }
+}
+
+/// The HTML element GitHub renders an inline fragment as.
+fn fragmentTag(kind: @import("fragments.zig").Kind) []const u8 {
+    return switch (kind) {
+        .sup => "sup",
+        .link => "a",
+        .strike => "del",
+        .code => "code",
+        .g_emoji => "g-emoji",
+    };
 }
 
 fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {

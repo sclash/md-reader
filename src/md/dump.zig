@@ -76,7 +76,7 @@ fn styleSummary(style: ir.Style, out: *std.Io.Writer) !void {
         .{ "bold", style.bold },   .{ "italic", style.italic }, .{ "strike", style.strike },
         .{ "code", style.code },   .{ "sup", style.sup },       .{ "sub", style.sub },
         .{ "mark", style.mark },   .{ "kbd", style.kbd },       .{ "underline", style.underline },
-        .{ "link", style.link },
+        .{ "link", style.link },   .{ "g-emoji", style.g_emoji },
     };
     var first = true;
     for (bits) |bit| {

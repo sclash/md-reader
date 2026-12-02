@@ -60,7 +60,7 @@ pub fn main(init: std.process.Init) !void {
         const line_height_64: i32 = @intFromFloat(@round(body_px * 1.5 * scale * 64));
         const width_64: i32 = @intFromFloat(width_px * scale * 64);
         const spans = [_]text.lines.Span{.{ .end = @intCast(paragraph.len), .format = .{ .family = .body, .style = .regular }, .size_64 = size_64 }};
-        laid.* = try text.lines.layout(pipeline, &buffers, paragraph, &spans, width_64, .init(body_font, size_64, line_height_64), .forScale(scale));
+        laid.* = try text.lines.layout(pipeline, &buffers, paragraph, &spans, width_64, .init(body_font, size_64, line_height_64, .forScale(scale)), .forScale(scale));
         canvas_width = @max(canvas_width, @as(u32, @intFromFloat(width_px * scale)) + 2 * margin_px);
         canvas_height += @intCast(@divFloor(laid.height_64, 64) + margin_px);
     }

@@ -41,7 +41,9 @@ pub const Instance = extern struct {
     radius_px: f32 = 0,
     border_px: f32 = 0,
     kind: Kind,
-    padding: u32 = 0,
+    /// Which corners `radius_px` rounds: bit 0 top-left, 1 top-right, 2 bottom-right, 3
+    /// bottom-left (a wrapped inline code background is square where it continues).
+    corners: u32 = 0b1111,
 
     comptime {
         assert(@sizeOf(Instance) == 48);
@@ -103,11 +105,14 @@ pub const DrawList = struct {
             .radius_px = options.radius_px,
             .border_px = options.border_px,
             .kind = .rect,
+            .corners = options.corners,
         });
     }
 
     pub const RectOptions = struct {
         radius_px: f32 = 0,
+        /// Bits as `Instance.corners`.
+        corners: u4 = 0b1111,
         border_px: f32 = 0,
         border_color: Rgba8 = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     };

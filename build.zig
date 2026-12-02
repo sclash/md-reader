@@ -273,6 +273,10 @@ fn createModules(
         .{ "m2-blocks@1x.boxes", "tests/reference/m2-blocks@1x.boxes" },
         .{ "m2-blocks@1.25x.boxes", "tests/reference/m2-blocks@1.25x.boxes" },
         .{ "m2-blocks@2x.boxes", "tests/reference/m2-blocks@2x.boxes" },
+        .{ "m2-inline.md", "tests/fixtures/m2-inline.md" },
+        .{ "m2-inline@1x.boxes", "tests/reference/m2-inline@1x.boxes" },
+        .{ "m2-inline@1.25x.boxes", "tests/reference/m2-inline@1.25x.boxes" },
+        .{ "m2-inline@2x.boxes", "tests/reference/m2-inline@2x.boxes" },
     }) |file| layout.addAnonymousImport(file[0], .{ .root_source_file = b.path(file[1]) });
     const render = b.createModule(.{
         .root_source_file = b.path("src/render/render.zig"),

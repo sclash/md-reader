@@ -40,6 +40,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), colors[@intFromEnum(rect.fill)], .{
                 .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
+                .corners = @bitCast(rect.corners),
             });
         }
         for (laid.text_start..laid.text_end) |text_index| {

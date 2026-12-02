@@ -44,11 +44,19 @@ pub const Units = struct {
         return @as(i32, @intFromFloat(device_px)) * 64;
     }
 
-    /// A font size: css × scale, rounded to 1/64 px. The same value sizes the glyphs (FreeType's
-    /// 26.6 sizes) and is what line heights multiply.
+    /// A font size: css × scale, rounded to 1/64 px: what line heights and font metrics use.
     pub fn fontSize(units: Units, css_px: f32) u32 {
         assert(css_px > 0);
         return @max(@as(u32, @intFromFloat(@round(css_px * units.scale * 64))), 1);
+    }
+
+    /// The size glyphs are shaped and drawn at: css × scale truncated to FreeType's 26.6 (Skia's
+    /// `SkScalarToFDot6`). It differs from `fontSize` when the fraction is ≥ 1/128 px: inline code
+    /// at 2× is 27.2 px, so line heights use 27.203125 and glyphs 27.1875 (measured: Liberation
+    /// Mono advances in Chromium are 16.315 px, 1229/2048 × 27.1875).
+    pub fn glyphSize(units: Units, css_px: f32) u32 {
+        assert(css_px > 0);
+        return @max(@as(u32, @intFromFloat(@floor(css_px * units.scale * 64))), 1);
     }
 };
 
@@ -72,6 +80,9 @@ test "lengths, font sizes and line heights follow Chromium's LayoutUnits" {
     try std.testing.expectEqual(@as(i32, 921), double.em(0.3, 24));
     // h6: 13.6 px. Line height 1.25: 16.984375 at 1×, 34 at 2×, 21.25 at 1.25×.
     try std.testing.expectEqual(@as(u32, 870), one.fontSize(13.6));
+    try std.testing.expectEqual(@as(u32, 870), one.glyphSize(13.6));
+    try std.testing.expectEqual(@as(u32, 1741), double.fontSize(13.6));
+    try std.testing.expectEqual(@as(u32, 1740), double.glyphSize(13.6));
     try std.testing.expectEqual(@as(i32, 1087), lineHeight(one.fontSize(13.6), 1.25));
     try std.testing.expectEqual(@as(i32, 34 * 64), lineHeight(double.fontSize(13.6), 1.25));
     try std.testing.expectEqual(@as(i32, 1360), lineHeight(fractional.fontSize(13.6), 1.25));

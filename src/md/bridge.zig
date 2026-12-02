@@ -13,6 +13,7 @@ const limits = @import("limits");
 const cmark = @import("cmark.zig");
 const ir = @import("ir.zig");
 const emoji = @import("emoji.zig");
+const vs16 = @import("vs16.zig");
 const passes = @import("passes.zig");
 
 const BoundedArena = core.BoundedArena;
@@ -327,18 +328,33 @@ const Builder = struct {
         }
     }
 
-    /// One cmark text node → text runs, with `:shortcode:`s split out as emoji runs (never in
-    /// code). Splitting here, while runs are appended, avoids rebuilding the SoA run list later.
+    /// One cmark text node → text runs, with `:shortcode:`s split out as emoji runs and VS16
+    /// sequences marked `g_emoji` (never in code). Splitting here, while runs are appended, avoids
+    /// rebuilding the SoA run list later.
     fn emitText(self: *Builder, text: []const u8, style: ir.Style) !void {
+        if (style.code or text.len == 0) return self.emitRun(.text, text, style);
         var from: usize = 0;
-        if (!style.code) {
-            while (emoji.findNext(text, from)) |m| : (from = m.end) {
-                assert(m.start >= from and m.end <= text.len);
-                if (m.start > from) try self.emitRun(.text, text[from..m.start], style);
-                try self.emitRun(.emoji, m.emoji, style);
-            }
+        while (emoji.findNext(text, from)) |m| : (from = m.end) {
+            assert(m.start >= from and m.end <= text.len);
+            if (m.start > from) try self.emitPlain(text[from..m.start], style);
+            var shortcode_style = style;
+            shortcode_style.g_emoji = std.mem.indexOf(u8, m.emoji, "\u{FE0F}") != null;
+            try self.emitRun(.emoji, m.emoji, shortcode_style);
         }
-        if (from < text.len or from == 0) try self.emitRun(.text, text[from..], style);
+        if (from < text.len) try self.emitPlain(text[from..], style);
+    }
+
+    /// Text without shortcodes: text runs, with each VS16 sequence a `g_emoji` run of its own.
+    fn emitPlain(self: *Builder, text: []const u8, style: ir.Style) !void {
+        assert(text.len > 0 and !style.code);
+        var from: usize = 0;
+        while (vs16.findNext(text, from)) |range| : (from = range.end) {
+            if (range.start > from) try self.emitRun(.text, text[from..range.start], style);
+            var emoji_style = style;
+            emoji_style.g_emoji = true;
+            try self.emitRun(.text, text[range.start..range.end], emoji_style);
+        }
+        if (from < text.len) try self.emitRun(.text, text[from..], style);
     }
 
     fn emitRun(self: *Builder, kind: ir.RunKind, text: []const u8, style: ir.Style) !void {

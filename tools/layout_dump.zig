@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
     var file_writer = std.Io.File.Writer.init(.stdout(), io, &buffer);
     const out = &file_writer.interface;
     try out.print("dpr {d} width {d}\n", .{ scale, width_px });
-    try layout.dump.write(&view.document, &view.doc, &system.faces, view.page, out);
+    try layout.dump.write(&view.document, &view.doc, view.page, out);
     try out.flush();
 }
 

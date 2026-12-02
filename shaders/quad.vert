@@ -9,6 +9,7 @@ layout(location = 2) in vec4 in_color;         // sRGB-encoded, straight alpha (
 layout(location = 3) in vec4 in_border_color;  // sRGB-encoded, straight alpha
 layout(location = 4) in vec2 in_shape_px;      // corner radius, border width
 layout(location = 5) in uint in_kind;
+layout(location = 6) in uint in_corners;        // bits: top-left, top-right, bottom-right, bottom-left
 
 // SDL_GPU's SPIR-V convention: vertex uniform buffers live in set 1.
 layout(set = 1, binding = 0) uniform Frame {
@@ -21,6 +22,7 @@ layout(location = 2) flat out vec4 out_color;              // premultiplied, sRG
 layout(location = 3) flat out vec4 out_border_color;
 layout(location = 4) flat out vec4 out_size_shape_px;     // width, height, radius, border
 layout(location = 5) flat out uint out_kind;
+layout(location = 6) flat out uint out_corners;
 
 // Colours stay sRGB-encoded: the target is UNORM, so blending happens on encoded values, as in
 // Chrome (ADR-021).
@@ -40,4 +42,5 @@ void main() {
     out_border_color = premultiply(in_border_color);
     out_size_shape_px = vec4(in_rect_px.zw, in_shape_px);
     out_kind = in_kind;
+    out_corners = in_corners;
 }

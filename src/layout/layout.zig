@@ -4,6 +4,8 @@ pub const units = @import("units.zig");
 pub const Units = units.Units;
 pub const inline_text = @import("inline.zig");
 pub const document = @import("document.zig");
+pub const fragments = @import("fragments.zig");
+pub const decoration = @import("decoration.zig");
 pub const Document = document.Document;
 pub const Page = @import("page.zig").Page;
 pub const dump = @import("dump.zig");
@@ -12,6 +14,8 @@ test {
     _ = units;
     _ = inline_text;
     _ = document;
+    _ = fragments;
+    _ = decoration;
     _ = @import("page.zig");
     _ = dump;
     _ = @import("layout_test.zig");

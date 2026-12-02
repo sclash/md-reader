@@ -29,7 +29,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     const view = try arena.create(DocumentView);
     try view.init(source);
     defer view.deinit();
-    const paragraphs = try leafTexts(arena, view);
+    const paragraphs = try leafTexts(arena, view, &system.faces);
     var longest: u32 = 1;
     var bytes: usize = 0;
     for (paragraphs) |paragraph| {
@@ -118,7 +118,7 @@ const Spaces = struct {
     }
 
     fn run(stage: *Spaces) !u64 {
-        const strut: text.lines.Strut = .init(stage.system.faces.font(fonts.FontSet.primaryId(.body, .regular)), 16 * 64, 24 * 64);
+        const strut: text.lines.Strut = .init(stage.system.faces.font(fonts.FontSet.primaryId(.body, .regular)), 16 * 64, 24 * 64, .subpixel);
         const paragraph = try text.lines.layout(stage.system.pipeline(), &stage.buffers, stage.text, &stage.spans, 100 * 64, strut, .subpixel);
         return paragraph.lines.len;
     }
@@ -240,7 +240,7 @@ const Layout = struct {
 
 /// Every leaf block's text as layout assembles it (white space collapsed, breaks as spaces and
 /// line feeds), set as body text: the input of the text stages.
-fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView) ![]const []const u8 {
+fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView, faces: *text.FaceTable) ![]const []const u8 {
     const doc = &view.doc;
     const inline_text = layout.inline_text;
     var longest: u32 = 1;
@@ -251,13 +251,18 @@ fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView) ![]const []con
         longest = @max(longest, inline_text.bytesMax(doc, block));
         count += 1;
     }
-    const scratch: inline_text.Scratch = .{ .text = try arena.alloc(u8, longest), .spans = try arena.alloc(text.lines.Span, longest) };
+    const scratch: inline_text.Scratch = .{
+        .text = try arena.alloc(u8, longest),
+        .spans = try arena.alloc(text.lines.Span, longest),
+        .infos = try arena.alloc(inline_text.Info, longest),
+    };
+    const fonts_in: inline_text.Fonts = .{ .faces = faces, .positioning = .whole_pixel };
     const style: inline_text.Style = .{ .font_css_px = 16, .line_height = 1.5, .family = .body, .paint = .fg_default };
     var texts: std.ArrayList([]const u8) = try .initCapacity(arena, count);
     for (0..doc.blocks.len) |index| {
         const block = doc.blocks.get(index);
         if (block.run_len == 0) continue;
-        const assembled = inline_text.assemble(doc, block, style, layout.Units.init(1), scratch);
+        const assembled = inline_text.assemble(doc, block, style, layout.Units.init(1), fonts_in, scratch);
         if (assembled.text.len == 0) continue;
         texts.appendAssumeCapacity(try arena.dupe(u8, assembled.text));
     }

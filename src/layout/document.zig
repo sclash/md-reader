@@ -27,6 +27,7 @@ const fonts = @import("fonts");
 const style = @import("style");
 const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
+const fragments = @import("fragments.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
@@ -48,8 +49,8 @@ pub const Box = struct {
     text: u32 = ir.none,
 };
 
-/// A filled rectangle (backgrounds, borders, rules), relative to its top-level block. Drawn with
-/// its edges rounded to pixels, as Chrome snaps boxes when painting.
+/// A filled rectangle (backgrounds, borders, rules, decoration lines), relative to its top-level
+/// block. Drawn with its edges rounded to pixels, as Chrome snaps boxes when painting.
 pub const Rect = struct {
     x_64: i32,
     y_64: i32,
@@ -57,7 +58,18 @@ pub const Rect = struct {
     height_64: i32,
     fill: Paint,
     radius_64: i32 = 0,
+    /// Which corners `radius_64` rounds (a wrapped code span's fragments are square inside).
+    corners: Corners = .{},
 };
+
+pub const Corners = packed struct(u4) {
+    top_left: bool = true,
+    top_right: bool = true,
+    bottom_right: bool = true,
+    bottom_left: bool = true,
+};
+
+pub const Fragment = fragments.Fragment;
 
 /// One leaf block's lines, placed at (x, y) relative to its top-level block. The ranges index the
 /// document's glyph/run/line arrays; inside, lines and runs index the block's own glyphs and runs
@@ -72,6 +84,9 @@ pub const Text = struct {
     line_start: u32,
     line_end: u32,
     height_64: i32,
+    /// Its inline elements' fragments (`Document.fragments`), in document order.
+    fragment_start: u32,
+    fragment_end: u32,
 };
 
 /// A top-level block: where it sits in the document and its slices of the fragment arrays.
@@ -129,7 +144,10 @@ pub const Document = struct {
     glyphs: []lines.Glyph,
     runs: []lines.Run,
     lines: []lines.Line,
+    fragments: []Fragment,
     laid: []Laid,
+    /// The share of `rects` inline boxes may take (`Sizes.rectsMax`).
+    inline_rects_max: u32,
     counts: Counts = .{},
     /// Top-level blocks laid out by the last `layout`, from the first: all of them unless it failed.
     laid_count: u32 = 0,
@@ -143,6 +161,9 @@ pub const Document = struct {
         glyphs: u32 = 0,
         runs: u32 = 0,
         lines: u32 = 0,
+        fragments: u32 = 0,
+        /// Rects `fragments.emit` pushed (code backgrounds, decorations).
+        inline_rects: u32 = 0,
     };
 
     pub const InitError = core.BoundedArena.InitError || error{ArenaCapacity};
@@ -159,6 +180,7 @@ pub const Document = struct {
             .inline_scratch = .{
                 .text = allocator.alloc(u8, sizes.longest) catch return error.ArenaCapacity,
                 .spans = allocator.alloc(lines.Span, sizes.longest) catch return error.ArenaCapacity,
+                .infos = allocator.alloc(inline_.Info, sizes.longest) catch return error.ArenaCapacity,
             },
             .lines_scratch = lines.Buffers.init(allocator, sizes.longest, sizes.paragraphGlyphsMax()) catch return error.ArenaCapacity,
             .boxes = allocator.alloc(Box, sizes.blocks) catch return error.ArenaCapacity,
@@ -167,6 +189,8 @@ pub const Document = struct {
             .glyphs = allocator.alloc(lines.Glyph, sizes.glyphsMax()) catch return error.ArenaCapacity,
             .runs = allocator.alloc(lines.Run, sizes.runsMax()) catch return error.ArenaCapacity,
             .lines = allocator.alloc(lines.Line, sizes.glyphsMax()) catch return error.ArenaCapacity,
+            .fragments = allocator.alloc(Fragment, sizes.fragmentsMax()) catch return error.ArenaCapacity,
+            .inline_rects_max = @intCast(3 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
         };
         document.arena = arena;
@@ -423,19 +447,22 @@ const Context = struct {
         }
     }
 
-    /// Lays out a leaf block's text at (x, y); returns its height (0 without text).
+    /// Lays out a leaf block's text at (x, y), with its inline boxes; returns its height (0
+    /// without text).
     fn layoutInline(ctx: *Context, block: ir.Block, x_64: i32, y_64: i32, width_64: i32, s: inline_.Style) Document.LayoutError!i32 {
         const document = ctx.document;
-        const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, document.inline_scratch);
+        const fonts_in: inline_.Fonts = .{ .faces = ctx.pipeline.faces, .positioning = ctx.positioning };
+        const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, fonts_in, document.inline_scratch);
         if (assembled.text.len == 0) return 0;
-        const laid_out = lines.layout(ctx.pipeline, &document.lines_scratch, assembled.text, assembled.spans, width_64, inline_.strut(ctx.pipeline.faces, s, ctx.units), ctx.positioning) catch |err| switch (err) {
+        const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
+        const laid_out = lines.layout(ctx.pipeline, &document.lines_scratch, assembled.text, assembled.spans, width_64, strut, ctx.positioning) catch |err| switch (err) {
             error.ParagraphTooTall => return error.DocumentTooTall,
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
         const counts = &document.counts;
         if (counts.glyphs + laid_out.glyphs.len > document.glyphs.len) return error.TooManyGlyphs;
         assert(counts.runs + laid_out.runs.len <= document.runs.len and counts.lines + laid_out.lines.len <= document.lines.len);
-        const t: Text = .{
+        var t: Text = .{
             .x_64 = x_64,
             .y_64 = y_64,
             .glyph_start = counts.glyphs,
@@ -445,6 +472,8 @@ const Context = struct {
             .line_start = counts.lines,
             .line_end = counts.lines + @as(u32, @intCast(laid_out.lines.len)),
             .height_64 = laid_out.height_64,
+            .fragment_start = counts.fragments,
+            .fragment_end = counts.fragments,
         };
         // Runs and lines index the paragraph's own glyphs and runs, so plain copies stay valid.
         @memcpy(document.glyphs[t.glyph_start..t.glyph_end], laid_out.glyphs);
@@ -453,9 +482,33 @@ const Context = struct {
         counts.glyphs = t.glyph_end;
         counts.runs = t.run_end;
         counts.lines = t.line_end;
+        try fragments.emit(ctx.fragmentContext(assembled, strut, s), laid_out, x_64, y_64, .{
+            .rects = document.rects,
+            .rect_count = &counts.rects,
+            .inline_rects = &counts.inline_rects,
+            .inline_rects_max = document.inline_rects_max,
+            .fragments = document.fragments,
+            .fragment_count = &counts.fragments,
+        });
+        t.fragment_end = counts.fragments;
         document.texts[counts.texts] = t;
         counts.texts += 1;
         return laid_out.height_64;
+    }
+
+    fn fragmentContext(ctx: *const Context, assembled: inline_.Assembled, strut: lines.Strut, s: inline_.Style) fragments.Context {
+        const font = ctx.pipeline.faces.font(fonts.FontSet.primaryId(s.family, if (s.bold) .bold else .regular));
+        const extents = font.extents();
+        return .{
+            .spans = assembled.spans,
+            .infos = assembled.infos,
+            .strut = strut,
+            .size_64 = ctx.units.fontSize(s.font_css_px),
+            .ascent_em = @as(f32, @floatFromInt(extents.ascender)) / @as(f32, @floatFromInt(font.upem)),
+            .scale = ctx.units.scale,
+            .paint = s.paint,
+            .code_radius_64 = ctx.units.length(metrics.code_inline.radius_px),
+        };
     }
 
     fn pushRect(ctx: *Context, rect: Rect) u32 {
@@ -495,6 +548,8 @@ const Context = struct {
                         .bold = true,
                         .paint = if (level == 6) .fg_muted else inherited.paint,
                         .code_em = 1,
+                        .code_padding_x_em = metrics.heading.code_padding_x_em,
+                        .code_padding_y_em = 0,
                     },
                 };
             },
@@ -597,17 +652,33 @@ const Sizes = struct {
     /// Bytes of all leaf blocks' assembled text, and of the longest one (≥ 1).
     bytes: u64,
     longest: u32,
+    /// Bytes of the runs with inline boxes or decorations (`inline_.decoratedBytesMax`).
+    decorated: u64,
 
     fn of(doc: *const ir.Doc) Sizes {
-        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1 };
+        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0 };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
             if (block.run_len == 0) continue;
             const bytes = inline_.bytesMax(doc, block);
             sizes.bytes += bytes;
             sizes.longest = @max(sizes.longest, bytes);
+            sizes.decorated += inline_.decoratedBytesMax(doc, block);
         }
         return sizes;
+    }
+
+    /// Output runs of decorated spans: like `glyphsMax`, ≤ 2 glyphs per byte plus one shaped word
+    /// (a run holds ≥ 1 glyph). Past it (glyph-heavy scripts), layout fails with TooManyGlyphs.
+    fn decoratedRunsMax(sizes: Sizes) usize {
+        if (sizes.decorated == 0) return 0;
+        return @intCast(2 * sizes.decorated + limits.shape_glyphs_max);
+    }
+
+    /// A decorated run is in at most 3 elements with fragments (`sup > a`; `del`, `a` and
+    /// `code` or `g-emoji`).
+    fn fragmentsMax(sizes: Sizes) usize {
+        return 3 * sizes.decoratedRunsMax();
     }
 
     /// `lines.Buffers`'s bound for one paragraph: 2 glyphs per byte, as `limits.shape_glyphs_max`
@@ -625,19 +696,21 @@ const Sizes = struct {
         return @as(usize, @intCast(sizes.bytes)) + sizes.glyphsMax();
     }
 
-    /// A box draws at most a background and two borders, or one fixed fill.
+    /// A box draws at most a background and two borders, or one fixed fill; a decorated run at
+    /// most a code background, an underline and a strike.
     fn rectsMax(sizes: Sizes) usize {
-        return 3 * @as(usize, sizes.blocks);
+        return 3 * @as(usize, sizes.blocks) + 3 * sizes.decoratedRunsMax();
     }
 
     fn reserveBytes(sizes: Sizes) usize {
         const longest: usize = sizes.longest;
         const paragraph_glyphs: usize = sizes.paragraphGlyphsMax();
-        const scratch = longest * (1 + @sizeOf(lines.Span) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
-            paragraph_glyphs * (@sizeOf(i64) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
+        const scratch = longest * (1 + @sizeOf(lines.Span) + @sizeOf(inline_.Info) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
+            paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
-        const per_block = @as(usize, sizes.blocks) * (@sizeOf(Box) + @sizeOf(Text) + @sizeOf(Laid) + 3 * @sizeOf(Rect));
-        const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run);
+        const per_block = @as(usize, sizes.blocks) * (@sizeOf(Box) + @sizeOf(Text) + @sizeOf(Laid));
+        const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
+            sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment);
         // Each array's alignment padding, and the pages the reservation rounds up to.
         return scratch + per_block + output + 64 * 1024;
     }

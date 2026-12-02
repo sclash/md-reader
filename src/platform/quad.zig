@@ -272,6 +272,7 @@ fn createPipeline(device: *c.SDL_GPUDevice, target_format: c.SDL_GPUTextureForma
         attribute(3, c.SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM, @offsetOf(Instance, "border_color")),
         attribute(4, c.SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, @offsetOf(Instance, "radius_px")),
         attribute(5, c.SDL_GPU_VERTEXELEMENTFORMAT_UINT, @offsetOf(Instance, "kind")),
+        attribute(6, c.SDL_GPU_VERTEXELEMENTFORMAT_UINT, @offsetOf(Instance, "corners")),
     };
     var color_target = std.mem.zeroes(c.SDL_GPUColorTargetDescription);
     color_target.format = target_format;

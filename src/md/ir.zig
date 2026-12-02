@@ -85,7 +85,9 @@ pub const Style = packed struct(u16) {
     kbd: bool = false,
     underline: bool = false,
     link: bool = false,
-    _pad: u6 = 0,
+    /// A VS16 emoji sequence (`vs16.zig`): GitHub's `<g-emoji>`, drawn at 1.25em in its own box.
+    g_emoji: bool = false,
+    _pad: u5 = 0,
 };
 
 pub const Block = struct {

@@ -55,6 +55,21 @@ pub const Span = struct {
     /// The caller's name for how the span is painted (layout: an index into its paint table).
     /// Runs never mix tags, so each run draws in one paint.
     tag: u32 = 0,
+    /// The inline box its text sits in (CSS 2.1 §10.8) when it isn't the paragraph's strut: another
+    /// font or line height (inline code, `sup`, an emoji box). A line grows to hold the boxes of
+    /// the spans on it. Null: the strut's.
+    box: ?Strut = null,
+    /// `vertical-align` (y down): moves the text and its box.
+    shift_64: i32 = 0,
+    /// `position: relative` (y down): moves the text only, after the line box is set.
+    offset_64: i32 = 0,
+    /// Padding and border at the start and the end of the span's element. They take room before
+    /// its first glyph and after its last, so a wrapped element has them only on its first and
+    /// last fragment (`box-decoration-break: slice`).
+    inset_start_64: i32 = 0,
+    inset_end_64: i32 = 0,
+    /// `white-space: break-spaces`: its spaces and tabs don't hang, and a line may end after each.
+    preserve_spaces: bool = false,
 };
 
 /// A font's content area at a size, as Chrome computes it: ascent and descent each rounded to a
@@ -63,32 +78,46 @@ pub const ContentArea = struct {
     ascent_64: i32,
     descent_64: i32,
 
-    pub fn init(font: *const hb.Font, size_64: u32) ContentArea {
+    /// With subpixel positioning (Chrome on Linux above 1×), a descent that rounds down borrows a
+    /// pixel from the ascent, so descenders aren't cut (Blink's `FontMetrics::
+    /// AscentDescentWithHacks`). Measured in Chromium at 2×: Noto Sans 32 px is 33 + 10 (not
+    /// 34 + 9), Liberation Mono 27.2 px is 22 + 9; the line boxes of inline code only match with it.
+    pub fn init(font: *const hb.Font, size_64: u32, positioning: Positioning) ContentArea {
         assert(size_64 > 0);
         const extents = font.extents();
-        return .{
+        var area: ContentArea = .{
             .ascent_64 = roundToPixel(extents.ascender, font.upem, size_64),
             .descent_64 = roundToPixel(-extents.descender, font.upem, size_64),
         };
+        const rounded_down = @as(i64, area.descent_64) * font.upem < @as(i64, -extents.descender) * size_64;
+        if (positioning == .subpixel and rounded_down and area.ascent_64 >= 64) {
+            area.ascent_64 -= 64;
+            area.descent_64 += 64;
+        }
+        return area;
     }
 };
 
-/// The CSS strut: the line box every line of the paragraph gets.
+/// The box an inline box (or the CSS strut) adds to every line it is on: `line_height_64` tall,
+/// its baseline `baseline_64` below its top.
 pub const Strut = struct {
     line_height_64: i32,
-    /// From the top of the line box.
+    /// From the top of the box.
     baseline_64: i32,
+    /// Its font's content area (what Chrome reports as the rects of its text).
+    area: ContentArea,
 
-    /// Chrome's line box for a font: the content area, with half the leading above it. Blink
+    /// Chrome's inline box for a font: the content area, with half the leading above it. Blink
     /// halves the leading in LayoutUnits (C++ division, toward zero), then floors that to a whole
     /// pixel (`FontHeight::AddLeading`). Measured: an h6 at 1× (13.6 px Noto Sans, line height
-    /// 16.984375 px, leading -2.015625 px) puts its text 1 px above the line box, not 2.
-    pub fn init(font: *const hb.Font, size_64: u32, line_height_64: i32) Strut {
-        assert(size_64 > 0 and line_height_64 > 0);
-        const area: ContentArea = .init(font, size_64);
+    /// 16.984375 px, leading -2.015625 px) puts its text 1 px above the line box, not 2. A line
+    /// height of 0 (`sup`) gives a box of no height that never grows a line.
+    pub fn init(font: *const hb.Font, size_64: u32, line_height_64: i32, positioning: Positioning) Strut {
+        assert(size_64 > 0 and line_height_64 >= 0);
+        const area: ContentArea = .init(font, size_64, positioning);
         const leading_64 = line_height_64 - (area.ascent_64 + area.descent_64);
         const above_64 = @divFloor(@divTrunc(leading_64, 2), 64) * 64;
-        return .{ .line_height_64 = line_height_64, .baseline_64 = above_64 + area.ascent_64 };
+        return .{ .line_height_64 = line_height_64, .baseline_64 = above_64 + area.ascent_64, .area = area };
     }
 };
 
@@ -106,7 +135,7 @@ pub const Glyph = struct {
     pub const hidden: u32 = std.math.maxInt(u32);
 };
 
-/// Consecutive glyphs of one line with one face, size and span tag.
+/// Consecutive glyphs of one line with one face, size and span.
 pub const Run = struct {
     glyph_start: u32,
     glyph_end: u32,
@@ -114,6 +143,16 @@ pub const Run = struct {
     /// The `Span.tag` of the glyphs.
     tag: u32,
     face: fonts.FaceId,
+    /// Its span: an index into the spans `layout` was given.
+    span: u32,
+    /// Its text on the line, from the line's left edge: the pen before its first glyph to the pen
+    /// after its last visible one (hanging spaces don't count), padding excluded.
+    x_64: i32,
+    width_64: i32,
+    /// The span's start (end) padding, when the run holds the span's first (last) glyph: the
+    /// element's fragment reaches `inset_start_64` before the text and `inset_end_64` after it.
+    inset_start_64: i32,
+    inset_end_64: i32,
 };
 
 pub const Line = struct {
@@ -124,12 +163,23 @@ pub const Line = struct {
     /// The line's text, hanging spaces and hard breaks included.
     byte_start: u32,
     byte_end: u32,
-    /// Without the hanging spaces, rounded up to 1/64 px as Blink sizes a text fragment (measured:
-    /// Chromium's line widths at 1.25× and 2× are the exact sum rounded up). Wider than the
-    /// paragraph only when the line is a single grapheme (or ligature) that doesn't fit on its own.
+    /// Its visible text, as Chrome's text rects cover it: from the line's left edge to the first
+    /// glyph, and the width to the end of the last one, without hanging spaces or the padding of
+    /// an inline box at either end. The width rounds up to 1/64 px, as Blink sizes a text fragment
+    /// (measured: Chromium's line widths at 1.25× and 2× are the exact sum rounded up). Wider than
+    /// the paragraph only when the line is a single grapheme (or ligature) that doesn't fit.
+    x_64: i32,
     width_64: i32,
+    /// The line box, from the paragraph's top: tall enough for the strut and every inline box on
+    /// the line (`Span.box`).
+    top_64: i32,
+    height_64: i32,
     /// From the paragraph's top.
     baseline_64: i32,
+    /// The union of its runs' content areas (each span's box font, shifted and offset), from the
+    /// paragraph's top: the vertical extent of Chrome's text rects for the line.
+    area_top_64: i32,
+    area_bottom_64: i32,
 };
 
 /// Slices into the `Buffers` it was laid out with: valid until the next `layout` on them.
@@ -161,6 +211,8 @@ pub const Buffers = struct {
     shaped: []hb.Glyph,
     /// Pen position before each glyph, and after the last.
     pen_16: []i64,
+    /// Per glyph: it hangs at the end of a line (collapsible spaces, hard breaks, controls).
+    hangs: []bool,
     // Output. Lines hold ≥ 1 glyph and runs are pieces cut by lines, so only glyphs can overflow.
     glyphs: []Glyph,
     runs: []Run,
@@ -177,6 +229,7 @@ pub const Buffers = struct {
         buffers.pieces = try allocator.alloc(Piece, text_bytes_max);
         buffers.shaped = try allocator.alloc(hb.Glyph, limits.shape_glyphs_max);
         buffers.pen_16 = try allocator.alloc(i64, @as(usize, glyphs_max) + 1);
+        buffers.hangs = try allocator.alloc(bool, glyphs_max);
         buffers.glyphs = try allocator.alloc(Glyph, glyphs_max);
         buffers.runs = try allocator.alloc(Run, @as(usize, text_bytes_max) + glyphs_max);
         buffers.lines = try allocator.alloc(Line, glyphs_max);
@@ -189,11 +242,16 @@ pub const Buffers = struct {
     }
 };
 
+/// Consecutive glyphs of one span with one face (runs before lines cut them).
 pub const Piece = struct {
     glyph_end: u32,
     size_64: u32,
     tag: u32,
     face: fonts.FaceId,
+    span: u32,
+    /// It holds its span's first (last) glyph.
+    opens: bool,
+    closes: bool,
 };
 
 /// `ParagraphTooTall`: its lines would pass `limits.layout_height_px_max` (a huge paragraph in a
@@ -228,10 +286,12 @@ pub fn layout(
     assert(width_64 > 0);
     const shaped = try shapeSpans(pipeline, buffers, text, spans, positioning);
     line_breaks.find(text, buffers.line_breaks[0..text.len]);
+    preserveBreaks(text, spans, buffers.line_breaks[0..text.len]);
     const pass: Pass = .{
         .text = text,
         .glyphs = buffers.glyphs[0..shaped.glyph_count],
         .pen_16 = buffers.pen_16[0 .. shaped.glyph_count + 1],
+        .hangs = buffers.hangs[0..shaped.glyph_count],
         .graphemes = buffers.graphemes[0..text.len],
         .line_breaks = buffers.line_breaks[0..text.len],
         .width_16 = @as(i64, width_64) * 1024,
@@ -240,13 +300,20 @@ pub fn layout(
     var run_count: u32 = 0;
     var piece: u32 = 0;
     var start: u32 = 0;
+    var top_64: i64 = 0;
     const height_max_64: i64 = @as(i64, limits.layout_height_px_max) * 64;
     while (start < shaped.glyph_count) : (line_count += 1) {
-        if (@as(i64, line_count + 1) * strut.line_height_64 > height_max_64) return error.ParagraphTooTall;
         const end = pass.lineEnd(start);
         assert(end > start and end <= shaped.glyph_count);
         const run_start = run_count;
-        run_count = cutRuns(buffers, buffers.pieces[0..shaped.piece_count], &piece, start, end, run_count);
+        run_count = cutRuns(buffers, buffers.pieces[0..shaped.piece_count], spans, &piece, start, end, run_count);
+        const runs = buffers.runs[run_start..run_count];
+        const box = lineBox(runs, spans, strut);
+        const height_64 = box.above_64 + box.below_64;
+        if (top_64 + height_64 > height_max_64) return error.ParagraphTooTall;
+        const baseline_64: i32 = @intCast(top_64 + box.above_64);
+        const extent = pass.placeLine(runs, start, end);
+        const area = areaOf(runs, spans, strut, baseline_64);
         buffers.lines[line_count] = .{
             .glyph_start = start,
             .glyph_end = end,
@@ -254,10 +321,15 @@ pub fn layout(
             .run_end = run_count,
             .byte_start = if (start == 0) 0 else pass.glyphs[start].cluster,
             .byte_end = if (end == shaped.glyph_count) @intCast(text.len) else pass.glyphs[end].cluster,
-            .width_64 = to64Ceil(pass.visibleWidth(start, end)),
-            .baseline_64 = @as(i32, @intCast(line_count)) * strut.line_height_64 + strut.baseline_64,
+            .x_64 = extent.x_64,
+            .width_64 = extent.width_64,
+            .top_64 = @intCast(top_64),
+            .height_64 = height_64,
+            .baseline_64 = baseline_64,
+            .area_top_64 = area.above_64,
+            .area_bottom_64 = area.below_64,
         };
-        pass.place(start, end);
+        top_64 += height_64;
         start = end;
     }
     assert(line_count > 0);
@@ -265,22 +337,72 @@ pub fn layout(
         .glyphs = buffers.glyphs[0..shaped.glyph_count],
         .runs = buffers.runs[0..run_count],
         .lines = buffers.lines[0..line_count],
-        .height_64 = @as(i32, @intCast(line_count)) * strut.line_height_64,
+        .height_64 = @intCast(top_64),
     };
+}
+
+/// A vertical extent around a baseline.
+const Extent = struct { above_64: i32, below_64: i32 };
+
+/// The line box of a line: the strut's extent, grown to hold the inline box of every span with
+/// glyphs on the line, each moved by its `vertical-align` (CSS 2.1 §10.8).
+fn lineBox(runs: []const Run, spans: []const Span, strut: Strut) Extent {
+    assert(runs.len > 0);
+    var extent: Extent = .{ .above_64 = strut.baseline_64, .below_64 = strut.line_height_64 - strut.baseline_64 };
+    for (runs) |run| {
+        const span = spans[run.span];
+        const box = span.box orelse continue;
+        extent.above_64 = @max(extent.above_64, box.baseline_64 - span.shift_64);
+        extent.below_64 = @max(extent.below_64, box.line_height_64 - box.baseline_64 + span.shift_64);
+    }
+    assert(extent.above_64 + extent.below_64 >= strut.line_height_64);
+    return extent;
+}
+
+/// The union of the content areas of a line's runs (top and bottom, from the paragraph's top).
+fn areaOf(runs: []const Run, spans: []const Span, strut: Strut, baseline_64: i32) Extent {
+    assert(runs.len > 0);
+    var top_64: i32 = std.math.maxInt(i32);
+    var bottom_64: i32 = std.math.minInt(i32);
+    for (runs) |run| {
+        const span = spans[run.span];
+        const area = if (span.box) |box| box.area else strut.area;
+        const y_64 = baseline_64 + span.shift_64 + span.offset_64;
+        top_64 = @min(top_64, y_64 - area.ascent_64);
+        bottom_64 = @max(bottom_64, y_64 + area.descent_64);
+    }
+    assert(top_64 <= bottom_64);
+    return .{ .above_64 = top_64, .below_64 = bottom_64 };
+}
+
+/// `white-space: break-spaces`: a line may end after any space or tab of such a span.
+fn preserveBreaks(text: []const u8, spans: []const Span, breaks: []unibreak.LineBreak) void {
+    assert(breaks.len == text.len);
+    var span_start: u32 = 0;
+    for (spans) |span| {
+        if (span.preserve_spaces) for (text[span_start..span.end], breaks[span_start..span.end]) |byte, *opportunity| {
+            if ((byte == ' ' or byte == '\t') and opportunity.* != .must) opportunity.* = .allow;
+        };
+        span_start = span.end;
+    }
 }
 
 const Shaped = struct { glyph_count: u32, piece_count: u32 };
 
 /// Itemizes and shapes every span into `buffers.glyphs` (x_64/y_64 hold the glyph's offset for
-/// now), the pen positions and the pieces. Leaves each span's grapheme ends in `graphemes`.
+/// now), the pen positions, what hangs and the pieces. A span's start padding goes before its
+/// first glyph (in that glyph's offset and advance), its end padding after its last.
 fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []const Span, positioning: Positioning) Error!Shaped {
     var count: u32 = 0;
     var piece_count: u32 = 0;
     var pen_16: i64 = 0;
     var span_start: u32 = 0;
-    for (spans) |span| {
+    for (spans, 0..) |span, span_index| {
         assert(span.end > span_start and span.size_64 > 0);
+        assert(span.inset_start_64 >= 0 and span.inset_end_64 >= 0);
         const span_text = text[span_start..span.end];
+        const first_glyph = count;
+        const first_piece = piece_count;
         const words = itemize.itemize(pipeline.memo, pipeline.set, span.format, span_text, buffers.graphemes[span_start..span.end], buffers.words);
         for (words) |word| {
             const shaped = try itemize.shapeWord(pipeline.cache, pipeline.shaper, pipeline.faces, span_text, word, buffers.shaped);
@@ -288,23 +410,33 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
             if (count + shaped.len > buffers.glyphs.len) return error.TooManyGlyphs;
             const font = pipeline.faces.font(word.face);
             const upem = font.upem;
+            // Bitmap glyphs (colour emoji) sit on whole pixels at every scale (measured: Noto Color
+            // Emoji is 31 px wide at 25 px in Chromium at 1.25×, not 31.13).
+            const word_positioning: Positioning = if (pipeline.set.face(word.face).bitmap) .whole_pixel else positioning;
             for (shaped) |glyph| {
                 const cluster = span_start + word.start + glyph.cluster;
                 const invisible = invisibility(text[cluster..]);
+                const inset_64: i32 = if (count == first_glyph) span.inset_start_64 else 0;
                 buffers.pen_16[count] = pen_16;
+                pen_16 += @as(i64, inset_64) * 1024;
                 buffers.glyphs[count] = .{
                     .id = if (invisible == .visible) glyph.id else Glyph.hidden,
                     .cluster = cluster,
-                    .x_64 = scale64(glyph.x_offset, upem, span.size_64),
-                    .y_64 = -scale64(glyph.y_offset, upem, span.size_64),
+                    .x_64 = scale64(glyph.x_offset, upem, span.size_64) + inset_64,
+                    .y_64 = -scale64(glyph.y_offset, upem, span.size_64) + span.shift_64 + span.offset_64,
                 };
-                if (invisible == .tab) pen_16 += switch (positioning) {
+                buffers.hangs[count] = switch (invisible) {
+                    .zero_width => true,
+                    .tab => !span.preserve_spaces,
+                    .visible => text[cluster] == ' ' and !span.preserve_spaces,
+                };
+                if (invisible == .tab) pen_16 += switch (word_positioning) {
                     .subpixel => scale16(font.space_advance, upem, span.size_64),
                     .whole_pixel => roundToPixel16(scale16(font.space_advance, upem, span.size_64)),
                 };
                 if (invisible == .visible) {
                     const advance_16 = scale16(glyph.x_advance, upem, span.size_64);
-                    pen_16 += switch (positioning) {
+                    pen_16 += switch (word_positioning) {
                         .subpixel => advance_16,
                         // Chrome at 1×: the hinted (rounded) advance plus the kerning rounded on its
                         // own. Reproduces 8 of 9 measured words exactly (ADR-022). The nominal advance
@@ -317,13 +449,25 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                 }
                 count += 1;
             }
-            const last = if (piece_count > 0) &buffers.pieces[piece_count - 1] else null;
-            if (last != null and last.?.face == word.face and last.?.size_64 == span.size_64 and last.?.tag == span.tag) {
+            const last = if (piece_count > first_piece) &buffers.pieces[piece_count - 1] else null;
+            if (last != null and last.?.face == word.face) {
                 last.?.glyph_end = count;
             } else {
-                buffers.pieces[piece_count] = .{ .glyph_end = count, .size_64 = span.size_64, .tag = span.tag, .face = word.face };
+                buffers.pieces[piece_count] = .{
+                    .glyph_end = count,
+                    .size_64 = span.size_64,
+                    .tag = span.tag,
+                    .face = word.face,
+                    .span = @intCast(span_index),
+                    .opens = piece_count == first_piece,
+                    .closes = false,
+                };
                 piece_count += 1;
             }
+        }
+        if (piece_count > first_piece) {
+            buffers.pieces[piece_count - 1].closes = true;
+            pen_16 += @as(i64, span.inset_end_64) * 1024;
         }
         span_start = span.end;
     }
@@ -333,15 +477,29 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
 }
 
 /// Emits the runs of the line [start, end): the pieces it overlaps, cut to it. `piece` is the
-/// first piece that may overlap, advanced past the pieces the line finishes.
-fn cutRuns(buffers: *Buffers, pieces: []const Piece, piece: *u32, start: u32, end: u32, run_count: u32) u32 {
+/// first piece that may overlap, advanced past the pieces the line finishes. Extents come later
+/// (`Pass.measure`).
+fn cutRuns(buffers: *Buffers, pieces: []const Piece, spans: []const Span, piece: *u32, start: u32, end: u32, run_count: u32) u32 {
     var count = run_count;
     var glyph = start;
     while (glyph < end) {
         const current = pieces[piece.*];
         assert(current.glyph_end > glyph);
+        const piece_start = if (piece.* == 0) 0 else pieces[piece.* - 1].glyph_end;
         const run_end = @min(current.glyph_end, end);
-        buffers.runs[count] = .{ .glyph_start = glyph, .glyph_end = run_end, .size_64 = current.size_64, .tag = current.tag, .face = current.face };
+        const span = spans[current.span];
+        buffers.runs[count] = .{
+            .glyph_start = glyph,
+            .glyph_end = run_end,
+            .size_64 = current.size_64,
+            .tag = current.tag,
+            .face = current.face,
+            .span = current.span,
+            .x_64 = 0,
+            .width_64 = 0,
+            .inset_start_64 = if (current.opens and glyph == piece_start) span.inset_start_64 else 0,
+            .inset_end_64 = if (current.closes and run_end == current.glyph_end) span.inset_end_64 else 0,
+        };
         count += 1;
         glyph = run_end;
         if (run_end == current.glyph_end) piece.* += 1;
@@ -367,6 +525,7 @@ const Pass = struct {
     text: []const u8,
     glyphs: []Glyph,
     pen_16: []const i64,
+    hangs: []const bool,
     graphemes: []const u8,
     line_breaks: []const unibreak.LineBreak,
     width_16: i64,
@@ -387,14 +546,61 @@ const Pass = struct {
     /// Width of the glyphs [start, end) without the spaces (and hard breaks) that end them.
     fn visibleWidth(pass: *const Pass, start: u32, end: u32) i64 {
         assert(start < end);
-        var last = end;
-        while (last > start and pass.hangs(last - 1)) last -= 1;
-        return pass.pen_16[last] - pass.pen_16[start];
+        return pass.pen_16[pass.visibleEnd(start, end)] - pass.pen_16[start];
     }
 
-    fn hangs(pass: *const Pass, glyph: u32) bool {
-        const g = pass.glyphs[glyph];
-        return g.id == Glyph.hidden or pass.text[g.cluster] == ' ' or pass.text[g.cluster] == '\t';
+    /// After the last glyph of [start, end) that doesn't hang (`start` if all of them hang).
+    fn visibleEnd(pass: *const Pass, start: u32, end: u32) u32 {
+        assert(start < end);
+        var last = end;
+        while (last > start and pass.hangs[last - 1]) last -= 1;
+        return last;
+    }
+
+    /// Places line [start, end): turns its glyphs' offsets in `x_64` into positions from the line's
+    /// left edge, sets its runs' text extents and returns the line's (from its first visible glyph
+    /// to the end of its last, padding at either end excluded).
+    ///
+    /// Each span's part of the line ends on the 1/64 px grid: Blink sizes every inline item in
+    /// LayoutUnits, rounded up, and places the next one after it. Measured at 1.25× and 2×: without
+    /// it, positions after n spans fell up to n/64 px short of Chromium's.
+    /// Only hanging spaces run past the line's width, without bound (millions of them overflowed an
+    /// i32, M1 review); they draw nothing, so their positions stop at the layout limit.
+    fn placeLine(pass: *const Pass, runs: []Run, start: u32, end: u32) struct { x_64: i32, width_64: i32 } {
+        assert(runs.len > 0 and runs[0].glyph_start == start and runs[runs.len - 1].glyph_end == end);
+        const origin_16 = pass.pen_16[start];
+        const visible_end = pass.visibleEnd(start, end);
+        const x_max_16: i64 = @as(i64, limits.layout_height_px_max) * 65536;
+        var grid_16: i64 = 0; // What the item rounding added so far.
+        var left_16: ?i64 = null;
+        var right_16: i64 = 0;
+        for (runs, 0..) |*run, index| {
+            if (index > 0 and run.span != runs[index - 1].span) {
+                const boundary_16 = pass.pen_16[run.glyph_start] - origin_16 + grid_16;
+                grid_16 += @divFloor(boundary_16 + 1023, 1024) * 1024 - boundary_16;
+            }
+            const pens = pass.pen_16[run.glyph_start..run.glyph_end];
+            for (pass.glyphs[run.glyph_start..run.glyph_end], pens) |*glyph, pen_16| {
+                glyph.x_64 += to64(@min(pen_16 - origin_16 + grid_16, x_max_16));
+            }
+            // Hanging glyphs only ever end a line, so a run that starts past the visible end is
+            // all hanging: it sits at the visible end, empty.
+            const first = @min(run.glyph_start, visible_end);
+            const last = @min(run.glyph_end, visible_end);
+            var x_16 = pass.pen_16[first] - origin_16 + grid_16;
+            if (first == run.glyph_start) x_16 += @as(i64, run.inset_start_64) * 1024;
+            var end_16 = pass.pen_16[last] - origin_16 + grid_16;
+            if (last == run.glyph_end) end_16 -= @as(i64, run.inset_end_64) * 1024;
+            // An item's end rounds up (its LayoutUnit width), and so does the element's fragment.
+            run.x_64 = to64(x_16);
+            run.width_64 = @max(to64Ceil(end_16) - run.x_64, 0);
+            if (last > first) {
+                if (left_16 == null) left_16 = x_16;
+                right_16 = end_16;
+            }
+        }
+        const left = left_16 orelse return .{ .x_64 = 0, .width_64 = 0 };
+        return .{ .x_64 = to64(left), .width_64 = to64Ceil(right_16 - left) };
     }
 
     /// The greedy decision: the line that starts before glyph `start` ends before the returned
@@ -411,7 +617,7 @@ const Pass = struct {
         var visible_end = start;
         var glyph = start + 1;
         while (glyph <= pass.glyphs.len) : (glyph += 1) {
-            if (!pass.hangs(glyph - 1)) visible_end = glyph;
+            if (!pass.hangs[glyph - 1]) visible_end = glyph;
             const cut = pass.cutBefore(glyph);
             if (cut == .none) continue;
             if (pass.pen_16[visible_end] - pass.pen_16[start] > pass.width_16) return last_allow orelse last_fit orelse glyph;
@@ -426,17 +632,6 @@ const Pass = struct {
         unreachable; // The end of the text is a `.must` cut.
     }
 
-    /// Turns the offsets in `x_64` into positions from the line's left edge (once per line).
-    /// Only hanging spaces run past the line's width, without bound (millions of them overflowed
-    /// an i32, M1 review); they draw nothing, so their position stops at the layout limit.
-    fn place(pass: *const Pass, start: u32, end: u32) void {
-        assert(start < end and end <= pass.glyphs.len);
-        const origin_16 = pass.pen_16[start];
-        const x_max_16: i64 = @as(i64, limits.layout_height_px_max) * 65536;
-        for (pass.glyphs[start..end], pass.pen_16[start..end]) |*glyph, pen_16| {
-            glyph.x_64 += to64(@min(pen_16 - origin_16, x_max_16));
-        }
-    }
 };
 
 const Invisibility = enum { visible, tab, zero_width };
@@ -529,7 +724,7 @@ const Fixture = struct {
     }
 
     fn strut(f: *Fixture) Strut {
-        return .init(f.faces.font(fonts.FontSet.primaryId(.body, .regular)), size_16px, 24 * 64);
+        return .init(f.faces.font(fonts.FontSet.primaryId(.body, .regular)), size_16px, 24 * 64, .subpixel);
     }
 
     /// Body text at 16 px.
@@ -545,6 +740,7 @@ const Fixture = struct {
             .text = text,
             .glyphs = f.buffers.glyphs[0..count],
             .pen_16 = f.buffers.pen_16[0 .. count + 1],
+            .hangs = f.buffers.hangs[0..count],
             .graphemes = f.buffers.graphemes[0..text.len],
             .line_breaks = f.buffers.line_breaks[0..text.len],
             .width_16 = @as(i64, width_64) * 1024,
@@ -559,24 +755,34 @@ fn expectLines(text: []const u8, paragraph: Paragraph, expected: []const []const
 
 const unbounded: i32 = 1 << 24;
 
-test "Strut: Chrome's half-leading for Noto Sans at 1×, 1.25× and 2×" {
+test "Strut: Chrome's half-leading and Linux's descent hack for Noto Sans at 1×, 1.25× and 2×" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const font = f.faces.font(fonts.FontSet.primaryId(.body, .regular));
-    // 16 px: ascent 17.1 → 17, descent 4.69 → 5, leading 24 − 22 = 2, 1 above: baseline 18.
-    try testing.expectEqual(Strut{ .line_height_64 = 24 * 64, .baseline_64 = 18 * 64 }, Strut.init(font, 16 * 64, 24 * 64));
-    // 20 px: 21.4 → 21, 5.86 → 6, leading 3, floor(1.5) = 1 above: 22.
-    try testing.expectEqual(@as(i32, 22 * 64), Strut.init(font, 20 * 64, 30 * 64).baseline_64);
-    // 32 px: 34.2 → 34, 9.38 → 9, leading 5, 2 above: 36.
-    try testing.expectEqual(@as(i32, 36 * 64), Strut.init(font, 32 * 64, 48 * 64).baseline_64);
+    // 16 px at 1×: ascent 17.1 → 17, descent 4.69 → 5, leading 24 − 22 = 2, 1 above: baseline 18.
+    const one = Strut.init(font, 16 * 64, 24 * 64, .whole_pixel);
+    try testing.expectEqual(Strut{ .line_height_64 = 24 * 64, .baseline_64 = 18 * 64, .area = .{ .ascent_64 = 17 * 64, .descent_64 = 5 * 64 } }, one);
+    // 20 px at 1.25×: 21.4 → 21, 5.86 → 6 (rounds up: no hack), leading 3, floor(1.5) = 1 above: 22.
+    try testing.expectEqual(@as(i32, 22 * 64), Strut.init(font, 20 * 64, 30 * 64, .subpixel).baseline_64);
+    // 32 px at 2×: 34.2 → 34, 9.38 → 9 rounds down, so the descent borrows a pixel: 33 + 10,
+    // leading 5, 2 above: baseline 35 (measured in Chromium; 36 without the hack).
+    const double = Strut.init(font, 32 * 64, 48 * 64, .subpixel);
+    try testing.expectEqual(ContentArea{ .ascent_64 = 33 * 64, .descent_64 = 10 * 64 }, double.area);
+    try testing.expectEqual(@as(i32, 35 * 64), double.baseline_64);
+    // At 1× there is no subpixel positioning, so no hack: 34 + 9.
+    try testing.expectEqual(ContentArea{ .ascent_64 = 34 * 64, .descent_64 = 9 * 64 }, ContentArea.init(font, 32 * 64, .whole_pixel));
     // Negative leading (headings), measured in Chromium. h1 at 1×: 32 px in a 40 px line, content
     // 43 px, leading -3 → -1.5 → floor -2: baseline 34 - 2 = 32.
-    try testing.expectEqual(@as(i32, 32 * 64), Strut.init(font, 32 * 64, 40 * 64).baseline_64);
+    try testing.expectEqual(@as(i32, 32 * 64), Strut.init(font, 32 * 64, 40 * 64, .whole_pixel).baseline_64);
     // h6 at 1×: 13.6 px (870/64) in a 16.984375 px line (1087/64), content 15 + 4 = 19 px; the
     // leading -129/64 halves toward zero to -64/64 = -1 px, so the text sits 1 px up (not 2).
-    try testing.expectEqual(ContentArea{ .ascent_64 = 15 * 64, .descent_64 = 4 * 64 }, ContentArea.init(font, 870));
-    try testing.expectEqual(@as(i32, 14 * 64), Strut.init(font, 870, 1087).baseline_64);
+    try testing.expectEqual(ContentArea{ .ascent_64 = 15 * 64, .descent_64 = 4 * 64 }, ContentArea.init(font, 870, .whole_pixel));
+    try testing.expectEqual(@as(i32, 14 * 64), Strut.init(font, 870, 1087, .whole_pixel).baseline_64);
+    // `sup` (line-height 0, 12 px): a box of no height, 4 px above the baseline, inside any strut.
+    const sup = Strut.init(font, 12 * 64, 0, .whole_pixel);
+    try testing.expectEqual(@as(i32, 0), sup.line_height_64);
+    try testing.expectEqual(@as(i32, 4 * 64), sup.baseline_64);
 }
 
 test "layout: a line takes the last opportunity that fits; trailing spaces hang" {
@@ -681,9 +887,12 @@ test "layout: runs follow faces and sizes across spans and lines" {
     try testing.expectEqual(@as(u32, 2), narrow.lines[0].run_end);
     try testing.expectEqual(mono, narrow.runs[narrow.lines[1].run_start].face);
 
-    // Two spans with the same format and size merge into one run.
+    // A run never crosses a span boundary, even between spans of the same look (each run names
+    // its span; the caller merges spans that look the same).
     const same = [_]Span{ .{ .end = 3, .format = body, .size_64 = size_16px }, .{ .end = 10, .format = body, .size_64 = size_16px } };
-    try testing.expectEqual(@as(usize, 1), (try layout(f.pipeline(), &f.buffers, text, &same, unbounded, f.strut(), .subpixel)).runs.len);
+    const two = try layout(f.pipeline(), &f.buffers, text, &same, unbounded, f.strut(), .subpixel);
+    try testing.expectEqual(@as(usize, 2), two.runs.len);
+    try testing.expectEqual(@as(u32, 1), two.runs[1].span);
     // Unless their tags differ (a link next to plain text): each run keeps its span's tag.
     const tagged = [_]Span{ .{ .end = 3, .format = body, .size_64 = size_16px, .tag = 7 }, .{ .end = 10, .format = body, .size_64 = size_16px } };
     const split = try layout(f.pipeline(), &f.buffers, text, &tagged, unbounded, f.strut(), .subpixel);
@@ -691,6 +900,88 @@ test "layout: runs follow faces and sizes across spans and lines" {
     try testing.expectEqual(@as(u32, 7), split.runs[0].tag);
     try testing.expectEqual(@as(u32, 3), split.runs[1].glyph_start);
     try testing.expectEqual(@as(u32, 0), split.runs[1].tag);
+}
+
+test "layout: inline padding takes room at an element's ends only, sliced across lines" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "ab cd ef";
+    const mono: itemize.Format = .{ .family = .mono, .style = .regular };
+    // "ab " | "cd ef" padded 5 px on each side.
+    const spans = [_]Span{
+        .{ .end = 3, .format = body, .size_64 = size_16px },
+        .{ .end = 8, .format = mono, .size_64 = size_16px, .inset_start_64 = 5 * 64, .inset_end_64 = 5 * 64 },
+    };
+    const wide = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut(), .whole_pixel);
+    try testing.expectEqual(@as(usize, 2), wide.runs.len);
+    const padded = wide.runs[1];
+    try testing.expectEqual(@as(i32, 5 * 64), padded.inset_start_64);
+    try testing.expectEqual(@as(i32, 5 * 64), padded.inset_end_64);
+    // The first glyph sits after the padding; the run's text starts there.
+    try testing.expectEqual(wide.glyphs[3].x_64, padded.x_64);
+    try testing.expectEqual(wide.runs[0].x_64 + wide.runs[0].width_64 + 5 * 64, padded.x_64);
+    // The line's text ends where the last glyph ends, before the end padding.
+    try testing.expectEqual(padded.x_64 + padded.width_64, wide.lines[0].x_64 + wide.lines[0].width_64);
+
+    // Narrow enough to wrap inside the padded element (after "cd ", which doesn't hang there:
+    // only collapsible spaces hang, and these are ordinary text spaces of the element).
+    const narrow = try layout(f.pipeline(), &f.buffers, text, &spans, padded.x_64 + padded.width_64 - 64, f.strut(), .whole_pixel);
+    try expectLines(text, narrow, &.{ "ab cd ", "ef" });
+    const first = narrow.runs[narrow.lines[0].run_end - 1];
+    const second = narrow.runs[narrow.lines[1].run_start];
+    try testing.expectEqual(@as(i32, 5 * 64), first.inset_start_64);
+    try testing.expectEqual(@as(i32, 0), first.inset_end_64);
+    try testing.expectEqual(@as(i32, 0), second.inset_start_64);
+    try testing.expectEqual(@as(i32, 5 * 64), second.inset_end_64);
+    // The second line starts with the element's text, no padding before it.
+    try testing.expectEqual(@as(i32, 0), narrow.lines[1].x_64);
+}
+
+test "layout: break-spaces keeps spaces, breaks after each and never hangs them" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "aa  aa";
+    const normal = [_]Span{.{ .end = 6, .format = body, .size_64 = size_16px }};
+    const kept = [_]Span{.{ .end = 6, .format = body, .size_64 = size_16px, .preserve_spaces = true }};
+    const one_line = try layout(f.pipeline(), &f.buffers, text, &kept, unbounded, f.strut(), .whole_pixel);
+    const aa_space_64 = one_line.glyphs[3].x_64;
+    // Room for "aa" and one space: collapsible spaces hang, so the line holds both of them.
+    try expectLines(text, try layout(f.pipeline(), &f.buffers, text, &normal, aa_space_64, f.strut(), .whole_pixel), &.{ "aa  ", "aa" });
+    // Preserved, they take room: the line ends after the first space, which counts in its width.
+    const preserved = try layout(f.pipeline(), &f.buffers, text, &kept, aa_space_64, f.strut(), .whole_pixel);
+    try expectLines(text, preserved, &.{ "aa ", " aa" });
+    try testing.expectEqual(aa_space_64, preserved.lines[0].width_64);
+    try testing.expectEqual(aa_space_64, preserved.lines[1].width_64);
+}
+
+test "layout: a line grows for a taller inline box; text offsets move glyphs only" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const strut = f.strut(); // 24 px, baseline 18
+    const tall: Strut = .{ .line_height_64 = 20 * 64, .baseline_64 = 12 * 64, .area = .{ .ascent_64 = 10 * 64, .descent_64 = 8 * 64 } };
+    const text = "ab cd";
+    const spans = [_]Span{
+        .{ .end = 3, .format = body, .size_64 = size_16px },
+        // 8 px below its baseline, lowered 1 px: 9 px below the line's, past the strut's 6.
+        .{ .end = 5, .format = body, .size_64 = size_16px, .box = tall, .shift_64 = 64, .offset_64 = -3 * 64 },
+    };
+    const paragraph = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, strut, .whole_pixel);
+    const line = paragraph.lines[0];
+    try testing.expectEqual(@as(i32, 18 * 64), line.baseline_64);
+    try testing.expectEqual(@as(i32, (18 + 9) * 64), line.height_64);
+    try testing.expectEqual(line.height_64, paragraph.height_64);
+    // Glyphs of the boxed span move by shift + offset; the area union follows them.
+    try testing.expectEqual(@as(i32, -2 * 64), paragraph.glyphs[3].y_64 - paragraph.glyphs[0].y_64);
+    try testing.expectEqual(@as(i32, (18 - 17) * 64), line.area_top_64); // the strut's text
+    try testing.expectEqual(@as(i32, (18 - 2 + 8) * 64), line.area_bottom_64); // the boxed text, moved up 2
+    // Without the boxed span on it, a line keeps the strut's height.
+    const two = try layout(f.pipeline(), &f.buffers, text, &spans, paragraph.runs[0].width_64 + 64, strut, .whole_pixel);
+    try testing.expectEqual(@as(i32, 24 * 64), two.lines[0].height_64);
+    try testing.expectEqual(@as(i32, 24 * 64), two.lines[1].top_64);
+    try testing.expectEqual(@as(i32, (24 + 18 + 9) * 64), two.height_64);
 }
 
 /// What any greedy fill must satisfy, checked line by line: lines tile the glyphs and end at cut
@@ -803,7 +1094,7 @@ test "layout: hanging spaces stop at the layout limit instead of overflowing x" 
     @memset(text, ' ');
     text[count] = 'b';
     const spans = [_]Span{.{ .end = count + 1, .format = body, .size_64 = 1000 * 64 }};
-    const strut: Strut = .{ .line_height_64 = 1500 * 64, .baseline_64 = 1100 * 64 };
+    const strut: Strut = .{ .line_height_64 = 1500 * 64, .baseline_64 = 1100 * 64, .area = .{ .ascent_64 = 1100 * 64, .descent_64 = 300 * 64 } };
     const paragraph = try layout(f.pipeline(), &buffers, text, &spans, 100 * 64, strut, .subpixel);
     const spaces = paragraph.lines[0];
     try testing.expectEqual(@as(u32, count), spaces.glyph_end);
@@ -817,7 +1108,7 @@ test "layout: a paragraph taller than the layout limit fails instead of overflow
     try f.init();
     defer f.deinit();
     // Line boxes of 40 % of the limit: two lines fit, the third would pass it.
-    const tall: Strut = .{ .line_height_64 = @intCast(@as(i64, limits.layout_height_px_max) * 64 * 2 / 5), .baseline_64 = 0 };
+    const tall: Strut = .{ .line_height_64 = @intCast(@as(i64, limits.layout_height_px_max) * 64 * 2 / 5), .baseline_64 = 0, .area = .{ .ascent_64 = 0, .descent_64 = 0 } };
     const two = [_]Span{.{ .end = 2, .format = body, .size_64 = size_16px }};
     const three = [_]Span{.{ .end = 3, .format = body, .size_64 = size_16px }};
     // Width 1/64 px: one grapheme per line.

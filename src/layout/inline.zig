@@ -1,7 +1,9 @@
 //! Inline content of one leaf block (paragraph, heading, code stand-in, …): its IR runs → one text
 //! with styled spans (DESIGN §6) → `lines.layout`. Pure: reads the IR, writes caller-owned
-//! scratch. M2 task 5a: fonts and paints per run (bold, italic, monospace code, links); boxes
-//! around runs (code backgrounds, underlines, kbd, sup/sub) are task 5b.
+//! scratch. Each span carries the font, size and paint of its runs, the inline box of the element
+//! it is in (inline code, a footnote reference's `sup`, a VS16 emoji's `g-emoji`), and an `Info`
+//! saying what `fragments.zig` draws around it (code background, underline, strike). M2 task 5b.
+//! `kbd` and `sub` wait for M5's inline HTML (user's choice): they only come from it.
 //!
 //! White space follows CSS `white-space: normal` (`Collapse`): cmark keeps runs of spaces inside a
 //! text node and gives soft breaks as their own runs, and GitHub's HTML leaves both to the browser.
@@ -43,6 +45,15 @@ pub const Collapse = struct {
         }
     }
 
+    /// Appends `bytes` as they are (`white-space: break-spaces`, inline code). Its spaces aren't
+    /// collapsible, so a space right after them is kept.
+    pub fn raw(collapse: *Collapse, out: []u8, bytes: []const u8) void {
+        assert(out.len >= collapse.len + bytes.len);
+        @memcpy(out[collapse.len..][0..bytes.len], bytes);
+        collapse.len += @intCast(bytes.len);
+        if (bytes.len > 0) collapse.after_space = false;
+    }
+
     /// A forced line break (`<br>`): a line feed, which line layout turns into a hard break.
     pub fn hardBreak(collapse: *Collapse, out: []u8) void {
         assert(out.len > collapse.len);
@@ -59,8 +70,11 @@ pub const Style = struct {
     family: fonts.Family,
     bold: bool = false,
     paint: Paint,
-    /// Inline `code` shrinks to 85 %, except in headings (`h1 code { font-size: inherit }`).
+    /// Inline `code` shrinks to 85 %, except in headings (`h1 code { font-size: inherit }`), and
+    /// is padded `.2em .4em` (headings: `0 .2em`).
     code_em: f32 = style.metrics.code_inline.size_em,
+    code_padding_x_em: f32 = style.metrics.code_inline.padding_x_em,
+    code_padding_y_em: f32 = style.metrics.code_inline.padding_y_em,
     /// Keep white space and line feeds as they are (the code-block stand-in until task 5d).
     preformatted: bool = false,
 };
@@ -82,21 +96,64 @@ fn generatedBytes(kind: ir.RunKind) u32 {
     };
 }
 
+/// Upper bound of the bytes of `block`'s runs that `fragments.zig` draws something around (code,
+/// links, strikes, footnote references, VS16 emoji): it bounds their rects and fragments.
+pub fn decoratedBytesMax(doc: *const ir.Doc, block: ir.Block) u32 {
+    var bytes: u32 = 0;
+    for (block.run_start..block.run_start + block.run_len) |index| {
+        const run = doc.runs.get(index);
+        if (decorated(run)) bytes += run.text_len + generatedBytes(run.kind);
+    }
+    return bytes;
+}
+
+fn decorated(run: ir.Run) bool {
+    const bits = run.style;
+    return bits.code or bits.link or bits.strike or bits.g_emoji or run.kind == .footnote_ref;
+}
+
+/// What a span's text is inside, for the boxes and lines drawn around it (`fragments.zig`).
+pub const Info = struct {
+    /// Inline `code`: a background over its box, `code_padding_y_64` above and below its content
+    /// area (its horizontal padding is the span's inset).
+    code: bool = false,
+    code_padding_y_64: i32 = 0,
+    /// Inside a link's `a` (underlined): a key shared by the spans of one link, or `ir.none`.
+    link: u32 = ir.none,
+    /// Inside `del` (struck through).
+    strike: bool = false,
+    /// A footnote reference: a `sup` holding an `a`.
+    sup: bool = false,
+    /// A VS16 emoji (`g-emoji`): an inline-block, so no decoration reaches into it.
+    g_emoji: bool = false,
+
+    /// Footnote references key their `a` apart from links (`Run.link` indexes footnote defs).
+    pub const footnote_key_bit: u32 = 1 << 31;
+};
+
 /// Scratch for one leaf block's text and spans, sized by `bytesMax` of the largest block.
 pub const Scratch = struct {
     text: []u8,
     spans: []lines.Span,
+    infos: []Info,
 };
 
-/// The text and spans of a block, slices of the scratch.
+/// The text and spans of a block, slices of the scratch; `infos[i]` describes `spans[i]`.
 pub const Assembled = struct {
     text: []const u8,
     spans: []const lines.Span,
+    infos: []const Info,
 };
 
-/// Builds `block`'s text from its runs and one span per change of font, size or paint. The text
-/// may be empty (an empty heading, an alert's marker paragraph).
-pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, scratch: Scratch) Assembled {
+/// What `assemble` needs besides the IR: the units and the fonts the inline boxes are made of.
+pub const Fonts = struct {
+    faces: *text.FaceTable,
+    positioning: lines.Positioning,
+};
+
+/// Builds `block`'s text from its runs and one span per change of font, size, paint or element.
+/// The text may be empty (an empty heading, an alert's marker paragraph).
+pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f: Fonts, scratch: Scratch) Assembled {
     assert(scratch.text.len >= bytesMax(doc, block));
     var collapse: Collapse = .{};
     var span_count: u32 = 0;
@@ -110,59 +167,117 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, s
                     // A code block's final line feed ends its last line; it doesn't open another.
                     const last = index + 1 == block.run_start + block.run_len;
                     if (last and bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes = bytes[0 .. bytes.len - 1];
-                    @memcpy(scratch.text[collapse.len..][0..bytes.len], bytes);
-                    collapse.len += @intCast(bytes.len);
+                    collapse.raw(scratch.text, bytes);
+                } else if (run.style.code) {
+                    collapse.raw(scratch.text, bytes); // `white-space: break-spaces`
                 } else collapse.append(scratch.text, bytes);
             },
             .soft_break => collapse.append(scratch.text, " "),
             .hard_break => collapse.hardBreak(scratch.text),
-            // Task 5b raises it and shrinks it (`sup`); the brackets are GitHub's `::before`/`::after`.
+            // `sup > a`, the brackets are GitHub's `::before`/`::after`: three inline items (each
+            // sized on its own), so three spans.
             .footnote_ref => {
-                collapse.append(scratch.text, "[");
-                collapse.append(scratch.text, doc.str(run.text_start, run.text_len));
-                collapse.append(scratch.text, "]");
+                const parts = [3][]const u8{ "[", doc.str(run.text_start, run.text_len), "]" };
+                for (parts) |part| {
+                    const part_start = collapse.len;
+                    collapse.append(scratch.text, part);
+                    if (collapse.len == part_start) continue;
+                    const styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+                    scratch.spans[span_count] = styled.span;
+                    scratch.infos[span_count] = styled.info;
+                    span_count += 1;
+                }
+                continue;
             },
             .checkbox_unchecked, .checkbox_checked => {}, // Task 5c draws the box.
         }
         if (collapse.len == start) continue;
-        const span = spanOf(run, s, u, collapse.len);
-        if (span_count > 0 and sameLook(scratch.spans[span_count - 1], span)) {
-            scratch.spans[span_count - 1].end = span.end;
+        const styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+        const merge = span_count > 0 and sameLook(scratch.spans[span_count - 1], scratch.infos[span_count - 1], styled.span, styled.info);
+        if (merge) {
+            scratch.spans[span_count - 1].end = styled.span.end;
         } else {
-            scratch.spans[span_count] = span;
+            scratch.spans[span_count] = styled.span;
+            scratch.infos[span_count] = styled.info;
             span_count += 1;
         }
     }
     assert(span_count == 0 or scratch.spans[span_count - 1].end == collapse.len);
-    return .{ .text = scratch.text[0..collapse.len], .spans = scratch.spans[0..span_count] };
+    return .{ .text = scratch.text[0..collapse.len], .spans = scratch.spans[0..span_count], .infos = scratch.infos[0..span_count] };
 }
 
-fn spanOf(run: ir.Run, s: Style, u: units.Units, end: u32) lines.Span {
-    const code = run.style.code or run.style.kbd;
-    const bold = s.bold or run.style.bold;
-    const italic = run.style.italic;
-    const font_css_px = if (run.style.code) s.font_css_px * s.code_em else s.font_css_px;
-    const paint: Paint = if (run.style.link or run.kind == .footnote_ref) .fg_accent else s.paint;
-    return .{
+const Styled = struct { span: lines.Span, info: Info };
+
+/// A run's span: its font, size and paint, and the inline box of its element (DESIGN §6).
+fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: u32) Styled {
+    const bits = run.style;
+    const bold = s.bold or bits.bold;
+    const font_style = fontStyle(bold, bits.italic);
+    const footnote = run.kind == .footnote_ref;
+    const paint: Paint = if (bits.link or footnote) .fg_accent else s.paint;
+    var span: lines.Span = .{
         .end = end,
-        .format = .{
-            .family = if (code) .mono else s.family,
-            .style = if (bold and italic) .bold_italic else if (bold) .bold else if (italic) .italic else .regular,
-        },
-        .size_64 = u.fontSize(font_css_px),
+        .format = .{ .family = if (bits.kbd) .mono else s.family, .style = font_style },
+        .size_64 = u.glyphSize(s.font_css_px),
         .tag = @intFromEnum(paint),
     };
+    var info: Info = .{ .strike = bits.strike, .link = if (bits.link) run.link else ir.none };
+    if (bits.code) {
+        // `code`: monospace, its own line box (the inherited line-height ratio), padded.
+        const size_css_px = s.font_css_px * s.code_em;
+        span.format.family = .mono;
+        span.size_64 = u.glyphSize(size_css_px);
+        const font = f.faces.font(fonts.FontSet.primaryId(.mono, font_style));
+        const font_64 = u.fontSize(size_css_px);
+        span.box = .init(font, font_64, units.lineHeight(font_64, s.line_height), f.positioning);
+        span.inset_start_64 = u.em(s.code_padding_x_em, size_css_px);
+        span.inset_end_64 = span.inset_start_64;
+        span.preserve_spaces = true;
+        info.code = true;
+        info.code_padding_y_64 = u.em(s.code_padding_y_em, size_css_px);
+    } else if (footnote) {
+        // `sup`: 75 %, `line-height: 0` (never grows a line), raised .5em after line layout.
+        const size_css_px = s.font_css_px * style.metrics.script.size_em;
+        span.size_64 = u.glyphSize(size_css_px);
+        const font = f.faces.font(fonts.FontSet.primaryId(s.family, font_style));
+        span.box = .init(font, u.fontSize(size_css_px), 0, f.positioning);
+        span.offset_64 = -u.em(style.metrics.script.sup_raise_em, size_css_px);
+        assert(run_index & Info.footnote_key_bit == 0);
+        info.sup = true;
+        info.link = Info.footnote_key_bit | run_index;
+    } else if (bits.g_emoji) {
+        // `g-emoji`: an inline-block at 1.25em, line-height 1, lowered .075em, upright and regular.
+        // Its box is the emoji font's (the stock fontconfig alias of GitHub's Apple/Segoe names).
+        const size_css_px = s.font_css_px * style.metrics.g_emoji.size_em;
+        span.format.style = .regular;
+        span.size_64 = u.glyphSize(size_css_px);
+        const font_64 = u.fontSize(size_css_px);
+        const line_height_64 = units.lineHeight(font_64, style.metrics.g_emoji.line_height);
+        // A bitmap font: no subpixel positioning, so no descent hack (measured: the box sits 1 px
+        // higher than with it at 1.25×).
+        span.box = .init(f.faces.font(fonts.FontSet.emoji_id), font_64, line_height_64, .whole_pixel);
+        span.shift_64 = u.em(-style.metrics.g_emoji.baseline_shift_em, size_css_px);
+        info.g_emoji = true;
+    }
+    return .{ .span = span, .info = info };
 }
 
-fn sameLook(a: lines.Span, b: lines.Span) bool {
-    return std.meta.eql(a.format, b.format) and a.size_64 == b.size_64 and a.tag == b.tag;
+fn fontStyle(bold: bool, italic: bool) fonts.Style {
+    return if (bold and italic) .bold_italic else if (bold) .bold else if (italic) .italic else .regular;
+}
+
+/// Spans merge only when nothing tells them apart: the same font, size and paint, inside the
+/// same elements, and neither has a box of its own (each code span or emoji is one element).
+fn sameLook(a: lines.Span, a_info: Info, b: lines.Span, b_info: Info) bool {
+    const plain = a.box == null and b.box == null and !a.preserve_spaces and !b.preserve_spaces;
+    return plain and std.meta.eql(a.format, b.format) and a.size_64 == b.size_64 and a.tag == b.tag and std.meta.eql(a_info, b_info);
 }
 
 /// The line box of a block set in `s`: its primary font's content area and the strut.
-pub fn strut(faces: *text.FaceTable, s: Style, u: units.Units) lines.Strut {
+pub fn strut(faces: *text.FaceTable, s: Style, u: units.Units, positioning: lines.Positioning) lines.Strut {
     const size_64 = u.fontSize(s.font_css_px);
     const font = faces.font(fonts.FontSet.primaryId(s.family, if (s.bold) .bold else .regular));
-    return .init(font, size_64, units.lineHeight(size_64, s.line_height));
+    return .init(font, size_64, units.lineHeight(size_64, s.line_height), positioning);
 }
 
 const testing = std.testing;

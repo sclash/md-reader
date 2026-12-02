@@ -44,6 +44,9 @@ pub const Face = struct {
     index: u32,
     /// Has colour glyphs (CBDT/COLR/sbix): goes to the RGBA atlas.
     color: bool,
+    /// Glyphs are bitmaps, not outlines (CBDT, like the pinned Noto Color Emoji): Chrome positions
+    /// them on whole pixels at every scale (M2 task 5b, measured at 1.25× and 2×).
+    bitmap: bool = false,
 };
 
 pub const Error = error{ FontConfigLoad, FontMatch, OutOfMemory };
@@ -212,6 +215,8 @@ fn entryOf(pattern: *const c.FcPattern) Error!FontSet.Entry {
     if (c.FcPatternGetInteger(pattern, c.FC_INDEX, 0, &index) != c.FcResultMatch) index = 0;
     var color: c.FcBool = c.FcFalse;
     if (c.FcPatternGetBool(pattern, c.FC_COLOR, 0, &color) != c.FcResultMatch) color = c.FcFalse;
+    var outline: c.FcBool = c.FcTrue;
+    if (c.FcPatternGetBool(pattern, c.FC_OUTLINE, 0, &outline) != c.FcResultMatch) outline = c.FcTrue;
     var charset: ?*c.FcCharSet = null;
     if (c.FcPatternGetCharSet(pattern, c.FC_CHARSET, 0, &charset) != c.FcResultMatch) {
         return error.FontMatch;
@@ -222,6 +227,7 @@ fn entryOf(pattern: *const c.FcPattern) Error!FontSet.Entry {
             .path = std.mem.span(@as([*:0]const u8, @ptrCast(file))),
             .index = @intCast(index),
             .color = color != c.FcFalse,
+            .bitmap = outline == c.FcFalse,
         },
         .charset = charset orelse return error.FontMatch,
     };
@@ -316,6 +322,8 @@ test "FontSet resolves GitHub's stacks to the pinned fonts" {
     try testing.expectEqual(@as(u32, 0), set.face(FontSet.primaryId(.body, .regular)).index);
     try testing.expect(set.face(FontSet.primaryId(.body, .bold)).index >> 16 != 0);
     try testing.expect(set.face(FontSet.emoji_id).color);
+    try testing.expect(set.face(FontSet.emoji_id).bitmap);
+    try testing.expect(!set.face(FontSet.primaryId(.mono, .regular)).bitmap);
     try testing.expect(!set.face(FontSet.primaryId(.body, .regular)).color);
 }
 

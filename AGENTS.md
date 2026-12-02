@@ -22,8 +22,8 @@ Must-haves (from `PROMPT.md`, do not drop any):
 M0 done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, headless
 `--render-png` and golden diffs exist. M1 done: the text pipeline draws plain-text paragraphs through the
 quad shader (window and headless, 1×/1.25×/2× goldens). M2 in progress: cmark-gfm → IR → passes, GitHub's
-style tokens and the block layout skeleton (task 5a: Chrome's rounding, checked box by box against Chromium) are
-done; inline boxes (5b) are next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+style tokens, the block layout skeleton (task 5a: Chrome's rounding, checked box by box against Chromium) and inline
+boxes (5b: code, links, strikes, footnote refs, emoji) are done; lists (5c) are next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |

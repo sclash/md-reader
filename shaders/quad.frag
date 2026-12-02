@@ -12,6 +12,7 @@ layout(location = 2) flat in vec4 in_color;
 layout(location = 3) flat in vec4 in_border_color;
 layout(location = 4) flat in vec4 in_size_shape_px;
 layout(location = 5) flat in uint in_kind;
+layout(location = 6) flat in uint in_corners;
 
 // SDL_GPU's SPIR-V convention: fragment samplers live in set 2.
 layout(set = 2, binding = 0) uniform sampler2D mask_atlas;   // R8 coverage
@@ -27,9 +28,13 @@ float roundedRectDistance(vec2 p, vec2 half_size, float radius) {
 
 vec4 rect() {
     vec2 size = in_size_shape_px.xy;
-    float radius = min(in_size_shape_px.z, 0.5 * min(size.x, size.y));
+    vec2 p = in_local_px - 0.5 * size;
+    // The quadrant's corner (y down): only the corners in `in_corners` are rounded.
+    uint corner = p.y < 0.0 ? (p.x < 0.0 ? 0u : 1u) : (p.x < 0.0 ? 3u : 2u);
+    bool rounded = ((in_corners >> corner) & 1u) != 0u;
+    float radius = rounded ? min(in_size_shape_px.z, 0.5 * min(size.x, size.y)) : 0.0;
     float border = in_size_shape_px.w;
-    float distance_px = roundedRectDistance(in_local_px - 0.5 * size, 0.5 * size, radius);
+    float distance_px = roundedRectDistance(p, 0.5 * size, radius);
     // Pixel-centre sampling: an edge on a whole pixel gives exactly 0 or 1 coverage.
     float outer = clamp(0.5 - distance_px, 0.0, 1.0);
     if (border <= 0.0) return in_color * outer;

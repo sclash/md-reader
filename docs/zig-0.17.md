@@ -157,6 +157,14 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[compiled]** SIMD over bytes: `const block: @Vector(16, u8) = text[i..][0..16].*;` then
   `@reduce(.Or, block >= @as(V, @splat(0x80)))` (a vector compare gives `@Vector(16, bool)`), and
   `out[i..][0..16].* = @splat(byte)` stores 16 bytes (`text/unibreak.zig`, 0.21 ns/byte).
+- **[src]** `std.unicode.utf8ByteSequenceLength(first_byte: u8) !u3` (unicode.zig:28) and
+  `std.unicode.utf8Decode(bytes: []const u8) Utf8DecodeError!u21` (unicode.zig:101): decode one code point from
+  a slice of exactly its length; both error on malformed input (`md/vs16.zig` maps errors to U+FFFD).
+- **[src]** `std.enums.values(comptime E: type) []const E` (enums.zig:56, `inline`): every tag, usable in
+  `inline for (comptime std.enums.values(Kind)) |kind|` (`layout/fragments.zig`).
+- **[src]** `std.mem.sortUnstable(comptime T, items: []T, context: anytype, comptime lessThanFn: fn
+  (@TypeOf(context), T, T) bool) void` (mem.zig:680): pdq sort in place, no allocation (`std.mem.sort` is the
+  stable block sort).
 - **[src]** `std.mem.doNotOptimizeAway(val: anytype) void` (mem.zig:4873): keeps a benchmark's result alive.
 - **[src]** The test runner fails a test that logs at `.err`, whatever `std.testing.log_level` says
   (compiler/test_runner.zig:353 counts every `.err` call; `log_level` only filters printing). So test the

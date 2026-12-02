@@ -52,6 +52,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 024 | **Task-3 transforms split between the bridge and `passes.zig`; build-time gemoji table; generated Unicode slug tables** (M2 task 3, user's choice of the measured/recommended options) | Emoji splits one text run into several and the checkbox state exists only in the cmark tree (cmark eats `[ ]`), so both are emitted by the bridge as runs are appended (a post-pass would rebuild the SoA run list). Alerts, footnote resolution and slugs only read or narrow the IR → `src/md/passes.zig`, run at the end of `bridge.build`. Shortcodes: gemoji v4.1.0 pinned in `build.zig.zon`, turned into a packed sorted table by the host tool `tools/gen_gemoji.zig` at build time (comptime JSON parse rejected for build time; ≈ 42 KB). Slugs: exact GitHub `\\p{Word}` + simple lowercase from a checked-in generated `src/md/unicode_word.zig` (`tools/gen_unicode_word.zig`, Unicode 17; ≈ 9 KB) so `md` needs no C library. Both tables measured together at 53 KB in ReleaseSmall. |
 | 025 | **Style = pinned github-markdown-css 5.9.0 + the GitHub.com overrides; hand-readable tables checked against the pin by tests** (M2 task 4, user's choice of the recommended options) | The npm stylesheet is a generated snapshot of GitHub's CSS. Chromium computed styles of the same GitHub HTML (≈ 140 properties, 2026-12-01) under the pin and under GitHub.com's live stylesheets (`primer`, `global`, `github`, in page order) differ in exactly 3 places: GitHub.com **underlines links** (`<html data-a11y-link-underlines="true">` is the default, also on Gist; the generator drops that attribute selector, so the pin's later `a { text-decoration: none }` wins), **hr is 1 px** (pin: `.25em`), and **`g-emoji` is 1.25em** (pin: 1em; GitHub wraps only VS16 emoji in `<g-emoji>`). Colours: 49 of 50 tokens per scheme equal GitHub.com's resolved values; the pin's `--color-prettylights-syntax-invalid-illegal-bg` refers to a `--bgColor-danger-muted` it never defines (GitHub.com: light `#ffebe9`, dark `#f851491a`). "GitHub's rendering is the spec" → GitHub.com wins those 4 | npm tarball pinned in `build.zig.zon`; `src/style/theme.zig` (50 colours × light/dark, `css_version`) and `src/style/metrics.zig` (CSS units: `_px`, `_em`, ratios; layout resolves them because the em base changes in footnotes and headings) are literals. Tests read the embedded pin (`src/style/pinned_css.zig`, test-only, so `mdr` doesn't grow) and fail naming every colour or declaration that differs, and also fail if an overridden pin value changes (the override may then be redundant). A pin bump = edit the URL/hash, fix what the tests name, re-check the 4 overrides against GitHub.com. `tools/gh-reference.sh` (M2 task 7) must apply the same overrides so references match GitHub.com |
 | 026 | **Layout in Blink's LayoutUnits: Chrome's rounding at every display scale** (M2 task 5a, user's choice of the measured option), settles §6's "decide the rounding by measuring Chromium" | Measured with `tools/chrome-boxes.sh` (GitHub's HTML under the pinned CSS, Chromium 158) on `m2-blocks.md` at 1×, 1.25× and 2×: positions stay fractional in 1/64 *physical* px (page padding 56.25 px at 1.25×); a length truncates to 1/64 (h1's .3em padding at 2× = 19.1875, not 19.203125); a font size rounds to 1/64 and a unitless line height truncates size × ratio (h6 = 16.984375 px at 1× but 34 at 2×); border widths snap to whole device px (floor, ≥ 1); half-leading divides toward zero, then floors (h6 at 1×: −1 px, not −2); a text fragment's width rounds up. Whole-pixel rounding instead drifts ≈ 1.9 px by the end of that fixture at 1.25×, ≈ 0.25 px more per h3. Both cost the same integer ops | `src/layout/units.zig`, `lines.Strut` (half-leading), `lines.Line.width_64` (rounded up). Rect edges and glyph baselines round only when drawn (`render/block_draw.zig`, `text_draw.zig`), as Chrome snaps when painting. `layout_test.zig` checks our dump against Chromium's at the three scales: every box and every line's y, height and x equal to 1/64 px, widths within 1/8 px (kerning, §18). At 1× the dumps are identical |
+| 027 | **Inline boxes follow Blink, measured at 1×, 1.25× and 2×; inline code keeps `white-space: break-spaces`; `g-emoji` uses the stock-desktop emoji alias; `kbd`/`sub` wait for M5** (M2 task 5b, the user picked the recommended option on the 3 design questions and asked Claude to write `decoration.zig`) | `tools/chrome-boxes.sh` (now dumping every `code`/`a`/`del`/`sup`/`g-emoji` fragment) and screenshot row scans on `m2-inline.md` showed rules ADR-026 didn't cover: each inline box has its own line box (Liberation Mono's descent makes a code line 25.390625 px at 1×); on Linux with subpixel positioning (scale > 1) a descent that rounds down borrows a pixel from the ascent (Blink's `AscentDescentWithHacks`: 5a's 2× baselines were 1 device px low), except in bitmap fonts, which also keep whole-pixel advances; glyphs are sized at FreeType's truncated 26.6 size (27.2 px → 27.1875) while line heights use the rounded size; every inline item ends on the 1/64 grid (rounded up); decorations take the decorating box's font (thickness max(1, size/10), drawn `trunc` rows; underline at baseline + round(3.2 px × scale); line-through at baseline − ascent/3 − thickness/2) and skip padding and `g-emoji`. GitHub's code is `break-spaces` (`two  spaces` is 98.875 px, not 90.875). GitHub's `g-emoji` names fonts the pinned fonts.conf lacked, so Chromium used Liberation Mono metrics (+0.5 px per emoji line at 1×); a stock desktop maps them to Noto Color Emoji. `kbd`/`sub` only come from inline HTML | `lines.Span` gains `box`, `shift_64`, `offset_64`, insets, `preserve_spaces`; `Line` gains its box (`top_64`, `height_64`), text extent (`x_64`) and area; `Run` gains its span, text extent and insets; `ContentArea`/`Strut` take the positioning; `units.glyphSize`; `FontSet.Face.bitmap` (fontconfig `outline`); `md/vs16.zig` + the `g_emoji` style bit; `layout/fragments.zig` (code backgrounds with a per-corner radius: `Instance.corners`, vertex attribute 6), `layout/decoration.zig`. flake.nix's fonts.conf gains three `<alias>` rules (Apple Color Emoji, Segoe UI Emoji, Segoe UI Symbol → Noto Color Emoji); mdr's own matching is unchanged. Known gaps in §18 |
 
 ---
 
@@ -406,8 +407,9 @@ tests). Summary (all verified against Chromium computed styles of GitHub's HTML)
 - h1 2em / h2 1.5em with padding-bottom .3em + 1 px bottom border; h3 1.25em; h4 1em; h5 .875em; h6 .85em (muted);
   headings weight 600, line-height 1.25, margin 24 px top / 16 px bottom
 - p, blockquote, ul, ol, dl, table, code blocks, details, alerts: margin-bottom 16 px; first/last child margins zeroed
-- inline code 85 %, padding .2em .4em, radius 6 px, muted background (line-height inherits the 1.5 ratio:
-  20.4 px); pre padding 16 px, 85 %, line-height 1.45 (19.72 px), radius 6 px
+- inline code 85 %, padding .2em .4em (headings: `0 .2em`, size inherited), radius 6 px, translucent
+  `bg_neutral_muted`, `white-space: break-spaces`; its line-height inherits the ratio (20.390625 px at 1×, measured),
+  so a line with code grows to 25.390625 px; pre padding 16 px, 85 %, line-height 1.45 (19.72 px), radius 6 px
 - blockquote: padding 0 1em, .25em left border, muted fg; alerts: padding 8 px 16 px, .25em coloured left border,
   title row weight 500, line-height 1, 16 px octicon + 8 px gap, then a paragraph's 16 px margin
 - lists: padding-left 2em, `li + li` margin-top .25em, task items 4 px; checkbox 13 px (UA), margin 0 .2em .25em -1.4em
@@ -443,6 +445,21 @@ Measured (`zig build bench`, 57 KB README at 830 px): warm layout 1.99 ms at 1×
 binary search (`Document.firstBelow`), draws its rects with edges rounded to pixels (Chrome's `ToPixelSnappedRect`)
 and its text from a 1/64 px origin (the baseline rounds once), colours from `style.theme.palette(scheme)` indexed by
 `Paint`.
+
+**Implemented (M2 task 5b, ADR-027): inline boxes.** `inline.zig` gives each span its element's inline box: inline
+code (Liberation Mono at 85 %, its own line box from the inherited ratio, `.4em` start/end padding, spaces preserved),
+a footnote reference (`sup`: 75 %, `line-height: 0`, raised `.5em` after line layout; three spans, as `[`, the label
+and `]` are three Blink items), a VS16 emoji (`g-emoji`: an inline-block at 1.25em with Noto Color Emoji's line box,
+lowered `.075em`). Spans of one look merge unless they are separate elements. `lines.layout` sets each line's box
+from the strut and the boxes of the spans on it, adds padding to the first and last glyph of a span (so a wrapped
+element is sliced), breaks after every preserved space and never hangs it, ends each span on the 1/64 grid (Blink's
+items), and reports per run its text extent and insets, per line its box and text area. `fragments.zig` turns a laid
+paragraph into code backgrounds (rounded only at the element's own ends), decoration rects (`decoration.zig`, in the
+decorating box's metrics) and one fragment per element per line (`sup`, `a`, `del`, `code`, `g-emoji`: hit-testing for
+M4, and the dump), sorted in document order. `render/block_draw.zig` draws decorations as rects (whole rows, snapped
+`floor(y + 0.5)`), backgrounds with a corner mask. Measured on `m2-inline.md`: every box, line and fragment matches
+Chromium to 1/64 px at 1× and 2× (one line width 1/64 px off at 1.25×); warm layout of the README 2.1–2.3 ms
+(+10–15 % over 5a: per-line boxes, item rounding, fragments).
 
 **`layoutBlock(ir, block, content_width_px, scale, style, caches) → LayoutBlock`** is pure, deterministic and
 thread-safe. Output: `height_px`, lines, fragments (glyph runs, rects, images, paths, math boxes), and a hit index.
@@ -840,11 +857,22 @@ Layout (M2 task 5a, against `tools/chrome-boxes.sh` and screenshots of the refer
 - Boxes and line positions match Chromium to 1/64 px at 1×, 1.25× and 2× (ADR-026). Line widths differ by up to
   5/64 px at 1.25× and 2× on lines with many kerned pairs or font switches (the kerning items below).
 - Glyph anti-aliasing differs at the edges: 0.28 % of the pixels of `m2-blocks.md` at 1×, all on glyphs (ADR-021).
-- Not yet drawn (task 5b): link underlines, strike, inline code backgrounds and padding, kbd boxes, sup/sub
-  (footnote references show `[n]` at body size). Stand-ins until 5c–5e: lists without markers or checkboxes, code
-  blocks that wrap (no tab stops, no horizontal scroll), alerts without their title row, tables as stacked cells, the
-  footnotes section without its rule and back-links. HTML blocks show their source as a paragraph and images their
-  alt text (M5).
+- Stand-ins until 5c–5e: lists without markers or checkboxes, code blocks that wrap (no tab stops, no horizontal
+  scroll), alerts without their title row, tables as stacked cells, the footnotes section without its rule and
+  back-links. HTML blocks show their source as a paragraph and images their alt text (M5); `kbd` and `sub` come with
+  them (M5).
+
+Inline boxes (M2 task 5b, ADR-027, against `m2-inline.md`):
+- Pixel diff against Chromium 1.8 % at 1×, 1.8 % at 1.25×, 2.2 % at 2× (rows above the footnotes), all on glyph
+  edges: a 1.11 % baseline for the same measure on `m2-blocks.md`; denser text and monospace account for the rest.
+- `~~a `code` b~~`: Chrome draws two lines through the code (GitHub's `del code { text-decoration: inherit }` adds
+  the code's own line-through, at a position not reproduced); we draw the `del`'s line only.
+- `g-emoji` is any VS16 sequence with a non-ASCII (or keycap) base; GitHub wraps gemoji's sequences, so a VS16 after
+  a character that isn't an emoji differs. Its `min-width: 1ch` is ignored (every emoji is wider).
+- Line breaking decides with exact widths; Chrome's items round up to 1/64 px first, so a line within n/64 px of
+  the width (n spans on it) may break differently.
+- The reference page needs fontconfig's emoji alias (flake.nix): without it Chromium sizes `g-emoji` with Liberation
+  Mono (an emoji line 24.5 px at 1×, not 24).
 - A line feed between two CJK characters becomes a space (CSS Text 3 removes some; Chrome not compared yet).
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):
@@ -855,7 +883,8 @@ Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - Only U+0020 and tabs hang at a line end; other space separators (U+3000, U+2002…) count toward the width
   (not compared with Chrome yet).
 - `€` followed by `+`: the one non-ASCII pair (of 3 708 measured) where libunibreak and Chrome's ICU disagree.
-- The line box doesn't grow for inline content taller than the strut (fallback glyphs, bigger spans; images in M5).
+- A line grows for inline boxes (code, emoji, ADR-027) but not for fallback glyphs taller than the strut: Chrome does
+  the same with a fixed line-height (images in M5).
 - Kerning (M1 task 5): Chrome applies no L–T kerning in Noto Sans where HarfBuzz here applies ≈ 0.18 px per pair
   ("LTLTLTLTLT": 1 px narrower at 1×, 1.6 px at 2×); other kerned pairs at 2× come out up to 0.07 device px per
   pair narrower (AVAV: 0.32 px over 9 pairs). Every non-kerned word measured matches to 1/32 px.

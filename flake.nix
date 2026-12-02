@@ -24,13 +24,16 @@
       # Hermetic on purpose: no <include>. nixpkgs' makeFontsConf includes /etc/fonts/conf.d, which on
       # NixOS adds the host's font directories and (through 50-user.conf) ~/.config/fontconfig, so
       # `monospace` resolved to the user's JetBrains Mono and two noto-fonts versions were visible.
-      # mdr names its families explicitly (DESIGN §5), so it needs no alias rules.
+      # mdr names its families explicitly (DESIGN §5). The one alias is for Chromium's reference
+      # renders: GitHub's `g-emoji` asks for Apple/Segoe emoji fonts, which a stock desktop's
+      # fontconfig (45-generic.conf) maps to Noto Color Emoji; without it Chromium falls back to
+      # Liberation Mono metrics for the emoji box (M2 task 5b, user's choice).
       fontsConf = pkgs.writeText "mdr-fonts.conf" ''
         <?xml version="1.0"?>
         <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
         <fontconfig>
         ${lib.concatMapStrings (f: "  <dir>${f}</dir>\n") fonts}  <cachedir prefix="xdg">fontconfig</cachedir>
-        </fontconfig>
+        ${lib.concatMapStrings (family: "  <alias binding=\"same\"><family>${family}</family><prefer><family>Noto Color Emoji</family></prefer></alias>\n") [ "Apple Color Emoji" "Segoe UI Emoji" "Segoe UI Symbol" ]}</fontconfig>
       '';
 
       # Test grammars for M6, laid out as <dir>/<lang>/{parser,queries/highlights.scm}.

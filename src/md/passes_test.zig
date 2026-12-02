@@ -203,6 +203,32 @@ test "debug HTML: alert and checkbox match GitHub's structure" {
     , w.buffered());
 }
 
+test "VS16 emoji are g-emoji runs, typed or from shortcodes; other emoji are plain text" {
+    // GitHub (gh api markdown, M2 task 5b): `Emoji: <g-emoji>⚠️</g-emoji> 😄 <g-emoji>⚠️</g-emoji>
+    // 😄 <g-emoji>✈️</g-emoji> and 👍 in text.` Never inside code.
+    try expectDump(
+        \\Emoji: :warning: :smile: ⚠️ 😄 [✈️](#a) and :+1: `⚠️`.
+        \\
+    ,
+        \\document [0..68]
+        \\  paragraph [0..68]
+        \\    text "Emoji: "
+        \\    emoji +g-emoji "⚠️"
+        \\    text " "
+        \\    emoji "😄"
+        \\    text " "
+        \\    text +g-emoji "⚠️"
+        \\    text " 😄 "
+        \\    text +link,g-emoji link=0(anchor) "✈️"
+        \\    text " and "
+        \\    emoji "👍"
+        \\    text " "
+        \\    text +code "⚠️"
+        \\    text "."
+        \\
+    );
+}
+
 test "alertKind: exact marker, any case" {
     try testing.expectEqual(ir.AlertKind.note, passes.alertKind("[!NOTE]").?);
     try testing.expectEqual(ir.AlertKind.important, passes.alertKind("[!Important]").?);

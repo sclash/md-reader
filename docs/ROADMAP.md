@@ -3,22 +3,22 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 5b (inline boxes), in a fresh session. Task 5 is split into 5a–5e (see M2); 5a is done:
-`src/layout/` lays out the IR with Chrome's LayoutUnit rounding (ADR-026, `units.zig`) into flat `Box`/`Rect`/`Text`
-arrays per top-level block (`document.zig`; colours as `style.theme.Paint`, a run's `tag` is its paint), drawn by
+**Next up:** M2 task 5c (lists), in a fresh session. Task 5 is split into 5a–5e (see M2); 5a and 5b are done:
+`src/layout/` lays out the IR with Chrome's LayoutUnit rounding (ADR-026) and Blink's inline rules (ADR-027) into flat
+`Box`/`Rect`/`Text`/`Fragment` arrays per top-level block (`document.zig`; inline boxes in `fragments.zig`), drawn by
 `render/block_draw.zig`. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
-900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`), compare in `src/layout/layout_test.zig`
-(boxes exact, line widths ± 1/8 px), `zig build layout-dump` to diff by hand, then goldens and a screenshot of
-`tools/gh-reference.sh`'s page. For 5b: inline code needs horizontal padding (0.4em) and a background on each line
-fragment, which `lines.layout` can't express yet (add per-span start/end padding to the pen, and a per-span baseline
-shift for sup/sub); `kbd`/`sup`/`sub` style bits only come from inline HTML (M5), except footnote refs (sup). Facts
-measured for layout (DESIGN §6): links underlined at offset 3.2 px, checkbox 13 px at margin-left -1.4em, inline code
-line-height 20.4 px (verify with the probe: the line-height rule predicts 20.390625), pre 19.72 px (the rule predicts
-19.703125 at 1×). `g-emoji` (1.25em) applies only to VS16 emoji: the bridge doesn't mark them yet. IR facts: an
-`alert` keeps its kind in `Block.attr`; its marker-only first paragraph is skipped by layout; a `footnote_ref` run's
-`link` indexes `footnote_defs`; a task item's first paragraph starts with a `checkbox_*` run. Headless renders stop at
-16 384 px (the README is 29 984 px at 1×: tiling is still open for M2). Open for M3: rasterising a first scroll
-through CJK text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO between
+900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; the probe now also prints inline fragments),
+compare in `src/layout/layout_test.zig` (boxes, positions and heights exact, widths ± 1/8 px; `stop` skips what a
+later sub-task lays out), `zig build layout-dump` to diff by hand, then goldens, and a pixel diff against a Chromium
+screenshot of `tools/gh-reference.sh`'s page (`mdr --render-png --width` takes CSS px). For 5c: bullets are painted
+shapes (disc/circle/square by depth), numbers decimal/roman/alpha; `li + li` .25em, task items 4 px; a loose item's
+`p` margins collapse through `li`; the task checkbox is 13 px at margin-left -1.4em (a `checkbox_*` run starts the
+item's first paragraph; `inline.zig` skips it today). Known for 5d: the footnotes section has an `sr-only` "Footnotes"
+`h2` (hidden on GitHub, shown by the pinned CSS) and its back-links `↩` (GitHub styles a `g-emoji` there as
+monospace). IR facts: an `alert` keeps its kind in `Block.attr`; its marker-only first paragraph is skipped by layout;
+a `footnote_ref` run's `link` indexes `footnote_defs`; VS16 emoji are `g_emoji` runs. Headless renders stop at 16 384
+px (the README is 29 984 px at 1×: tiling is still open for M2). Open for M3: rasterising a first scroll through CJK
+text can pass the frame budget (DESIGN §7 "Glyph upload"); a document path swapped for a FIFO between
 `checkDocument`'s stat and the read blocks startup; cmark's extension registration moves before the workers start.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
@@ -245,9 +245,24 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
         including the Chromium comparison at three scales, the height limit and 128-deep quotes (that test found an
         exponential margin recursion, fixed). Goldens: `m2-blocks` added; `empty` and `m1-mixed-scripts` changed
         (page padding 32 → 45 px, autolinks coloured), inspected.*
-  - [ ] 5b. Inline boxes: inline code background and padding, link underline (offset 3.2 px), strike, footnote
-        refs as `sup` `[n]`, kbd, sub, VS16 emoji at 1.25em (the bridge must mark them). Needs inline padding and
-        baseline shifts in `text/lines.zig`.
+  - [x] 5b. Inline boxes: inline code background and padding, link underline (offset 3.2 px), strike, footnote
+        refs as `sup` `[n]`, VS16 emoji at 1.25em (the bridge marks them). `kbd` and `sub` moved to M5 (user's
+        choice: only inline HTML makes them).
+        *Done (ADR-027). Measured first in Chromium (`chrome_boxes.js` now dumps inline fragments) at 1×, 1.25×, 2×,
+        then 4 questions (recommended option each): `break-spaces` in code, the stock-desktop emoji alias in the pinned
+        fonts.conf, kbd/sub to M5, `decoration.zig` written by Claude. `text/lines.zig`: spans carry an inline box
+        (line boxes grow per line: code lines are 25.390625 px at 1×), `vertical-align` shift, relative offset, start/end
+        padding (sliced across lines), `break-spaces`; runs carry text extents and insets; Linux's descent hack at scale
+        > 1 (**5a's 2× baselines were 1 device px low**); bitmap fonts on whole pixels; glyphs at FreeType's truncated
+        26.6 size; each span's end on the 1/64 grid (Blink's items). `md/vs16.zig` + `g_emoji` bit (debug HTML prints
+        `<g-emoji>`). `layout/fragments.zig`: code backgrounds with per-corner radius (new instance attribute, shader
+        corner mask), underlines/strikes in the decorating box's metrics, fragments for hit-testing. Result: **at 1× and
+        2× every box, line and inline fragment of `m2-inline.md` matches Chromium to 1/64 px; at 1.25× one line width is
+        1/64 px off**; the six decoration rows match pixel for pixel; pixel diff 1.8–2.2 % (glyph edges). Bench (A/B
+        against 5a on the same machine, best of 3): warm layout 2.1–2.3 ms vs 1.9–2.0 (+10–15 %), frame p99 0.68 ms,
+        0 allocations, cold start 46.8 ms; `mdr` ReleaseSmall 600 632 B (+12.6 KB). 8 new tests (Strut, units, fonts
+        extended). Goldens: `m2-inline` added; `m2-blocks`, `m1-mixed-scripts` changed (underlines, 2× baselines,
+        emoji advances), inspected.*
   - [ ] 5c. Lists: disc/circle/square bullets (Chrome paints them as shapes), decimal/roman/alpha numbers,
         tight and loose (`li > p` margins collapse through `li`), nesting, task checkboxes.
   - [ ] 5d. Code blocks (no wrap, tab stops, horizontal scroll: needs clipping, the quad pipeline has none),
@@ -295,7 +310,9 @@ search wraps around, theme toggle cycles through all three modes.
       its text).
 - [ ] Remote fetch (std.http.Client, CA bundle, caps, timeouts, disk cache), `:set remoteimages`.
 - [ ] HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary`, `p/div align`, `kbd`,
-      `sup/sub`, `br`, HTML tables). Fuzz it.
+      `sup/sub`, `br`, HTML tables). Fuzz it. Layout for `kbd` (11 px mono, 4 px padding, 1 px border + inset shadow,
+      `vertical-align: middle`) and `sub` (75 %, 0.25em down, `line-height: 0`) moved here from M2 task 5b: a span
+      style each on 5b's inline-box mechanism (ADR-027), checked against Chromium like `m2-inline.md`.
 - [ ] `#gh-dark-mode-only` / `#gh-light-mode-only`. Watch local images for changes.
 
 **Exit:** a corpus of ~30 real READMEs renders with no missing supported content · fuzzing is clean · M3 budgets
