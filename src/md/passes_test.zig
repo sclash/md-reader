@@ -152,7 +152,7 @@ test "slugs, checkboxes, emoji and footnotes" {
         \\    text " "
         \\    text +code "x()"
         \\    text " "
-        \\    image link=0(local_file) "alt"
+        \\    image src=0(local_file) "alt"
         \\  heading [75..80] level=1
         \\    text "!!!"
         \\  list [82..121] bullet start=0 tight=true depth=0
@@ -210,12 +210,12 @@ test "debug HTML: alert and checkbox match GitHub's structure" {
     var w: std.Io.Writer = .fixed(&buf);
     try debug_html.write(&d.doc, &w, testing.allocator);
     try testing.expectEqualStrings(
-        \\<div class="markdown-alert markdown-alert-caution"><p class="markdown-alert-title">Caution</p>
+        \\<div class="markdown-alert markdown-alert-caution">
+        \\<p class="markdown-alert-title">Caution</p>
         \\<p>careful</p>
         \\</div>
         \\<ul>
-        \\<li><p><input type="checkbox" disabled checked> done</p>
-        \\</li>
+        \\<li><input type="checkbox" checked="" disabled="" /> done</li>
         \\</ul>
         \\
     , w.buffered());

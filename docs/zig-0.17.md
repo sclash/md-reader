@@ -394,5 +394,11 @@ const sdl: Translator = .init(translate_c, .{
   .w, .h })` inside a render pass, then `c.SDL_DrawGPUPrimitives(pass, 4, count, 0, first_instance)`; the rect is
   clamped to the target by the caller.
 
+- **[compiled]** `std.sort.lowerBound(comptime T, items: []const T, context: anytype, comptime compareFn: fn
+  (@TypeOf(context), T) std.math.Order) usize` (std/sort.zig:534): `compareFn(context, item)` orders the *key*
+  against the item (`std.math.order(key, item)`); returns the first index whose item is not below the key.
+- **[compiled]** `std.mem.replaceOwned(comptime T, allocator, input, needle, replacement) Allocator.Error![]T`
+  (std/mem.zig:4276). `std.Io.Writer.Allocating` has `clearRetainingCapacity()`; `.written()` is the bytes so far.
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer invocation in 0.17 (`zig build test --fuzz`?).

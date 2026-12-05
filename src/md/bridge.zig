@@ -66,6 +66,8 @@ const Builder = struct {
     /// Image alt collection: while set, inline text appends here instead of emitting runs.
     alt: ?std.ArrayList(u8) = null,
     alt_run: u32 = none,
+    /// Images nested inside the collected alt (`![a ![b](u)](v)`): they add only their text.
+    alt_depth: u32 = 0,
     /// Task item whose checkbox is still to be emitted (as the first run of its first child
     /// paragraph), or none. cmark consumed the `[ ]` marker, so only the tree knows the state.
     task_item: u32 = none,
@@ -309,7 +311,15 @@ const Builder = struct {
                     else => unreachable,
                 }
             },
-            .text, .code, .html_inline, .custom_inline => {
+            .html_inline => {
+                const text = node.literal() orelse "";
+                if (self.alt) |*alt| {
+                    try alt.appendSlice(self.gpa, text);
+                    return;
+                }
+                try self.emitRun(.html_inline, text, self.cur_style); // no emoji/VS16 split: verbatim
+            },
+            .text, .code, .custom_inline => {
                 const text = node.literal() orelse "";
                 if (self.alt) |*alt| {
                     try alt.appendSlice(self.gpa, text);
@@ -343,9 +353,14 @@ const Builder = struct {
                 try self.appendRun(.{ .kind = .footnote_ref, .text_start = ref.start, .text_len = ref.len, .style = self.cur_style, .link = none });
             },
             .image => {
+                if (self.alt != null) {
+                    self.alt_depth += 1;
+                    return;
+                }
                 const link = try self.addLink(node);
                 const run_index: u32 = @intCast(self.doc.runs.len);
-                try self.appendRun(.{ .kind = .image, .text_start = 0, .text_len = 0, .style = self.cur_style, .link = link });
+                try self.appendRun(.{ .kind = .image, .text_start = 0, .text_len = 0, .style = self.cur_style, .link = self.cur_link });
+                try self.doc.images.append(self.gpa, .{ .run = run_index, .src = link });
                 self.alt_run = run_index;
                 self.alt = .empty;
             },
@@ -361,7 +376,11 @@ const Builder = struct {
                 self.cur_link = frame.link;
             },
             .image => {
-                var alt = self.alt.?;
+                if (self.alt_depth > 0) {
+                    self.alt_depth -= 1;
+                    return;
+                }
+                var alt = self.alt.?; // set by enterInline's image branch
                 defer alt.deinit(self.gpa);
                 const ref = try self.copyStrings(alt.items);
                 var run = self.doc.runs.get(self.alt_run);
@@ -505,7 +524,7 @@ const Builder = struct {
             const run_end = b.run_start + b.run_len;
             while (r < run_end) : (r += 1) {
                 const run = self.doc.runs.get(r);
-                if (run.link != none or run.kind == .footnote_ref) return true;
+                if (run.link != none or run.kind == .footnote_ref or run.kind == .image) return true;
             }
         }
         return false;

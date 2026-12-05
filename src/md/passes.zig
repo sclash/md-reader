@@ -118,7 +118,7 @@ pub fn slugs(doc: *ir.Doc) Error!void {
         buf.clearRetainingCapacity();
         for (block.run_start..block.run_start + block.run_len) |i| {
             const r = doc.runs.get(i);
-            if (r.kind != .text and r.kind != .emoji and r.kind != .footnote_ref) continue;
+            if (r.kind != .text and r.kind != .emoji and r.kind != .footnote_ref and r.kind != .html_inline) continue; // html_inline: as before it had its own kind (GitHub's slug of tags unverified, §18)
             try slug.appendBase(&buf, gpa, doc.str(r.text_start, r.text_len));
         }
         const gop = seen.getOrPutAssumeCapacity(buf.items);

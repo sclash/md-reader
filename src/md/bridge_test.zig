@@ -178,9 +178,31 @@ test "bridge: image alt text collected into the image run" {
     }
     const r = d.runs.get(image_run.?);
     try testing.expectEqualStrings("a b c", d.runText(image_run.?));
-    try testing.expectEqualStrings("img.png", d.linkHref(r.link));
+    try testing.expectEqualStrings("img.png", d.linkHref(d.imageSrc(image_run.?)));
+    try testing.expectEqual(none, r.link); // in no link
     // Only the image run, no separate alt text runs.
     try testing.expectEqual(@as(usize, 1), d.runs.len);
+}
+
+test "bridge: an image in a link keeps both (a README badge); a nested image adds only its alt" {
+    // Found by the spec structure tests: the image's source used to replace the enclosing link,
+    // and `![a ![b](u)](v)` panicked (the inner image reset the alt being collected).
+    var td: TestDoc = undefined;
+    try td.init("[![ci](badge.svg \"t\")](https://ci.example) ![a ![b](u)](v)\n");
+    defer td.deinit();
+    const d = &td.doc;
+    try testing.expectEqual(@as(usize, 2), d.images.len);
+    const badge = d.images.get(0);
+    try testing.expectEqual(ir.RunKind.image, d.runs.items(.kind)[badge.run]);
+    try testing.expectEqualStrings("badge.svg", d.linkHref(badge.src));
+    try testing.expectEqualStrings("t", d.linkTitle(badge.src));
+    const run = d.runs.get(badge.run);
+    try testing.expect(run.style.link);
+    try testing.expectEqualStrings("https://ci.example", d.linkHref(run.link));
+    const nested = d.images.get(1);
+    try testing.expectEqualStrings("a b", d.runText(nested.run));
+    try testing.expectEqualStrings("v", d.linkHref(d.imageSrc(nested.run)));
+    try testing.expectEqual(none, d.runs.items(.link)[nested.run]);
 }
 
 test "bridge: soft and hard breaks" {

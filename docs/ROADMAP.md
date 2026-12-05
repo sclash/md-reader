@@ -3,8 +3,8 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 "Spec structure tests (CommonMark + GFM)", in a fresh session; then filling §18 and the M2
-review. Tasks 5 (5a–5f) and runtime theme switching (`:set bg=`, DESIGN §10) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
+**Next up:** M2 "Golden fixtures … Fill DESIGN §18" (the side-by-side review against GitHub), in a fresh session; then
+the M2 review. Tasks 5 (5a–5f), runtime theme switching and the spec structure tests (ADR-032) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
 GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
 and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then
@@ -342,8 +342,19 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       frame on a dark desktop, → light redraws, → system goes back to dark). A switch
       is one redraw (no layout, no atlas upload); bench unchanged (cold start 50.4 ms, 4K scroll frame 0.19 ms
       p50), goldens 54/54 unchanged (headless doesn't take this path), ReleaseSmall 642 200 B (+3 376).*
-- [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
-      overrides, DESIGN §16). Fill DESIGN §18.
+- [x] Spec structure tests (CommonMark + GFM).
+      *Done (ADR-032). Measured first with a prototype over the pinned cmark-gfm's 728 spec examples: 289 raw
+      mismatches, then categorised (printer formatting, inline nesting the IR keeps as bits, 33 inline raw HTML, 2 real
+      losses). Four questions, recommended option each: a printer faithful to cmark + a shared flattening canonicaliser
+      (Claude wrote `canonicalize`), an `html_inline` run kind, an `images` side table. `cmark.Tree.renderHtml` (the
+      oracle, same tree), `debug_html.zig` rewritten after `html.c` and the extensions, `src/md/spec_test.zig`. Fixed:
+      `![a ![b](u)](v)` panicked the bridge; an image in a link lost the link (layout coloured and would have followed
+      the image URL). Result: 728/728 examples and the bench README (alerts defused) match; a planted mutation fails 7.
+      Bench A/B: parse + bridge 1.26 vs 1.28 ms, cold start 52.9–56.6 vs 54.2 ms, frame p99 ≤ 0.72 ms, 0 allocations;
+      goldens 54/54 unchanged; ReleaseSmall 642 680 B (+480). New tests: the spec corpus, the README, 6 canonicaliser
+      pins, the badge/nested-image bridge test; snapshots updated (tight items, task inputs, `src=`).*
+- [ ] Golden fixtures and `tools/gh-reference.sh` (pinned CSS + the ADR-025 overrides, DESIGN §16) exist since 5a–5f:
+      review them side by side for the exit criteria. Fill DESIGN §18.
 
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.

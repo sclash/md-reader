@@ -231,6 +231,11 @@ fn createModules(
     });
     // The shortcode table, generated from the pinned gemoji JSON (`src/md/emoji.zig`).
     md.addAnonymousImport("gemoji_table", .{ .root_source_file = gemoji });
+    // cmark-gfm's spec files, `@embedFile`d only by the spec structure tests (src/md/spec_test.zig).
+    for ([_][]const u8{ "spec.txt", "extensions.txt", "regression.txt" }) |name| {
+        md.addAnonymousImport(b.fmt("cmark-{s}", .{name}), .{ .root_source_file = cmark.dep.path(b.fmt("test/{s}", .{name})) });
+    }
+    md.addAnonymousImport("nixpkgs-readme.md", .{ .root_source_file = b.path("tests/bench/nixpkgs-readme.md") });
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,

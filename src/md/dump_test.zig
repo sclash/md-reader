@@ -76,10 +76,8 @@ test "debug html: snapshot" {
         \\<h1>Title</h1>
         \\<p>Hello <em>world</em> <a href="https://e.com">link</a>.</p>
         \\<ul>
-        \\<li><p>a</p>
-        \\</li>
-        \\<li><p>b</p>
-        \\</li>
+        \\<li>a</li>
+        \\<li>b</li>
         \\</ul>
         \\
     ;

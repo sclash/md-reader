@@ -356,6 +356,29 @@ pub const Tree = struct {
     pub fn iterator(self: Tree) error{ArenaCapacity}!Iterator {
         return Iterator.init(self.arena, self.root);
     }
+
+    /// cmark-gfm's own HTML for this tree, with the attached extensions' renderers: the oracle
+    /// of the spec structure tests (DESIGN §16). Raw HTML is passed through (`UNSAFE`), as our
+    /// IR keeps it; no `data-sourcepos`. The string lives in the tree's arena. Dev/test only:
+    /// `mdr` never calls it, so the linker drops cmark's renderer.
+    pub fn renderHtml(self: Tree) error{ArenaCapacity}![]const u8 {
+        enter(self.arena);
+        defer leave();
+        var scope: JmpScope = .{};
+        scope.arm();
+        defer scope.end();
+        if (setjmp(&scope.env) != 0) return error.ArenaCapacity;
+        const mem = @constCast(&arena_mem);
+        var list: ?*c.cmark_llist = null;
+        for (extension_names) |name| {
+            const ext = c.cmark_find_syntax_extension(name) orelse unreachable; // parse registered them
+            list = c.cmark_llist_append(mem, list, ext);
+        }
+        const render_options = (options & ~c.CMARK_OPT_SOURCEPOS) | c.CMARK_OPT_UNSAFE;
+        const html = c.cmark_render_html_with_mem(self.root.raw, render_options, list, mem) orelse
+            return error.ArenaCapacity;
+        return std.mem.span(html);
+    }
 };
 
 pub const Iterator = struct {

@@ -24,6 +24,10 @@ pub fn write(doc: *const ir.Doc, out: *std.Io.Writer) !void {
                 if (run.kind == .footnote_ref) {
                     if (run.link != none) try out.print(" def={d}", .{run.link}); // into footnote_defs
                 } else if (run.link != none) try out.print(" link={d}({t})", .{ run.link, doc.links.get(run.link).kind });
+                if (run.kind == .image) {
+                    const src = doc.imageSrc(@intCast(r));
+                    try out.print(" src={d}({t})", .{ src, doc.links.get(src).kind });
+                }
                 if (run.text_len > 0) try out.print(" \"{s}\"", .{doc.runText(@intCast(r))});
                 try out.print("\n", .{});
             }

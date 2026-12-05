@@ -59,6 +59,9 @@ pub const RunKind = enum(u8) {
     checkbox_checked,
     /// A `:shortcode:` replaced by its emoji; `text` = the emoji's UTF-8 bytes.
     emoji,
+    /// Inline raw HTML (`<b>`, `<span …>`), verbatim. Drawn as text until M5's tokenizer reads
+    /// it; kept apart from text so an escaped `\<b>` and a raw `<b>` stay distinguishable.
+    html_inline,
 };
 
 /// GitHub alert kinds (`> [!NOTE]` …); an `alert` block stores its kind in `Block.attr`.
@@ -118,7 +121,8 @@ pub const Run = struct {
     text_start: u32,
     text_len: u32,
     style: Style,
-    /// Index into `links`, or `none`.
+    /// Index into `links` of the link this run is in (an image's too: its own source is in
+    /// `Doc.images`), or `none`. A `footnote_ref`'s is its definition (see `RunKind`).
     link: u32,
 };
 
@@ -128,6 +132,14 @@ pub const Link = struct {
     title_start: u32,
     title_len: u32,
     kind: LinkKind,
+};
+
+/// An image run's source (DESIGN §4.4; M5 fetches and decodes from this table).
+pub const Image = struct {
+    /// The image run (`RunKind.image`); the table is sorted by it (walk order).
+    run: u32,
+    /// Index into `links`: the image's source URL and title.
+    src: u32,
 };
 
 pub const Heading = struct {
@@ -181,6 +193,8 @@ pub const Doc = struct {
     blocks: std.MultiArrayList(Block) = .{},
     runs: std.MultiArrayList(Run) = .{},
     links: std.MultiArrayList(Link) = .{},
+    /// One per image run; each adds a link, so `limits.ir_links_max` caps it too.
+    images: std.MultiArrayList(Image) = .{},
     headings: std.MultiArrayList(Heading) = .{},
     lists: std.MultiArrayList(ListAttr) = .{},
     codes: std.MultiArrayList(CodeAttr) = .{},
@@ -199,6 +213,7 @@ pub const Doc = struct {
         self.blocks.deinit(gpa);
         self.runs.deinit(gpa);
         self.links.deinit(gpa);
+        self.images.deinit(gpa);
         self.headings.deinit(gpa);
         self.lists.deinit(gpa);
         self.codes.deinit(gpa);
@@ -234,6 +249,15 @@ pub const Doc = struct {
         return self.str(r.text_start, r.text_len);
     }
 
+    /// The source link (into `links`) of image run `run_index`: binary search of `images`.
+    pub fn imageSrc(self: *const Doc, run_index: u32) u32 {
+        assert(self.runs.items(.kind)[run_index] == .image);
+        const runs = self.images.items(.run);
+        const at = std.sort.lowerBound(u32, runs, run_index, orderU32);
+        assert(at < runs.len and runs[at] == run_index); // every image run has its entry
+        return self.images.items(.src)[at];
+    }
+
     pub fn linkHref(self: *const Doc, link_index: u32) []const u8 {
         const l = self.links.get(link_index);
         return self.str(l.href_start, l.href_len);
@@ -255,6 +279,10 @@ pub const Doc = struct {
         return end;
     }
 };
+
+fn orderU32(key: u32, item: u32) std.math.Order {
+    return std.math.order(key, item);
+}
 
 test "Style is 16 bits and packs the named flags" {
     try std.testing.expectEqual(@as(usize, 2), @sizeOf(Style));

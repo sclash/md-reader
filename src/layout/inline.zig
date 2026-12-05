@@ -207,7 +207,7 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
         const run = doc.runs.get(index);
         const start = collapse.len;
         switch (run.kind) {
-            .text, .emoji, .image, .math_inline => {
+            .text, .emoji, .image, .math_inline, .html_inline => { // html_inline: as text until M5
                 var bytes = doc.str(run.text_start, run.text_len);
                 if (s.preformatted) {
                     // A code block's final line feed ends its last line; it doesn't open another.

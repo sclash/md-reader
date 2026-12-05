@@ -24,4 +24,5 @@ test {
     _ = debug_html;
     _ = @import("bridge_test.zig");
     _ = @import("dump_test.zig");
+    _ = @import("spec_test.zig");
 }
