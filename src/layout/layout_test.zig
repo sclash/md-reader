@@ -20,6 +20,7 @@ const Fixture = struct {
     faces: text.FaceTable,
     shaper: text.hb.Shaper,
     cache: text.ShapeCache,
+    advances: text.AdvanceCache,
 
     fn init(f: *Fixture) !void {
         text.unibreak.init();
@@ -28,9 +29,11 @@ const Fixture = struct {
         try f.faces.init(&f.set);
         f.shaper = try .init();
         f.cache = try .init(.{});
+        f.advances = try .init(.{});
     }
 
     fn deinit(f: *Fixture) void {
+        f.advances.deinit();
         f.cache.deinit();
         f.shaper.deinit();
         f.faces.deinit();
@@ -39,7 +42,7 @@ const Fixture = struct {
     }
 
     fn pipeline(f: *Fixture) text.lines.Pipeline {
-        return .{ .set = &f.set, .memo = &f.memo, .faces = &f.faces, .shaper = &f.shaper, .cache = &f.cache };
+        return .{ .set = &f.set, .memo = &f.memo, .faces = &f.faces, .shaper = &f.shaper, .cache = &f.cache, .advances = &f.advances };
     }
 };
 
@@ -213,8 +216,8 @@ test "containers past the nesting limit are laid out flat" {
     try testing.expectEqual(@as(i32, indent_64), document.texts[0].x_64);
 }
 
-test "m2-tables: column widths, collapsed borders, alignment, overflow and short rows match Chromium's at 1.25× and 2×" {
-    // Not at 1× until the hinted-advance task (DESIGN §18): Chrome's light-hinted SemiBold `t` is
-    // 7 px where ADR-022's rounded linear advance is 6, so the header columns come out 1 px narrow.
-    try expectFixtureAt("m2-tables", null, false);
+test "m2-tables: column widths, collapsed borders, alignment, overflow and short rows match Chromium's at 1×, 1.25× and 2×" {
+    // At 1× the headers need hinted advances (ADR-031): Chrome's light-hinted SemiBold `t` is
+    // 7 px where the rounded linear advance is 6, which made the header columns 1 px narrow.
+    try expectFixture("m2-tables", null);
 }

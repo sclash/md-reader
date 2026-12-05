@@ -3,16 +3,14 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 5f (1× hinted advances, DESIGN §18 "1× advances"), in a fresh session; then the rest of M2
-(runtime theme switching, spec structure tests, filling §18) and the M2 review. 5a–5e are done (5e: ADR-030, tables and
-a footnote's bullet list). The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
+**Next up:** M2 "Runtime theme switching", in a fresh session; then spec structure tests, filling §18, and the M2
+review. Task 5 (5a–5f) is done (5f: ADR-031, 1× hinted advances). The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
 GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
 and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then
 goldens and a pixel diff against a Chromium screenshot of `tools/gh-reference.sh`'s page. Blink's source: `curl
-https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. For 5f: Skia on Linux at 1× takes
-`FT_Load_Glyph(FT_LOAD_TARGET_LIGHT)`'s `advance.x` (whole px); HarfBuzz's own advances (and `FT_Get_Advance`, 19 ns)
-are linear; a sub-font can't help (it asks its parent, already rounded). Still open: a nested bullet list in a
+https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. Per-glyph advances in Chromium:
+a page that measures 10 and 20 repeats of a letter (`chromium --headless=new --dump-dom`, ADR-031). Still open: a nested bullet list in a
 footnote's tight item (§18); the M1 fallback-face finding (§18: `→`, `∑`, CFF advances); headless renders stop at
 16 384 px (tiling); M3 items (CJK first-scroll rasterisation, FIFO document path, cmark extension registration before
 workers).
@@ -317,10 +315,19 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
         p99 ≤ 0.53 ms, 0 allocations, cold start 46.1 ms; ReleaseSmall 638 104 B (+8 608). New tests: distribution and
         widths (2), min-content without break-word, alignment, the tables fixture at 2 scales, footnotes at 3. Goldens:
         `m2-tables` added (6), `m2-footnotes` changed (6, list added), inspected; the other 42 unchanged.*
-  - [ ] 5f. 1× advances as Chrome's: FreeType's light-hinted advance per (face, size, glyph) in a bounded cache, filled
+  - [x] 5f. 1× advances as Chrome's: FreeType's light-hinted advance per (face, size, glyph) in a bounded cache, filled
         once per glyph and size (2.5 µs per `FT_Load_Glyph`, measured), amending ADR-022 (DESIGN §18 has the measured
         glyphs). Then compare `m2-tables` at 1× again (`expectFixtureAt(..., true)`) and re-run every fixture: expect
         the 1× goldens of text with `O`, `Q`, semibold `t` to change. Bench the cold start and warm layout (A/B).
+        *Done (ADR-031). `text/advance_cache.zig` (u64 slots, 8 192 entries, clears itself when full),
+        `ft.Face.hintedAdvance`, `lines.Pipeline.advances`; bitmap faces and tabs keep rounded advances (the space's
+        hinted advance never differs: 10 faces × 8–48 px). Chromium's per-glyph advances at 1× (`O`, `Q` 13, SemiBold
+        `t` 7, `` ` `` 5, `a` 9, `t` 6) all match, pinned by a test. `m2-tables` matches Chromium's boxes at 1× again;
+        every other fixture unchanged (only `m2-tables` has `O`/`Q` in body text); goldens: `m2-tables` @1× light/dark
+        changed, inspected; page pixel diff 1.57 % → 1.30 %. Bench A/B (2 runs each): warm 1× layout 2.33–2.42 →
+        2.46–2.52 ms (noise); cold start 47.7 → 52.6 ms: the startup worker's layout pays 486 misses (+1.5 ms) and ≈
+        5.3 ms of FreeType's per-face hinting setup (new bench rows); the user accepted it (budget 100 ms).
+        ReleaseSmall 638 824 B (+720).*
 - [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
 - [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
       overrides, DESIGN §16). Fill DESIGN §18.

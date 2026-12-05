@@ -25,6 +25,7 @@ pub const TextSystem = struct {
     faces: text.FaceTable,
     shaper: text.hb.Shaper,
     shapes: text.ShapeCache,
+    advances: text.AdvanceCache,
     glyphs: text.GlyphCache,
 
     pub const InitError = fonts.Error || text.FaceTable.Error || text.hb.Error || error{ArenaReserve};
@@ -41,11 +42,14 @@ pub const TextSystem = struct {
         errdefer system.shaper.deinit();
         system.shapes = text.ShapeCache.init(.{}) catch return error.ArenaReserve;
         errdefer system.shapes.deinit();
+        system.advances = text.AdvanceCache.init(.{}) catch return error.ArenaReserve;
+        errdefer system.advances.deinit();
         system.glyphs = text.GlyphCache.init() catch return error.ArenaReserve;
     }
 
     pub fn deinit(system: *TextSystem) void {
         system.glyphs.deinit();
+        system.advances.deinit();
         system.shapes.deinit();
         system.shaper.deinit();
         system.faces.deinit();
@@ -55,7 +59,7 @@ pub const TextSystem = struct {
     }
 
     pub fn pipeline(system: *TextSystem) text.lines.Pipeline {
-        return .{ .set = &system.set, .memo = &system.memo, .faces = &system.faces, .shaper = &system.shaper, .cache = &system.shapes };
+        return .{ .set = &system.set, .memo = &system.memo, .faces = &system.faces, .shaper = &system.shaper, .cache = &system.shapes, .advances = &system.advances };
     }
 };
 

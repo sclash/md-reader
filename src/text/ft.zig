@@ -106,12 +106,31 @@ pub const Face = struct {
         return bitmap;
     }
 
+    /// The advance of outline glyph `glyph` at `size_64` / 64 px after FreeType's light hinting,
+    /// in whole pixels: the advance Skia gives Chrome on Linux at a device scale ≤ 1 (ADR-031).
+    /// It can differ from the rounded linear advance (Noto Sans `O` at 16 px: 13 px, not 12).
+    /// Cost: one hinted glyph load, ≈ 2.5 µs (measured, M2 task 5e); callers cache it.
+    pub fn hintedAdvance(face: *Face, glyph: u32, size_64: u32) Error!i32 {
+        assert(face.format == .mask);
+        assert(size_64 >= 64 and size_64 <= std.math.maxInt(u16));
+        try face.setOutlineSize(size_64);
+        if (c.FT_Load_Glyph(face.handle, glyph, c.FT_LOAD_TARGET_LIGHT | c.FT_LOAD_NO_BITMAP) != 0)
+            return error.GlyphLoad;
+        const advance_26_6: i64 = face.handle.*.glyph.*.advance.x;
+        // Hinting rounds the advance to whole pixels; round anyway, so a font that bypasses it
+        // (FT_FACE_FLAG_HINTER off) still yields a whole pixel.
+        return @intCast(@divFloor(advance_26_6 + 32, 64));
+    }
+
+    fn setOutlineSize(face: *Face, size_64: u32) Error!void {
+        if (face.current == size_64) return;
+        // 72 dpi: one point is one pixel, so the char size is the pixel size in 26.6.
+        if (c.FT_Set_Char_Size(face.handle, 0, size_64, 72, 72) != 0) return error.GlyphLoad;
+        face.current = size_64;
+    }
+
     fn rasterizeOutline(face: *Face, glyph: u32, size_64: u32, bin: Bin, out: []u8) Error!Bitmap {
-        if (face.current != size_64) {
-            // 72 dpi: one point is one pixel, so the char size is the pixel size in 26.6.
-            if (c.FT_Set_Char_Size(face.handle, 0, size_64, 72, 72) != 0) return error.GlyphLoad;
-            face.current = size_64;
-        }
+        try face.setOutlineSize(size_64);
         if (c.FT_Load_Glyph(face.handle, glyph, c.FT_LOAD_TARGET_LIGHT | c.FT_LOAD_NO_BITMAP) != 0)
             return error.GlyphLoad;
         const slot = face.handle.*.glyph;

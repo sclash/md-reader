@@ -5,6 +5,7 @@ pub const fallback = @import("fallback.zig");
 pub const FaceMemo = fallback.FaceMemo;
 pub const hb = @import("hb.zig");
 pub const ShapeCache = @import("shape_cache.zig").ShapeCache;
+pub const AdvanceCache = @import("advance_cache.zig").AdvanceCache;
 pub const unibreak = @import("unibreak.zig");
 pub const FaceTable = @import("faces.zig").FaceTable;
 pub const itemize = @import("itemize.zig");
@@ -22,6 +23,7 @@ test {
     _ = fallback;
     _ = hb;
     _ = @import("shape_cache.zig");
+    _ = @import("advance_cache.zig");
     _ = unibreak;
     _ = @import("faces.zig");
     _ = itemize;

@@ -86,6 +86,28 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         perByte(subpixel_ns, bytes),
         (@as(f64, @floatFromInt(whole_ns)) - @as(f64, @floatFromInt(subpixel_ns))) / @as(f64, @floatFromInt(glyphs)),
     }));
+    // Hinted advances (ADR-031): the same 1× layout with the advance cache emptied first, so every
+    // distinct (face, size, glyph) loads a hinted glyph once: what a cold start pays.
+    const misses_before = system.advances.stats.misses;
+    const cold_advances_ns = try median(io, ColdAdvances{ .layout = &stage });
+    const misses = (system.advances.stats.misses - misses_before) / passes;
+    const fill_ns = @as(f64, @floatFromInt(cold_advances_ns)) - @as(f64, @floatFromInt(whole_ns));
+    try row(out, "layout, 1× with hinted advances cold", ms(cold_advances_ns), "ms", try note(arena, "{d} misses: +{d:.2} ms, {d:.2} µs per miss", .{
+        misses, fill_ns / 1e6, fill_ns / 1e3 / @as(f64, @floatFromInt(@max(misses, 1))),
+    }));
+    // The same with freshly opened faces: FreeType's autohinter computes each face's global
+    // metrics on its first hinted load. Faces reopen outside the timed span.
+    var fresh_samples: [passes]u64 = undefined;
+    for (&fresh_samples) |*sample| {
+        system.faces.deinit();
+        try system.faces.init(&system.set);
+        sample.* = try once(io, ColdAdvances{ .layout = &stage });
+    }
+    std.mem.sortUnstable(u64, &fresh_samples, {}, std.sort.asc(u64));
+    const fresh_ns = fresh_samples[passes / 2];
+    try row(out, "layout, 1× hinted cold, faces just opened", ms(fresh_ns), "ms", try note(arena, "+{d:.2} ms over warm faces", .{
+        (@as(f64, @floatFromInt(fresh_ns)) - @as(f64, @floatFromInt(cold_advances_ns))) / 1e6,
+    }));
     var spaces: Spaces = try .init(arena, &system);
     const spaces_ns = try median(io, &spaces);
     try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
@@ -223,6 +245,16 @@ const ShapeCached = struct {
             checksum +%= (try text.itemize.shapeWord(&system.shapes, &system.shaper, &system.faces, ref.paragraph, ref.word, stage.out)).len;
         }
         return checksum;
+    }
+};
+
+const ColdAdvances = struct {
+    layout: *Layout,
+
+    fn run(stage: ColdAdvances) !u64 {
+        assert(stage.layout.scale == 1);
+        stage.layout.system.advances.clear();
+        return stage.layout.run();
     }
 };
 

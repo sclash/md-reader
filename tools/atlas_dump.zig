@@ -45,9 +45,11 @@ pub fn main(init: std.process.Init) !void {
     defer shaper.deinit();
     var shapes: text.ShapeCache = try .init(.{});
     defer shapes.deinit();
+    var advances: text.AdvanceCache = try .init(.{});
+    defer advances.deinit();
     var glyphs: text.GlyphCache = try .init();
     defer glyphs.deinit();
-    const pipeline: text.lines.Pipeline = .{ .set = &set, .memo = &memo, .faces = &faces, .shaper = &shaper, .cache = &shapes };
+    const pipeline: text.lines.Pipeline = .{ .set = &set, .memo = &memo, .faces = &faces, .shaper = &shaper, .cache = &shapes, .advances = &advances };
     const body_font = faces.font(fonts.FontSet.primaryId(.body, .regular));
 
     // One layout per scale (each keeps its own buffers), then a canvas tall enough for all.

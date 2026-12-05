@@ -31,6 +31,10 @@ pub const glyph_atlas_entries: u32 = 32_768;
 /// fail with an explicit error instead of filling the atlas with one glyph.
 pub const glyph_bitmap_px_max: u32 = 512;
 pub const shape_cache_entries: u32 = 65_536;
+/// Hinted advances cached for 1× layout (ADR-031): one per (face, pixel size, glyph). A Latin
+/// document uses a few hundred (≈ 95 ASCII glyphs × the faces and sizes it shows); 8 k entries
+/// (128 KiB of slots) leave room for CJK text. A full cache clears itself (`AdvanceCache.put`).
+pub const hinted_advances_max: u32 = 8192;
 /// Distinct font faces mdr can name: 10 primaries (body and mono × 4 styles, emoji, math) plus
 /// fontconfig's trimmed fallback chain for the body stack (176 faces in the dev shell, 172 on a
 /// full NixOS desktop). Faces past the cap are dropped with a warning; what only they cover

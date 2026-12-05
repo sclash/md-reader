@@ -20,9 +20,9 @@
 //! intra-word opportunities in the 57 KB nixpkgs README has one).
 //!
 //! Units: advances and pen positions in 1/65536 px (`_16`, the precision HarfBuzz gives Chrome),
-//! summed exactly as integers. With `.whole_pixel` positioning each advance is rounded to whole
-//! pixels first (the nominal advance and the kerning separately), as Chrome does on Linux at a
-//! device scale ≤ 1 (ADR-022). Outputs in 1/64 px (`_64`). All physical pixels: the display scale
+//! summed exactly as integers. With `.whole_pixel` positioning each advance is whole pixels: the
+//! glyph's light-hinted advance (`AdvanceCache`, ADR-031) plus its kerning rounded on its own, as
+//! Chrome does on Linux at a device scale ≤ 1 (ADR-022). Outputs in 1/64 px (`_64`). All physical pixels: the display scale
 //! is already in the sizes and the width.
 //!
 //! Measured (`zig build bench`, ReleaseFast, the 57 KB README at 830 px): a warm re-layout costs
@@ -43,6 +43,7 @@ const itemize = @import("itemize.zig");
 const FaceMemo = @import("fallback.zig").FaceMemo;
 const FaceTable = @import("faces.zig").FaceTable;
 const ShapeCache = @import("shape_cache.zig").ShapeCache;
+const AdvanceCache = @import("advance_cache.zig").AdvanceCache;
 
 const assert = std.debug.assert;
 
@@ -210,6 +211,8 @@ pub const Pipeline = struct {
     faces: *FaceTable,
     shaper: *hb.Shaper,
     cache: *ShapeCache,
+    /// Hinted advances for whole-pixel positioning (ADR-031).
+    advances: *AdvanceCache,
 };
 
 /// Scratch and output for paragraphs of up to `text_bytes_max` bytes and `glyphs_max` glyphs,
@@ -546,7 +549,8 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
             const upem = font.upem;
             // Bitmap glyphs (colour emoji) sit on whole pixels at every scale (measured: Noto Color
             // Emoji is 31 px wide at 25 px in Chromium at 1.25×, not 31.13).
-            const word_positioning: Positioning = if (pipeline.set.face(word.face).bitmap) .whole_pixel else positioning;
+            const bitmap = pipeline.set.face(word.face).bitmap;
+            const word_positioning: Positioning = if (bitmap) .whole_pixel else positioning;
             for (shaped) |glyph| {
                 const cluster = span_start + word.start + glyph.cluster;
                 const invisible = invisibility(text[cluster..]);
@@ -577,12 +581,17 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                     const advance_16 = scale16(glyph.x_advance, upem, span.size_64);
                     pen_16 += switch (word_positioning) {
                         .subpixel => advance_16,
-                        // Chrome at 1×: the hinted (rounded) advance plus the kerning rounded on its
-                        // own. Reproduces 8 of 9 measured words exactly (ADR-022). The nominal advance
-                        // comes from the shape cache (a HarfBuzz lookup here cost ≈ 15 ns per glyph).
+                        // Chrome at 1×: the hinted advance plus the kerning rounded on its own
+                        // (ADR-022, ADR-031). The nominal advance comes from the shape cache (a
+                        // HarfBuzz lookup here cost ≈ 15 ns per glyph). Bitmap faces keep the
+                        // rounded nominal advance (they have no hinting).
                         .whole_pixel => blk: {
                             const nominal_16 = scale16(glyph.nominal_advance, upem, span.size_64);
-                            break :blk roundToPixel16(nominal_16) + roundToPixel16(advance_16 - nominal_16);
+                            const hinted_16 = if (bitmap)
+                                roundToPixel16(nominal_16)
+                            else
+                                hintedAdvance16(pipeline, word.face, glyph.id, span.size_64, nominal_16);
+                            break :blk hinted_16 + roundToPixel16(advance_16 - nominal_16);
                         },
                     };
                 }
@@ -801,6 +810,18 @@ fn isHardBreak(text: []const u8) bool {
     };
 }
 
+/// Chrome's advance before kerning at a device scale ≤ 1 (ADR-031): FreeType's light-hinted
+/// advance of `glyph` in `face` at `size_64`, in 1/65536 px, from the advance cache. A miss loads
+/// the glyph (≈ 2.5 µs); a glyph FreeType can't load keeps its rounded `nominal_16`.
+fn hintedAdvance16(pipeline: Pipeline, face: fonts.FaceId, glyph: u32, size_64: u32, nominal_16: i64) i64 {
+    const key: AdvanceCache.Key = .{ .glyph = @intCast(glyph), .size_64 = @intCast(size_64), .face = face };
+    if (pipeline.advances.get(key)) |advance_px| return @as(i64, advance_px) * 65536;
+    const advance_px: i32 = pipeline.faces.raster(face).hintedAdvance(glyph, size_64) catch
+        @intCast(@divExact(roundToPixel16(nominal_16), 65536));
+    pipeline.advances.put(key, advance_px);
+    return @as(i64, advance_px) * 65536;
+}
+
 /// To the nearest whole pixel (halves up), as FreeType rounds a hinted advance.
 fn roundToPixel16(value_16: i64) i64 {
     return @divFloor(value_16 + 32768, 65536) * 65536;
@@ -840,6 +861,7 @@ const Fixture = struct {
     faces: FaceTable,
     shaper: hb.Shaper,
     cache: ShapeCache,
+    advances: AdvanceCache,
     buffers: Buffers,
     /// `run`'s one span, kept for `pass`.
     body_span: [1]Span = undefined,
@@ -851,11 +873,13 @@ const Fixture = struct {
         try f.faces.init(&f.set);
         f.shaper = try .init();
         f.cache = try .init(.{});
+        f.advances = try .init(.{});
         f.buffers = try .init(testing.allocator, 1024, 2048);
     }
 
     fn deinit(f: *Fixture) void {
         f.buffers.deinit(testing.allocator);
+        f.advances.deinit();
         f.cache.deinit();
         f.shaper.deinit();
         f.faces.deinit();
@@ -864,7 +888,7 @@ const Fixture = struct {
     }
 
     fn pipeline(f: *Fixture) Pipeline {
-        return .{ .set = &f.set, .memo = &f.memo, .faces = &f.faces, .shaper = &f.shaper, .cache = &f.cache };
+        return .{ .set = &f.set, .memo = &f.memo, .faces = &f.faces, .shaper = &f.shaper, .cache = &f.cache, .advances = &f.advances };
     }
 
     fn strut(f: *Fixture) Strut {
@@ -1403,4 +1427,30 @@ test "positioning: whole pixels at 1× reproduce Chrome's widths, subpixels its 
         const sub_px = @as(f64, @floatFromInt(sub.glyphs[sub.glyphs.len - 1].x_64)) / 64;
         try testing.expectApproxEqAbs(subpixel_px, sub_px, tolerance_px);
     }
+}
+
+
+test "positioning: at 1× each glyph advances by its light-hinted advance, as Chrome's (ADR-031)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // Chromium 158 at 1×, Noto Sans 16 px, the step between 10 and 20 repeats of a letter (DESIGN
+    // §18): regular O and Q are 13 px where the rounded linear advance is 12, SemiBold t (a table
+    // header's) 7 where it is 6, ` 5. A repeated letter has no kerning, so the step between two of
+    // them is the advance.
+    const cases = [_]struct { []const u8, fonts.Style, i32 }{
+        .{ "OO", .regular, 13 }, .{ "QQ", .regular, 13 }, .{ "``", .regular, 5 }, .{ "tt", .bold, 7 },
+        // Unchanged by hinting: the rounded linear advance.
+        .{ "aa", .regular, 9 }, .{ "tt", .regular, 6 },
+    };
+    for (cases) |case| {
+        const text, const style, const advance_px = case;
+        const spans = [_]Span{.{ .end = @intCast(text.len), .format = .{ .family = .body, .style = style }, .size_64 = size_16px }};
+        const whole = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut(), .whole_pixel);
+        try testing.expectEqual(advance_px * 64, whole.glyphs[1].x_64 - whole.glyphs[0].x_64);
+    }
+    // Every distinct (face, size, glyph) was loaded once; the second layout only hit.
+    const misses = f.advances.stats.misses;
+    _ = try layout(f.pipeline(), &f.buffers, "OOQQ", &.{.{ .end = 4, .format = body, .size_64 = size_16px }}, unbounded, f.strut(), .whole_pixel);
+    try testing.expectEqual(misses, f.advances.stats.misses);
 }
