@@ -14,6 +14,7 @@ pub const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const schemeOf = @import("frame_state.zig").schemeOf;
+const CommandLine = @import("frame_state.zig").CommandLine;
 const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
 
@@ -21,6 +22,7 @@ const sdl = platform.sdl;
 const Gpu = platform.gpu.Gpu;
 const theme = style.theme;
 const log = std.log.scoped(.app);
+const title_default = "mdr";
 const assert = std.debug.assert;
 
 pub const Options = struct {
@@ -98,7 +100,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         try sdl.init();
         defer sdl.deinit();
         phases.mark("SDL_Init");
-        const window = try sdl.Window.create("mdr", sdl.Window.size_default.width, sdl.Window.size_default.height);
+        const window = try sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height);
         defer window.destroy();
         phases.mark("window");
         // Text setup, reading, layout and the first screen's glyphs run on a worker while this
@@ -344,12 +346,14 @@ fn runWindow(
     defer renderer.destroy();
     phases.mark("pipeline");
 
+    const system_scheme = schemeOf(sdl.systemTheme());
     var state: FrameState = .{
         .window = window,
         .size = try window.sizePx(),
         .scale = window.displayScale(),
         .mode = options.theme_mode,
-        .scheme = theme.resolve(options.theme_mode, schemeOf(sdl.systemTheme())),
+        .system_scheme = system_scheme,
+        .scheme = theme.resolve(options.theme_mode, system_scheme),
     };
     log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, {d}x{d} px, scale {d}, {t}", .{
         NarrowingFormat{ .narrowing = narrowing }, sdl.videoDriver(),
@@ -382,12 +386,25 @@ fn runWindow(
         state.apply(try sdl.waitEvent());
         while (sdl.pollEvent()) |event| state.apply(event);
         if (state.quit) return;
+        if (state.command_error) |err| log.warn("command line: {t}", .{err});
+        state.command_error = null;
+        if (state.title_dirty) showCommandLine(window, state.command_line);
+        state.title_dirty = false;
+        if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
             log.debug("now {d}x{d} px, scale {d}, {t}", .{
                 state.size.width_px, state.size.height_px, state.scale, state.scheme,
             });
         }
     }
+}
+
+/// M2's blind command line is echoed in the window title ("mdr — :set bg=dar") until M4 draws it.
+fn showCommandLine(window: sdl.Window, command_line: ?CommandLine) void {
+    var title: [limits.command_line_bytes_max + 16]u8 = undefined;
+    const line = command_line orelse return window.setTitle(title_default);
+    const shown = std.mem.printSentinel(&title, "{s} — :{s}", .{ title_default, line.text() }, 0) catch unreachable; // Sized for the longest line.
+    window.setTitle(shown);
 }
 
 /// The whole document in one offscreen frame, read back and written as a PNG (DESIGN §7).

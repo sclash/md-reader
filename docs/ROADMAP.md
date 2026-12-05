@@ -3,8 +3,8 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 "Runtime theme switching", in a fresh session; then spec structure tests, filling §18, and the M2
-review. Task 5 (5a–5f) is done (5f: ADR-031, 1× hinted advances). The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
+**Next up:** M2 "Spec structure tests (CommonMark + GFM)", in a fresh session; then filling §18 and the M2
+review. Tasks 5 (5a–5f) and runtime theme switching (`:set bg=`, DESIGN §10) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
 GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
 and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then
@@ -328,7 +328,20 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
         2.46–2.52 ms (noise); cold start 47.7 → 52.6 ms: the startup worker's layout pays 486 misses (+1.5 ms) and ≈
         5.3 ms of FreeType's per-face hinting setup (new bench rows); the user accepted it (budget 100 ms).
         ReleaseSmall 638 824 B (+720).*
-- [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
+- [x] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
+      *Done (DESIGN §10). The user chose a blind `:` line (recommended) and asked Claude to write `setMode`.
+      `src/vim/command.zig` (new `vim` module: pure `parse`, `se`/`background` spellings, named errors, fuzzed),
+      `FrameState.setMode` + `system_scheme` (the desktop's last report, kept while pinned: `:set bg=system`
+      needs no SDL call), `FrameState.command_line` (`limits.command_line_bytes_max` = 64; past it the key is
+      dropped and logged), title echo (`sdl.Window.setTitle`). Measured live under Hyprland: SDL3 key events
+      carry the *unshifted* keycode (Shift+`;` → `';'`, mod 0x3), so `KeyPress.char` (`SDL_GetKeyFromScancode`
+      with the event's modifiers) is what the command line reads. `wtype` can't produce shifted characters
+      (its uploaded keymap has one level per key), so the user typed `:` by hand: the line opened, the
+      letters and Enter (sent by `wtype`) switched the page to light. With no title bars on Hyprland the echo is
+      invisible, so the user also chose to bind `<leader>t` now (§17 cycle; checked live: system → dark draws no
+      frame on a dark desktop, → light redraws, → system goes back to dark). A switch
+      is one redraw (no layout, no atlas upload); bench unchanged (cold start 50.4 ms, 4K scroll frame 0.19 ms
+      p50), goldens 54/54 unchanged (headless doesn't take this path), ReleaseSmall 642 200 B (+3 376).*
 - [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
       overrides, DESIGN §16). Fill DESIGN §18.
 
@@ -356,7 +369,7 @@ edited block visible · deleting the file shows the "deleted" state.
 - [ ] Caret mode, charwise/linewise visual, yank (per DESIGN §17), clipboard + primary selection.
 - [ ] Doc/View/Tab/Window model. `gt gT :e :tabnew :win :b :bn :bp :ls :q :qa`. Tab bar, status line.
 - [ ] Links: anchors + jumplist, local `.md` (same view / `F` new tab), external links via xdg-open.
-- [ ] Marks, `gO` outline, zoom, `za`, theme toggle key (DESIGN §17).
+- [ ] Marks, `gO` outline, zoom, `za`, theme toggle key (DESIGN §17; `<leader>t` is bound since M2, re-home it).
 
 **Exit:** Machine tests green · input handling does zero allocations (asserted) · manual checklist passes: open 3 docs
 in tabs and 2 windows, follow links in both directions, select a paragraph across lines and paste it elsewhere,

@@ -128,6 +128,11 @@ pub const Window = struct {
         return .{ .width_px = clampToU32(width), .height_px = clampToU32(height) };
     }
 
+    /// Best effort: a failed title change is logged, nothing else depends on it.
+    pub fn setTitle(window: Window, title: [:0]const u8) void {
+        if (!c.SDL_SetWindowTitle(handleOf(window), title.ptr)) logError("SDL_SetWindowTitle");
+    }
+
     /// Content scale: physical pixels per CSS pixel (1.0, 1.25, 2.0, …). Includes fractional scale.
     pub fn displayScale(window: Window) f32 {
         return displayScaleOf(handleOf(window));
@@ -173,10 +178,12 @@ pub fn systemTheme() SystemTheme {
 pub const WindowSize = struct { window: Window, size: SizePx };
 pub const WindowScale = struct { window: Window, scale: f32 };
 
-/// A key press in a window. `keycode` is SDL's layout-dependent key code (a Unicode codepoint for
-/// character keys: `'j'`); with `shift` held SDL may report the shifted character (`'G'`).
-/// M1's temporary scroll keys read it; M4's vim machine replaces this with text input.
-pub const KeyPress = struct { window: Window, keycode: u32, shift: bool, repeat: bool };
+/// A key press in a window. `keycode` is SDL's layout-dependent key code without modifiers (a
+/// Unicode codepoint for character keys: Shift+`;` arrives as `';'` with `shift`, measured on
+/// Wayland). `char` is what the key types with the current modifiers on the current layout
+/// (`':'` for Shift+`;` on US, Shift+`.` on Italian), for M2's command line. M1's temporary
+/// scroll keys read `keycode`; M4's vim machine replaces both with text input.
+pub const KeyPress = struct { window: Window, keycode: u32, char: u32, shift: bool, repeat: bool };
 
 /// The events mdr reacts to, as plain Zig values. Anything that needs a follow-up query
 /// (scale, theme) is resolved here, so the control plane can fold events with a pure function.
@@ -223,6 +230,7 @@ fn translate(raw: *const c.SDL_Event) Event {
             return .{ .key_press = .{
                 .window = .{ .id = raw.key.windowID },
                 .keycode = raw.key.key,
+                .char = c.SDL_GetKeyFromScancode(raw.key.scancode, raw.key.mod, false),
                 .shift = raw.key.mod & c.SDL_KMOD_SHIFT != 0,
                 .repeat = raw.key.repeat,
             } };

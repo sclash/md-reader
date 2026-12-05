@@ -28,6 +28,8 @@ const Modules = struct {
     text: *std.Build.Module,
     /// Data plane: theme tokens and typography. Pure, imports nothing of ours.
     style: *std.Build.Module,
+    /// Control-plane input: the pure key → command machine and command-line parser. Imports `style`.
+    vim: *std.Build.Module,
     /// Data plane: draw lists, glyph quads and PNG output. Pure; GPU submission lives in `platform`.
     render: *std.Build.Module,
     /// Data plane: block layout (M1: the plain-text stand-in, DESIGN §6).
@@ -68,6 +70,7 @@ pub fn build(b: *std.Build) void {
         .{ "style", mods.style },
         .{ "render", mods.render },
         .{ "layout", mods.layout },
+        .{ "vim", mods.vim },
         .{ "app", mods.app },
         .{ "main", mods.main },
     };
@@ -303,6 +306,13 @@ fn createModules(
     });
     // SPIR-V embedded with `@embedFile("<name>")`: each anonymous import's root is a generated .spv.
     for (shaders.names, shaders.spirv) |name, spirv| platform.addAnonymousImport(name, .{ .root_source_file = spirv });
+    const vim = b.createModule(.{
+        .root_source_file = b.path("src/vim/vim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "style", .module = style }},
+    });
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/app.zig"),
         .target = target,
@@ -319,6 +329,7 @@ fn createModules(
             .{ .name = "md", .module = md },
             .{ .name = "text", .module = text },
             .{ .name = "layout", .module = layout },
+            .{ .name = "vim", .module = vim },
         },
     });
     const main = b.createModule(.{
@@ -343,6 +354,7 @@ fn createModules(
         .fonts = fonts,
         .text = text,
         .style = style,
+        .vim = vim,
         .render = render,
         .layout = layout,
         .app = app,

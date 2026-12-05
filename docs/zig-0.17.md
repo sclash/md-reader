@@ -146,6 +146,9 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `resize(ctx, memory, alignment, new_len, ret_addr) bool`, `remap(…same…) ?[*]u8`,
   `free(ctx, memory, alignment, ret_addr) void`. Helpers `Allocator.noResize/noRemap/noFree`.
 - **[src]** `std.Random.DefaultPrng.init(seed)`, `.random().uintLessThan(T, n)`.
+- **[src]** `std.fmt.bufPrint` / `bufPrintSentinel` are deprecated wrappers (fmt.zig:599-611) for
+  `std.mem.print(buf, fmt, args) PrintError![]u8` and `std.mem.printSentinel(buf, fmt, args, comptime
+  sentinel: u8) PrintError![:sentinel]u8` (mem.zig:5272). `{t}` formats an error or enum tag name.
 
 ## Unicode, enums, vectors, benchmarks
 - **[src]** `std.unicode.utf8Encode(c: u21, out: []u8) error{ Utf8CannotEncodeSurrogateHalf,

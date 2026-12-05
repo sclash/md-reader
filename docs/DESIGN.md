@@ -729,7 +729,18 @@ Modes: `system` (default), `light`, `dark`. At startup, `SDL_GetSystemTheme()`; 
 `SDL_EVENT_SYSTEM_THEME_CHANGED`. On Linux SDL reads the xdg-desktop-portal `org.freedesktop.appearance
 color-scheme` over D-Bus. Verified in M0: on the dev machine the portal answers 1 and SDL reports dark at startup
 (a live switch is checked by hand, see ROADMAP M0). If SDL reports unknown → light. A pinned mode ignores theme
-events. Switching back to `system` (M4) asks `SDL_GetSystemTheme()` again, which returns SDL's cached value.
+events for drawing but still records them (`FrameState.system_scheme`), so switching back to `system` resolves
+without an SDL call from the pure policy (`FrameState.setMode`). A switch only redraws: layout is cached by width
+and scale and never reads colours, the atlases hold colourless masks (and emoji), so it costs one frame like a
+scroll (≈ 0.2 ms CPU at 4K, M1 frame bench). Runtime switching (M2): `:set bg=dark|light|system` (also `se`,
+`background`) through a blind command line until M4 draws one: `:` opens it, Enter runs it, Esc cancels,
+Backspace on an empty line closes it, the window title echoes it ("mdr — :set bg=dar"), and an error is logged
+(`vim/command.zig` parses; M4 keeps the parser). `:` is matched by the character the key types
+(`KeyPress.char` = `SDL_GetKeyFromScancode(scancode, mod, false)`): SDL3's key events carry the unshifted
+keycode (Shift+`;` arrives as `;` with Shift held, measured on Wayland), and the shifted key differs by layout.
+The title is the only echo, and Hyprland draws no title bars, so the line is effectively blind until M4 draws
+it; `<leader>t` (§17) was therefore bound in M2 too (the user's choice): `pending_leader`, then `t` cycles the mode,
+and any other key cancels the leader.
 Tokens (`src/style/theme.zig`, `theme.tokens(scheme)`): all 50 colours github-markdown-css 5.9.0 defines
 per scheme: 20 UI colours (`bg_*`, `fg_*`, `border_*`, `focus_outline`, incl. the alert pairs) and the 30-colour
 prettylights syntax palette (`syntax.*`). Names mirror the CSS custom properties; a test checks every value

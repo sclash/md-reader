@@ -15,6 +15,12 @@ pub const tabs_per_window_max: u32 = 64;
 /// Larger files are refused with a message.
 pub const doc_bytes_max: u64 = 32 * MiB;
 
+// Input.
+/// Bytes typed after `:`. The longest M2 command is `set background=system` (21 B); M4's `:e
+/// {path}` gets tab completion, so long paths aren't typed in full. A key past the limit is
+/// dropped and logged; the window title still shows what was kept.
+pub const command_line_bytes_max: u32 = 64;
+
 // Live update.
 pub const ipc_clients_max: u32 = 16;
 /// Ring capacities must be powers of two (index = position & mask).
