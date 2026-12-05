@@ -129,8 +129,14 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
         const laid = document.laid[index];
         const top_64 = origin_y_64 + laid.top_64;
         if (top_64 >= bottom_64) break;
+        // A table's rects are clipped to its box: one draw segment for the run of them.
+        var rect_clip: u32 = layout.document.Text.no_clip;
         for (document.rects[laid.rect_start..laid.rect_end]) |rect| {
             assert(@intFromEnum(rect.fill) < colors.len);
+            if (rect.clip != rect_clip) {
+                try target.list.setClip(if (rect.clip == layout.document.Text.no_clip) null else snapClip(document.clips[rect.clip], origin_x_64, top_64));
+                rect_clip = rect.clip;
+            }
             const x0 = roundDiv64(origin_x_64 + rect.x_64);
             const y0 = roundDiv64(top_64 + rect.y_64);
             const x1 = roundDiv64(origin_x_64 + rect.x_64 + rect.width_64);
@@ -169,6 +175,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 }, rect.shape.octicon().?, colors[@intFromEnum(rect.fill)]),
             }
         }
+        if (rect_clip != layout.document.Text.no_clip) try target.list.setClip(null);
         for (laid.text_start..laid.text_end) |text_index| {
             const t = document.texts[text_index];
             const clipped = t.clip != layout.document.Text.no_clip;

@@ -16,3 +16,10 @@ A footnote with two paragraphs[^long] and one that ends with a code block[^code]
     ```
     code in a footnote
     ```
+
+A footnote with a bullet list[^list].
+
+[^list]: A footnote with a list:
+
+    - first item
+    - second item with more words

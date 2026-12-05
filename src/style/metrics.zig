@@ -153,6 +153,10 @@ pub const footnotes = struct {
     pub const size_px = 12;
     pub const rule_px = 1;
     pub const list_indent_px = 16;
+    /// `.footnotes ol ul`: an inline-block (shrink-wrapped, its margins never collapse), indented
+    /// and pushed down 1rem.
+    pub const bullet_list_indent_px = 16;
+    pub const bullet_list_margin_top_px = 16;
 };
 
 /// `fg_accent`.
@@ -270,6 +274,9 @@ const transcribed = [_][2][]const u8{
     .{ ".markdown-body .footnotes", "color: var(--fgColor-muted)" },
     .{ ".markdown-body .footnotes", "border-top: 1px solid var(--borderColor-default)" },
     .{ ".markdown-body .footnotes ol", "padding-left: var(--base-size-16)" },
+    .{ ".markdown-body .footnotes ol ul", "display: inline-block" },
+    .{ ".markdown-body .footnotes ol ul", "padding-left: var(--base-size-16)" },
+    .{ ".markdown-body .footnotes ol ul", "margin-top: var(--base-size-16)" },
     .{ ".markdown-body [data-footnote-ref]::before", "content: \"[\"" },
     .{ ".markdown-body [data-footnote-ref]::after", "content: \"]\"" },
     .{ ".markdown-body a", "color: var(--fgColor-accent)" },

@@ -294,6 +294,26 @@ pub fn layout(
     strut: Strut,
     positioning: Positioning,
 ) Error!Paragraph {
+    return layoutWith(pipeline, buffers, text, spans, width_64, strut, positioning, .{});
+}
+
+pub const Options = struct {
+    /// `word-wrap: break-word`'s fallback: a word wider than the line breaks between graphemes.
+    /// CSS leaves it out of min-content sizes (a table column's), so measuring turns it off.
+    break_word: bool = true,
+};
+
+/// `layout`, with `options`.
+pub fn layoutWith(
+    pipeline: Pipeline,
+    buffers: *Buffers,
+    text: []const u8,
+    spans: []const Span,
+    width_64: i32,
+    strut: Strut,
+    positioning: Positioning,
+    options: Options,
+) Error!Paragraph {
     assert(text.len > 0 and text.len <= buffers.graphemes.len);
     assert(spans.len > 0 and spans[spans.len - 1].end == text.len);
     assert(width_64 > 0);
@@ -309,6 +329,7 @@ pub fn layout(
         .line_breaks = buffers.line_breaks[0..text.len],
         .spans = spans,
         .width_16 = @as(i64, width_64) * 1024,
+        .break_word = options.break_word,
     };
     var line_count: u32 = 0;
     var run_count: u32 = 0;
@@ -353,6 +374,37 @@ pub fn layout(
         .lines = buffers.lines[0..line_count],
         .height_64 = @intCast(top_64),
     };
+}
+
+/// The inline size of `line` (Blink's line box contents): from the line's left edge to the end of
+/// its last visible run, that run's end padding included (an inline box's). A table column's
+/// min/max-content sizes are the widest lines of its cells laid out narrow and unbounded.
+pub fn lineInlineSize(paragraph: Paragraph, line: Line) i32 {
+    var right_64: i32 = 0;
+    for (paragraph.runs[line.run_start..line.run_end]) |run| {
+        if (run.width_64 == 0 and run.inset_start_64 == 0 and run.inset_end_64 == 0) continue;
+        right_64 = @max(right_64, run.x_64 + run.width_64 + run.inset_end_64);
+    }
+    assert(right_64 >= 0);
+    return right_64;
+}
+
+pub const Align = enum { start, center, end };
+
+/// CSS `text-align` on a laid-out paragraph `width_64` wide: moves each line's glyphs, runs and
+/// text extent by the free space (`center`: half of it, truncated to 1/64 px as Blink divides a
+/// LayoutUnit). A line wider than the box stays at the start (Blink's "safe" alignment for LTR).
+pub fn alignLines(buffers: *Buffers, paragraph: Paragraph, width_64: i32, alignment: Align) void {
+    assert(width_64 >= 0);
+    if (alignment == .start) return;
+    for (paragraph.lines, 0..) |line, line_index| {
+        const free_64 = width_64 - lineInlineSize(paragraph, line);
+        if (free_64 <= 0) continue;
+        const shift_64 = if (alignment == .center) @divTrunc(free_64, 2) else free_64;
+        for (buffers.glyphs[line.glyph_start..line.glyph_end]) |*glyph| glyph.x_64 += shift_64;
+        for (buffers.runs[line.run_start..line.run_end]) |*run| run.x_64 += shift_64;
+        buffers.lines[line_index].x_64 += shift_64;
+    }
 }
 
 /// A vertical extent around a baseline.
@@ -617,6 +669,7 @@ const Pass = struct {
     line_breaks: []const unibreak.LineBreak,
     spans: []const Span,
     width_16: i64,
+    break_word: bool,
 
     fn cutBefore(pass: *const Pass, glyph: u32) Cut {
         assert(glyph > 0 and glyph <= pass.glyphs.len);
@@ -708,7 +761,7 @@ const Pass = struct {
         while (glyph <= pass.glyphs.len) : (glyph += 1) {
             if (!pass.hangs[glyph - 1]) visible_end = glyph;
             const cut = pass.cutBefore(glyph);
-            if (cut == .none) continue;
+            if (cut == .none or (cut == .grapheme and !pass.break_word)) continue;
             if (pass.pen_16[visible_end] - pass.pen_16[start] > pass.width_16) return last_allow orelse last_fit orelse glyph;
             switch (cut) {
                 .none => unreachable,
@@ -836,6 +889,7 @@ const Fixture = struct {
             .line_breaks = f.buffers.line_breaks[0..text.len],
             .spans = &f.body_span,
             .width_16 = @as(i64, width_64) * 1024,
+            .break_word = true,
         };
     }
 };
@@ -916,6 +970,39 @@ test "layout: an overlong word breaks at grapheme boundaries, only when nothing 
     const narrow = try f.run("de\u{0301}", 64);
     try expectLines("de\u{0301}", narrow, &.{ "d", "e\u{0301}" });
     try testing.expect(narrow.lines[0].width_64 > 64);
+}
+
+test "layoutWith: without break-word a line ends only at opportunities (min-content), whole words overflow" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "ab abcdefghijkl x";
+    f.body_span = .{.{ .end = @intCast(text.len), .format = body, .size_64 = size_16px }};
+    const narrow = try layoutWith(f.pipeline(), &f.buffers, text, &f.body_span, 1, f.strut(), .subpixel, .{ .break_word = false });
+    try expectLines(text, narrow, &.{ "ab ", "abcdefghijkl ", "x" });
+    // The widest line is the column's min-content size: the longest word, its hanging space left out.
+    var widest_64: i32 = 0;
+    for (narrow.lines) |line| widest_64 = @max(widest_64, lineInlineSize(narrow, line));
+    const word = try f.run("abcdefghijkl", unbounded);
+    try testing.expectEqual(word.lines[0].width_64, widest_64);
+}
+
+test "alignLines: centre halves the free space (truncated to 1/64 px), end takes it all, wide lines stay" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "ab abcdefghijkl";
+    const paragraph = try f.run(text, unbounded);
+    const width_64 = lineInlineSize(paragraph, paragraph.lines[0]);
+    const x_before = paragraph.glyphs[0].x_64;
+    alignLines(&f.buffers, paragraph, width_64 + 101, .center);
+    try testing.expectEqual(x_before + 50, paragraph.glyphs[0].x_64);
+    try testing.expectEqual(@as(i32, 50), paragraph.lines[0].x_64);
+    alignLines(&f.buffers, paragraph, width_64 + 101 + 50, .end); // 101 + 50 free, 50 already taken
+    try testing.expectEqual(x_before + 151, paragraph.glyphs[0].x_64);
+    // A line wider than the box stays where it is (Blink's safe alignment, LTR).
+    alignLines(&f.buffers, paragraph, 64, .center);
+    try testing.expectEqual(x_before + 151, paragraph.glyphs[0].x_64);
 }
 
 test "layout: hard breaks end lines and hide their glyph" {

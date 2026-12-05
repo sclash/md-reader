@@ -80,6 +80,13 @@ pub const Style = struct {
     /// `white-space: pre` (a code block): spaces, tabs and line feeds kept, no wrapping (the
     /// caller lays it out unbounded), tab stops every `tab-size` spaces.
     preformatted: bool = false,
+    /// CSS `text-align` (a table cell's: `th` centred, or the column's GFM alignment).
+    text_align: lines.Align = .start,
+    /// An inline-block laid out elsewhere that starts the text (a footnote's bullet list, before
+    /// its back-links): an atomic span its margin box wide, `box` around its last baseline.
+    leading_box: ?LeadingBox = null,
+
+    pub const LeadingBox = struct { advance_64: i32, box: lines.Strut };
 };
 
 /// Upper bound of the bytes `assemble` writes for `block`, from its runs alone.
@@ -153,10 +160,11 @@ pub const Info = struct {
 const backlink_arrow = "\u{21A9}";
 
 /// Bytes `assemble` writes for `count` back-links: a space and the arrow each, and from the second
-/// on its number (`↩<sup>2</sup>`).
+/// on its number (`↩<sup>2</sup>`), and the placeholder of a leading box (`Style.leading_box`).
 pub fn backlinkBytesMax(count: u32) u32 {
     const per_link: u32 = 1 + backlink_arrow.len + 10;
-    return count * per_link;
+    if (count == 0) return 0;
+    return count * per_link + @as(u32, lines.Span.atomic_text.len);
 }
 
 /// Scratch for one leaf block's text and spans, sized by `bytesMax` of the largest block.
@@ -185,6 +193,16 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
     assert(scratch.text.len >= bytesMax(doc, block) + backlinkBytesMax(backlinks));
     var collapse: Collapse = .{};
     var span_count: u32 = 0;
+    if (s.leading_box) |leading| {
+        // Like a checkbox: a placeholder, and the white space after it doesn't collapse.
+        collapse.raw(scratch.text, lines.Span.atomic_text);
+        var span = plainSpan(s, u, s.paint, collapse.len, .{});
+        span.span.box = leading.box;
+        span.span.atomic_advance_64 = leading.advance_64;
+        scratch.spans[span_count] = span.span;
+        scratch.infos[span_count] = span.info;
+        span_count += 1;
+    }
     for (block.run_start..block.run_start + block.run_len) |index| {
         const run = doc.runs.get(index);
         const start = collapse.len;

@@ -269,7 +269,7 @@ fn createModules(
     });
     // Test-only: each fixture and Chromium's boxes for it at 1×, 1.25× and 2×, imported as
     // "<name>.md" and "<name>@<scale>x.boxes" (src/layout/layout_test.zig).
-    for ([_][]const u8{ "m2-blocks", "m2-inline", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes" }) |name| {
+    for ([_][]const u8{ "m2-blocks", "m2-inline", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables" }) |name| {
         const md_name = b.fmt("{s}.md", .{name});
         layout.addAnonymousImport(md_name, .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{md_name})) });
         for ([_][]const u8{ "1", "1.25", "2" }) |scale| {

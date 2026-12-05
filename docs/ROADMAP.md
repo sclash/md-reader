@@ -3,22 +3,19 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 task 5e (tables, then lists in footnotes), in a fresh session. 5a–5d are done (5d: ADR-029; code
-blocks clipped by scissor segments: `layout.document.Clip`, `DrawList.setClip`; alerts with Medium titles and octicons
-from `text/octicons.zig`; footnotes as an IR `footnotes` section around a synthetic list). The check loop for every
-sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width 900·S fixture.md > tests/reference/<name>@Sx.boxes`
-(inside `nix develop`), add its name to `build.zig`'s fixture list and a one-line `expectFixture` test in
-`src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then goldens and a pixel diff against a Chromium
-screenshot of `tools/gh-reference.sh`'s page. Blink's source: `curl
-https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. For 5e: a table is a scroll
-container like a `pre` (`clipTexts` sets a `Clip`; cell rects and borders then need the clip too: give `Rect` a clip
-index or draw a table's rects inside its segment); header cells are centred (UA `th`); the cell paints are
-`bg_default`/`bg_muted` (zebra) and `border_default`. **Open finding for the user (fidelity, M1 text pipeline, not yet
-asked):** Chrome on Linux picks other system-fallback faces for some symbols in body text (`→`, `∑`: a 10 px monospace
-face; we pick 16/14 px faces) and rounds the advances of CFF-outline fallback faces to whole pixels (Noto Sans Math `✓`
-at 1.25×, Noto Sans CJK in code at 2×); DESIGN §18 has the numbers; deciding needs Skia's FreeType advance rule and
-Chrome's `font_fallback_linux.cc` query read first. Still open: headless renders stop at 16 384 px (tiling); M3 items
-(CJK first-scroll rasterisation, FIFO document path, cmark extension registration before workers).
+**Next up:** M2 task 5f (1× hinted advances, DESIGN §18 "1× advances"), in a fresh session; then the rest of M2
+(runtime theme switching, spec structure tests, filling §18) and the M2 review. 5a–5e are done (5e: ADR-030, tables and
+a footnote's bullet list). The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
+900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
+GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
+and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then
+goldens and a pixel diff against a Chromium screenshot of `tools/gh-reference.sh`'s page. Blink's source: `curl
+https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. For 5f: Skia on Linux at 1× takes
+`FT_Load_Glyph(FT_LOAD_TARGET_LIGHT)`'s `advance.x` (whole px); HarfBuzz's own advances (and `FT_Get_Advance`, 19 ns)
+are linear; a sub-font can't help (it asks its parent, already rounded). Still open: a nested bullet list in a
+footnote's tight item (§18); the M1 fallback-face finding (§18: `→`, `∑`, CFF advances); headless renders stop at
+16 384 px (tiling); M3 items (CJK first-scroll rasterisation, FIFO document path, cmark extension registration before
+workers).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -300,10 +297,30 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
         ReleaseSmall 629 496 B (+18 800). New tests: tabAdvance + Chromium tab widths, line breaks after LF, draw segments
         (2), octicon outlines (2), the medium face, the emoji face in body fallback, the section key, three fixtures at
         3 scales. Goldens: 18 added, `m2-inline`'s 6 changed (footnotes section), inspected; the other 24 unchanged.*
-  - [ ] 5e. Tables: auto layout (min/max-content per column), horizontal scroll, zebra rows, borders, centred
+  - [x] 5e. Tables: auto layout (min/max-content per column), horizontal scroll, zebra rows, borders, centred
         headers. Also a bullet list in a footnote (`.footnotes ol ul`: an inline-block, shrink-wrapped, `margin-top:
         1rem`, the back-link beside its last line), which needs the same max-content widths: add the case back to
         `m2-footnotes.md`.
+        *Done (ADR-030). Measured first: Chromium's boxes for `m2-tables.md` at 1×, 1.25×, 2× (`chrome_boxes.js` looks
+        through `markdown-accessiblity-table`/`thead`/`tbody`), Blink's table code read by a lookup agent. The user had
+        Claude write `table.distribute` (Blink's truncation and remainder rule, pinned by tests). Tables: cells measured
+        (`lines.layoutWith` without `break-word`, `lineInlineSize`), Blink's widths and distribution, collapsed borders
+        halved, `th`/GFM alignment (`lines.alignLines`), `vertical-align: middle`, zebra rows, grid lines, the box a
+        scroll container that clips its rects too (`Rect.clip`). Footnote bullet list: an inline-block
+        (`layoutInlineBlock`, `maxContent`, `Style.leading_box` for the back-links on its last baseline). Fixed on the
+        way: min-content measuring cut words at graphemes (`lineEnd` checked the overflow before skipping grapheme cuts
+        when `break_word` is off). Found and measured, left for 5f (user's choice): Chrome's 1× advances are FreeType's
+        light-hinted ones (DESIGN §18), so `m2-tables` is compared at 1.25× (every line exact) and 2× (one width 1/64
+        px) only; `m2-footnotes` with the list matches at all three. A hostile document (tables in lists, quotes and
+        footnotes, 200 columns, a 3000-letter word, header-only) renders at 3 scales in Debug and matches Chromium at 1×
+        except the nested-list case in §18. Bench: warm README layout 2.32 ms (5d: 2.52; the README has no tables), frame
+        p99 ≤ 0.53 ms, 0 allocations, cold start 46.1 ms; ReleaseSmall 638 104 B (+8 608). New tests: distribution and
+        widths (2), min-content without break-word, alignment, the tables fixture at 2 scales, footnotes at 3. Goldens:
+        `m2-tables` added (6), `m2-footnotes` changed (6, list added), inspected; the other 42 unchanged.*
+  - [ ] 5f. 1× advances as Chrome's: FreeType's light-hinted advance per (face, size, glyph) in a bounded cache, filled
+        once per glyph and size (2.5 µs per `FT_Load_Glyph`, measured), amending ADR-022 (DESIGN §18 has the measured
+        glyphs). Then compare `m2-tables` at 1× again (`expectFixtureAt(..., true)`) and re-run every fixture: expect
+        the 1× goldens of text with `O`, `Q`, semibold `t` to change. Bench the cold start and warm layout (A/B).
 - [ ] Runtime theme switching (system/light/dark) + `:set bg=` (temporary, until M4's command line).
 - [ ] Spec structure tests (CommonMark + GFM). Golden fixtures. `tools/gh-reference.sh` (pinned CSS + the ADR-025
       overrides, DESIGN §16). Fill DESIGN §18.

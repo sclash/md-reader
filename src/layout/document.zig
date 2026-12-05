@@ -30,6 +30,7 @@ const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
 const fragments = @import("fragments.zig");
 const marker = @import("marker.zig");
+const table = @import("table.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
@@ -71,6 +72,9 @@ pub const Rect = struct {
     border_64: i32 = 0,
     border_paint: Paint = .border_default,
     shape: Shape = .box,
+    /// The scroll container that clips it (`Document.clips`), or `Text.no_clip`: a table's
+    /// backgrounds, borders and inline rects.
+    clip: u32 = Text.no_clip,
 };
 
 pub const Shape = enum(u8) {
@@ -206,6 +210,12 @@ pub const Document = struct {
     fragments: []Fragment,
     clips: []Clip,
     laid: []Laid,
+    /// Table scratch, one entry per column of the widest table (`Sizes.columns`; marks one more).
+    column_mins: []i32,
+    column_maxes: []i32,
+    column_widths: []i32,
+    cell_heights: []i32,
+    cell_marks: []Counts,
     /// The share of `rects` inline boxes may take (`Sizes.rectsMax`).
     inline_rects_max: u32,
     counts: Counts = .{},
@@ -256,6 +266,11 @@ pub const Document = struct {
             .clips = allocator.alloc(Clip, sizes.clips) catch return error.ArenaCapacity,
             .inline_rects_max = @intCast(3 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
+            .column_mins = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
+            .column_maxes = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
+            .column_widths = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
+            .cell_heights = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
+            .cell_marks = allocator.alloc(Counts, sizes.columns + 1) catch return error.ArenaCapacity,
         };
         document.arena = arena;
         return document;
@@ -386,6 +401,7 @@ const Context = struct {
         const document = ctx.document;
         const doc = ctx.doc;
         const block = doc.blocks.get(index);
+        if (block.kind == .table) return ctx.layoutTable(index, x_64, y_64, width_64, inherited, depth);
         const s = ctx.boxStyle(index, inherited);
         const box_slot = document.counts.boxes;
         document.counts.boxes += 1;
@@ -441,9 +457,23 @@ const Context = struct {
             previous_bottom_64 = ctx.units.length(metrics.block.margin_bottom_px);
         }
         var ordinal: u32 = 0;
+        var backlinks_laid = false;
         var child = doc.blocks.items(.first_child)[parent];
         while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
             if (skipped(doc, child)) continue;
+            if (footnoteInlineBlock(doc, child)) {
+                // On a line of its own (an anonymous block: nothing collapses through it), with
+                // the footnote's back-links after it when it ends the footnote.
+                cursor_64 += previous_bottom_64 orelse 0;
+                const last = doc.blocks.items(.next_sibling)[child] == ir.none;
+                const links: u32 = if (last) backlinkLine(doc, parent) orelse 0 else 0;
+                cursor_64 += try ctx.layoutInlineBlock(child, x_64, cursor_64, width_64, s, depth + 1, links);
+                if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
+                backlinks_laid = links > 0;
+                previous_bottom_64 = 0;
+                ordinal += 1;
+                continue;
+            }
             const edges = ctx.edgeMargins(child, s, previous_bottom_64 == null, depth + 1);
             const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else if (through_top) 0 else edges.top_64;
             const height_64 = try ctx.layoutBox(child, x_64, cursor_64 + gap_64, width_64, s.inherited, depth + 1, ordinal);
@@ -452,7 +482,7 @@ const Context = struct {
             if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
             previous_bottom_64 = edges.bottom_64;
         }
-        if (backlinkLine(doc, parent)) |count| {
+        if (backlinks_laid) {} else if (backlinkLine(doc, parent)) |count| {
             // An anonymous block after the last child: its margin stays inside, the line has none.
             cursor_64 += previous_bottom_64 orelse 0;
             previous_bottom_64 = 0;
@@ -523,6 +553,8 @@ const Context = struct {
         var level = depth;
         var margin_64: i32 = 0;
         while (true) {
+            // An inline-block sits in an anonymous line box: no margin collapses through it.
+            if (footnoteInlineBlock(doc, block)) return margin_64;
             const s = ctx.boxStyle(block, container.inherited);
             var own_64 = if (edge == .top) s.margin_top_64 else s.margin_bottom_64;
             if (container.zero_child_edges and at) own_64 = 0;
@@ -560,6 +592,7 @@ const Context = struct {
             error.ParagraphTooTall => return error.DocumentTooTall,
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
+        lines.alignLines(&document.lines_scratch, laid_out, width_64, s.text_align);
         const counts = &document.counts;
         var t = try ctx.storeText(laid_out, x_64, y_64);
         try fragments.emit(ctx.fragmentContext(assembled, strut, s), laid_out, x_64, y_64, .{
@@ -669,6 +702,175 @@ const Context = struct {
     /// the first line box in the item's content (however deep); when the marker's ascent is the
     /// taller, the content moves down (an `h6` by 4 px at 1×); with no line box at all (an empty
     /// item) the marker sits at the top and the item is at least its line tall.
+    /// A GFM table (DESIGN §6, `table.zig`): GitHub's `<table>` box (`display: block`, shrink-wrapped
+    /// to the grid's max-content width, at most `width_64`; a scroll container) around a collapsed-
+    /// border grid. Each cell carries half of every border on its edges (Blink halves a border's
+    /// LayoutUnit, truncating), so the grid starts half a border inside the box. Columns get their
+    /// widths from the cells' measured min/max-content sizes (`table.distribute`); a row is as tall
+    /// as its tallest cell and centres the others (`vertical-align: middle`, the free space halved
+    /// and truncated). Paint: each row's background (odd body rows `bg_muted`), then the cells'
+    /// inline rects, then the grid lines in `border_default` (cell borders win the collapse over the
+    /// rows' `border_muted`). Everything is clipped to the box. Returns the box's height.
+    fn layoutTable(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16) Document.LayoutError!i32 {
+        const document = ctx.document;
+        const doc = ctx.doc;
+        const u = ctx.units;
+        const attr = doc.tables.get(doc.blocks.items(.attr)[index]);
+        const columns: u32 = attr.columns;
+        assert(columns > 0 and columns <= document.column_widths.len);
+        const aligns = doc.table_aligns.items[attr.aligns_start..][0..attr.aligns_len];
+        const half_64 = @divTrunc(u.border(metrics.table.border_px), 2);
+        const padding_x_64 = u.length(metrics.table.cell_padding_x_px);
+        const padding_y_64 = u.length(metrics.table.cell_padding_y_px);
+        const frame_x_64 = 2 * padding_x_64 + 2 * half_64;
+        const frame_y_64 = 2 * padding_y_64 + 2 * half_64;
+        // Column min/max-content sizes: the widest of their cells, frame included.
+        const mins = document.column_mins[0..columns];
+        const maxes = document.column_maxes[0..columns];
+        @memset(mins, frame_x_64);
+        @memset(maxes, frame_x_64);
+        var row = doc.blocks.items(.first_child)[index];
+        var header = true;
+        while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            var cell = doc.blocks.items(.first_child)[row];
+            var column: u32 = 0;
+            while (cell != ir.none and column < columns) : ({
+                cell = doc.blocks.items(.next_sibling)[cell];
+                column += 1;
+            }) {
+                const measured = try ctx.measureInline(doc.blocks.get(cell), cellStyle(inherited, header, aligns, column));
+                mins[column] = @max(mins[column], measured.min_64 + frame_x_64);
+                maxes[column] = @max(maxes[column], measured.max_64 + frame_x_64);
+            }
+            header = false;
+        }
+        var sum_min_64: i64 = 0;
+        var sum_max_64: i64 = 0;
+        for (mins, maxes) |min, max| {
+            sum_min_64 += min;
+            sum_max_64 += max;
+        }
+        const sized = table.widths(sum_min_64, sum_max_64, 2 * half_64, width_64);
+        const column_widths = document.column_widths[0..columns];
+        table.distribute(mins, maxes, sized.grid_64, column_widths);
+        if (sized.grid_64 > unbounded_width_64) return error.DocumentTooTall;
+        const grid_width_64: i32 = @intCast(sized.grid_64);
+
+        const counts = &document.counts;
+        const mark = counts.*;
+        const table_slot = counts.boxes;
+        counts.boxes += 1;
+        var cursor_64: i64 = y_64 + half_64;
+        var row_ordinal: u32 = 0;
+        row = doc.blocks.items(.first_child)[index];
+        while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
+            const row_y: i32 = @intCast(cursor_64);
+            const zebra = row_ordinal > 0 and row_ordinal % 2 == 0; // `tbody tr:nth-child(2n)`
+            const background = ctx.pushRect(.{ .x_64 = x_64 + half_64, .y_64 = row_y, .width_64 = grid_width_64, .height_64 = 0, .fill = if (zebra) .bg_muted else .bg_default });
+            const row_slot = counts.boxes;
+            counts.boxes += 1;
+            // Cells, top-aligned first; their marks let each be centred once the row's height is known.
+            const cell_marks = document.cell_marks;
+            const cell_heights = document.cell_heights;
+            var row_height_64: i32 = frame_y_64;
+            var cell_x_64 = x_64 + half_64;
+            var cell = doc.blocks.items(.first_child)[row];
+            var column: u32 = 0;
+            while (cell != ir.none and column < columns) : ({
+                cell = doc.blocks.items(.next_sibling)[cell];
+                column += 1;
+            }) {
+                cell_marks[column] = counts.*;
+                const cell_box = counts.boxes;
+                counts.boxes += 1;
+                const text_before = counts.texts;
+                const content_y_64 = row_y + half_64 + padding_y_64;
+                const content_64 = try ctx.layoutInline(doc.blocks.get(cell), cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 0), cellStyle(inherited, row_ordinal == 0, aligns, column), 0);
+                cell_heights[column] = content_64 + frame_y_64;
+                row_height_64 = @max(row_height_64, cell_heights[column]);
+                document.boxes[cell_box] = .{ .block = cell, .depth = depth + 2, .x_64 = cell_x_64, .y_64 = row_y, .width_64 = column_widths[column], .height_64 = 0, .text = if (counts.texts > text_before) text_before else ir.none };
+                cell_x_64 += column_widths[column];
+            }
+            cell_marks[column] = counts.*;
+            for (0..column) |c| {
+                const box = &document.boxes[cell_marks[c].boxes];
+                box.height_64 = row_height_64;
+                var after = cell_marks[c];
+                after.boxes += 1; // The cell's own box stays at the row's top.
+                ctx.shiftRange(after, cell_marks[c + 1], @divTrunc(row_height_64 - cell_heights[c], 2));
+            }
+            document.rects[background].height_64 = row_height_64;
+            document.boxes[row_slot] = .{ .block = row, .depth = depth + 1, .x_64 = x_64 + half_64, .y_64 = row_y, .width_64 = grid_width_64, .height_64 = row_height_64 };
+            cursor_64 += row_height_64;
+            row_ordinal += 1;
+        }
+        const height: i64 = cursor_64 + half_64 - y_64;
+        if (y_64 + height > ctx.height_max_64) return error.DocumentTooTall;
+        const height_64: i32 = @intCast(height);
+        const y: i32 = @intCast(y_64);
+        try ctx.tableGrid(document.boxes[table_slot + 1 .. counts.boxes], x_64, y, grid_width_64 + 2 * half_64, 2 * half_64, depth + 1);
+        document.boxes[table_slot] = .{ .block = index, .depth = depth, .x_64 = x_64, .y_64 = y, .width_64 = sized.box_64, .height_64 = height_64 };
+        // The box is a scroll container: it clips the grid's paint and text.
+        assert(counts.clips < document.clips.len); // `Sizes.clips` counts the tables.
+        const clip_index = counts.clips;
+        document.clips[clip_index] = .{ .x_64 = x_64, .y_64 = y, .width_64 = sized.box_64, .height_64 = height_64, .scroll_width_64 = @max(sized.box_64, grid_width_64 + 2 * half_64) };
+        counts.clips += 1;
+        for (document.texts[mark.texts..counts.texts]) |*t| t.clip = clip_index;
+        for (document.rects[mark.rects..counts.rects]) |*rect| rect.clip = clip_index;
+        return height_64;
+    }
+
+    /// The collapsed borders of a grid whose row and cell boxes are `boxes` (rows at depth
+    /// `row_depth`): one rect per row edge and per column edge, `border_64` thick and centred on
+    /// the edge, across the grid's outer width.
+    fn tableGrid(ctx: *Context, boxes: []const Box, x_64: i32, y_64: i32, outer_width_64: i32, border_64: i32, row_depth: u16) Document.LayoutError!void {
+        const half_64 = @divTrunc(border_64, 2);
+        var bottom_64 = y_64 + half_64;
+        var first_row: ?Box = null;
+        for (boxes) |box| {
+            if (box.depth != row_depth) continue;
+            _ = ctx.pushRect(.{ .x_64 = x_64, .y_64 = box.y_64 - half_64, .width_64 = outer_width_64, .height_64 = border_64, .fill = .border_default });
+            bottom_64 = box.y_64 + box.height_64;
+            if (first_row == null) first_row = box;
+        }
+        _ = ctx.pushRect(.{ .x_64 = x_64, .y_64 = bottom_64 - half_64, .width_64 = outer_width_64, .height_64 = border_64, .fill = .border_default });
+        const height_64 = bottom_64 + half_64 - y_64;
+        // Column edges from the first row's cells.
+        var right_64 = x_64 + half_64;
+        if (first_row != null) for (boxes) |box| {
+            if (box.depth != row_depth + 1 or box.y_64 != first_row.?.y_64) continue;
+            _ = ctx.pushRect(.{ .x_64 = box.x_64 - half_64, .y_64 = y_64, .width_64 = border_64, .height_64 = height_64, .fill = .border_default });
+            right_64 = box.x_64 + box.width_64;
+        };
+        _ = ctx.pushRect(.{ .x_64 = right_64 - half_64, .y_64 = y_64, .width_64 = border_64, .height_64 = height_64, .fill = .border_default });
+    }
+
+    const Intrinsic = struct { min_64: i32, max_64: i32 };
+
+    /// A leaf block's min- and max-content inline sizes: its widest line laid out at every break
+    /// opportunity (without `break-word`'s grapheme breaks, which CSS leaves out of min-content)
+    /// and unbounded. 0 without text.
+    fn measureInline(ctx: *Context, block: ir.Block, s: inline_.Style) Document.LayoutError!Intrinsic {
+        const document = ctx.document;
+        const fonts_in: inline_.Fonts = .{ .faces = ctx.pipeline.faces, .positioning = ctx.positioning };
+        const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, fonts_in, document.inline_scratch, 0);
+        if (assembled.text.len == 0) return .{ .min_64 = 0, .max_64 = 0 };
+        const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
+        var result: Intrinsic = .{ .min_64 = 0, .max_64 = 0 };
+        for ([_]i32{ 1, unbounded_width_64 }, [_]bool{ false, true }) |wrap_64, is_max| {
+            const laid_out = lines.layoutWith(ctx.pipeline, &document.lines_scratch, assembled.text, assembled.spans, wrap_64, strut, ctx.positioning, .{ .break_word = false }) catch |err| switch (err) {
+                error.ParagraphTooTall => return error.DocumentTooTall,
+                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+            };
+            var widest_64: i32 = 0;
+            for (laid_out.lines) |line| widest_64 = @max(widest_64, lines.lineInlineSize(laid_out, line));
+            if (is_max) result.max_64 = widest_64 else result.min_64 = widest_64;
+        }
+        assert(result.min_64 <= result.max_64);
+        return result;
+    }
+
     fn placeMarker(ctx: *Context, index: u32, ordinal: u32, content_x_64: i32, content_y_64: i64, content_64: i64, inherited: Inherited, mark: Document.Counts) Document.LayoutError!i64 {
         const doc = ctx.doc;
         const list = doc.lists.get(doc.blocks.items(.attr)[doc.blocks.items(.parent)[index]]);
@@ -732,6 +934,83 @@ const Context = struct {
 
     /// The baseline of the first line laid out since `mark` (markers aside), from the top-level
     /// block's top: what an item's marker aligns with.
+    /// `.footnotes ol ul` (`footnoteInlineBlock`): an inline-block on an anonymous line, shrink-
+    /// wrapped to its max-content width, its top margin inside the line. With `backlinks`, the
+    /// footnote's back-links follow it on that line, on its last baseline (cmark-gfm writes them
+    /// after the list; the white space between survives, as after any atomic inline), and the
+    /// footnote owns their text. Returns the line's height.
+    fn layoutInlineBlock(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, parent: BoxStyle, depth: u16, backlinks: u32) Document.LayoutError!i32 {
+        const document = ctx.document;
+        const s = ctx.boxStyle(index, parent.inherited);
+        const content_64 = try ctx.maxContent(index, parent.inherited, depth);
+        const box_width_64 = @min(width_64, (content_64 orelse width_64));
+        const mark = document.counts;
+        const box_y_64 = y_64 + s.margin_top_64;
+        const box_height_64 = try ctx.layoutBox(index, x_64, box_y_64, box_width_64, parent.inherited, depth, 0);
+        const margin_box_64: i32 = s.margin_top_64 + box_height_64;
+        if (backlinks == 0) return margin_box_64;
+        // An inline-block's baseline is its last line box's (CSS 2.1 §10.8.1).
+        const baseline_64: i32 = @intCast((ctx.lastBaseline(mark) orelse box_y_64 + box_height_64) - y_64);
+        const line_style: inline_.Style = .{
+            .font_css_px = parent.inherited.font_css_px,
+            .line_height = parent.inherited.line_height,
+            .family = .body,
+            .paint = parent.inherited.paint,
+            .leading_box = .{ .advance_64 = box_width_64, .box = .{
+                .line_height_64 = margin_box_64,
+                .baseline_64 = baseline_64,
+                .area = .{ .ascent_64 = baseline_64, .descent_64 = margin_box_64 - baseline_64 },
+            } },
+        };
+        const empty: ir.Block = .{ .kind = .paragraph, .parent = index, .first_child = ir.none, .next_sibling = ir.none, .src_start = 0, .src_end = 0, .run_start = 0, .run_len = 0, .attr = ir.none, .key = 0 };
+        const line_mark = document.counts;
+        const text_before = document.counts.texts;
+        const line_64 = try ctx.layoutInline(empty, x_64, @intCast(y_64), width_64, line_style, backlinks);
+        assert(document.counts.texts == text_before + 1);
+        ctx.backlink_text = text_before;
+        // A strut taller above the baseline than the list lowers the list with the line.
+        const t = document.texts[text_before];
+        const shift_64 = document.lines[t.line_start].baseline_64 - baseline_64;
+        if (shift_64 > 0) ctx.shiftRange(mark, line_mark, shift_64);
+        return @max(line_64, margin_box_64 + @max(shift_64, 0));
+    }
+
+    /// The max-content width of a list and what it holds, when it holds only items, lists and
+    /// paragraphs (a footnote's bullet list); null otherwise (the caller takes the width it has).
+    fn maxContent(ctx: *Context, index: u32, inherited: Inherited, depth: u16) Document.LayoutError!?i32 {
+        const doc = ctx.doc;
+        const s = ctx.boxStyle(index, inherited);
+        const own_64 = s.padding_left_64 + s.padding_right_64 + s.border_left_64;
+        switch (doc.blocks.items(.kind)[index]) {
+            .paragraph => return own_64 + (try ctx.measureInline(doc.blocks.get(index), s.content.?)).max_64,
+            .list, .item => {
+                if (depth + 1 >= limits.layout_nesting_max) return null;
+                var widest_64: i32 = 0;
+                var child = doc.blocks.items(.first_child)[index];
+                while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
+                    if (skipped(doc, child)) continue;
+                    widest_64 = @max(widest_64, (try ctx.maxContent(child, s.inherited, depth + 1)) orelse return null);
+                }
+                return own_64 + widest_64;
+            },
+            else => return null,
+        }
+    }
+
+    /// The last baseline of the text laid out since `mark` (markers skipped), from the top-level
+    /// block's top.
+    fn lastBaseline(ctx: *const Context, mark: Document.Counts) ?i64 {
+        const document = ctx.document;
+        var index = document.counts.texts;
+        while (index > mark.texts) {
+            index -= 1;
+            const t = document.texts[index];
+            if (t.marker or t.line_end == t.line_start) continue;
+            return @as(i64, t.y_64) + document.lines[t.line_end - 1].baseline_64;
+        }
+        return null;
+    }
+
     fn firstBaseline(ctx: *const Context, mark: Document.Counts) ?i64 {
         const document = ctx.document;
         for (document.texts[mark.texts..document.counts.texts]) |t| {
@@ -744,8 +1023,13 @@ const Context = struct {
     /// Moves everything laid out since `mark` down by `delta_64`.
     fn shiftSince(ctx: *Context, mark: Document.Counts, delta_64: i32) void {
         assert(delta_64 > 0);
+        ctx.shiftRange(mark, ctx.document.counts, delta_64);
+    }
+
+    /// Moves down by `delta_64` what was laid out between two marks.
+    fn shiftRange(ctx: *Context, mark: Document.Counts, counts: Document.Counts, delta_64: i32) void {
+        assert(delta_64 >= 0);
         const document = ctx.document;
-        const counts = document.counts;
         for (document.boxes[mark.boxes..counts.boxes]) |*box| box.y_64 += delta_64;
         for (document.rects[mark.rects..counts.rects]) |*rect| rect.y_64 += delta_64;
         for (document.texts[mark.texts..counts.texts]) |*t| t.y_64 += delta_64;
@@ -884,7 +1168,11 @@ const Context = struct {
             },
             // A list inside another (`ul ul`, `ol ul` …) has no margins. Markers: `placeMarker`.
             // The footnotes' own list is indented 1rem (`.footnotes ol`), not 2em.
-            .list => .{
+            .list => if (footnoteInlineBlock(doc, index)) .{
+                .margin_top_64 = u.length(metrics.footnotes.bullet_list_margin_top_px),
+                .padding_left_64 = u.length(metrics.footnotes.bullet_list_indent_px),
+                .inherited = inherited,
+            } else .{
                 .margin_bottom_64 = if (doc.lists.items(.depth)[block.attr] > 0) 0 else paragraph_margin_64,
                 .padding_left_64 = if (doc.blocks.items(.kind)[block.parent] == .footnotes)
                     u.length(metrics.footnotes.list_indent_px)
@@ -911,6 +1199,36 @@ const Context = struct {
 
 /// `li + li { margin-top: .25em }`, or `.task-list-item + .task-list-item`'s 4 px (a px value:
 /// they differ where the font isn't 16 px, in footnotes).
+/// A table cell's text: a header cell (`th`) is semibold and centred, unless its column has a GFM
+/// alignment (`aligns`: 0, 'l', 'c', 'r' per column), which every cell of the column takes.
+fn cellStyle(inherited: Inherited, header: bool, aligns: []const u8, column: u32) inline_.Style {
+    const column_align: u8 = if (column < aligns.len) aligns[column] else 0;
+    return .{
+        .font_css_px = inherited.font_css_px,
+        .line_height = inherited.line_height,
+        .family = .body,
+        .bold = header,
+        .paint = inherited.paint,
+        .text_align = switch (column_align) {
+            'l' => .start,
+            'c' => .center,
+            'r' => .end,
+            else => if (header) .center else .start,
+        },
+    };
+}
+
+/// A bullet list in a footnote (`.footnotes ol ul`, GitHub's CSS): an inline-block.
+fn footnoteInlineBlock(doc: *const ir.Doc, index: u32) bool {
+    const blocks = doc.blocks.slice();
+    if (blocks.items(.kind)[index] != .list or doc.lists.items(.ordered)[blocks.items(.attr)[index]]) return false;
+    var ancestor = blocks.items(.parent)[index];
+    while (ancestor != ir.none) : (ancestor = blocks.items(.parent)[ancestor]) {
+        if (blocks.items(.kind)[ancestor] == .footnotes) return true;
+    }
+    return false;
+}
+
 fn itemGap(doc: *const ir.Doc, index: u32, u: Units, font_css_px: f32) i32 {
     const previous = previousSibling(doc, index);
     if (previous == ir.none) return 0;
@@ -1066,16 +1384,22 @@ const Sizes = struct {
     longest: u32,
     /// Bytes of the runs with inline boxes or decorations (`inline_.decoratedBytesMax`).
     decorated: u64,
-    /// Scroll containers: code blocks (≥ 1).
+    /// Scroll containers: code blocks and tables (≥ 1).
     clips: u32,
     /// Alerts: each adds a title row's box, its text and its `svg` fragment.
     alerts: u32,
+    /// Columns of the widest table (≥ 1).
+    columns: u32,
 
     fn of(doc: *const ir.Doc) Sizes {
-        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0, .clips = 1, .alerts = 0 };
+        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1 };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
             if (block.kind == .code) sizes.clips += 1;
+            if (block.kind == .table) {
+                sizes.clips += 1;
+                sizes.columns = @max(sizes.columns, doc.tables.items(.columns)[block.attr]);
+            }
             if (block.kind == .alert) {
                 sizes.alerts += 1;
                 sizes.bytes += alert_title_bytes_max;
@@ -1149,7 +1473,8 @@ const Sizes = struct {
         const scratch = longest * (1 + @sizeOf(lines.Span) + @sizeOf(inline_.Info) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
             paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
-        const per_block = @as(usize, sizes.blocks) * (@sizeOf(Text) + @sizeOf(Laid)) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip);
+        const per_block = @as(usize, sizes.blocks) * (@sizeOf(Text) + @sizeOf(Laid)) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
+            @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Document.Counts)) + @sizeOf(Document.Counts);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
             sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment);
         // Each array's alignment padding, and the pages the reservation rounds up to.

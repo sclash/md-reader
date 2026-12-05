@@ -88,7 +88,8 @@ fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {
         .code => "pre",
         .table => "table",
         .row => "tr",
-        .cell => "td",
+        // The first row is the header (GitHub's `thead`).
+        .cell => if (doc.blocks.items(.first_child)[doc.blocks.items(.parent)[block.parent]] == block.parent) "th" else "td",
         .alert, .html, .math, .diagram, .image_block => "div",
         .footnotes => "section",
         .details => "details",

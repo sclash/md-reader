@@ -70,8 +70,17 @@
     return found;
   }
 
+  // Wrappers our IR has no block for: GitHub's `markdown-accessiblity-table` (sic; a block as wide
+  // as its container around each `table`) and a table's `thead`/`tbody`. Their children are dumped
+  // as theirs' parent's; the table's own box (shrink-wrapped, the scroll container) stays.
+  const transparent = new Set(['MARKDOWN-ACCESSIBLITY-TABLE', 'THEAD', 'TBODY']);
+
   function walk(el, depth) {
     for (const child of el.children) {
+      if (transparent.has(child.tagName)) {
+        walk(child, depth);
+        continue;
+      }
       if (!blocks.has(child.tagName) || child.classList.contains('sr-only')) continue;
       const r = child.getBoundingClientRect();
       const pad = '  '.repeat(depth);

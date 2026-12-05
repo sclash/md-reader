@@ -19,6 +19,7 @@ test {
     _ = decoration;
     _ = marker;
     _ = @import("page.zig");
+    _ = @import("table.zig");
     _ = dump;
     _ = @import("layout_test.zig");
 }

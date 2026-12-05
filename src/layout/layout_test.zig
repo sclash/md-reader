@@ -117,6 +117,11 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
 /// Lays fixture `name` out at 1×, 1.25× and 2× and compares each dump with Chromium's
 /// (`tests/reference/<name>@<scale>x.boxes`), up to `stop`.
 fn expectFixture(comptime name: []const u8, stop: ?[]const u8) !void {
+    return expectFixtureAt(name, stop, true);
+}
+
+/// `expectFixture`, optionally without the 1× case (a known difference listed in DESIGN §18).
+fn expectFixtureAt(comptime name: []const u8, stop: ?[]const u8, comptime at_1x: bool) !void {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -129,6 +134,7 @@ fn expectFixture(comptime name: []const u8, stop: ?[]const u8) !void {
         .{ 2.0, 1800, @embedFile(name ++ "@2x.boxes") },
     };
     inline for (cases) |case| {
+        if (!at_1x and case[0] == 1.0) continue;
         var buffer: [32 * 1024]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
         try dump(&f, &parsed, case[1], case[0], &out);
@@ -205,4 +211,10 @@ test "containers past the nesting limit are laid out flat" {
     // the last level still has its box; only its subtree is flat.
     const indent_64 = limits.layout_nesting_max * 20 * 64;
     try testing.expectEqual(@as(i32, indent_64), document.texts[0].x_64);
+}
+
+test "m2-tables: column widths, collapsed borders, alignment, overflow and short rows match Chromium's at 1.25× and 2×" {
+    // Not at 1× until the hinted-advance task (DESIGN §18): Chrome's light-hinted SemiBold `t` is
+    // 7 px where ADR-022's rounded linear advance is 6, so the header columns come out 1 px narrow.
+    try expectFixtureAt("m2-tables", null, false);
 }

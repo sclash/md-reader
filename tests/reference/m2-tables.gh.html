@@ -1,0 +1,122 @@
+<h1>Tables</h1>
+<p>A small table:</p>
+<markdown-accessiblity-table><table role="table">
+<thead>
+<tr>
+<th>Name</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>one</td>
+<td>1</td>
+</tr>
+<tr>
+<td>two</td>
+<td>2</td>
+</tr>
+<tr>
+<td>three</td>
+<td>3</td>
+</tr>
+</tbody>
+</table></markdown-accessiblity-table>
+<p>Aligned columns, with inline markup and an empty cell:</p>
+<markdown-accessiblity-table><table role="table">
+<thead>
+<tr>
+<th align="left">Left</th>
+<th align="center">Centre</th>
+<th align="right">Right</th>
+<th>Default</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td align="left"><code class="notranslate">code</code></td>
+<td align="center"><strong>bold</strong></td>
+<td align="right">1.5</td>
+<td><a href="https://example.com" rel="nofollow">a link</a></td>
+</tr>
+<tr>
+<td align="left">x</td>
+<td align="center"></td>
+<td align="right">1 000 000</td>
+<td><del>struck</del></td>
+</tr>
+<tr>
+<td align="left">a longer left cell</td>
+<td align="center">c</td>
+<td align="right">42</td>
+<td><em>emphasis</em></td>
+</tr>
+</tbody>
+</table></markdown-accessiblity-table>
+<p>A table whose text needs more than the page width, so its columns share the spare width:</p>
+<markdown-accessiblity-table><table role="table">
+<thead>
+<tr>
+<th>Column</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>short</td>
+<td>A long description that would not fit on one line at this width, so the auto layout gives this column most of the width and wraps it onto several lines.</td>
+</tr>
+<tr>
+<td>also short</td>
+<td>Another description, a little shorter than the first one but still long.</td>
+</tr>
+</tbody>
+</table></markdown-accessiblity-table>
+<p>A table wider than the page, which scrolls:</p>
+<markdown-accessiblity-table><table role="table">
+<thead>
+<tr>
+<th>a</th>
+<th>b</th>
+<th>c</th>
+<th>d</th>
+<th>e</th>
+<th>f</th>
+<th>g</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Supercalifragilisticexpialidocious</td>
+<td>Antidisestablishmentarianism</td>
+<td>Floccinaucinihilipilification</td>
+<td>Pneumonoultramicroscopicsilicovolcanoconiosis</td>
+<td>Hippopotomonstrosesquippedaliophobia</td>
+<td>Pseudopseudohypoparathyroidism</td>
+<td>Thyroparathyroidectomized</td>
+</tr>
+</tbody>
+</table></markdown-accessiblity-table>
+<p>A row with fewer cells than the header:</p>
+<markdown-accessiblity-table><table role="table">
+<thead>
+<tr>
+<th>One</th>
+<th>Two</th>
+<th>Three</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>only one</td>
+<td></td>
+<td></td>
+</tr>
+<tr>
+<td>1</td>
+<td>2</td>
+<td>3</td>
+</tr>
+</tbody>
+</table></markdown-accessiblity-table>
+<p>The end.</p>
