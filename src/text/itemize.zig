@@ -13,7 +13,9 @@
 //! Face: an emoji-presentation cluster goes to the emoji face as a whole (VS16, ZWJ sequences with
 //! a pictograph, flags, skin tones, tag sequences, or a base with Emoji_Presentation and no VS15).
 //! Any other cluster takes the face of its first codepoint from the `FaceMemo`; combining marks
-//! follow their base, so a base and its accents are never split across fonts.
+//! follow their base, so a base and its accents are never split across fonts. A cluster the CSS
+//! stack lacks (a hole) takes a fallback face its script run already found, as Blink's shaper does
+//! (`RunFaces`, ADR-035): `한국어 ✓` draws `✓` with Noto Sans CJK, `✓` alone with Noto Sans Math.
 //! Script: Common and Inherited clusters (spaces, punctuation, marks) join the current word; a word
 //! that started neutral takes the first real script that joins it.
 //!
@@ -56,11 +58,21 @@ pub fn itemize(memo: *FaceMemo, coverage: anytype, format: Format, text: []const
     if (text.len == 0) return out[0..0];
     unibreak.graphemeBreaks(text, breaks[0..text.len]);
     var words: Words = .{ .out = out };
+    var run: RunFaces = .{};
     var cluster_start: usize = 0;
     for (breaks[0..text.len], 0..) |class, i| {
         if (class != unibreak.cluster_end) continue;
         const end = i + 1;
-        const cluster = classify(memo, coverage, format, text[cluster_start..end]);
+        var cluster = classify(memo, coverage, format, text[cluster_start..end]);
+        if (cluster.alone) {
+            run = .{}; // An emoji segment of its own: the next text starts a new run.
+        } else {
+            run.follow(cluster.script);
+            if (!FontSet.inStack(format.family, cluster.face)) {
+                const scan: Scan = .{ .memo = memo, .format = format, .text = text, .breaks = breaks[0..text.len] };
+                cluster.face = run.holeFace(scan, coverage, cluster_start, cluster.face);
+            }
+        }
         if (end - cluster_start > limits.shape_item_bytes_max) {
             @branchHint(.cold);
             words.flush();
@@ -149,6 +161,102 @@ const Words = struct {
             words.flush();
             piece_start = piece_end;
         }
+    }
+};
+
+/// The text an itemize call works on, for looking ahead within a run.
+const Scan = struct {
+    memo: *FaceMemo,
+    format: Format,
+    text: []const u8,
+    breaks: []const u8,
+};
+
+/// Blink's font fallback within one script run (`HarfBuzzShaper::ShapeSegment`,
+/// `FontFallbackIterator`): the characters GitHub's CSS stack lacks are the run's holes; the system
+/// fallback face found for one hint character draws every hole it covers, and only the holes it
+/// lacks ask again. The hint is the first hole, unless a hole with a real script follows the
+/// Common ones before it (`CollectFallbackHintChars` stops there, `ChooseHintIndex` prefers it).
+/// Measured in Chromium 158 (`CSS.getPlatformFontsForNode`): `한국어 ✓`, `✓ 다` and `★ 다` draw
+/// `✓`/`★` with Noto Sans CJK; `다a✓` and `a ✓ 다` (a Latin run) and `ไทย ✓` (Noto Sans Thai
+/// lacks it) with Noto Sans Math. A run is a span's text between script changes (Common and
+/// Inherited join), cut at emoji clusters, which Blink shapes as segments of their own.
+const RunFaces = struct {
+    /// Neutral until the run's first character with a real script.
+    script: hb.Script = .common,
+    /// The fallback faces found so far, in the order Blink tries them.
+    faces: [faces_max]fonts.FaceId = undefined,
+    faces_len: u8 = 0,
+    /// Hint characters already asked: Blink asks fontconfig once per character and run.
+    asked: [faces_max]u21 = undefined,
+    asked_len: u8 = 0,
+
+    const faces_max = 4;
+
+    /// A cluster of `script` joins the run, or starts the next one.
+    fn follow(run: *RunFaces, script: hb.Script) void {
+        if (script.isNeutral()) return;
+        if (run.script.isNeutral()) {
+            run.script = script;
+        } else if (run.script != script) {
+            run.* = .{ .script = script };
+        }
+    }
+
+    /// The face for the hole cluster at `start` (`own`: the face the memo gives it alone).
+    fn holeFace(run: *RunFaces, scan: Scan, coverage: anytype, start: usize, own: fonts.FaceId) fonts.FaceId {
+        assert(start < scan.text.len);
+        const base = decode(scan.text, start).cp;
+        for (run.faces[0..run.faces_len]) |face| {
+            if (coverage.covers(face, base)) return face;
+        }
+        while (run.asked_len < faces_max and run.faces_len < faces_max) {
+            const hint = run.nextHint(scan, coverage, start) orelse break;
+            run.asked[run.asked_len] = hint;
+            run.asked_len += 1;
+            const face = scan.memo.faceFor(coverage, scan.format.family, scan.format.style, hint);
+            if (FontSet.inStack(scan.format.family, face)) continue; // nothing covers the hint
+            if (std.mem.indexOfScalar(fonts.FaceId, run.faces[0..run.faces_len], face) != null) continue;
+            run.faces[run.faces_len] = face;
+            run.faces_len += 1;
+            if (coverage.covers(face, base)) return face;
+        }
+        return own;
+    }
+
+    /// The hint for the holes from `start` (the first one left) to the run's end, or null when
+    /// Blink would have asked for it already.
+    fn nextHint(run: *const RunFaces, scan: Scan, coverage: anytype, start: usize) ?u21 {
+        var script = run.script;
+        var first: ?u21 = null;
+        var chosen: ?u21 = null;
+        var cluster_start = start;
+        for (scan.breaks[start..], start..) |class, i| {
+            if (class != unibreak.cluster_end) continue;
+            const cluster = scan.text[cluster_start .. i + 1];
+            cluster_start = i + 1;
+            if (cluster.len > 1 and isEmojiCluster(cluster)) break;
+            const cp = decode(cluster, 0).cp;
+            const cp_script = if (cp < 0x80) (if (std.ascii.isAlphabetic(@intCast(cp))) hb.Script.latin else .common) else hb.Script.of(cp);
+            if (!cp_script.isNeutral()) {
+                if (script.isNeutral()) script = cp_script else if (script != cp_script) break;
+            }
+            const face = scan.memo.faceFor(coverage, scan.format.family, scan.format.style, cp);
+            if (FontSet.inStack(scan.format.family, face)) continue;
+            if (run.covered(coverage, cp)) continue;
+            if (first == null) first = cp else if (!cp_script.isNeutral()) chosen = cp;
+            if (!cp_script.isNeutral()) break; // `CollectFallbackHintChars` stops at a real script
+        }
+        const hint = chosen orelse first orelse return null;
+        if (std.mem.indexOfScalar(u21, run.asked[0..run.asked_len], hint) != null) return null;
+        return hint;
+    }
+
+    fn covered(run: *const RunFaces, coverage: anytype, cp: u21) bool {
+        for (run.faces[0..run.faces_len]) |face| {
+            if (coverage.covers(face, cp)) return true;
+        }
+        return false;
     }
 };
 
@@ -304,6 +412,47 @@ test "itemize: the family and style pick the primary; a neutral word takes the n
     try f.expectWords(text, words, &.{"(abc)"});
     try testing.expectEqual(FontSet.primaryId(.mono, .bold), words[0].face);
     try testing.expectEqual(hb.Script.latin, words[0].script);
+}
+
+test "itemize: a script run reuses its fallback faces, as Chromium 158 measured (CSS.getPlatformFontsForNode)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const mono: Format = .{ .family = .mono, .style = .regular };
+    const Case = struct { format: Format, text: []const u8, char: []const u8, face: []const u8 };
+    const cases = [_]Case{
+        .{ .format = mono, .text = "한국어 ✓", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = mono, .text = "다 ✓", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = mono, .text = "다a✓", .char = "✓", .face = "NotoSansMath" },
+        .{ .format = mono, .text = "✓ 다", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = mono, .text = "✓다", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = mono, .text = "✓", .char = "✓", .face = "NotoSansMath" },
+        .{ .format = body, .text = "한국어 ✓", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = body, .text = "다a✓", .char = "✓", .face = "NotoSansMath" },
+        .{ .format = body, .text = "✓ 다", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = body, .text = "日本 ✓", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = body, .text = "ไทย ✓", .char = "✓", .face = "NotoSansMath" },
+        .{ .format = body, .text = "ไทย ✓", .char = "ไ", .face = "NotoSansThai" },
+        .{ .format = body, .text = "a ✓ 다", .char = "✓", .face = "NotoSansMath" },
+        .{ .format = body, .text = "a ✓ 다", .char = "다", .face = "NotoSansCJK" },
+        .{ .format = body, .text = "다. ✓", .char = "✓", .face = "NotoSansCJK" },
+        .{ .format = body, .text = "★ 다", .char = "★", .face = "NotoSansCJK" },
+        .{ .format = body, .text = "✓ ★ 다", .char = "★", .face = "NotoSansCJK" },
+        // Noto Sans Thai lacks both: the face found for ✓ draws ★ too.
+        .{ .format = body, .text = "ไทย ✓ ★", .char = "★", .face = "NotoSansMath" },
+        // An emoji is a segment of its own: the text after it starts a new run.
+        .{ .format = body, .text = "다 😄 ✓", .char = "✓", .face = "NotoSansMath" },
+    };
+    for (cases) |case| {
+        const at = std.mem.indexOf(u8, case.text, case.char).?;
+        const words = f.run(case.format, case.text);
+        const word = for (words) |w| {
+            if (w.start <= at and at < w.end) break w;
+        } else unreachable;
+        const path = f.set.face(word.face).path;
+        errdefer std.debug.print("{s} in \"{s}\": {s}\n", .{ case.char, case.text, path });
+        try testing.expect(std.mem.indexOf(u8, path, case.face) != null);
+    }
 }
 
 test "itemize: a word longer than the shaping limit is cut" {
