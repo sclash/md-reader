@@ -12,6 +12,7 @@
 //! Dev-only, never shipped.
 const std = @import("std");
 const core = @import("core");
+const limits = @import("limits");
 const render = @import("render");
 const platform = @import("platform");
 const app = @import("app");
@@ -27,6 +28,9 @@ const frames_per_pass = 240;
 /// Distinct ideographs (U+4E00 on) on the glyph-upload screen: 17 lines at 4K 1×, one atlas page.
 const cjk_glyphs = 4000;
 const pass_count = 2;
+/// The CJK document: 20 000 distinct ideographs (most of the URO block) in paragraphs of 400.
+const cjk_document_glyphs = 20_000;
+const cjk_paragraph_glyphs = 400;
 /// AGENTS.md: frame CPU while scrolling at 4K. Enforced on the 99th percentile of both passes.
 pub const frame_cpu_ms_max = 4.0;
 
@@ -64,9 +68,18 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         if (try scroll(io, out, gpu, offscreen, &renderer, &scene, "wide code") == .over_budget) outcome = .over_budget;
     }
     var cjk: Scene = undefined;
-    try cjk.init(io, try cjkSource(arena), 1);
+    try cjk.init(io, try cjkSource(arena, cjk_glyphs, 1), 1);
     defer cjk.deinit();
     try firstFrame(io, out, gpu, offscreen, &renderer, &cjk, "CJK screen");
+    // A first read through a CJK document: paragraphs of ideographs never seen before, screen
+    // after screen (DESIGN §7 "Glyph upload"). Reported, measured for M3's last task.
+    for (scales) |scale| {
+        var document: Scene = undefined;
+        try document.init(io, try cjkSource(arena, cjk_document_glyphs, cjk_paragraph_glyphs), scale);
+        defer document.deinit();
+        try jump(io, out, gpu, offscreen, &renderer, &document, "CJK document");
+        if (try scroll(io, out, gpu, offscreen, &renderer, &document, "CJK document") == .over_budget) outcome = .over_budget;
+    }
     return outcome;
 }
 
@@ -82,15 +95,21 @@ fn wideCodeSource(arena: std.mem.Allocator) ![]const u8 {
     return source.items;
 }
 
-/// `cjk_glyphs` consecutive ideographs as one paragraph (each one is a break opportunity).
-fn cjkSource(arena: std.mem.Allocator) ![]const u8 {
+/// `count` consecutive ideographs from U+4E00 (each one is a break opportunity), in paragraphs of
+/// `paragraph` (1: one paragraph).
+fn cjkSource(arena: std.mem.Allocator, count: usize, paragraph: usize) ![]const u8 {
+    assert(count <= 0x9FFF - 0x4E00 + 1);
     const bytes_each = 3;
-    const source = try arena.alloc(u8, cjk_glyphs * bytes_each);
-    for (0..cjk_glyphs) |i| {
-        const length = try std.unicode.utf8Encode(@intCast(0x4E00 + i), source[i * bytes_each ..][0..bytes_each]);
+    var source: std.ArrayList(u8) = .empty;
+    try source.ensureTotalCapacity(arena, count * (bytes_each + 2));
+    for (0..count) |i| {
+        var bytes: [4]u8 = undefined;
+        const length = try std.unicode.utf8Encode(@intCast(0x4E00 + i), &bytes);
         assert(length == bytes_each);
+        source.appendSliceAssumeCapacity(bytes[0..length]);
+        if (paragraph > 1 and (i + 1) % paragraph == 0) source.appendSliceAssumeCapacity("\n\n");
     }
-    return source;
+    return source.items;
 }
 
 /// One document at one scale: fresh caches, laid out at the viewport's width.
@@ -122,28 +141,33 @@ const Scene = struct {
         scene.* = undefined;
     }
 
-    fn build(scene: *Scene, scroll_px: i32) platform.gpu.Frame {
+    /// One frame at `scroll_px`; `capped`: with the app's rasterisation deadline (M3 task 7a).
+    /// Returns the frame and how many glyphs the deadline left for later frames.
+    fn build(scene: *Scene, io: std.Io, scroll_px: i32, capped: bool) struct { platform.gpu.Frame, u32 } {
         var shortfall: document_view.Shortfall = .{};
         const frame = scene.view.buildFrame(&scene.system, &scene.list, .{
             .size = viewport_size,
             .scale = scene.scale,
             .scheme = .light,
             .scroll_64 = scroll_px * 64,
+            .raster_cap = if (capped) .{ .io = io, .deadline_ns = core.trace.nowNs(io) + limits.frame_raster_ns_max } else null,
         }, &shortfall);
         // A 4K screen of the README or of 4 000 ideographs fits; a ReleaseFast assert wouldn't check it.
         if (shortfall.any()) @panic("bench: the frame didn't fit the atlas or the draw list");
-        return frame;
+        assert(capped or shortfall.glyphs_deferred == 0);
+        return .{ frame, shortfall.glyphs_deferred };
     }
 
+    /// Glyphs rasterised so far (a deferred miss isn't one).
     fn misses(scene: *Scene) u64 {
-        return scene.system.glyphs.page(.mask).stats.misses + scene.system.glyphs.page(.color).stats.misses;
+        return scene.system.glyphs.page(.mask).stats.inserts + scene.system.glyphs.page(.color).stats.inserts;
     }
 };
 
 /// The first frame rasterises every glyph on screen, then uploads them with the instances.
 fn firstFrame(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8) !void {
     const start_ns = core.trace.nowNs(io);
-    const frame = scene.build(0);
+    const frame, _ = scene.build(io, 0, false);
     const built_ns = core.trace.nowNs(io);
     try gpu.drawOffscreen(offscreen, renderer, frame);
     const submitted_ns = core.trace.nowNs(io);
@@ -165,12 +189,38 @@ fn firstFrame(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu
     });
 }
 
+/// A jump onto a screen never seen (`G`, a link, a file opened there), as the window draws it: capped
+/// frames back to back until none leaves a glyph for the next (M3 task 7a). Reported, no budget:
+/// each frame is within the scroll row's.
+fn jump(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8) !void {
+    const frames_max = 1000;
+    const start_ns = core.trace.nowNs(io);
+    var frame_ns_max: u64 = 0;
+    var frames: u32 = 0;
+    while (frames < frames_max) {
+        const frame_start_ns = core.trace.nowNs(io);
+        const frame, const deferred = scene.build(io, 0, true);
+        try gpu.drawOffscreen(offscreen, renderer, frame);
+        frame_ns_max = @max(frame_ns_max, core.trace.nowNs(io) - frame_start_ns);
+        try gpu.waitIdle();
+        frames += 1;
+        if (deferred == 0) break;
+    }
+    assert(frames < frames_max); // Each frame rasterises ≥ 1 glyph: it converges.
+    try out.print("  {s} {d}×, jump to an unseen screen: {d} glyphs in {d} capped frames, complete after {d:.1} ms; " ++
+        "frame CPU max {d:.2} ms\n", .{
+        label,             scene.scale,                   scene.misses(), frames,
+        nsToMs(core.trace.nowNs(io) - start_ns), nsToMs(frame_ns_max),
+    });
+}
+
 /// Scrolls through the document; returns whether the 99th percentile stayed within the budget.
 fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8) !Outcome {
     var build_ns: [pass_count * frames_per_pass]u64 = undefined;
     var submit_ns: [pass_count * frames_per_pass]u64 = undefined;
     var total_ns: [pass_count * frames_per_pass]u64 = undefined;
     var quads_max: usize = 0;
+    var deferred_frames: u32 = 0;
     const misses_before = scene.misses();
     const allocations_before = scene.counting.count;
     const footprint_before: document_view.Footprint = .of(&scene.system, &scene.view);
@@ -179,7 +229,8 @@ fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Off
             const at = pass * frames_per_pass + i;
             const scroll_px: i32 = @intCast(@divFloor(@as(i64, scene.scroll_max_px) * @as(i64, @intCast(i + 1)), frames_per_pass));
             const start_ns = core.trace.nowNs(io);
-            const frame = scene.build(scroll_px);
+            const frame, const deferred = scene.build(io, scroll_px, true);
+            deferred_frames += @intFromBool(deferred > 0);
             const built_ns = core.trace.nowNs(io);
             try gpu.drawOffscreen(offscreen, renderer, frame);
             const submitted_ns = core.trace.nowNs(io);
@@ -198,7 +249,7 @@ fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Off
     const ok = p99_ms <= frame_cpu_ms_max and allocations == 0;
     try out.print("  {s} {d}×, scrolling: frame CPU p50 {d:.2} ms, p99 {d:.2} ms, max {d:.2} ms " ++
         "(build p50 {d:.2} / p99 {d:.2}, submit p50 {d:.2} / p99 {d:.2}); ≤ {d} quads, " ++
-        "{d} glyphs rasterised on the way, {d} allocations; budget {d} ms {s}\n", .{
+        "{d} glyphs rasterised on the way ({d} frames left some for the next), {d} allocations; budget {d} ms {s}\n", .{
         label,
         scene.scale,
         nsToMs(percentile(&total_ns, 50)),
@@ -210,6 +261,7 @@ fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Off
         nsToMs(percentile(&submit_ns, 99)),
         quads_max,
         scene.misses() - misses_before,
+        deferred_frames,
         allocations,
         frame_cpu_ms_max,
         if (ok) "ok" else "OVER",

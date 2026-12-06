@@ -10,6 +10,9 @@
 //! pen + (left, -top). Each run draws in `colors[run.tag]` (layout tags runs with their paint).
 //! Hidden glyphs (hard breaks) and empty bitmaps (spaces) push nothing. Nothing allocates.
 //!
+//! A miss the frame's `raster` budget doesn't admit is left out too (drawn by a later frame, M3
+//! task 7a); the budget counts it.
+//!
 //! A full atlas page (`error.AtlasFull`: the frame needs more distinct glyphs than a page holds,
 //! ≈ 3 500–4 000 distinct 32 px CJK glyphs) skips only the glyphs that miss: glyphs already in the
 //! atlas still draw. The caller reports the count (user's choice, M1: skip and report).
@@ -28,6 +31,8 @@ pub const Target = struct {
     faces: *text.FaceTable,
     /// The frame number (≥ 1): glyphs used in this epoch stay in the atlas until the next one.
     epoch: u32,
+    /// How many misses this frame may rasterise; it counts the ones it left out.
+    raster: *text.glyph_cache.RasterBudget,
     /// Quarter-pixel bins below 2× scale, whole pixels at ≥ 2× (DESIGN §5).
     subpixel: bool,
     /// Lines entirely outside [0, viewport_height_px) are skipped.
@@ -114,7 +119,7 @@ fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_64: i32, bas
         .glyph = placed.id,
         .size_64 = run.size_64,
         .bin = bin,
-    }, target.epoch);
+    }, target.epoch, target.raster) orelse return;
     const bitmap = glyph.placed;
     if (bitmap.width == 0 or bitmap.height == 0) return;
     const left_px = @divFloor(snapped_64, 64) + bitmap.left;

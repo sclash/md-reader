@@ -89,7 +89,8 @@ pub fn main(init: std.process.Init) !void {
             const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
             const before = std.Io.Timestamp.now(io, .awake);
             const misses = glyphs.page(.mask).stats.misses + glyphs.page(.color).stats.misses;
-            const glyph = try glyphs.get(&faces, .{ .face = run.face, .glyph = placed.id, .size_64 = run.size_64, .bin = bin }, 1);
+            var budget: text.glyph_cache.RasterBudget = .unlimited;
+            const glyph = (try glyphs.get(&faces, .{ .face = run.face, .glyph = placed.id, .size_64 = run.size_64, .bin = bin }, 1, &budget)).?;
             if (glyphs.page(.mask).stats.misses + glyphs.page(.color).stats.misses > misses) {
                 rasterised += 1;
                 const ns = before.durationTo(std.Io.Timestamp.now(io, .awake)).toNanoseconds();

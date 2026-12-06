@@ -5,6 +5,8 @@
 //! Fault model: a glyph FreeType can't draw (`error.GlyphLoad`, `error.GlyphTooLarge`) is logged
 //! once and cached as an empty glyph, so it draws nothing and isn't retried every frame. The only
 //! error left for the caller is `error.AtlasFull` (the frame needs more than a page holds; DESIGN §5).
+//! A miss is rasterised only if the caller's `RasterBudget` admits it; otherwise `get` returns null
+//! and the glyph is left for a later frame (M3 task 7a, DESIGN §7 "Glyph upload").
 //! Memory: the pages (4 MiB R8 + 16 MiB RGBA of address space, committed on touch) and a 1 MiB
 //! raster buffer, all reserved at init.
 //! Threads: one owner, the thread that builds frames (FreeType faces aren't thread-safe).
@@ -37,6 +39,49 @@ pub const Glyph = struct {
     placed: atlas.Placed,
 };
 
+/// How much rasterising one frame may still do (M3 task 7a, the user's choice: a time cap). A frame
+/// meeting more new glyphs than it can rasterise in time (a first scroll through CJK text: ≈ 15 µs
+/// each, ≈ 115 per line at 1080p) draws the ones it reached and leaves the rest as nothing; the
+/// caller draws another frame at once, which finds the rasterised ones cached and goes on. Each
+/// frame rasterises at least one glyph, so this converges (unlike a full atlas, DESIGN §5).
+pub const RasterBudget = struct {
+    /// Null: no cap, every miss is rasterised (headless renders, goldens, the startup warm-up).
+    cap: ?Cap,
+    /// Misses rasterised so far in this frame.
+    rasterised: u32 = 0,
+    /// Misses left for a later frame.
+    deferred: u32 = 0,
+
+    pub const Cap = struct {
+        io: std.Io,
+        /// Monotonic clock (`core.trace.nowNs`): no miss starts rasterising at or after it.
+        deadline_ns: u64,
+    };
+
+    pub const unlimited: RasterBudget = .{ .cap = null };
+
+    /// Whether the frame may rasterise one more miss now; counts the answer. The clock is read
+    /// before rasterising, so a frame overshoots its deadline by at most one glyph (≈ 15 µs CJK,
+    /// ≤ 0.8 ms a cold colour emoji). Reading it costs ≈ 20 ns beside a ≥ 8 µs raster.
+    pub fn admit(budget: *RasterBudget) bool {
+        // Policy (user's choice, M3 task 7a; each rule has a test below):
+        // 1. No cap: always.
+        // 2. The frame's first miss: always, even past the deadline, so every frame makes progress.
+        // 3. Once one miss is deferred, every later one is too, without reading the clock again
+        //    (time only moves forward, and the frame stays one cut: glyphs before it, none after).
+        // 4. Otherwise, while the clock is before the deadline.
+        const cap = budget.cap orelse return budget.count(true);
+        if (budget.deferred > 0) return budget.count(false);
+        if (budget.rasterised == 0) return budget.count(true);
+        return budget.count(core.trace.nowNs(cap.io) < cap.deadline_ns);
+    }
+
+    fn count(budget: *RasterBudget, admitted: bool) bool {
+        if (admitted) budget.rasterised += 1 else budget.deferred += 1;
+        return admitted;
+    }
+};
+
 pub const GlyphCache = struct {
     pages: [2]atlas.Atlas,
     arena: core.BoundedArena,
@@ -64,9 +109,10 @@ pub const GlyphCache = struct {
         return &cache.pages[@intFromEnum(which)];
     }
 
-    /// The glyph's place in its page, rasterising it on a miss. `epoch` is the frame number
-    /// (≥ 1, never decreasing): glyphs returned in the current epoch are never evicted.
-    pub fn get(cache: *GlyphCache, faces: *FaceTable, request: Request, epoch: u32) atlas.Atlas.InsertError!Glyph {
+    /// The glyph's place in its page, rasterising it on a miss if `budget` admits it; null when it
+    /// doesn't (the glyph isn't drawn this frame). `epoch` is the frame number (≥ 1, never
+    /// decreasing): glyphs returned in the current epoch are never evicted.
+    pub fn get(cache: *GlyphCache, faces: *FaceTable, request: Request, epoch: u32, budget: *RasterBudget) atlas.Atlas.InsertError!?Glyph {
         assert(request.glyph <= std.math.maxInt(u16));
         assert(request.size_64 >= 64 and request.size_64 <= std.math.maxInt(u16));
         const face = faces.raster(request.face);
@@ -83,6 +129,7 @@ pub const GlyphCache = struct {
         };
         const target = cache.page(which);
         if (target.get(key, epoch)) |placed| return .{ .page = which, .placed = placed };
+        if (!budget.admit()) return null;
 
         const image: atlas.Image = if (face.rasterize(request.glyph, request.size_64, bin, cache.scratch)) |bitmap| .{
             .width = bitmap.width,
@@ -100,13 +147,15 @@ pub const GlyphCache = struct {
     /// The atlas key's face for vector shapes (`shapes.zig`): above every font's id.
     pub const shape_face = std.math.maxInt(@FieldType(atlas.Key, "face"));
 
-    /// A vector shape's place in the mask page, filled on a miss (ADR-028). Its bitmap's top-left
-    /// is the pixel holding the shape's square's top-left (`left`/`top` are 0).
-    pub fn getShape(cache: *GlyphCache, faces: *FaceTable, request: shapes.Request, epoch: u32) atlas.Atlas.InsertError!atlas.Placed {
+    /// A vector shape's place in the mask page, filled on a miss if `budget` admits it (ADR-028),
+    /// else null. Its bitmap's top-left is the pixel holding the shape's square's top-left
+    /// (`left`/`top` are 0).
+    pub fn getShape(cache: *GlyphCache, faces: *FaceTable, request: shapes.Request, epoch: u32, budget: *RasterBudget) atlas.Atlas.InsertError!?atlas.Placed {
         comptime assert(shape_face >= limits.font_faces_max);
         const key: atlas.Key = .{ .glyph = request.keyGlyph(), .size_64 = request.size_64, .face = shape_face, .bin = 0 };
         const target = cache.page(.mask);
         if (target.get(key, epoch)) |placed| return placed;
+        if (!budget.admit()) return null;
         var buffer: shapes.OutlineBuffer = undefined;
         const side = request.bitmapSide();
         const image: atlas.Image = if (ft.fillOutline(&faces.library, shapes.outline(request, &buffer), side, side, cache.scratch)) |bitmap| .{
@@ -119,7 +168,7 @@ pub const GlyphCache = struct {
             log.warn("shape {t} at {d}/64 px: {t}; drawn as nothing", .{ request.shape, request.size_64, err });
             break :blk .{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = &.{} };
         };
-        return target.insert(key, image, epoch);
+        return try target.insert(key, image, epoch);
     }
 };
 
@@ -156,7 +205,8 @@ test "GlyphCache: a mixed paragraph rasterises once per glyph, emoji go to the c
     for (1..3) |epoch| {
         for (words) |word| {
             for (try itemize.shapeWord(&shape_cache, &shaper, &faces, text, word, scratch)) |shaped| {
-                const glyph = try cache.get(&faces, .{ .face = word.face, .glyph = shaped.id, .size_64 = 20 * 64, .bin = 1 }, @intCast(epoch));
+                var budget: RasterBudget = .unlimited;
+                const glyph = (try cache.get(&faces, .{ .face = word.face, .glyph = shaped.id, .size_64 = 20 * 64, .bin = 1 }, @intCast(epoch), &budget)).?;
                 if (glyph.page == .color) {
                     color_glyphs += 1;
                     try testing.expect(glyph.placed.width >= 24 and glyph.placed.width <= 27); // 136 × 20/109 ≈ 25
@@ -171,4 +221,56 @@ test "GlyphCache: a mixed paragraph rasterises once per glyph, emoji go to the c
     try testing.expect(mask.stats.inserts >= 6 and mask.stats.inserts <= 8);
     try testing.expectEqual(@as(u64, 1), cache.page(.color).stats.inserts);
     try mask.check();
+}
+
+test "RasterBudget: no cap admits every miss" {
+    var budget: RasterBudget = .unlimited;
+    for (0..1000) |_| try testing.expect(budget.admit());
+    try testing.expectEqual(@as(u32, 1000), budget.rasterised);
+    try testing.expectEqual(@as(u32, 0), budget.deferred);
+}
+
+test "RasterBudget: past the deadline, the frame still rasterises its first miss, then defers the rest" {
+    var budget: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0 } };
+    try testing.expect(budget.admit()); // Rule 2: progress, so a run of frames converges.
+    for (0..5) |_| try testing.expect(!budget.admit());
+    try testing.expectEqual(@as(u32, 1), budget.rasterised);
+    try testing.expectEqual(@as(u32, 5), budget.deferred);
+}
+
+test "RasterBudget: before the deadline every miss is admitted; once one is deferred, all later ones are" {
+    var budget: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = std.math.maxInt(u64) } };
+    for (0..100) |_| try testing.expect(budget.admit());
+    // The deadline passes mid-frame (moved here by hand): the rest of the frame is deferred,
+    // even if the clock were to say otherwise (rule 3).
+    budget.cap.?.deadline_ns = 0;
+    try testing.expect(!budget.admit());
+    budget.cap.?.deadline_ns = std.math.maxInt(u64);
+    try testing.expect(!budget.admit());
+    try testing.expectEqual(@as(u32, 100), budget.rasterised);
+    try testing.expectEqual(@as(u32, 2), budget.deferred);
+}
+
+test "GlyphCache: a deferred miss isn't cached, a hit never asks the budget" {
+    var set: fonts.FontSet = undefined;
+    try set.init();
+    defer set.deinit();
+    var faces: FaceTable = undefined;
+    try faces.init(&set);
+    defer faces.deinit();
+    var cache: GlyphCache = try .init();
+    defer cache.deinit();
+    const face = fonts.FontSet.primaryId(.body, .regular);
+    const a: Request = .{ .face = face, .glyph = 36, .size_64 = 16 * 64, .bin = 0 };
+    const b: Request = .{ .face = face, .glyph = 37, .size_64 = 16 * 64, .bin = 0 };
+    var past: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0 } };
+    try testing.expect((try cache.get(&faces, a, 1, &past)) != null);
+    try testing.expect((try cache.get(&faces, b, 1, &past)) == null);
+    try testing.expect((try cache.get(&faces, a, 1, &past)) != null); // A hit: drawn, not counted.
+    try testing.expectEqual(@as(u32, 1), past.rasterised);
+    try testing.expectEqual(@as(u32, 1), past.deferred);
+    // The next frame rasterises it.
+    var next: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0 } };
+    try testing.expect((try cache.get(&faces, b, 2, &next)) != null);
+    try testing.expectEqual(@as(u64, 2), cache.page(.mask).stats.inserts);
 }

@@ -53,9 +53,9 @@ fn drawCheckbox(target: text_draw.Target, box: Snapped, checked: bool, zoom: f32
         .size_64 = @intFromFloat(@round(side_px * 64)),
         .x_64 = @intFromFloat(@round((x_px - left_px) * 64)),
         .y_64 = @intFromFloat(@round((y_px - top_px) * 64)),
-    }, target.epoch) catch |err| switch (err) {
+    }, target.epoch, target.raster) catch |err| switch (err) {
         error.AtlasFull => return 1,
-    };
+    } orelse return 0; // Left for a later frame: the budget counts it.
     if (placed.width == 0) return 0;
     try target.list.push(.{
         .x_px = left_px,
@@ -83,9 +83,9 @@ fn drawIcon(target: text_draw.Target, box: Snapped, icon: text.octicons.Icon, co
     const placed = target.glyphs.getShape(target.faces, .{
         .shape = .octicon(icon),
         .size_64 = @intCast(side * 64),
-    }, target.epoch) catch |err| switch (err) {
+    }, target.epoch, target.raster) catch |err| switch (err) {
         error.AtlasFull => return 1,
-    };
+    } orelse return 0; // Left for a later frame: the budget counts it.
     if (placed.width == 0) return 0;
     try target.list.push(.{
         .x_px = @floatFromInt(box.x0 + @divFloor(width - side, 2)),

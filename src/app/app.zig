@@ -796,6 +796,8 @@ fn runWindow(
     // configure round trip overlaps the parse) but draws nothing until the file is ready: no empty
     // frame (≈ 5 ms the first present waits for), no flash of an empty window.
     var awaiting_open = false;
+    // The last presented frame left glyphs for the next one (`Shortfall.glyphs_deferred`).
+    var catching_up = false;
     while (true) {
         if (awaiting_open) {
             // Keep the shown (empty) layout at the window's size, so the file is laid out once.
@@ -807,7 +809,13 @@ fn runWindow(
             const height_px = try session.layout(state.size.width_px, state.scale);
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, state.command_line, session.titleNotes());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
-            const frame = session.buildFrame(.{ .size = state.size, .scale = state.scale, .scheme = state.scheme, .scroll_64 = state.scroll_64 });
+            const frame = session.buildFrame(.{
+                .size = state.size,
+                .scale = state.scale,
+                .scheme = state.scheme,
+                .scroll_64 = state.scroll_64,
+                .raster_cap = .{ .io = session.io, .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max },
+            });
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
             var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
             if (session.shown_stamp) |*stamp| stamp.built_ns = core.trace.nowNs(session.io);
@@ -815,7 +823,9 @@ fn runWindow(
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
             if (result == .presented) {
-                state.dirty = false;
+                // Glyphs the deadline left out: draw again without waiting for an event (M3 task 7a).
+                catching_up = session.shortfall.glyphs_deferred > 0;
+                state.dirty = catching_up;
                 session.notePresented();
                 session.finishStamp(&present, options.trace);
             }
@@ -827,8 +837,10 @@ fn runWindow(
         }
         // Block for one event, then drain everything already queued before drawing again, so a
         // burst (an interactive resize sends one event per configure) costs one frame, not one each.
+        // While catching up on deferred glyphs, only take what is queued (each such frame
+        // rasterises ≥ 1 glyph, so this ends); idle, block (0 % CPU).
         const before = state;
-        state.apply(try sdl.waitEvent());
+        if (catching_up) catching_up = false else state.apply(try sdl.waitEvent());
         while (sdl.pollEvent()) |event| state.apply(event);
         if (state.quit) return;
         if (state.reload_requested) session.requestReload();

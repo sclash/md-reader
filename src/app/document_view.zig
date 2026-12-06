@@ -91,12 +91,18 @@ pub const Viewport = struct {
     scheme: style.theme.Scheme,
     /// From the page's top to the viewport's top, in physical 1/64 px.
     scroll_64: i32,
+    /// The frame's rasterisation deadline (M3 task 7a); null: rasterise every glyph it needs
+    /// (headless renders, the startup warm-up).
+    raster_cap: ?text.glyph_cache.RasterBudget.Cap = null,
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
 pub const Shortfall = struct {
     /// Glyphs left out because an atlas page was full of this frame's glyphs.
     glyphs_skipped: u32 = 0,
+    /// Glyphs not rasterised yet, left out because the frame's deadline passed: not a limit met
+    /// (so not in `any`), the caller draws another frame at once (M3 task 7a).
+    glyphs_deferred: u32 = 0,
     /// The draw list ran out of quads (`limits.draw_instances_max`) or of clip segments
     /// (`limits.draw_segments_max`): the rest of the frame is not drawn.
     instances_full: bool = false,
@@ -442,6 +448,7 @@ pub const DocumentView = struct {
     /// rectangles: the next `buildFrame` uploads them. The startup worker runs it so the first
     /// frame finds its glyphs (and each face's auto-hinter set up) already.
     pub fn warmGlyphs(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport) void {
+        assert(viewport.raster_cap == null); // A warm-up rasterises the whole screen.
         var shortfall: Shortfall = .{};
         view.drawVisible(system, list, viewport, &shortfall);
         list.reset();
@@ -455,11 +462,14 @@ pub const DocumentView = struct {
         view.epoch += 1;
         list.reset();
         shortfall.* = .{};
+        var budget: text.glyph_cache.RasterBudget = .{ .cap = viewport.raster_cap };
+        defer shortfall.glyphs_deferred = budget.deferred;
         const target: render.text_draw.Target = .{
             .list = list,
             .glyphs = &system.glyphs,
             .faces = &system.faces,
             .epoch = view.epoch,
+            .raster = &budget,
             // Chrome positions glyphs on whole pixels at ≤ 1× (ADR-022); DESIGN §5 keeps one bin at ≥ 2×.
             .subpixel = scale > 1 and scale < 2,
             .viewport_height_px = @intCast(viewport.size.height_px),

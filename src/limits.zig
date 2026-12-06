@@ -63,6 +63,10 @@ pub const glyph_atlas_px: u32 = 2048;
 /// Dirty rectangles one atlas page reports per frame: one per shelf band, and bands are multiples
 /// of 4 px tall (`text.atlas`), so a page has at most `glyph_atlas_px / 4` of them.
 pub const atlas_dirty_rects_max: u32 = glyph_atlas_px / 4;
+/// Time one window frame may spend rasterising glyphs it meets for the first time (M3 task 7a,
+/// the user's choice). The rest are drawn by the frames right after it; ≈ 2 ms leaves the frame's
+/// other work (build + submit, p99 ≈ 0.5–1 ms at 4K) within the 4 ms frame budget (AGENTS.md).
+pub const frame_raster_ns_max: u64 = 2 * std.time.ns_per_ms;
 /// Glyphs one atlas indexes. A 16 px Latin glyph takes ≈ 11×18 px with its gutter, so a full R8
 /// atlas holds ≈ 21 k of them; 32 k leaves room for small glyphs (punctuation, sub/superscripts).
 pub const glyph_atlas_entries: u32 = 32_768;
