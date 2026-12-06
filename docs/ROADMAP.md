@@ -3,8 +3,9 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 "Golden fixtures … Fill DESIGN §18" (the side-by-side review against GitHub), in a fresh session; then
-the M2 review. Tasks 5 (5a–5f), runtime theme switching and the spec structure tests (ADR-032) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
+**Next up:** M2 "Fidelity follow-ups from the review" (CFF fallback advances + inline code baseline, §18 "Side-by-side
+review"), in a fresh session; then the M2 review. Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
+(ADR-032) and the side-by-side review (`zig build gh-compare`) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
 GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
 and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then
@@ -353,8 +354,16 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       Bench A/B: parse + bridge 1.26 vs 1.28 ms, cold start 52.9–56.6 vs 54.2 ms, frame p99 ≤ 0.72 ms, 0 allocations;
       goldens 54/54 unchanged; ReleaseSmall 642 680 B (+480). New tests: the spec corpus, the README, 6 canonicaliser
       pins, the badge/nested-image bridge test; snapshots updated (tight items, task inputs, `src=`).*
-- [ ] Golden fixtures and `tools/gh-reference.sh` (pinned CSS + the ADR-025 overrides, DESIGN §16) exist since 5a–5f:
+- [x] Golden fixtures and `tools/gh-reference.sh` (pinned CSS + the ADR-025 overrides, DESIGN §16) exist since 5a–5f:
       review them side by side for the exit criteria. Fill DESIGN §18.
+      *Done 2026-12-06: `zig build gh-compare` (`tools/gh_compare.zig`, DESIGN §16) over 8 fixtures × 2 themes × 3
+      scales; heights, breaks and boxes match everywhere; glyph-edge differences measured and accepted (§18 "Side-by-side
+      review"). Two open fidelity items, scoped by the user into the next task.*
+- [ ] Fidelity follow-ups from the review (§18, user's choice: before the M2 review): (1) **CFF fallback advances**:
+      Chrome rounds Noto Sans CJK's advances to whole device px above 1× (Hangul lines 2–5 px wider in ours), plus
+      the 1 px `日本語のテキスト` gap and the `→`/`∑` fallback-face item of 5d; (2) **inline code baseline**: inline
+      code text 1 device px low at 1.25× when the baseline falls at .75 (Blink's text painter in a padded inline
+      box). Measure in Chromium first; check with `zig build gh-compare` and `layout_test.zig`.
 
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.

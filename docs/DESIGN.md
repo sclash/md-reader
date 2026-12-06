@@ -890,6 +890,14 @@ centred block (very common in READMEs).
   physical px at 1/64, the body sized to `--width` because headless windows come out a few px off) and
   `zig build layout-dump` prints ours in the same format. Committed dumps (`tests/reference/<name>@<scale>x.boxes`)
   are compared by `src/layout/layout_test.zig`: boxes exact, text lines exact but for width (1/8 px).
+- **Pixel review (M2):** `zig build gh-compare [-- --scale S --theme T --rows A-B names…]` renders each fixture with
+  `mdr --render-png` (lavapipe) and screenshots the `gh-reference.sh` page in headless Chromium at the same width,
+  scale and theme (`tools/gh_compare.zig`, its own general PNG decoder: Chromium's PNGs are RGB and filtered). One
+  row per case: `diff%` (a channel off by > 2: anti-aliasing), `strong%` (off by > 128: something drawn in one render
+  only), the last non-background row of each (a height drift) and the CSS row bands with the most strong pixels.
+  `zig-out/compare/<case>.cmp.png` is ours | Chromium | diff. `strong%` and the bands find real differences;
+  `diff%` is glyph edges. A whole-pixel shift of a line shows as a full line of strong pixels; compare row ink
+  profiles inside the line's box (from the `.boxes` dump) to tell a shift from softer edges.
 - **Benchmarks:** parse MB/s, IR build, shaping MB/s, layout µs per block, frame CPU, cold start
   (`--first-frame-and-exit`), edit-to-photon (inject `BUFFER`, timestamp → present), binary size, RSS.
   Since M1 (`tools/bench*.zig`, on `tests/bench/nixpkgs-readme.md`): core micro-benchmarks, the text stages
@@ -990,6 +998,27 @@ Tables and footnote lists (M2 task 5e, ADR-030, against `m2-tables.md`, `m2-foot
   text's line, its baseline on the nested list's last line); ours stacks it below the text.
 - `font-variant: tabular-nums` isn't applied: Noto Sans's default figures matched Chromium's on the fixture.
 - Page pixel diff at 1×: 1.30 % (tables; 1.58 % before ADR-031's hinted advances), 1.31 % (footnotes), on glyph edges.
+
+Side-by-side review (M2, 2026-12-06, `zig build gh-compare`: 8 fixtures × light/dark × 1×/1.25×/2×, Chromium 158):
+- Every page ends at the same height as GitHub's (±1 CSS px, the last row's anti-aliasing); line breaks and boxes
+  match (`layout_test.zig`). `strong%` (pixels off by > 128) is 0.002–0.03 % at 1×, 0.01–0.03 % at 1.25× and
+  0.08–0.15 % at 2× on every fixture but the two below and m2-inline (0.10–0.23 %: `del code`'s second line, listed
+  under 5b, and the open inline-code item). Light and dark give the same numbers to ±0.03 %.
+- Glyph edges (the `diff%` column, a channel off by > 2: 1.3–4.1 % of the page): no line is shifted at 1× and 1.25×
+  (column ink profiles cross-correlated in windows along each line: 0.0 px). Our glyphs carry 1–8 % more ink at 1×
+  (Liberation Mono's stems the most) and ≤ 5 % at 2×. At 2× Chrome's horizontal edges sit about half a device pixel
+  lower and softer (an x-height top spread over 3 rows where ours spans 2), on most lines; both sides use slight
+  hinting with subpixel positioning (Chromium's `kSlightHintingWithSubpixelPositioning`, on by default), so this is
+  rasteriser detail, not a hinting mode.
+- Open (follow-up task in ROADMAP M2): **CFF fallback advances.** Chrome rounds each advance of Noto Sans CJK (CFF
+  outlines) to whole device pixels above 1× too: Hangul `다` is 18 px at 1.25× (ours 18.4) and 29 px at 2× (ours
+  29.44), so `m1-mixed-scripts`' two lines with Hangul are 2.2 / 4.4 px wider at 1.25× and 2.3 / 4.8 px at 2×, and the
+  text after the Hangul is shifted (`strong%` ≈ 1 % there). Kana and Han (whole-em advances) match;
+  `日本語のテキスト` is still 1 px narrower in Chrome at both scales (not explained yet). Same item as the 5d note.
+- Open (same follow-up task): **inline code baseline.** At 1.25× Chrome draws an inline `code`'s text 1 device px
+  higher than ours when the line's baseline falls at .75 px (all 3 such boxes: 2 in m2-inline, 1 table cell);
+  every inline code box at .25 matches, and prose and code blocks at .75 match. Boxes are identical, so it is how
+  Blink places text inside a padded inline box at paint time.
 
 Text layout (M1, measured against Chromium 158 with the pinned fonts):
 - A soft hyphen (U+00AD) breaks without showing a hyphen (Chrome shows one).

@@ -103,6 +103,19 @@ pub fn build(b: *std.Build) void {
     golden_run.has_side_effects = true;
     b.step("golden", "Render fixtures headless and diff against goldens").dependOn(&golden_run.step);
 
+    // zig build gh-compare [-- --scale S --theme T --rows A-B names…]: dev-only side-by-side
+    // review (DESIGN §16): our renders vs Chromium screenshots of tools/gh-reference.sh's page.
+    const gh_compare_tool = addTool(b, "gh-compare", "tools/gh_compare.zig", .ReleaseSafe, &.{
+        .{ .name = "png", .module = png_host },
+    });
+    const gh_compare_run = b.addRunArtifact(gh_compare_tool);
+    gh_compare_run.addArtifactArg(exe);
+    gh_compare_run.addArg("tests/fixtures");
+    gh_compare_run.addPassthruArgs();
+    gh_compare_run.setCwd(b.path("."));
+    gh_compare_run.has_side_effects = true;
+    b.step("gh-compare", "Diff fixture renders against Chromium screenshots of GitHub's HTML (dev-only)").dependOn(&gh_compare_run.step);
+
     // zig build bench: always ReleaseFast, regardless of -Doptimize, so numbers are comparable.
     // The cold-start bench runs a ReleaseFast mdr offscreen; -Dbench-window adds real windows.
     const fast = createModules(b, target, .ReleaseFast, null, shaders, gemoji);
