@@ -108,6 +108,21 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     try row(out, "layout, 1× hinted cold, faces just opened", ms(fresh_ns), "ms", try note(arena, "+{d:.2} ms over warm faces", .{
         (@as(f64, @floatFromInt(fresh_ns)) - @as(f64, @floatFromInt(cold_advances_ns))) / 1e6,
     }));
+    // M3's memo (DESIGN §4.5): the README with one paragraph edited, laid out reusing the shown
+    // layout's unchanged blocks (it is at 1× here). Its own parse arena: a back generation is filled
+    // by a worker in the app.
+    const middle_gap = std.mem.indexOfPos(u8, source, source.len / 2, "\n\n") orelse source.len;
+    const edited = try std.mem.concat(arena, u8, &.{ source[0..middle_gap], " edited", source[middle_gap..] });
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    try view.back().loadBytes(io, edited, &parse_arena);
+    var relayout: Relayout = .{ .system = &system, .view = view };
+    const relayout_ns = try median(io, &relayout);
+    const back = &view.back().document;
+    try row(out, "re-layout, one paragraph edited (memo, 1×)", ms(relayout_ns), "ms", try note(arena, "{d} of {d} top-level blocks copied, {d:.0}× faster than whole", .{
+        back.memo_hits,                                                     back.laid_count,
+        @as(f64, @floatFromInt(whole_ns)) / @as(f64, @floatFromInt(relayout_ns)),
+    }));
     var spaces: Spaces = try .init(arena, &system);
     const spaces_ns = try median(io, &spaces);
     try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
@@ -267,6 +282,20 @@ const Layout = struct {
         const width_64: i32 = @intFromFloat(@as(f32, content_width_px * 64) * stage.scale);
         try stage.view.shown().document.layout(&stage.view.shown().doc, stage.system.pipeline(), width_64, stage.scale);
         return @intCast(stage.view.shown().document.height_64);
+    }
+};
+
+/// The back generation (the edited document) laid out reusing the shown one's layout.
+const Relayout = struct {
+    system: *TextSystem,
+    view: *DocumentView,
+
+    fn run(stage: *Relayout) !u64 {
+        const shown = &stage.view.shown().document;
+        assert(shown.scale == 1);
+        const back = stage.view.back();
+        try back.document.layoutReusing(&back.doc, stage.system.pipeline(), shown.width_64, 1, shown);
+        return @intCast(back.document.height_64);
     }
 };
 

@@ -13,6 +13,7 @@ const layout = @import("layout");
 const render = @import("render");
 const style = @import("style");
 const platform = @import("platform");
+const scroll_anchor = @import("scroll_anchor.zig");
 
 const gpu = platform.gpu;
 const assert = std.debug.assert;
@@ -87,7 +88,8 @@ pub const Viewport = struct {
     size: platform.sdl.SizePx,
     scale: f32,
     scheme: style.theme.Scheme,
-    scroll_px: i32,
+    /// From the page's top to the viewport's top, in physical 1/64 px.
+    scroll_64: i32,
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
@@ -223,11 +225,15 @@ pub const DocumentView = struct {
     generations: [2]Generation,
     /// Index of the shown generation; the other is the back one.
     front: u1 = 0,
-    /// The window width (physical px) and scale of the current layout; 0 before the first one,
-    /// and after a swap (the new IR has never been laid out).
+    /// The window width (physical px) and scale of the shown layout; 0 before the first one.
     laid_width_px: u32 = 0,
     laid_scale: f32 = 0,
     page: layout.Page = undefined,
+    /// Why the last layout asked for failed (the shown one is then the last good one), until one
+    /// succeeds. The width and scale it was asked at are not tried again: every frame would.
+    layout_error: ?LayoutError = null,
+    failed_width_px: u32 = 0,
+    failed_scale: f32 = 0,
     /// Frame number, the atlas epoch: ≥ 1 once a frame was built.
     epoch: u32 = 0,
     dirty_atlas: [2][dirty_rects_max]text.atlas.Rect = undefined,
@@ -272,43 +278,87 @@ pub const DocumentView = struct {
         return &view.generations[view.front ^ 1];
     }
 
-    /// Shows the back generation (a job just filled it); the next `ensureLayout` lays it out.
-    /// The retired one becomes the back: the next job's target.
-    pub fn swap(view: *DocumentView) void {
-        assert(view.back().filled);
-        view.front ^= 1;
-        view.laid_width_px = 0;
-        view.laid_scale = 0;
-        assert(view.shown().filled);
-    }
-
     pub const LayoutError = error{ ShapeFailed, TooManyGlyphs };
+
+    /// Shows the back generation, which a job just filled. Once the shown one has a layout, the new
+    /// one is laid out first, at the same width and scale, copying every top-level block whose memo
+    /// key didn't change (DESIGN §4.5); then the generations swap and `scroll_64` (1/64 px) follows
+    /// the block it was on (`scroll_anchor`), exactly. Returns the scroll for the new layout (the
+    /// caller clamps it to the new page). If that layout fails, nothing changes: the last good render stays, and
+    /// `layout_error` says why. Either way the back generation is the next job's target.
+    pub fn showNext(view: *DocumentView, system: *TextSystem, scroll_64: i32) LayoutError!i32 {
+        assert(view.back().filled and view.shown().filled);
+        if (view.laid_width_px == 0) { // Never laid out: the next frame lays the new IR out.
+            view.front ^= 1;
+            return scroll_64;
+        }
+        const current = view.shown();
+        const next = view.back();
+        const page = view.page;
+        const anchor = scroll_anchor.capture(&current.document, &current.doc, scroll_64 - page.padding_64, scroll_64 == 0);
+        next.document.layoutReusing(&next.doc, system.pipeline(), page.content_width_64, view.laid_scale, &current.document) catch |err| switch (err) {
+            error.DocumentTooTall => {},
+            error.ShapeFailed, error.TooManyGlyphs => |other| {
+                view.layout_error = other;
+                return other;
+            },
+        };
+        noteLimits(&next.doc, &next.document, view.laid_width_px);
+        log.debug("new version: {d} of {d} top-level blocks reused", .{ next.document.memo_hits, next.document.laid_count });
+        view.front ^= 1;
+        view.layout_error = null;
+        view.failed_width_px = 0;
+        const y_64 = (if (anchor) |a| scroll_anchor.restore(a, &next.document, &next.doc) else null) orelse return 0;
+        return @max(y_64 + page.padding_64, 0);
+    }
 
     /// Lays the document out again if the window width or the scale changed. Returns the height of
     /// the page (the laid-out blocks and the wrapper's padding), in physical px. A document taller
     /// than `limits.layout_height_px_max` at this width is laid out up to there and the rest is left
     /// out, with a warning (a limit is never silent); the view still draws what fits.
+    ///
+    /// If the layout fails, the last good width and scale are laid out again (layout is a pure
+    /// function of the IR, the width and the scale, so this repeats a layout that succeeded) and
+    /// shown in the new window, `layout_error` says why, and that width and scale aren't tried again
+    /// until another is asked for. Fails only when no layout ever succeeded, or the repeat fails too.
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
-        const generation = view.shown();
-        assert(generation.filled);
-        const document = &generation.document;
-        const doc = &generation.doc;
-        if (width_px != view.laid_width_px or scale != view.laid_scale) {
-            view.page = .init(width_px, scale);
-            document.layout(doc, system.pipeline(), view.page.content_width_64, scale) catch |err| switch (err) {
-                error.DocumentTooTall => log.warn("the document is taller than {d} px at {d} px wide: the last {d} of its {d} top-level blocks are left out", .{
-                    limits.layout_height_px_max,                                     width_px,
-                    layout.Document.topLevelCount(doc) - document.laid_count, layout.Document.topLevelCount(doc),
-                }),
-                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
-            };
-            if (document.too_wide_count > 0) log.warn("{d} tables or code blocks are wider than {d} px: they are cut at that width", .{
-                document.too_wide_count, limits.layout_height_px_max,
-            });
-            view.laid_width_px = width_px;
-            view.laid_scale = scale;
+        assert(view.shown().filled);
+        const same = width_px == view.laid_width_px and scale == view.laid_scale;
+        const failed = width_px == view.failed_width_px and scale == view.failed_scale;
+        if (!same and !failed) {
+            if (view.layoutAt(system, width_px, scale)) {
+                view.layout_error = null;
+                view.failed_width_px = 0;
+            } else |err| {
+                if (view.laid_width_px == 0) return err;
+                log.warn("cannot lay out at {d} px, scale {d} ({t}): showing the layout at {d} px, scale {d}", .{ width_px, scale, err, view.laid_width_px, view.laid_scale });
+                try view.layoutAt(system, view.laid_width_px, view.laid_scale);
+                view.layout_error = err;
+                view.failed_width_px = width_px;
+                view.failed_scale = scale;
+            }
         }
+        return view.pageHeightPx();
+    }
+
+    /// Lays the shown generation out at `width_px` and `scale`; on success they are the laid ones.
+    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!void {
+        const generation = view.shown();
+        const page: layout.Page = .init(width_px, scale);
+        generation.document.layout(&generation.doc, system.pipeline(), page.content_width_64, scale) catch |err| switch (err) {
+            error.DocumentTooTall => {},
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        noteLimits(&generation.doc, &generation.document, width_px);
+        view.page = page;
+        view.laid_width_px = width_px;
+        view.laid_scale = scale;
+    }
+
+    /// The height of the page (the laid-out blocks and the wrapper's padding), in physical px.
+    fn pageHeightPx(view: *const DocumentView) u32 {
+        const document = &view.shownConst().document;
         assert(document.height_64 <= @as(i64, limits.layout_height_px_max) * 64);
         const page_64: i64 = 2 * @as(i64, view.page.padding_64) + document.height_64;
         return @intCast(@divFloor(page_64 + 63, 64));
@@ -337,8 +387,11 @@ pub const DocumentView = struct {
         list.reset();
     }
 
+    /// Draws at the layout's scale: after a failed layout at a new one, the last good layout keeps
+    /// its own (glyph sizes and pixel snapping come from it).
     fn drawVisible(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, shortfall: *Shortfall) void {
-        assert(viewport.scale == view.laid_scale); // ensureLayout first.
+        assert(view.laid_scale != 0); // ensureLayout first.
+        const scale = view.laid_scale;
         view.epoch += 1;
         list.reset();
         shortfall.* = .{};
@@ -348,11 +401,11 @@ pub const DocumentView = struct {
             .faces = &system.faces,
             .epoch = view.epoch,
             // Chrome positions glyphs on whole pixels at ≤ 1× (ADR-022); DESIGN §5 keeps one bin at ≥ 2×.
-            .subpixel = viewport.scale > 1 and viewport.scale < 2,
+            .subpixel = scale > 1 and scale < 2,
             .viewport_height_px = @intCast(viewport.size.height_px),
         };
         const colors = paletteOf(viewport.scheme);
-        const origin_y_64 = view.page.padding_64 - viewport.scroll_px * 64;
+        const origin_y_64 = view.page.padding_64 - viewport.scroll_64;
         shortfall.glyphs_skipped = render.block_draw.drawDocument(target, &view.shown().document, view.page.content_x_64, origin_y_64, &colors) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
@@ -376,6 +429,17 @@ pub const DocumentView = struct {
     }
 };
 
+/// Says which limits the layout just made met (a limit is never silent).
+fn noteLimits(doc: *const md.ir.Doc, document: *const layout.Document, width_px: u32) void {
+    const blocks = layout.Document.topLevelCount(doc);
+    if (document.laid_count < blocks) log.warn("the document is taller than {d} px at {d} px wide: the last {d} of its {d} top-level blocks are left out", .{
+        limits.layout_height_px_max, width_px, blocks - document.laid_count, blocks,
+    });
+    if (document.too_wide_count > 0) log.warn("{d} tables or code blocks are wider than {d} px: they are cut at that width", .{
+        document.too_wide_count, limits.layout_height_px_max,
+    });
+}
+
 /// The theme's colour for every layout paint, as the draw list stores colours.
 fn paletteOf(scheme: style.theme.Scheme) [style.theme.paint_count]render.draw_list.Rgba8 {
     var colors: [style.theme.paint_count]render.draw_list.Rgba8 = undefined;
@@ -395,4 +459,140 @@ test "the page height covers the laid-out blocks and the wrapper's padding" {
     try std.testing.expectEqual(@as(u32, 3), view.shown().document.laid_count);
     // At 1.25× (56.25 px padding, 30 px lines, 20 px gaps): 112.5 + 130 = 242.5 → 243.
     try std.testing.expectEqual(@as(u32, 243), try view.ensureLayout(&system, 1125, 1.25));
+}
+
+/// `count` one-line paragraphs "Paragraph i." from `first`, leaving out `skip`, with `insert`
+/// before paragraph `insert_at` and `append` added to paragraph `append_to`.
+const Paragraphs = struct {
+    count: u32 = 40,
+    skip: ?u32 = null,
+    insert: []const u8 = "",
+    insert_at: u32 = 0,
+    append: []const u8 = "",
+    append_to: ?u32 = null,
+
+    fn write(p: Paragraphs, buffer: []u8) []const u8 {
+        var out: std.Io.Writer = .fixed(buffer);
+        for (0..p.count) |index| {
+            const i: u32 = @intCast(index);
+            if (i == p.insert_at) out.print("{s}", .{p.insert}) catch unreachable; // Test buffers fit.
+            if (p.skip == i) continue;
+            out.print("Paragraph {d}.{s}\n\n", .{ i, if (p.append_to == i) p.append else "" }) catch unreachable;
+        }
+        return out.buffered();
+    }
+};
+
+/// Lays `before` out at 900 px, 1×, scrolled to `scroll_px`, then shows `after`; returns the new
+/// scroll and the number of blocks the new layout reused.
+fn showEdit(system: *TextSystem, before: Paragraphs, after: Paragraphs, scroll_px: i32) !struct { scroll_px: i32, hits: u32 } {
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, before.write(&buffer));
+    defer view.deinit();
+    _ = try view.ensureLayout(system, 900, 1);
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    try view.back().loadBytes(std.testing.io, after.write(&buffer), &parse_arena);
+    const scroll_64 = try view.showNext(system, scroll_px * 64);
+    try std.testing.expectEqual(@as(?DocumentView.LayoutError, null), view.layout_error);
+    try std.testing.expectEqual(@as(u32, 900), view.laid_width_px);
+    return .{ .scroll_px = @divExact(scroll_64, 64), .hits = view.shown().document.memo_hits };
+}
+
+test "a new version keeps the view on the block it showed (scroll anchoring)" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    // At 900 px, 1×: 24 px paragraphs 16 px apart, so paragraph i's top is 40·i, under 45 px of
+    // padding. Scrolled 5 px into paragraph 20: 45 + 800 + 5.
+    const scroll_px = 45 + 20 * 40 + 5;
+    // A paragraph inserted above: the view moves down with paragraph 20; every old block is reused.
+    const inserted = try showEdit(&system, .{}, .{ .insert = "New.\n\n", .insert_at = 3 }, scroll_px);
+    try std.testing.expectEqual(@as(i32, scroll_px + 40), inserted.scroll_px);
+    try std.testing.expectEqual(@as(u32, 40), inserted.hits);
+    // Paragraph 20 itself edited (its key changed): found by its source start, same offset.
+    const typed = try showEdit(&system, .{}, .{ .append = " More", .append_to = 20 }, scroll_px);
+    try std.testing.expectEqual(@as(i32, scroll_px), typed.scroll_px);
+    try std.testing.expectEqual(@as(u32, 39), typed.hits);
+    // Paragraph 20 deleted: paragraph 21 now starts where it did and takes its place.
+    const deleted = try showEdit(&system, .{}, .{ .skip = 20 }, scroll_px);
+    try std.testing.expectEqual(@as(i32, scroll_px), deleted.scroll_px);
+    // An edit above that makes paragraph 2 wrap moves the view down by whole 24 px lines.
+    const long = " and more and more and more and more and more and more and more and more and more and more" ++
+        " and more and more and more and more and more and more and more and more and more and more";
+    const taller = try showEdit(&system, .{}, .{ .append = long, .append_to = 2 }, scroll_px);
+    try std.testing.expect(taller.scroll_px > scroll_px and @rem(taller.scroll_px - scroll_px, 24) == 0);
+}
+
+test "a view at the very top stays there when text is inserted above the first block" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    const result = try showEdit(&system, .{}, .{ .insert = "# A new title\n\n", .insert_at = 0 }, 0);
+    try std.testing.expectEqual(@as(i32, 0), result.scroll_px);
+    // One line below the top is not "the top": that view follows its block.
+    const below = try showEdit(&system, .{}, .{ .insert = "New.\n\n", .insert_at = 0 }, 24);
+    try std.testing.expectEqual(@as(i32, 24 + 40), below.scroll_px);
+}
+
+test "an anchored view keeps its sub-pixel place: a fractional height inserted above moves the scroll by exactly that" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{}).write(&buffer));
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    const scroll_64: i32 = (45 + 20 * 40 + 5) * 64;
+    const old_top_64 = view.shown().document.laid[20].top_64;
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    // An h1: 40 px of line, .3em (9.6 px) of padding and a 1 px rule, then a 16 px margin.
+    try view.back().loadBytes(std.testing.io, (Paragraphs{ .insert = "# Title\n\n", .insert_at = 0 }).write(&buffer), &parse_arena);
+    const new_scroll_64 = try view.showNext(&system, scroll_64);
+    const new_top_64 = view.shown().document.laid[21].top_64;
+    try std.testing.expect(@rem(new_top_64 - old_top_64, 64) != 0); // a fraction of a pixel
+    try std.testing.expectEqual(scroll_64 + (new_top_64 - old_top_64), new_scroll_64);
+}
+
+test "a failed layout keeps the last good one on screen and says why" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{ .count = 3 }).write(&buffer));
+    defer view.deinit();
+    const height_px = try view.ensureLayout(&system, 900, 1);
+    // A resize whose layout fails: the last good width is laid out again and shown.
+    view.shown().document.test_failures = 1;
+    try std.testing.expectEqual(height_px, try view.ensureLayout(&system, 1000, 1));
+    try std.testing.expectEqual(@as(?DocumentView.LayoutError, error.TooManyGlyphs), view.layout_error);
+    try std.testing.expectEqual(@as(u32, 900), view.laid_width_px);
+    try std.testing.expectEqual(@as(u32, 3), view.shown().document.laid_count);
+    // The failed size isn't tried again on every frame; another size is, and clears the error.
+    view.shown().document.test_failures = 1;
+    _ = try view.ensureLayout(&system, 1000, 1);
+    try std.testing.expectEqual(@as(u32, 1), view.shown().document.test_failures);
+    view.shown().document.test_failures = 0;
+    _ = try view.ensureLayout(&system, 1100, 1);
+    try std.testing.expectEqual(@as(?DocumentView.LayoutError, null), view.layout_error);
+    try std.testing.expectEqual(@as(u32, 1100), view.laid_width_px);
+    // A new version whose layout fails isn't shown: the old one stays, and the error says why.
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    const old_source = view.shown().source;
+    try view.back().loadBytes(std.testing.io, (Paragraphs{ .count = 5 }).write(&buffer), &parse_arena);
+    view.back().document.test_failures = 1;
+    try std.testing.expectError(error.TooManyGlyphs, view.showNext(&system, 0));
+    try std.testing.expectEqual(old_source.ptr, view.shown().source.ptr);
+    try std.testing.expectEqual(@as(u32, 3), view.shown().document.laid_count);
+    try std.testing.expectEqual(@as(?DocumentView.LayoutError, error.TooManyGlyphs), view.layout_error);
+    // The next version that lays out is shown and clears it.
+    try view.back().loadBytes(std.testing.io, (Paragraphs{ .count = 6 }).write(&buffer), &parse_arena);
+    _ = try view.showNext(&system, 0);
+    try std.testing.expectEqual(@as(u32, 6), view.shown().document.laid_count);
+    try std.testing.expectEqual(@as(?DocumentView.LayoutError, null), view.layout_error);
 }

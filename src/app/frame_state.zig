@@ -28,12 +28,14 @@ pub const FrameState = struct {
     /// The next frame would look different from the last presented one.
     dirty: bool = true,
     quit: bool = false,
-    /// Physical px from the document's top to the viewport's top (M1's temporary scrolling;
-    /// M4's vim machine and `View` replace it).
-    scroll_px: i32 = 0,
+    /// From the document's top to the viewport's top, in physical 1/64 px (M1's temporary
+    /// scrolling; M4's vim machine and `View` replace it). Keys move it by whole pixels; scroll
+    /// anchoring (DESIGN §8) may leave a fraction, so content anchored across an edit above it
+    /// keeps its exact place and lands on the same pixels.
+    scroll_64: i32 = 0,
     /// The largest scroll: the document's height minus the viewport's, never negative. The app
     /// sets it after each layout (`setScrollMax`).
-    scroll_max_px: i32 = 0,
+    scroll_max_64: i32 = 0,
     /// `g` was pressed and waits for a second `g`.
     pending_g: bool = false,
     /// The leader (`<Space>`, DESIGN §17) was pressed and waits for its second key.
@@ -102,9 +104,9 @@ pub const FrameState = struct {
 
     /// After a layout: a shorter document (or a taller window) may pull the scroll back.
     pub fn setScrollMax(state: *FrameState, scroll_max_px: i32) void {
-        state.scroll_max_px = @max(scroll_max_px, 0);
-        state.scrollTo(state.scroll_px);
-        assert(state.scroll_px >= 0 and state.scroll_px <= state.scroll_max_px);
+        state.scroll_max_64 = @max(scroll_max_px, 0) * 64;
+        state.scrollTo(state.scroll_64);
+        assert(state.scroll_64 >= 0 and state.scroll_64 <= state.scroll_max_64);
     }
 
     /// Sets the theme mode (`:set bg=`, later `<leader>t`) and resolves it against the desktop's
@@ -130,7 +132,7 @@ pub const FrameState = struct {
         const pending_leader = state.pending_leader;
         state.pending_g = false;
         state.pending_leader = false;
-        const line_px: i32 = @intFromFloat(@round(scroll_line_css_px * state.scale));
+        const line_64: i32 = 64 * @as(i32, @intFromFloat(@round(scroll_line_css_px * state.scale)));
         if (key.char == ':') {
             state.command_line = .{};
             state.title_dirty = true;
@@ -142,11 +144,11 @@ pub const FrameState = struct {
         }
         switch (key.keycode) {
             ' ' => state.pending_leader = true,
-            'j' => state.scrollTo(state.scroll_px +| line_px),
-            'k' => state.scrollTo(state.scroll_px -| line_px),
+            'j' => state.scrollTo(state.scroll_64 +| line_64),
+            'k' => state.scrollTo(state.scroll_64 -| line_64),
             // `G` arrives as 'g' + shift: SDL key codes are unshifted (measured, M2).
             'g' => if (key.shift) {
-                state.scrollTo(state.scroll_max_px);
+                state.scrollTo(state.scroll_max_64);
             } else if (pending_g) {
                 state.scrollTo(0);
             } else {
@@ -190,11 +192,11 @@ pub const FrameState = struct {
         }
     }
 
-    /// Clamps to [0, scroll_max_px]; a frame only when the scroll actually moved.
-    fn scrollTo(state: *FrameState, scroll_px: i32) void {
-        const clamped = std.math.clamp(scroll_px, 0, state.scroll_max_px);
-        if (clamped == state.scroll_px) return;
-        state.scroll_px = clamped;
+    /// Clamps to [0, scroll_max_64]; a frame only when the scroll actually moved.
+    fn scrollTo(state: *FrameState, scroll_64: i32) void {
+        const clamped = std.math.clamp(scroll_64, 0, state.scroll_max_64);
+        if (clamped == state.scroll_64) return;
+        state.scroll_64 = clamped;
         state.dirty = true;
     }
 };
@@ -383,7 +385,7 @@ test ":set bg=dark Enter switches the theme; the keys typed don't scroll" {
     state.setScrollMax(1000);
     typeLine(&state, ":set bg=dark");
     try testing.expectEqualStrings("set bg=dark", state.command_line.?.text());
-    try testing.expectEqual(@as(i32, 0), state.scroll_px); // `k`, `g` were text, not motions.
+    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // `k`, `g` were text, not motions.
     try testing.expect(state.title_dirty);
     try testing.expectEqual(theme.Scheme.light, state.scheme); // Nothing runs before Enter.
     press(&state, key_return, false);
@@ -422,7 +424,7 @@ test "Esc cancels the command line; Backspace edits it and closes it when empty"
     press(&state, key_backspace, false);
     try testing.expectEqual(@as(?CommandLine, null), state.command_line);
     press(&state, 'j', false); // A motion again.
-    try testing.expectEqual(@as(i32, 0), state.scroll_px); // scroll_max is 0 here; no crash, no frame.
+    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // scroll_max is 0 here; no crash, no frame.
 }
 
 test "a bad command or a full line is reported, never applied" {
@@ -468,7 +470,7 @@ test "<Space>t cycles system → dark → light → system; another key cancels 
     try testing.expectEqual(theme.Scheme.light, state.scheme);
     press(&state, ' ', false);
     press(&state, 'j', false); // Not bound after the leader: neither a theme change nor a scroll.
-    try testing.expectEqual(@as(i32, 0), state.scroll_px);
+    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
     try testing.expect(!state.pending_leader);
     press(&state, 't', false); // A bare `t` is not the toggle.
     try testing.expectEqual(theme.Mode.system, state.mode);
@@ -499,47 +501,47 @@ fn typeChar(state: *FrameState, char: u8) void {
     state.apply(.{ .key_press = .{ .window = window_test, .keycode = char, .char = char, .shift = false, .repeat = false } });
 }
 
-test "j k gg G scroll within [0, scroll_max_px], and a scroll that changes nothing costs no frame" {
+test "j k gg G scroll within [0, scroll_max_64], and a scroll that changes nothing costs no frame" {
     var state = stateTest();
     state.scale = 1.25;
     state.setScrollMax(100);
     press(&state, 'j', false);
-    try testing.expectEqual(@as(i32, 30), state.scroll_px); // 24 css px at 1.25×
+    try testing.expectEqual(@as(i32, 30 * 64), state.scroll_64); // 24 css px at 1.25×
     try testing.expect(state.wantsFrame());
     press(&state, 'g', true); // G: SDL sends 'g' + shift (key codes are unshifted)
-    try testing.expectEqual(@as(i32, 100), state.scroll_px);
+    try testing.expectEqual(@as(i32, 100 * 64), state.scroll_64);
     state.dirty = false;
     press(&state, 'j', false); // Already at the bottom.
     try testing.expect(!state.wantsFrame());
     press(&state, 'k', false);
-    try testing.expectEqual(@as(i32, 70), state.scroll_px);
+    try testing.expectEqual(@as(i32, 70 * 64), state.scroll_64);
     press(&state, 'g', false);
-    try testing.expectEqual(@as(i32, 70), state.scroll_px); // Waits for the second g.
+    try testing.expectEqual(@as(i32, 70 * 64), state.scroll_64); // Waits for the second g.
     press(&state, 'g', false);
-    try testing.expectEqual(@as(i32, 0), state.scroll_px);
+    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
     press(&state, 'g', true); // Shift+g as SDL may report it.
-    try testing.expectEqual(@as(i32, 100), state.scroll_px);
+    try testing.expectEqual(@as(i32, 100 * 64), state.scroll_64);
 }
 
 test "another key between the two g's cancels gg" {
     var state = stateTest();
     state.setScrollMax(100);
-    state.scroll_px = 50;
+    state.scroll_64 = 50 * 64;
     press(&state, 'g', false);
     press(&state, 'x', false);
     press(&state, 'g', false);
-    try testing.expectEqual(@as(i32, 50), state.scroll_px);
+    try testing.expectEqual(@as(i32, 50 * 64), state.scroll_64);
     try testing.expect(state.pending_g);
 }
 
 test "a shorter document pulls the scroll back; a document shorter than the window can't scroll" {
     var state = stateTest();
     state.setScrollMax(500);
-    state.scroll_px = 400;
+    state.scroll_64 = 400 * 64;
     state.setScrollMax(300);
-    try testing.expectEqual(@as(i32, 300), state.scroll_px);
+    try testing.expectEqual(@as(i32, 300 * 64), state.scroll_64);
     state.setScrollMax(-20);
-    try testing.expectEqual(@as(i32, 0), state.scroll_px);
+    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
     press(&state, 'j', false);
-    try testing.expectEqual(@as(i32, 0), state.scroll_px);
+    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
 }

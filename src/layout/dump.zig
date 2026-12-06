@@ -25,7 +25,7 @@ pub fn write(document: *const Document, doc: *const ir.Doc, page: Page, out: *st
     for (document.laid[0..document.laid_count]) |laid| {
         const origin_x_64 = page.content_x_64;
         const origin_y_64 = page.padding_64 + laid.top_64;
-        for (document.boxes[laid.box_start..laid.box_end]) |box| {
+        for (document.boxes[laid.from.boxes..laid.to.boxes]) |box| {
             const block = doc.blocks.get(box.block);
             const anonymous = document_zig.tightParagraph(doc, box.block);
             const indent = 2 * @as(usize, box.depth) + @as(usize, if (anonymous) 0 else 2);

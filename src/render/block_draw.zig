@@ -143,7 +143,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
         var rect_clip: u32 = layout.document.Text.no_clip;
         var clip_x0: i32 = std.math.minInt(i32);
         var clip_x1: i32 = std.math.maxInt(i32);
-        for (document.rects[laid.rect_start..laid.rect_end]) |rect| {
+        for (document.rects[laid.from.rects..laid.to.rects]) |rect| {
             assert(@intFromEnum(rect.fill) < colors.len);
             if (rect.clip != rect_clip) {
                 const clip: ?draw_list.ClipRect = if (rect.clip == layout.document.Text.no_clip) null else snapClip(document.clips[rect.clip], origin_x_64, top_64);
@@ -193,7 +193,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             }
         }
         if (rect_clip != layout.document.Text.no_clip) try target.list.setClip(null);
-        for (laid.text_start..laid.text_end) |text_index| {
+        for (laid.from.texts..laid.to.texts) |text_index| {
             const t = document.texts[text_index];
             const clipped = t.clip != layout.document.Text.no_clip;
             var text_target = target;

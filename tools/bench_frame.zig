@@ -128,7 +128,7 @@ const Scene = struct {
             .size = viewport_size,
             .scale = scene.scale,
             .scheme = .light,
-            .scroll_px = scroll_px,
+            .scroll_64 = scroll_px * 64,
         }, &shortfall);
         // A 4K screen of the README or of 4 000 ideographs fits; a ReleaseFast assert wouldn't check it.
         if (shortfall.any()) @panic("bench: the frame didn't fit the atlas or the draw list");

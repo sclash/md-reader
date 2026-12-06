@@ -220,12 +220,18 @@ const Session = struct {
     }
 
     /// After a `.wake`: the watcher's events first (they may request reloads), then the
-    /// workers' results. Says whether the frame or the title must change.
-    fn onWake(session: *Session) struct { redraw: bool, title: bool } {
-        const was_gone = session.gone;
+    /// workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
+    /// anchoring), and the frame or the title may have to change.
+    fn onWake(session: *Session, scroll_64: *i32) struct { redraw: bool, title: bool } {
+        const notes = session.titleNotes();
         if (session.watcher_running) session.watcher.drain(session);
-        const redraw = session.drainResults();
-        return .{ .redraw = redraw, .title = was_gone != session.gone };
+        const redraw = session.drainResults(scroll_64);
+        return .{ .redraw = redraw, .title = !std.meta.eql(notes, session.titleNotes()) };
+    }
+
+    /// What the title says about the document (until M4's status line).
+    fn titleNotes(session: *const Session) TitleNotes {
+        return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null };
     }
 
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
@@ -254,9 +260,10 @@ const Session = struct {
         session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .path = session.path });
     }
 
-    /// Takes every finished job: shows each new IR, keeps the last good one on a failure, and
-    /// launches the follow-up a request left pending. Returns whether a new IR is shown.
-    fn drainResults(session: *Session) bool {
+    /// Takes every finished job: shows each new IR (laid out before it is shown, `scroll_64` moved
+    /// to follow what was on screen), keeps the last good one when a parse or that layout fails,
+    /// and launches the follow-up a request left pending. Returns whether a new IR is shown.
+    fn drainResults(session: *Session, scroll_64: *i32) bool {
         var swapped = false;
         while (session.workers.popResult()) |result| {
             assert(result.doc == doc_id);
@@ -264,10 +271,15 @@ const Session = struct {
             const outcome: Scheduler.Outcome = if (result.err != null) .failed else if (filled_empty) .filled_empty else .filled;
             const completion = session.scheduler.complete(result.doc, result.epoch, outcome);
             if (result.err) |err| log.warn("cannot reload {s} ({t}): the last good render stays", .{ session.path, err });
-            // Swap before the follow-up: its target is then the generation just retired.
+            // Show before the follow-up: its target is then the generation just retired, and the new
+            // layout copies blocks from the shown one, which the follow-up would empty.
             if (completion.show) {
-                session.view.swap();
-                swapped = true;
+                if (session.view.showNext(&session.text, scroll_64.*)) |scroll| {
+                    scroll_64.* = scroll;
+                    swapped = true;
+                } else |err| {
+                    log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.path, err });
+                }
                 if (session.gone) log.info("{s} is back", .{session.path});
                 session.gone = false;
             }
@@ -336,7 +348,7 @@ const Startup = struct {
             .size = at.size,
             .scale = at.scale,
             .scheme = .light, // Glyph masks don't depend on the colour.
-            .scroll_px = 0,
+            .scroll_64 = 0,
         });
         startup.durations_ms[1] = Phases.milliseconds(set_up, std.Io.Timestamp.now(startup.io, .awake));
     }
@@ -475,9 +487,11 @@ fn runWindow(
 
     while (true) {
         if (state.wantsFrame()) {
+            const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.scale);
+            if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, state.command_line, session.titleNotes());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
-            const frame = session.buildFrame(.{ .size = state.size, .scale = state.scale, .scheme = state.scheme, .scroll_px = state.scroll_px });
+            const frame = session.buildFrame(.{ .size = state.size, .scale = state.scale, .scheme = state.scheme, .scroll_64 = state.scroll_64 });
             const result = try gpu.presentFrame(swapchain, &renderer, frame);
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
@@ -497,14 +511,14 @@ fn runWindow(
         if (state.reload_requested) session.requestReload();
         state.reload_requested = false;
         if (state.woken) {
-            const woke = session.onWake();
+            const woke = session.onWake(&state.scroll_64);
             if (woke.redraw) state.dirty = true;
             if (woke.title) state.title_dirty = true;
         }
         state.woken = false;
         if (state.command_error) |err| log.warn("command line: {t}", .{err});
         state.command_error = null;
-        if (state.title_dirty) showTitle(window, state.command_line, session.gone);
+        if (state.title_dirty) showTitle(window, state.command_line, session.titleNotes());
         state.title_dirty = false;
         if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
@@ -515,11 +529,21 @@ fn runWindow(
     }
 }
 
+/// The document's states the title shows (`showTitle`).
+const TitleNotes = struct { gone: bool, layout_failed: bool };
+
 /// M2's blind command line is echoed in the window title ("mdr — :set bg=dar"), and M3's
 /// "deleted" state shown there, until M4 draws a status line.
-fn showTitle(window: sdl.Window, command_line: ?CommandLine, gone: bool) void {
-    var title: [limits.command_line_bytes_max + 32]u8 = undefined;
-    const note = if (gone) " (deleted)" else "";
+fn showTitle(window: sdl.Window, command_line: ?CommandLine, notes: TitleNotes) void {
+    var title: [limits.command_line_bytes_max + 48]u8 = undefined;
+    const note = if (notes.gone and notes.layout_failed)
+        " (deleted, layout failed)"
+    else if (notes.gone)
+        " (deleted)"
+    else if (notes.layout_failed)
+        " (layout failed)"
+    else
+        "";
     const shown = if (command_line) |line|
         std.mem.printSentinel(&title, "{s}{s} — :{s}", .{ title_default, note, line.text() }, 0) catch unreachable // Sized for the longest line.
     else
@@ -541,7 +565,7 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     defer gpu.destroyOffscreen(offscreen);
     var renderer = try gpu.createOffscreenRenderer();
     defer renderer.destroy();
-    const frame = session.buildFrame(.{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_px = 0 });
+    const frame = session.buildFrame(.{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0 });
     const rgba = try gpu.renderAndRead(offscreen, &renderer, frame);
     defer gpu.unmapOffscreen(offscreen);
     try writePng(io, session.counting.allocator(), render_png.output_path, size, rgba);
@@ -653,6 +677,7 @@ const Phases = struct {
 
 test {
     _ = @import("frame_state.zig");
+    _ = @import("scroll_anchor.zig");
     _ = @import("scheduler.zig");
     _ = @import("workers.zig");
     _ = watcher_mod;

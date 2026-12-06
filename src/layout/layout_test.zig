@@ -184,7 +184,7 @@ test "layout stops at the height limit and keeps the blocks before it" {
     var document: layout.Document = try .init(&parsed.doc);
     defer document.deinit();
     // 24 px lines and 16 px gaps: "two" ends at 64 px, "three" would end at 104.
-    try testing.expectError(error.DocumentTooTall, document.layoutUpTo(&parsed.doc, f.pipeline(), 900 * 64, 1, 100));
+    try testing.expectError(error.DocumentTooTall, document.layoutUpTo(&parsed.doc, f.pipeline(), 900 * 64, 1, 100, null));
     try testing.expectEqual(@as(u32, 2), document.laid_count);
     try testing.expectEqual(@as(i32, 64 * 64), document.height_64);
     // The full limit lays out all three again, and the binary search finds each block.
@@ -301,4 +301,94 @@ test "a table or code line wider than the layout limit is cut, counted, and the 
     defer document.deinit();
     try testing.expectEqual(@as(u32, 4), document.laid_count);
     try testing.expectEqual(@as(u32, 2), document.too_wide_count);
+}
+
+/// Every array of two layouts, element by element: a layout that reused another's blocks must be
+/// the layout it replaces, indices included.
+fn expectSameLayout(expected: *const layout.Document, actual: *const layout.Document) !void {
+    try testing.expectEqual(expected.laid_count, actual.laid_count);
+    try testing.expectEqual(expected.height_64, actual.height_64);
+    try testing.expectEqual(expected.too_wide_count, actual.too_wide_count);
+    try testing.expect(std.meta.eql(expected.counts, actual.counts));
+    const c = expected.counts;
+    try expectSameItems(expected.laid[0..expected.laid_count], actual.laid[0..actual.laid_count]);
+    try expectSameItems(expected.boxes[0..c.boxes], actual.boxes[0..c.boxes]);
+    try expectSameItems(expected.rects[0..c.rects], actual.rects[0..c.rects]);
+    try expectSameItems(expected.texts[0..c.texts], actual.texts[0..c.texts]);
+    try expectSameItems(expected.glyphs[0..c.glyphs], actual.glyphs[0..c.glyphs]);
+    try expectSameItems(expected.runs[0..c.runs], actual.runs[0..c.runs]);
+    try expectSameItems(expected.lines[0..c.lines], actual.lines[0..c.lines]);
+    try expectSameItems(expected.fragments[0..c.fragments], actual.fragments[0..c.fragments]);
+    try expectSameItems(expected.clips[0..c.clips], actual.clips[0..c.clips]);
+}
+
+fn expectSameItems(expected: anytype, actual: @TypeOf(expected)) !void {
+    for (expected, actual, 0..) |e, a, index| {
+        if (!std.meta.eql(e, a)) {
+            std.debug.print("item {d} differs:\n  expected {any}\n  actual   {any}\n", .{ index, e, a });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+/// Lays out `source`, then `edited` twice: from scratch and reusing the first layout. Returns the
+/// reused layout's hits after checking the two layouts of `edited` are identical.
+fn expectMemoEdit(f: *Fixture, source: []const u8, edited: []const u8, width_px: u32, scale: f32) !u32 {
+    const page: layout.Page = .init(width_px, scale);
+    var before: Parsed = undefined;
+    try before.init(source);
+    defer before.deinit();
+    var previous: layout.Document = try .init(&before.doc);
+    defer previous.deinit();
+    try previous.layout(&before.doc, f.pipeline(), page.content_width_64, scale);
+    var after: Parsed = undefined;
+    try after.init(edited);
+    defer after.deinit();
+    var fresh: layout.Document = try .init(&after.doc);
+    defer fresh.deinit();
+    try fresh.layout(&after.doc, f.pipeline(), page.content_width_64, scale);
+    try testing.expectEqual(@as(u32, 0), fresh.memo_hits);
+    var reused: layout.Document = try .init(&after.doc);
+    defer reused.deinit();
+    try reused.layoutReusing(&after.doc, f.pipeline(), page.content_width_64, scale, &previous);
+    try expectSameLayout(&fresh, &reused);
+    // At another width nothing is reused, and the layout is still right.
+    const other: layout.Page = .init(width_px + 100, scale);
+    try fresh.layout(&after.doc, f.pipeline(), other.content_width_64, scale);
+    var mismatched: layout.Document = try .init(&after.doc);
+    defer mismatched.deinit();
+    try mismatched.layoutReusing(&after.doc, f.pipeline(), other.content_width_64, scale, &previous);
+    try testing.expectEqual(@as(u32, 0), mismatched.memo_hits);
+    try expectSameLayout(&fresh, &mismatched);
+    return reused.memo_hits;
+}
+
+test "a layout reusing the previous one's unchanged blocks equals a fresh layout (every fixture, 4 edits, 3 scales)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const gpa = testing.allocator;
+    const names = .{ "m2-blocks", "m2-inline", "m2-decorations", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables", "m1-mixed-scripts", "m2-fallback" };
+    inline for (names) |name| {
+        const source: []const u8 = @embedFile(name ++ ".md");
+        const first_gap = (std.mem.indexOf(u8, source, "\n\n") orelse source.len - 2) + 2;
+        const middle_gap = std.mem.indexOfPos(u8, source, source.len / 2, "\n\n") orelse source.len;
+        const edits = [_][]const u8{
+            try std.mem.concat(gpa, u8, &.{ "Inserted first.\n\n", source }), // everything moves down
+            try std.mem.concat(gpa, u8, &.{ source[0..middle_gap], " edited", source[middle_gap..] }), // one block changes
+            try gpa.dupe(u8, source[first_gap..]), // the first block goes
+            try std.mem.concat(gpa, u8, &.{ source, "\n\nThe end.\n" }),
+        };
+        defer for (edits) |edited| gpa.free(edited);
+        for (edits, 0..) |edited, edit| {
+            inline for (.{ .{ 1.0, 900 }, .{ 1.25, 1125 }, .{ 2.0, 1800 } }) |case| {
+                const hits = expectMemoEdit(&f, source, edited, case[1], case[0]) catch |err| {
+                    std.debug.print("{s}, edit {d}, {d}x\n", .{ name, edit, case[0] });
+                    return err;
+                };
+                // Every fixture has several blocks, and each edit keeps most of them.
+                try testing.expect(hits > 0);
+            }
+        }
+    }
 }

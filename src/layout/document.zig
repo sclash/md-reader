@@ -20,6 +20,7 @@
 //! block that would pass it (`error.DocumentTooTall`); the blocks before it stay laid out
 //! (`laid_count`). Containers deeper than `limits.layout_nesting_max` are laid out flat.
 const std = @import("std");
+const builtin = @import("builtin");
 const limits = @import("limits");
 const core = @import("core");
 const md = @import("md");
@@ -157,18 +158,52 @@ pub const Text = struct {
     pub const no_clip: u32 = ir.none;
 };
 
-/// A top-level block: where it sits in the document and its slices of the fragment arrays.
+/// A top-level block: where it sits in the document and its slices of the fragment arrays
+/// (`from.boxes..to.boxes`, and so on for every array). Everything in those slices is relative to
+/// the block's top-left, so the next layout of an edited document copies it when `key` is
+/// unchanged (`Document.copyLaid`), and only `top_64` moves.
 pub const Laid = struct {
     block: u32,
+    /// The IR's memo key of `block` (DESIGN §4.5).
+    key: u64,
     /// Its border box's top, from the top of the document's content box.
     top_64: i32,
     height_64: i32,
-    box_start: u32,
-    box_end: u32,
-    rect_start: u32,
-    rect_end: u32,
-    text_start: u32,
-    text_end: u32,
+    from: Counts,
+    to: Counts,
+};
+
+/// How much of each layout array is used: the document's running totals, and the marks a block's
+/// slices start and end at.
+pub const Counts = struct {
+    boxes: u32 = 0,
+    rects: u32 = 0,
+    texts: u32 = 0,
+    glyphs: u32 = 0,
+    runs: u32 = 0,
+    lines: u32 = 0,
+    fragments: u32 = 0,
+    clips: u32 = 0,
+    /// Rects `fragments.emit` pushed (code backgrounds, decorations).
+    inline_rects: u32 = 0,
+    /// Tables and code blocks wider than `limits.layout_height_px_max` (`too_wide_count`).
+    too_wide: u32 = 0,
+
+    /// `to − from`, field by field.
+    fn minus(to: Counts, from: Counts) Counts {
+        var difference: Counts = .{};
+        inline for (@typeInfo(Counts).@"struct".field_names) |name| {
+            assert(@field(to, name) >= @field(from, name));
+            @field(difference, name) = @field(to, name) - @field(from, name);
+        }
+        return difference;
+    }
+
+    fn plus(a: Counts, b: Counts) Counts {
+        var sum: Counts = .{};
+        inline for (@typeInfo(Counts).@"struct".field_names) |name| @field(sum, name) = @field(a, name) + @field(b, name);
+        return sum;
+    }
 };
 
 /// The CSS properties children inherit.
@@ -233,23 +268,21 @@ pub const Document = struct {
     height_64: i32 = 0,
     /// The display scale of the last `layout` (Chrome paints native controls in CSS px).
     scale: f32 = 1,
+    /// The content width of the last `layout`; 0 before the first one.
+    width_64: i32 = 0,
+    /// The laid blocks by key: open addressing, linear probing, a power of two at least twice
+    /// `laid.len`; a slot holds a `laid` index + 1 (0: empty). Filled as blocks are laid out, so
+    /// the next layout of an edited document finds its unchanged blocks here (`findLaid`).
+    memo_slots: []u32,
+    /// Top-level blocks the last `layout` copied from the previous one instead of laying out.
+    memo_hits: u32 = 0,
+    /// Tests only: the next this many layouts fail with `TooManyGlyphs` (a failure no small input
+    /// provokes; the app's "keep the last good layout" path is tested with it).
+    test_failures: if (builtin.is_test) u32 else void = if (builtin.is_test) 0 else {},
     /// Tables and code blocks of the last `layout` wider than `limits.layout_height_px_max` px:
     /// a table's columns are cut to fit it, a code line wraps at it. The view reports them (a
     /// limit is never silent; M2 review).
     too_wide_count: u32 = 0,
-
-    const Counts = struct {
-        boxes: u32 = 0,
-        rects: u32 = 0,
-        texts: u32 = 0,
-        glyphs: u32 = 0,
-        runs: u32 = 0,
-        lines: u32 = 0,
-        fragments: u32 = 0,
-        clips: u32 = 0,
-        /// Rects `fragments.emit` pushed (code backgrounds, decorations).
-        inline_rects: u32 = 0,
-    };
 
     pub const InitError = core.BoundedArena.InitError || error{ArenaCapacity};
     pub const LayoutError = error{ ShapeFailed, TooManyGlyphs, DocumentTooTall };
@@ -279,6 +312,7 @@ pub const Document = struct {
             .clips = allocator.alloc(Clip, sizes.clips) catch return error.ArenaCapacity,
             .inline_rects_max = @intCast(3 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
+            .memo_slots = allocator.alloc(u32, std.math.ceilPowerOfTwoAssert(u32, 2 * sizes.blocks)) catch return error.ArenaCapacity,
             .column_mins = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
             .column_maxes = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
             .column_widths = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
@@ -305,19 +339,35 @@ pub const Document = struct {
     /// Lays `doc` out at `width_64` (the content box, physical 1/64 px), stacking the top-level
     /// blocks from y = 0, up to `limits.layout_height_px_max`.
     pub fn layout(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32) LayoutError!void {
-        return document.layoutUpTo(doc, pipeline, width_64, scale, limits.layout_height_px_max);
+        return document.layoutUpTo(doc, pipeline, width_64, scale, limits.layout_height_px_max, null);
     }
 
-    /// `layout` with another height limit (tests).
-    pub fn layoutUpTo(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, height_px_max: u32) LayoutError!void {
+    /// `layout`, copying every top-level block whose memo key `previous` (another document's
+    /// last layout, at the same width and scale) holds instead of laying it out (DESIGN §4.5). At
+    /// another width or scale, nothing is reused. `previous` is only read.
+    pub fn layoutReusing(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, previous: *const Document) LayoutError!void {
+        assert(previous != document);
+        return document.layoutUpTo(doc, pipeline, width_64, scale, limits.layout_height_px_max, previous);
+    }
+
+    /// `layout` with another height limit (tests), reusing `previous`'s blocks if given.
+    pub fn layoutUpTo(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, height_px_max: u32, previous: ?*const Document) LayoutError!void {
         assert(width_64 > 0 and height_px_max <= limits.layout_height_px_max);
         assert(doc.blocks.len == document.ir_blocks); // the IR `init` sized the arrays for
         document.counts = .{};
         document.laid_count = 0;
         document.height_64 = 0;
-        document.too_wide_count = 0;
         document.scale = scale;
+        document.width_64 = width_64;
+        document.memo_hits = 0;
+        @memset(document.memo_slots, 0);
+        defer document.too_wide_count = document.counts.too_wide;
+        if (builtin.is_test and document.test_failures > 0) {
+            document.test_failures -= 1;
+            return error.TooManyGlyphs;
+        }
         if (doc.blocks.len == 0) return;
+        const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale) p else null) else null;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
             .document = document,
@@ -338,24 +388,23 @@ pub const Document = struct {
             const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else edges.top_64;
             const top_64 = cursor_64 + gap_64;
             const mark = document.counts;
-            const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
-            if (top_64 + height_64 > ctx.height_max_64) {
+            const key = doc.blocks.items(.key)[child];
+            const hit: ?u32 = if (reuse) |p| p.findLaid(key, document.laid_count) else null;
+            var laid: Laid = undefined;
+            if (hit) |index| {
+                laid = try document.copyLaid(reuse.?, reuse.?.laid[index], child, doc.subtreeEnd(child));
+            } else {
+                const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
+                laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts };
+            }
+            if (top_64 + laid.height_64 > ctx.height_max_64) {
                 document.counts = mark;
                 return error.DocumentTooTall;
             }
-            document.laid[document.laid_count] = .{
-                .block = child,
-                .top_64 = @intCast(top_64),
-                .height_64 = height_64,
-                .box_start = mark.boxes,
-                .box_end = document.counts.boxes,
-                .rect_start = mark.rects,
-                .rect_end = document.counts.rects,
-                .text_start = mark.texts,
-                .text_end = document.counts.texts,
-            };
-            document.laid_count += 1;
-            cursor_64 = top_64 + height_64;
+            if (hit != null) document.memo_hits += 1;
+            laid.top_64 = @intCast(top_64);
+            document.pushLaid(laid);
+            cursor_64 = top_64 + laid.height_64;
             document.height_64 = @intCast(cursor_64);
             previous_bottom_64 = edges.bottom_64;
         }
@@ -363,6 +412,94 @@ pub const Document = struct {
         if (end_64 > ctx.height_max_64) return error.DocumentTooTall;
         document.height_64 = @intCast(end_64);
         assert(document.laid_count == topLevelCount(doc));
+    }
+
+    /// Appends a laid top-level block and files it under its key.
+    fn pushLaid(document: *Document, laid: Laid) void {
+        assert(document.laid_count < document.laid.len);
+        assert(std.meta.eql(laid.to, document.counts));
+        const index = document.laid_count;
+        document.laid[index] = laid;
+        document.laid_count += 1;
+        const mask = document.memo_slots.len - 1;
+        var slot: usize = @intCast(laid.key & mask);
+        // At most half full (`init` sizes it at twice the blocks): an empty slot is always ahead.
+        while (document.memo_slots[slot] != 0) slot = (slot + 1) & mask;
+        document.memo_slots[slot] = index + 1;
+    }
+
+    /// The laid top-level block with memo key `key` (the one nearest `near` in document order,
+    /// when blocks repeat), or null.
+    pub fn findLaid(document: *const Document, key: u64, near: u32) ?u32 {
+        const mask = document.memo_slots.len - 1;
+        var slot: usize = @intCast(key & mask);
+        var best: ?u32 = null;
+        while (document.memo_slots[slot] != 0) : (slot = (slot + 1) & mask) {
+            const index = document.memo_slots[slot] - 1;
+            assert(index < document.laid_count);
+            if (document.laid[index].key != key) continue;
+            if (best == null or distance(index, near) < distance(best.?, near)) best = index;
+        }
+        return best;
+    }
+
+    fn distance(a: u32, b: u32) u32 {
+        return @max(a, b) - @min(a, b);
+    }
+
+    /// Copies `old`, a top-level block of `previous` whose key `block`'s matches, into this
+    /// document's arrays at their counts, as block `block` (its subtree ends at `block_end`).
+    /// Positions are relative to the block and stay; the indices it holds into the arrays (and
+    /// into the IR: `Box.block`) move by where its slices now start. Returns its `Laid`, at
+    /// `top_64` 0. A copy needs what a fresh layout would (the same source bytes), but the glyph
+    /// bounds are estimates, so they are checked like a fresh layout's.
+    fn copyLaid(document: *Document, previous: *const Document, old: Laid, block: u32, block_end: u32) LayoutError!Laid {
+        const length = old.to.minus(old.from);
+        const start = document.counts;
+        const end = start.plus(length);
+        if (end.glyphs > document.glyphs.len or end.runs > document.runs.len or end.lines > document.lines.len or
+            end.fragments > document.fragments.len or end.rects > document.rects.len or end.inline_rects > document.inline_rects_max)
+            return error.TooManyGlyphs;
+        // Exact bounds (one per block, per code block or table): the same subtree fits again.
+        assert(end.boxes <= document.boxes.len and end.texts <= document.texts.len and end.clips <= document.clips.len);
+        const boxes = document.boxes[start.boxes..end.boxes];
+        const rects = document.rects[start.rects..end.rects];
+        const texts = document.texts[start.texts..end.texts];
+        @memcpy(boxes, previous.boxes[old.from.boxes..old.to.boxes]);
+        @memcpy(rects, previous.rects[old.from.rects..old.to.rects]);
+        @memcpy(texts, previous.texts[old.from.texts..old.to.texts]);
+        // Glyphs, runs and lines index their own paragraph's; fragments their paragraph's spans;
+        // clips nothing: plain copies.
+        @memcpy(document.glyphs[start.glyphs..end.glyphs], previous.glyphs[old.from.glyphs..old.to.glyphs]);
+        @memcpy(document.runs[start.runs..end.runs], previous.runs[old.from.runs..old.to.runs]);
+        @memcpy(document.lines[start.lines..end.lines], previous.lines[old.from.lines..old.to.lines]);
+        @memcpy(document.fragments[start.fragments..end.fragments], previous.fragments[old.from.fragments..old.to.fragments]);
+        @memcpy(document.clips[start.clips..end.clips], previous.clips[old.from.clips..old.to.clips]);
+        // Wrapping adds: a slice may now start before or after where it was.
+        const block_shift = block -% old.block;
+        const text_shift = start.texts -% old.from.texts;
+        const clip_shift = start.clips -% old.from.clips;
+        for (boxes) |*box| {
+            box.block +%= block_shift;
+            assert(box.block >= block and box.block < block_end);
+            if (box.text != ir.none) box.text +%= text_shift;
+        }
+        for (rects) |*rect| {
+            if (rect.clip != Text.no_clip) rect.clip +%= clip_shift;
+        }
+        for (texts) |*t| {
+            t.glyph_start +%= start.glyphs -% old.from.glyphs;
+            t.glyph_end +%= start.glyphs -% old.from.glyphs;
+            t.run_start +%= start.runs -% old.from.runs;
+            t.run_end +%= start.runs -% old.from.runs;
+            t.line_start +%= start.lines -% old.from.lines;
+            t.line_end +%= start.lines -% old.from.lines;
+            t.fragment_start +%= start.fragments -% old.from.fragments;
+            t.fragment_end +%= start.fragments -% old.from.fragments;
+            if (t.clip != Text.no_clip) t.clip +%= clip_shift;
+        }
+        document.counts = end;
+        return .{ .block = block, .key = old.key, .top_64 = 0, .height_64 = old.height_64, .from = start, .to = end };
     }
 
     /// Appends a text fragment; `Sizes.texts` bounds them (a miscount is a bug, never input).
@@ -615,7 +752,7 @@ const Context = struct {
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
         // A `pre` line wraps only at the width limit: more lines than the text's own.
-        if (s.preformatted and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.too_wide_count += 1;
+        if (s.preformatted and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.counts.too_wide += 1;
         lines.alignLines(&document.lines_scratch, laid_out, width_64, s.text_align);
         const counts = &document.counts;
         var t = try ctx.storeText(laid_out, x_64, y_64);
@@ -784,7 +921,7 @@ const Context = struct {
                 sum_min_64 += min.*;
                 sum_max_64 += max.*;
             }
-            document.too_wide_count += 1;
+            document.counts.too_wide += 1;
         }
         const sized = table.widths(sum_min_64, sum_max_64, 2 * half_64, width_64);
         const column_widths = document.column_widths[0..columns];
@@ -909,7 +1046,7 @@ const Context = struct {
         return result;
     }
 
-    fn placeMarker(ctx: *Context, index: u32, ordinal: u32, content_x_64: i32, content_y_64: i64, content_64: i64, inherited: Inherited, mark: Document.Counts) Document.LayoutError!i64 {
+    fn placeMarker(ctx: *Context, index: u32, ordinal: u32, content_x_64: i32, content_y_64: i64, content_64: i64, inherited: Inherited, mark: Counts) Document.LayoutError!i64 {
         const doc = ctx.doc;
         const list = doc.lists.get(doc.blocks.items(.attr)[doc.blocks.items(.parent)[index]]);
         const s = marker.styleOf(list.ordered, list.depth, isTaskItem(doc, index));
@@ -1036,7 +1173,7 @@ const Context = struct {
 
     /// The last baseline of the text laid out since `mark` (markers skipped), from the top-level
     /// block's top.
-    fn lastBaseline(ctx: *const Context, mark: Document.Counts) ?i64 {
+    fn lastBaseline(ctx: *const Context, mark: Counts) ?i64 {
         const document = ctx.document;
         var index = document.counts.texts;
         while (index > mark.texts) {
@@ -1048,7 +1185,7 @@ const Context = struct {
         return null;
     }
 
-    fn firstBaseline(ctx: *const Context, mark: Document.Counts) ?i64 {
+    fn firstBaseline(ctx: *const Context, mark: Counts) ?i64 {
         const document = ctx.document;
         for (document.texts[mark.texts..document.counts.texts]) |t| {
             if (t.marker or t.line_end == t.line_start) continue;
@@ -1058,13 +1195,13 @@ const Context = struct {
     }
 
     /// Moves everything laid out since `mark` down by `delta_64`.
-    fn shiftSince(ctx: *Context, mark: Document.Counts, delta_64: i32) void {
+    fn shiftSince(ctx: *Context, mark: Counts, delta_64: i32) void {
         assert(delta_64 > 0);
         ctx.shiftRange(mark, ctx.document.counts, delta_64);
     }
 
     /// Moves down by `delta_64` what was laid out between two marks.
-    fn shiftRange(ctx: *Context, mark: Document.Counts, counts: Document.Counts, delta_64: i32) void {
+    fn shiftRange(ctx: *Context, mark: Counts, counts: Counts, delta_64: i32) void {
         assert(delta_64 >= 0);
         const document = ctx.document;
         for (document.boxes[mark.boxes..counts.boxes]) |*box| box.y_64 += delta_64;
@@ -1513,7 +1650,7 @@ const Sizes = struct {
             paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
         const per_block = @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
-            @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Document.Counts)) + @sizeOf(Document.Counts);
+            @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Counts)) + @sizeOf(Counts);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
             sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment);
         // Each array's alignment padding, and the pages the reservation rounds up to.

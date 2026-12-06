@@ -3,9 +3,11 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 task 3 (layout memoisation + scroll anchoring + keep the last good layout on a layout failure). M3 tasks 1
-(workers, rings, coalescing scheduler, `:e`, ADR-038) and 2 (inotify watcher, ADR-039) are done; a save now reparses on a
-worker and the UI re-lays out the whole document (≈ 9 ms at 200 KB: task 3's target). M2 is closed (review fixes, ADR-037).
+**Next up:** M3 task 4 (single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1, fuzzed frame parser). M3
+tasks 1 (workers, rings, coalescing scheduler, `:e`, ADR-038), 2 (inotify watcher, ADR-039) and 3 (layout memo, scroll
+anchoring, last good layout, 1/64 px scroll, ADR-040) are done: a save reparses on a worker, the UI re-lays out only the
+changed blocks before swapping (0.34 ms at 200 KB for one paragraph), and the view stays on what it showed. Not anchored
+yet: a resize (the same IR, laid out in place) keeps `scroll_64` as is. M2 is closed (review fixes, ADR-037).
 Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034), (3) run fallback reuse (ADR-035) and
 (4) `del code`'s lines (ADR-036) are done. Which face Chromium draws a string with: `CSS.getPlatformFontsForNode` over `chromium --headless=new
 --remote-debugging-pipe` (fds 3/4, NUL-separated JSON; a stdlib Python client is enough, ADR-035). Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
@@ -406,8 +408,8 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
       bare `:e` reloads from disk (the manual trigger until the watcher).
 - [x] inotify watcher on parent dirs (in-place, rename and delete patterns). ADR-039; "deleted" shows in the title
       until M4's status line (the M3 exit check reads it there and in the log).
-- [ ] Layout memoisation by block key; scroll anchoring (§8). A layout that fails (resize or edit) keeps the last
-      good one on screen and says why (M2 review: `app.zig` still quits on `ShapeFailed`/`TooManyGlyphs`).
+- [x] Layout memoisation by block key; scroll anchoring (§8). A layout that fails (resize or edit) keeps the last
+      good one on screen and says why. ADR-040; 1/64 px scrolling; one paragraph edited in 200 KB: 0.34 ms.
 - [ ] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser.
 - [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn).
 - [ ] Per-stage tracing + edit-to-photon benchmark.
