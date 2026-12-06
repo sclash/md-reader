@@ -117,6 +117,26 @@ pub const Watcher = struct {
         try watcher.table.add(.{ .wd = wd, .name_hash = nameHash(name), .doc = doc });
     }
 
+    /// UI thread: stop watching for document `doc` (it now shows another file). Its directory's
+    /// watch is removed unless another document still uses it. Events already in the ring for
+    /// it no longer match any entry.
+    pub fn unwatch(watcher: *Watcher, doc: DocId) void {
+        var removed_wd: ?i32 = null;
+        var kept: u32 = 0;
+        for (watcher.table.entries[0..watcher.table.count]) |entry| {
+            if (entry.doc == doc) {
+                removed_wd = entry.wd;
+                continue;
+            }
+            watcher.table.entries[kept] = entry;
+            kept += 1;
+        }
+        watcher.table.count = kept;
+        const wd = removed_wd orelse return;
+        for (watcher.table.entries[0..kept]) |entry| if (entry.wd == wd) return;
+        watcher.inotify.unwatchDir(wd);
+    }
+
     /// UI thread: every action for every watched document since the last drain, in order.
     /// `context.onAction(doc, action)` is called once per (event, document) hit.
     pub fn drain(watcher: *Watcher, context: anytype) void {
@@ -203,4 +223,43 @@ test "Watcher: a save in the watched directory reaches the UI as a reload, a del
         if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
     }
     try testing.expectEqualSlices(Action, &.{ .reload, .gone }, seen.actions[0..seen.count]);
+}
+
+test "Watcher: unwatch, then watch another file (an OPEN replacing the document)" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "old");
+    try tmp.dir.writeFile(io, .{ .sub_path = "old/a.md", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.md", .data = "b" });
+    var a_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var b_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const a_path = try std.fmt.bufPrint(&a_buffer, ".zig-cache/tmp/{s}/old/a.md", .{tmp.sub_path});
+    const b_path = try std.fmt.bufPrint(&b_buffer, ".zig-cache/tmp/{s}/b.md", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watch(3, a_path);
+    watcher.unwatch(3);
+    try testing.expectEqual(0, watcher.table.count);
+    try watcher.watch(3, b_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "old/a.md", .data = "a2" }); // Not watched any more.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.md", .data = "b2" });
+    const Seen = struct {
+        reloads: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            std.debug.assert(doc == 3);
+            if (action == .reload) seen.reloads += 1;
+        }
+    };
+    var seen: Seen = .{};
+    while (seen.reloads < 1) {
+        if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqual(1, seen.reloads);
 }

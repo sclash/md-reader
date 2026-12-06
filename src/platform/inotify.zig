@@ -106,6 +106,13 @@ pub const Inotify = struct {
         return @intCast(wd);
     }
 
+    /// Stops watching a directory. Its last event is `dir_gone` (`IN_IGNORED`), which no table
+    /// entry matches any more. A descriptor already gone (its directory was deleted) is not an error.
+    pub fn unwatchDir(inotify: *const Inotify, wd: i32) void {
+        const removed = linux.inotify_rm_watch(inotify.fd, wd);
+        assert(linux.errno(removed) == .SUCCESS or linux.errno(removed) == .INVAL);
+    }
+
     /// Any thread: the blocked `wait` returns null, now or at its next call.
     pub fn requestStop(inotify: *const Inotify) void {
         const one: u64 = 1;

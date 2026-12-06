@@ -362,7 +362,7 @@ fn createModules(
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
-        .imports = &.{.{ .name = "app", .module = app }},
+        .imports = &.{ .{ .name = "app", .module = app }, .{ .name = "limits", .module = limits } },
     });
     return .{
         .limits = limits,

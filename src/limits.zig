@@ -22,7 +22,22 @@ pub const doc_bytes_max: u64 = 32 * MiB;
 pub const command_line_bytes_max: u32 = 64;
 
 // Live update.
+/// Connections the IPC server holds at once (DESIGN §8). One more is told "too many clients"
+/// and closed.
 pub const ipc_clients_max: u32 = 16;
+/// One wire-protocol frame, length field included (DESIGN §8): a whole document in a `BUFFER`
+/// plus room for its path and header. A bigger length is refused before its bytes are read.
+pub const ipc_frame_bytes_max: u64 = doc_bytes_max + 4 * KiB;
+/// A path in a frame (`std.fs.max_path_bytes` − 1, so it fits with a sentinel).
+pub const ipc_path_bytes_max: u32 = std.fs.max_path_bytes - 1;
+/// IPC thread → UI requests (OPEN, FOCUS) between two UI wakes, ≈ 4 KiB each. A full ring
+/// answers the client "busy" (shed at the edge: the client may retry).
+pub const ipc_requests_ring_capacity: u32 = 64;
+/// Receive-buffer bytes a client slot keeps touched after its connection closes. Each slot
+/// reserves `ipc_frame_bytes_max` of address space; a `BUFFER` stream touches only its size.
+pub const ipc_client_retain_bytes: u64 = 256 * KiB;
+/// How long the CLI waits for a starting instance to listen, or for a reply after its frames.
+pub const ipc_hand_off_timeout_ms: u32 = 2000;
 /// Ring capacities must be powers of two (index = position & mask).
 pub const job_ring_capacity: u32 = 256;
 pub const result_ring_capacity: u32 = 256;

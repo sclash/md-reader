@@ -1,11 +1,20 @@
-//! mdr entry point: CLI parsing, (from M3) single-instance hand-off, then starts the App.
+//! mdr entry point: CLI parsing, the single-instance hand-off (DESIGN §8, ADR-041), then starts
+//! the App.
 const std = @import("std");
 const app = @import("app");
+const limits = @import("limits");
+
+const ipc = app.ipc;
+const log = std.log.scoped(.main);
 
 const usage =
-    \\usage: mdr [--theme system|light|dark] [--first-frame-and-exit] [--] <file.md>
+    \\usage: mdr [--theme system|light|dark] [--] <file.md>
+    \\       mdr --daemon [--theme system|light|dark]
+    \\       mdr --first-frame-and-exit [--theme system|light|dark] [--] <file.md>
     \\       mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
-    \\Each flag at most once. `--` ends the flags, for a file name that starts with `-`.
+    \\A running mdr shows <file.md> in place of its document and this process exits; --daemon
+    \\starts one without a window until the first file arrives. --first-frame-and-exit and
+    \\--render-png always run on their own. Each flag at most once; `--` ends the flags.
     \\
 ;
 
@@ -14,14 +23,79 @@ pub fn main(init: std.process.Init) !void {
     // Startup allocation (argv copy) into the process arena: allowed, happens once.
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const options = parseArgs(args[1..]) catch {
+    var options = parseArgs(args[1..]) catch {
         std.debug.print(usage, .{});
         std.process.exit(2);
     };
+    // The bench and headless renders are measurements: they never talk to a running instance.
+    const single_instance = options.render_png == null and !options.first_frame_and_exit;
+    var absolute: [std.fs.max_path_bytes]u8 = undefined;
+    var instance: ipc.Instance = undefined;
+    var serving = false;
+    defer if (serving) instance.release();
+    if (single_instance) {
+        if (options.path) |path| options.path = absolutePath(init.io, path, &absolute) catch std.process.exit(1);
+        switch (claimInstance(init.io, init.environ_map, options)) {
+            .handed_off => return,
+            .standalone => {},
+            .instance => |claimed| {
+                instance = claimed;
+                serving = true;
+                options.instance = &instance;
+            },
+        }
+    }
     app.run(init.io, arena, benchStart(init.environ_map, options, start), options) catch |err| {
         // The failing call and its message were logged where it happened.
         std.debug.print("mdr: {s}\n", .{@errorName(err)});
+        if (serving) instance.release();
         std.process.exit(1);
+    };
+}
+
+/// The document's absolute path with symlinks resolved, so that an instance compares the path
+/// a second `mdr` sends with the one it shows. A missing or oversized file is refused here,
+/// before a running instance is bothered with it.
+fn absolutePath(io: std.Io, path: []const u8, buffer: *[std.fs.max_path_bytes]u8) error{DocumentOpen}![]const u8 {
+    app.checkDocument(io, path) catch return error.DocumentOpen;
+    const len = std.Io.Dir.cwd().realPathFile(io, path, buffer) catch |err| {
+        log.err("cannot resolve {s}: {t}", .{ path, err });
+        return error.DocumentOpen;
+    };
+    if (len > limits.ipc_path_bytes_max) {
+        log.err("{s} resolves to a path of {d} bytes; the limit is {d}", .{ path, len, limits.ipc_path_bytes_max });
+        return error.DocumentOpen;
+    }
+    return buffer[0..len];
+}
+
+const Claimed = union(enum) { instance: ipc.Instance, handed_off, standalone };
+
+/// Becomes the instance, or hands the file to the running one. If the socket can't be used at
+/// all, a window still opens on its own (logged); a daemon without a socket is pointless, so
+/// it exits instead.
+fn claimInstance(io: std.Io, environ: *const std.process.Environ.Map, options: app.Options) Claimed {
+    const daemon = options.path == null;
+    const paths = ipc.Paths.init(environ.get("XDG_RUNTIME_DIR")) catch {
+        log.warn("the IPC socket path is too long: running without single instance", .{});
+        if (daemon) std.process.exit(1);
+        return .standalone;
+    };
+    const open: ?ipc.Open = if (options.path) |path| .{ .path = path, .flags = .{ .focus = true } } else null;
+    const claim = ipc.claim(io, paths, open) catch |err| switch (err) {
+        error.InstanceRefused => std.process.exit(1), // The instance's message was printed.
+        else => {
+            log.warn("cannot reach or become the running mdr at {s} ({t}): running on its own", .{ paths.socketPath(), err });
+            if (daemon) std.process.exit(1);
+            return .standalone;
+        },
+    };
+    return switch (claim) {
+        .instance => |claimed| .{ .instance = claimed },
+        .handed_off => {
+            if (options.theme_mode != .system) log.info("the running mdr keeps its own theme", .{});
+            return .handed_off;
+        },
     };
 }
 
@@ -38,7 +112,8 @@ fn benchStart(environ: *const std.process.Environ.Map, options: app.Options, sta
 /// A repeated flag is a usage error rather than "last one wins": `--width 900 … --width 4` is
 /// more likely a mistake than a choice.
 fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
-    var options: app.Options = .{ .path = "" };
+    var options: app.Options = .{ .path = null };
+    var daemon = false;
     var path: ?[]const u8 = null;
     var render_png_path: ?[]const u8 = null;
     var width_px: ?u32 = null;
@@ -53,6 +128,9 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
             path = arg;
         } else if (std.mem.eql(u8, arg, "--")) {
             flags_ended = true;
+        } else if (std.mem.eql(u8, arg, "--daemon")) {
+            if (daemon) return error.Usage;
+            daemon = true;
         } else if (std.mem.eql(u8, arg, "--first-frame-and-exit")) {
             if (options.first_frame_and_exit) return error.Usage;
             options.first_frame_and_exit = true;
@@ -73,7 +151,12 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
             return error.Usage;
         }
     }
-    options.path = path orelse return error.Usage;
+    if (daemon) {
+        // A daemon starts empty and waits for OPEN; the measurements need a file.
+        if (path != null or options.first_frame_and_exit or render_png_path != null) return error.Usage;
+    } else {
+        options.path = path orelse return error.Usage;
+    }
     if (theme_mode) |mode| options.theme_mode = mode;
     if (render_png_path) |output_path| {
         if (options.first_frame_and_exit) return error.Usage;
@@ -95,13 +178,17 @@ fn value(args: []const [:0]const u8, index: *usize) error{Usage}![]const u8 {
 
 test parseArgs {
     const window = try parseArgs(&.{ "--first-frame-and-exit", "--theme", "dark", "README.md" });
-    try std.testing.expectEqualStrings("README.md", window.path);
+    try std.testing.expectEqualStrings("README.md", window.path.?);
     try std.testing.expect(window.first_frame_and_exit);
     try std.testing.expectEqual(.dark, window.theme_mode);
     try std.testing.expectEqual(null, window.render_png);
 
     const dashed = try parseArgs(&.{ "--theme", "light", "--", "-notes.md" });
-    try std.testing.expectEqualStrings("-notes.md", dashed.path);
+    try std.testing.expectEqualStrings("-notes.md", dashed.path.?);
+
+    const daemon = try parseArgs(&.{ "--daemon", "--theme", "dark" });
+    try std.testing.expectEqual(null, daemon.path);
+    try std.testing.expectEqual(.dark, daemon.theme_mode);
     try std.testing.expectEqual(.light, dashed.theme_mode);
 
     const headless = try parseArgs(&.{ "--render-png", "out.png", "--width", "900", "a.md" });
@@ -130,5 +217,9 @@ test parseArgs {
         &.{ "--render-png", "h.png", "--width", "900", "--width", "4", "a.md" },
         &.{ "--", "a.md", "b.md" },
         &.{"-"},
+        &.{ "--daemon", "a.md" },
+        &.{ "--daemon", "--daemon" },
+        &.{ "--daemon", "--first-frame-and-exit" },
+        &.{ "--daemon", "--render-png", "o.png", "--width", "9" },
     }) |bad| try std.testing.expectError(error.Usage, parseArgs(bad));
 }

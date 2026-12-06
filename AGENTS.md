@@ -24,7 +24,9 @@ M0 done: dev shell, build graph, `src/core/`, the SDL window + SDL_GPU loop, hea
 quad shader (window and headless, 1×/1.25×/2× goldens). M2 in progress: cmark-gfm → IR → passes, GitHub's
 style tokens, the block layout skeleton (task 5a: Chrome's rounding, checked box by box against Chromium), inline
 boxes (5b), lists (5c), code blocks, alerts and footnotes (5d: clipping by scissor segments), tables (5e), 1× hinted advances (5f) and runtime
-theme switching (`:set bg=`), the spec structure tests and the side-by-side pixel review (`zig build gh-compare`) are done; two fidelity follow-ups are next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+theme switching (`:set bg=`), the spec structure tests and the side-by-side pixel review (`zig build gh-compare`) are done; M2 is closed (review, ADR-037).
+M3 in progress: workers + coalescing scheduler, inotify watcher, layout memo + scroll anchoring, and the single-instance
+IPC server with `--daemon` (ADR-038–041) are done. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
@@ -74,7 +76,8 @@ tools/             gh-reference.sh, bench helpers (dev-only, never shipped)
 ```sh
 nix develop                          # dev shell: zig, SDL3, harfbuzz, freetype, fontconfig, glslang, lavapipe, fonts
 zig build                            # debug build → zig-out/bin/mdr
-zig build run -- README.md           # run
+zig build run -- README.md           # run (a second `mdr file.md` hands the file to the running one)
+zig-out/bin/mdr --daemon             # single instance, warm, hidden window until the first file arrives (ADR-041)
 zig build test                       # all unit + snapshot tests (must stay green)
 zig build test -Dtest-filter=Ring    # only tests whose name contains "Ring" (repeatable)
 nix develop .#refs                   # dev shell + mermaid-cli (heavy, for reference renders)

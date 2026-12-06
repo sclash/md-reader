@@ -100,10 +100,14 @@ pub const Window = struct {
     /// Creates a resizable window. `HIGH_PIXEL_DENSITY` asks for a back buffer at the display's
     /// real resolution, so a 1.25 fractional scale gives 1250 px for 1000 units instead of a
     /// blurry upscale by the compositor.
-    pub fn create(title: [:0]const u8, width: u32, height: u32) error{WindowCreate}!Window {
+    /// `hidden`: created unmapped (`mdr --daemon`), shown later by `show`.
+    pub const Visibility = enum { shown, hidden };
+
+    pub fn create(title: [:0]const u8, width: u32, height: u32, visibility: Visibility) error{WindowCreate}!Window {
         std.debug.assert(width > 0 and width <= size_max);
         std.debug.assert(height > 0 and height <= size_max);
-        const flags: c.SDL_WindowFlags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        var flags: c.SDL_WindowFlags = c.SDL_WINDOW_RESIZABLE | c.SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (visibility == .hidden) flags |= c.SDL_WINDOW_HIDDEN;
         const handle = c.SDL_CreateWindow(title.ptr, @intCast(width), @intCast(height), flags) orelse {
             logError("SDL_CreateWindow");
             return error.WindowCreate;
@@ -126,6 +130,17 @@ pub const Window = struct {
             return error.WindowQuery;
         }
         return .{ .width_px = clampToU32(width), .height_px = clampToU32(height) };
+    }
+
+    /// Maps a hidden window. Best effort, like `raise`: a failure is logged.
+    pub fn show(window: Window) void {
+        if (!c.SDL_ShowWindow(handleOf(window))) logError("SDL_ShowWindow");
+    }
+
+    /// Asks the compositor to bring the window forward and focus it. Wayland compositors may
+    /// only mark it urgent instead (focus-stealing prevention): that is their policy, not an error.
+    pub fn raise(window: Window) void {
+        if (!c.SDL_RaiseWindow(handleOf(window))) logError("SDL_RaiseWindow");
     }
 
     /// Best effort: a failed title change is logged, nothing else depends on it.
@@ -320,7 +335,7 @@ test clampToU32 {
 test "translate: window events name live windows, and a destroyed window's events are dropped" {
     try initHeadless(); // The offscreen driver: no display needed, nothing appears.
     defer deinit();
-    const window = try Window.create("translate test", 64, 48);
+    const window = try Window.create("translate test", 64, 48, .shown);
     var raw = std.mem.zeroes(c.SDL_Event);
     raw.window.windowID = window.id;
 

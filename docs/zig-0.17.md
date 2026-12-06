@@ -121,6 +121,21 @@ notes · **[unverified]** inferred, so check it before relying on it.
   cookie, len }` + `getName()` (NUL-padded name follows). `std.fs.path.dirname(p) ?[]const u8`, `basename(p)`;
   `std.fmt.bufPrintSentinel(buf, fmt, args, 0)`; `dir.rename(old, new_dir, new, io)`, `dir.deleteFile(io, path)`
   (platform/inotify.zig, M3 task 2).
+- **[compiled]** Unix sockets and the lock (platform/ipc_socket.zig, M3 task 4): `linux.socket(domain: u32, type: u32,
+  protocol: u32)`, `bind(fd, addr: *const sockaddr, len: socklen_t)`, `listen(fd, backlog: u32)`, `accept4(fd, ?*sockaddr,
+  ?*socklen_t, flags: u32)`, `connect(fd, addr: *const anyopaque, len)`, `sendto(fd, buf, len, flags: u32, ?*const sockaddr,
+  alen)`, `recvfrom(fd, buf, len, flags, ?*sockaddr, ?*socklen_t)`, `shutdown(fd, how: i32)` (`linux.SHUT.WR`),
+  `getsockopt(fd, level: i32, optname: u32, optval: [*]u8, optlen: *socklen_t)` with `linux.SOL.SOCKET`,
+  `linux.SO.PEERCRED` (std has **no `ucred`**: declare `extern struct { pid: i32, uid: u32, gid: u32 }`),
+  `linux.sockaddr.un{ .family = AF.UNIX, .path: [108]u8 }`, `linux.SOCK.{STREAM, CLOEXEC, NONBLOCK}`,
+  `linux.MSG.NOSIGNAL`. `flock(fd, op: i32)` with `std.posix.LOCK.{EX, NB}` (busy → `.AGAIN`). `open(path, flags: O,
+  perm)` takes the `O` packed struct: `.{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }`.
+  **There is no `linux.Stat`/`fstat` wrapper on x86_64**: use `linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true,
+  .UID = true }, &stx)` (`linux.Statx{ .uid, .mode: u16, … }`, `linux.S.ISREG(mode)`). No `umask` wrapper:
+  `linux.syscall1(.umask, mode)` returns the old mask. `linux.getuid() uid_t`, `unlink(path: [*:0]const u8)`,
+  `inotify_rm_watch(fd, wd)`.
+- **[compiled]** `std.Io.Dir.cwd().realPathFile(io, sub_path, out: []u8) !usize` (Io/Dir.zig:930): resolves symlinks,
+  returns the length written. `std.process.currentPath(io, buffer) !usize` is the cwd.
 - **[src]** `std.Thread.spawn(config: SpawnConfig, comptime function, args) SpawnError!Thread`
   (`.{}` for defaults), `thread.join()`. `std.atomic.spinLoopHint()`.
 - **[src]** `std.atomic.Value(T)`: `.init(v)`, `load(order)`, `store(v, order)`, `swap`,
@@ -208,6 +223,15 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** Hashes: `std.hash.XxHash3`, `std.hash.Wyhash`.
 
 ## Language changes that bite
+- **[compiled]** **`**` (array repetition) is gone**: `"d" ** 100` is a parse error ("binary operator '*' has whitespace
+  on one side"). Use `@as([100]u8, @splat('d'))`, `var a: [2]i32 = @splat(-1);` (M3 task 4).
+- **[compiled]** `std.bit_set.IntegerBitSet(n)` has `.empty` (not `initEmpty()`), `.set(i)`, `.isSet(i)`,
+  `.iterator(.{})` → `next() ?usize`.
+- **[compiled]** Fuzz tests (testing.zig:1278, testing/Smith.zig): `try std.testing.fuzz(context, testOne, .{ .corpus =
+  &.{ "seed", … } })` with `fn testOne(context: @TypeOf(context), smith: *std.testing.Smith) anyerror!void`;
+  `smith.slice(buf: []u8) u32` fills a prefix of `buf` and returns its length (`bytes`, `value(T)`, `eos()` exist too).
+  A plain `zig build test` runs the corpus only, so pair it with a seeded `std.Random.DefaultPrng` loop (ipc_frame.zig).
+  `std.enums.fromInt(E, int) ?E` checks an enum value.
 - **[notes]** `@cImport` is **removed** (see C interop below).
 - **[notes]** `@bitCast` now operates on *logical* bits, not memory layout. Casting `extern struct` /
   `extern union` with it is no longer allowed. Use `@ptrCast` or an `extern union` for C type-punning.
@@ -425,4 +449,4 @@ const sdl: Translator = .init(translate_c, .{
   (std/mem.zig:4276). `std.Io.Writer.Allocating` has `clearRetainingCapacity()`; `.written()` is the bytes so far.
 
 ## Open questions (resolve, then move above with a tag)
-- Built-in fuzzer invocation in 0.17 (`zig build test --fuzz`?).
+- Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

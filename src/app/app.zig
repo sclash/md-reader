@@ -20,6 +20,8 @@ const DocumentView = document_view.DocumentView;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Workers = @import("workers.zig").Workers;
 const watcher_mod = @import("watcher.zig");
+/// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
+pub const ipc = @import("ipc.zig");
 const md = @import("md");
 
 const sdl = platform.sdl;
@@ -30,7 +32,8 @@ const title_default = "mdr";
 const assert = std.debug.assert;
 
 pub const Options = struct {
-    path: []const u8,
+    /// Null only for `mdr --daemon`: an empty document in a hidden window until the first OPEN.
+    path: ?[]const u8,
     /// `.system` follows the desktop in a window. Headless renders never ask the desktop, so
     /// they stay reproducible: there `.system` means light (GitHub's default).
     theme_mode: theme.Mode = .system,
@@ -38,6 +41,9 @@ pub const Options = struct {
     first_frame_and_exit: bool = false,
     /// Render headless to a PNG instead of opening a window.
     render_png: ?RenderPng = null,
+    /// This process is the single instance: serve IPC on its socket (window mode only). Null:
+    /// standalone (headless, the cold-start bench, or no socket could be set up).
+    instance: ?*const ipc.Instance = null,
 };
 
 pub const RenderPng = struct {
@@ -83,7 +89,8 @@ pub const Error = error{
 pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options: Options) Error!void {
     var phases: Phases = .{ .io = io, .start = start };
     // Argument checks first: a bad argument costs microseconds, not an SDL and GPU startup.
-    try checkDocument(io, options.path);
+    if (options.path) |path| try checkDocument(io, path);
+    assert(options.path != null or (options.render_png == null and !options.first_frame_and_exit));
     if (options.render_png) |render_png| try checkRenderSize(render_png);
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
     var narrowing = platform.vulkan_drivers.narrowToBootGpu(io);
@@ -106,7 +113,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         try sdl.init();
         defer sdl.deinit();
         phases.mark("SDL_Init");
-        const window = try sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height);
+        // The daemon's window stays unmapped until the first OPEN, with everything else warm.
+        const visibility: sdl.Window.Visibility = if (options.path == null) .hidden else .shown;
+        const window = try sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height, visibility);
         defer window.destroy();
         phases.mark("window");
         // Text setup, reading, layout and the first screen's glyphs run on a worker while this
@@ -132,17 +141,56 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         phases.mark("worker wait");
         try startup.result;
         startup.notePhases(&phases);
-        // After the first frame's work: the workers serve reloads (`:e`; M3 task 2 adds the watcher).
-        try session.startLive(io);
+        // After the first frame's work: the workers serve reloads, the watcher saves, IPC opens.
+        try session.startLive(io, options.instance);
         try runWindow(gpu, window, &session, narrowing, &phases, options);
     }
 }
 
+/// What the daemon lays out at startup and never shows: it opens the faces GitHub's styles use
+/// (regular, bold, italic, semibold headings, mono) and their hinting, which a cold first OPEN
+/// would otherwise pay for (≈ 10 ms measured on the README).
+const warm_up_markdown =
+    \\# Heading
+    \\
+    \\## Sub *heading*
+    \\
+    \\Text with **bold**, *italic*, ***both***, `code`, [a link](x), ~~gone~~.
+    \\
+    \\- [ ] task
+    \\
+    \\> quote
+    \\
+    \\```
+    \\code **block**
+    \\```
+    \\
+    \\| a | b |
+    \\|---|---|
+    \\| c | d |
+    \\
+;
+
 /// Everything one document needs, created at startup (M1: one document, one window).
 const Session = struct {
     counting: *core.CountingAllocator,
-    /// The document's path, as given (it lives as long as the process's arguments).
-    path: []const u8,
+    /// The shown document's path (UI thread). An OPEN from another `mdr` replaces it (until M4's
+    /// tabs, ADR-041). Empty: the daemon before its first OPEN.
+    path_buffer: [limits.ipc_path_bytes_max]u8 = undefined,
+    path_len: u32 = 0,
+    /// The in-flight job's copy of the path: written at launch, when no job runs (≤ 1 in flight),
+    /// so an OPEN can change `path_buffer` while a worker reads this one.
+    job_path_buffer: [limits.ipc_path_bytes_max]u8 = undefined,
+    /// Bumped by every OPEN that switches files. A result whose job started under an older
+    /// serial is the previous file's: dropped. The shown IR's serial tells whether a result is
+    /// a new file (scroll to the top) or a new version (scroll anchoring).
+    open_serial: u32 = 0,
+    job_serial: u32 = 0,
+    shown_serial: u32 = 0,
+    io: std.Io,
+    /// When the last OPEN arrived, until its file's first frame is presented (logged: the
+    /// instance's share of the 30 ms open budget).
+    opened_at: ?std.Io.Timestamp = null,
     text: TextSystem,
     view: DocumentView,
     list: render.DrawList,
@@ -155,6 +203,9 @@ const Session = struct {
     /// Started by `startLive` too. Without it (no inotify) saves aren't seen, but `:e` works.
     watcher: watcher_mod.Watcher = undefined,
     watcher_running: bool = false,
+    /// Started by `startLive` when this process is the single instance.
+    server: ipc.Server = undefined,
+    server_running: bool = false,
     /// The file was deleted or renamed away: the last render stays, and the title says so
     /// (M4's status line will). Cleared when a reload succeeds.
     gone: bool = false,
@@ -162,8 +213,17 @@ const Session = struct {
     /// M3 has one document; M4's document table gives each its own id.
     const doc_id = 0;
 
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: []const u8) Error!void {
-        session.* = .{ .counting = counting, .path = path, .text = undefined, .view = undefined, .list = undefined };
+    /// `path` null: the daemon's empty document.
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8) Error!void {
+        session.* = .{ .counting = counting, .io = io, .text = undefined, .view = undefined, .list = undefined };
+        if (path) |given| {
+            if (given.len > session.path_buffer.len) {
+                log.err("the path {s} is {d} bytes; the limit is {d}", .{ given, given.len, session.path_buffer.len });
+                return error.DocumentOpen;
+            }
+            @memcpy(session.path_buffer[0..given.len], given);
+            session.path_len = @intCast(given.len);
+        }
         const gpa = counting.allocator();
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
@@ -178,8 +238,12 @@ const Session = struct {
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();
         // checkDocument already refused oversized files; the limit here covers a race with a writer.
-        session.view.shown().loadFile(io, path, &parse_arena) catch |err| {
-            log.err("cannot load {s}: {t}", .{ path, err });
+        const loaded = if (path) |given|
+            session.view.shown().loadFile(io, given, &parse_arena)
+        else
+            session.view.shown().loadBytes(io, warm_up_markdown, &parse_arena);
+        loaded catch |err| {
+            log.err("cannot load {s}: {t}", .{ session.docPath(), err });
             return switch (err) {
                 error.DocumentOpen, error.DocumentRead => error.DocumentOpen,
                 error.DocumentTooLarge => error.DocumentTooLarge,
@@ -190,7 +254,9 @@ const Session = struct {
     }
 
     fn deinit(session: *Session) void {
-        // Workers first: a job in flight writes into the view's back generation.
+        // The server first (it wakes the UI), then the workers: a job in flight writes into the
+        // view's back generation.
+        if (session.server_running) session.server.stop();
         if (session.workers_running) session.workers.stop();
         if (session.watcher_running) session.watcher.stop();
         session.list.deinit(session.counting.allocator());
@@ -199,9 +265,22 @@ const Session = struct {
         session.* = undefined;
     }
 
-    /// The live-update threads: workers (required) and the file watcher (best effort).
-    fn startLive(session: *Session, io: std.Io) Error!void {
-        assert(!session.workers_running and !session.watcher_running);
+    /// The daemon, after laying out the warm-up document: shows the empty one instead.
+    fn showEmpty(session: *Session) Error!void {
+        var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
+        defer parse_arena.deinit();
+        session.view.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
+        _ = session.view.showNext(&session.text, 0) catch return error.DocumentLayout;
+    }
+
+    fn docPath(session: *const Session) []const u8 {
+        return session.path_buffer[0..session.path_len];
+    }
+
+    /// The live-update threads: workers (required), the file watcher and the IPC server (best
+    /// effort: without them saves or hand-offs aren't seen, the rest works).
+    fn startLive(session: *Session, io: std.Io, instance: ?*const ipc.Instance) Error!void {
+        assert(!session.workers_running and !session.watcher_running and !session.server_running);
         const waker = sdl.registerWake() catch return error.WorkersStart;
         session.workers.start(io, waker) catch |err| {
             log.err("cannot start the worker threads: {t}", .{err});
@@ -209,24 +288,98 @@ const Session = struct {
         };
         session.workers_running = true;
         log.debug("{d} workers", .{session.workers.count});
+        if (instance) |serving| {
+            if (session.server.start(serving, waker)) {
+                session.server_running = true;
+            } else |err| {
+                log.warn("cannot start the IPC server ({t}): `mdr file.md` will start a second instance", .{err});
+            }
+        }
         session.watcher.start(waker) catch |err| {
             log.warn("cannot watch files ({t}): saves won't show until `:e`", .{err});
             return;
         };
         session.watcher_running = true;
-        session.watcher.watch(doc_id, session.path) catch |err| {
-            log.warn("cannot watch {s} ({t}): saves won't show until `:e`", .{ session.path, err });
+        if (session.path_len > 0) session.watchPath();
+    }
+
+    fn watchPath(session: *Session) void {
+        assert(session.watcher_running and session.path_len > 0);
+        session.watcher.watch(doc_id, session.docPath()) catch |err| {
+            log.warn("cannot watch {s} ({t}): saves won't show until `:e`", .{ session.docPath(), err });
         };
     }
 
-    /// After a `.wake`: the watcher's events first (they may request reloads), then the
-    /// workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
-    /// anchoring), and the frame or the title may have to change.
-    fn onWake(session: *Session, scroll_64: *i32) struct { redraw: bool, title: bool } {
+    /// What a `.wake` asks of the window.
+    const Wake = struct {
+        redraw: bool = false,
+        title: bool = false,
+        /// An OPEN arrived: map the window if it is hidden (the daemon's).
+        show: bool = false,
+        /// An OPEN or FOCUS asked for focus.
+        raise: bool = false,
+    };
+
+    /// After a `.wake`: IPC requests and the watcher's events first (they may request reloads),
+    /// then the workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
+    /// anchoring), a new file resets it, and the frame or the title may have to change.
+    fn onWake(session: *Session, scroll_64: *i32) Wake {
         const notes = session.titleNotes();
+        var wake: Wake = .{};
+        if (session.server_running) {
+            while (session.server.popRequest()) |request| session.onRequest(&request, &wake);
+        }
         if (session.watcher_running) session.watcher.drain(session);
-        const redraw = session.drainResults(scroll_64);
-        return .{ .redraw = redraw, .title = !std.meta.eql(notes, session.titleNotes()) };
+        wake.redraw = session.drainResults(scroll_64);
+        wake.title = !std.meta.eql(notes, session.titleNotes());
+        return wake;
+    }
+
+    /// One OPEN or FOCUS from another process (policy, ADR-041). Until M4's tabs an OPEN replaces
+    /// the shown document; an OPEN of the shown file reloads it. A FOCUS of another file is
+    /// ignored (it isn't shown anywhere).
+    fn onRequest(session: *Session, request: *const ipc.Request, wake: *Wake) void {
+        const path = request.path();
+        const shown = std.mem.eql(u8, path, session.docPath());
+        switch (request.kind) {
+            .focus => {
+                if (shown) wake.raise = true else log.debug("FOCUS of {s}, which isn't shown: ignored", .{path});
+            },
+            .open => {
+                session.opened_at = std.Io.Timestamp.now(session.io, .awake);
+                if (request.flags.new_window) log.info("new windows come with M4: {s} replaces the shown document", .{path});
+                wake.show = true;
+                if (request.flags.focus) wake.raise = true;
+                if (!shown) session.switchTo(path);
+                session.requestReload();
+            },
+        }
+    }
+
+    /// The last OPEN's file is shown, or its job ended without one (the last good render stays).
+    fn openSettled(session: *const Session) bool {
+        return !session.scheduler.inFlight(doc_id);
+    }
+
+    /// After a presented frame: the OPEN that asked for this file is served.
+    fn notePresented(session: *Session) void {
+        const opened_at = session.opened_at orelse return;
+        if (session.shown_serial != session.open_serial or session.scheduler.inFlight(doc_id)) return;
+        log.info("{s} shown {d:.2} ms after its OPEN", .{ session.docPath(), Phases.milliseconds(opened_at, std.Io.Timestamp.now(session.io, .awake)) });
+        session.opened_at = null;
+    }
+
+    /// Points the document at another file. Its first result is shown from the top; until then
+    /// the previous file stays on screen, and if the new one can't be read it stays (logged).
+    fn switchTo(session: *Session, path: []const u8) void {
+        assert(path.len <= session.path_buffer.len);
+        if (session.watcher_running and session.path_len > 0) session.watcher.unwatch(doc_id);
+        @memcpy(session.path_buffer[0..path.len], path);
+        session.path_len = @intCast(path.len);
+        session.open_serial +%= 1;
+        session.gone = false;
+        if (session.watcher_running) session.watchPath();
+        log.debug("switching to {s}", .{path});
     }
 
     /// What the title says about the document (until M4's status line).
@@ -242,22 +395,29 @@ const Session = struct {
             .reload, .reload_all => session.requestReload(),
             .gone => if (!session.gone) {
                 session.gone = true;
-                log.warn("{s} was deleted or moved away: showing its last render", .{session.path});
+                log.warn("{s} was deleted or moved away: showing its last render", .{session.docPath()});
             },
         }
     }
 
-    /// The document changed (`:e` today; the watcher and nvim from M3 tasks 2 and 4): parse it
-    /// again on a worker, or fold the request into the pending one if a parse is running.
+    /// The document changed (`:e`, the watcher, an OPEN): parse it again on a worker, or fold
+    /// the request into the pending one if a parse is running. The daemon's empty document
+    /// has no file to read.
     fn requestReload(session: *Session) void {
         assert(session.workers_running);
+        if (session.path_len == 0) return;
         const epoch = session.scheduler.request(doc_id) orelse return;
         session.launch(epoch);
     }
 
     fn launch(session: *Session, epoch: u32) void {
         assert(session.scheduler.inFlight(doc_id));
-        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .path = session.path });
+        assert(session.path_len > 0);
+        // The previous job finished (≤ 1 in flight): nothing reads the job's path copy now.
+        const job_path = session.job_path_buffer[0..session.path_len];
+        @memcpy(job_path, session.docPath());
+        session.job_serial = session.open_serial;
+        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .path = job_path });
     }
 
     /// Takes every finished job: shows each new IR (laid out before it is shown, `scroll_64` moved
@@ -267,20 +427,27 @@ const Session = struct {
         var swapped = false;
         while (session.workers.popResult()) |result| {
             assert(result.doc == doc_id);
+            // The previous file's job, finished after an OPEN switched files: never shown (the
+            // OPEN's own request is pending behind it).
+            const stale = session.job_serial != session.open_serial;
+            const new_file = session.job_serial != session.shown_serial;
             const filled_empty = result.err == null and session.view.back().source.len == 0 and session.view.shown().source.len > 0;
-            const outcome: Scheduler.Outcome = if (result.err != null) .failed else if (filled_empty) .filled_empty else .filled;
+            const outcome: Scheduler.Outcome = if (result.err != null or stale) .failed else if (filled_empty and !new_file) .filled_empty else .filled;
             const completion = session.scheduler.complete(result.doc, result.epoch, outcome);
-            if (result.err) |err| log.warn("cannot reload {s} ({t}): the last good render stays", .{ session.path, err });
+            assert(!stale or completion.launch != null);
+            if (result.err != null and !stale) log.warn("cannot read {s} ({t}): the last good render stays", .{ session.docPath(), result.err.? });
             // Show before the follow-up: its target is then the generation just retired, and the new
             // layout copies blocks from the shown one, which the follow-up would empty.
             if (completion.show) {
-                if (session.view.showNext(&session.text, scroll_64.*)) |scroll| {
+                // A new file starts at its top; a new version keeps what was on screen.
+                if (session.view.showNext(&session.text, if (new_file) 0 else scroll_64.*)) |scroll| {
                     scroll_64.* = scroll;
+                    session.shown_serial = session.job_serial;
                     swapped = true;
                 } else |err| {
-                    log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.path, err });
+                    log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(), err });
                 }
-                if (session.gone) log.info("{s} is back", .{session.path});
+                if (session.gone) log.info("{s} is back", .{session.docPath()});
                 session.gone = false;
             }
             if (completion.launch) |epoch| session.launch(epoch);
@@ -320,7 +487,7 @@ const Session = struct {
 const Startup = struct {
     io: std.Io,
     counting: *core.CountingAllocator,
-    path: []const u8,
+    path: ?[]const u8,
     session: *Session,
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
@@ -332,6 +499,10 @@ const Startup = struct {
 
     fn run(startup: *Startup) void {
         startup.result = startup.work();
+        // The daemon never shows its warm-up document, laid out or not (the window was empty).
+        if (startup.ready and startup.path == null) {
+            if (startup.result) |_| startup.result = startup.session.showEmpty() else |_| {}
+        }
     }
 
     fn work(startup: *Startup) Error!void {
@@ -374,8 +545,9 @@ const Worker = struct {
     }
 };
 
-/// A missing, unreadable or oversized file is reported before any SDL or GPU work.
-fn checkDocument(io: std.Io, path: []const u8) Error!void {
+/// A missing, unreadable or oversized file is reported before any SDL or GPU work (and, from
+/// main.zig, before handing it to a running instance).
+pub fn checkDocument(io: std.Io, path: []const u8) Error!void {
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
         log.err("cannot open {s}: {t}", .{ path, err });
         return error.DocumentOpen;
@@ -485,8 +657,19 @@ fn runWindow(
         state.scheme,
     });
 
+    // The daemon's window is unmapped until the first OPEN: nothing to draw into until then.
+    var mapped = options.path != null;
+    // Mapped for an OPEN whose file isn't laid out yet. The window maps at once (the compositor's
+    // configure round trip overlaps the parse) but draws nothing until the file is ready: no empty
+    // frame (≈ 5 ms the first present waits for), no flash of an empty window.
+    var awaiting_open = false;
     while (true) {
-        if (state.wantsFrame()) {
+        if (awaiting_open) {
+            // Keep the shown (empty) layout at the window's size, so the file is laid out once.
+            _ = try session.layout(state.size.width_px, state.scale);
+            if (session.openSettled()) awaiting_open = false;
+        }
+        if (mapped and !awaiting_open and state.wantsFrame()) {
             const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.scale);
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, state.command_line, session.titleNotes());
@@ -495,7 +678,10 @@ fn runWindow(
             const result = try gpu.presentFrame(swapchain, &renderer, frame);
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
-            if (result == .presented) state.dirty = false;
+            if (result == .presented) {
+                state.dirty = false;
+                session.notePresented();
+            }
             if (options.first_frame_and_exit and result == .presented) {
                 phases.mark("first frame");
                 phases.print();
@@ -514,6 +700,13 @@ fn runWindow(
             const woke = session.onWake(&state.scroll_64);
             if (woke.redraw) state.dirty = true;
             if (woke.title) state.title_dirty = true;
+            if (woke.show and !mapped) {
+                window.show();
+                awaiting_open = true;
+                mapped = true;
+                state.dirty = true;
+            }
+            if (woke.raise) window.raise();
         }
         state.woken = false;
         if (state.command_error) |err| log.warn("command line: {t}", .{err});
@@ -680,6 +873,8 @@ test {
     _ = @import("scroll_anchor.zig");
     _ = @import("scheduler.zig");
     _ = @import("workers.zig");
+    _ = @import("ipc_frame.zig");
+    _ = @import("ipc.zig");
     _ = watcher_mod;
     _ = document_view;
 }

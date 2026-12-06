@@ -3,9 +3,13 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 task 4 (single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1, fuzzed frame parser). M3
-tasks 1 (workers, rings, coalescing scheduler, `:e`, ADR-038), 2 (inotify watcher, ADR-039) and 3 (layout memo, scroll
-anchoring, last good layout, 1/64 px scroll, ADR-040) are done: a save reparses on a worker, the UI re-lays out only the
+**Next up:** M3 task 5 (Neovim plugin + the server side of BUFFER/CURSOR/CLOSE: per-doc incoming slot, buffer wins
+until CLOSE, cursor sync; read DESIGN §8 and ADR-041 first). Task 4 is done (ADR-041): `mdr file.md` hands off to the
+running instance (an `flock` on `mdr.lock` decides who serves; OPEN replaces the shown document until M4), `mdr --daemon`
+waits warm with a hidden window, `app/ipc_frame.zig` is the fuzzed v1 frame parser, `app/ipc.zig` the claim + server
+thread. Test a hand-off live with `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000` exported (the Bash env
+lacks both). M3 tasks 1 (workers, rings, coalescing scheduler, `:e`, ADR-038), 2 (inotify watcher, ADR-039) and 3
+(layout memo, scroll anchoring, last good layout, 1/64 px scroll, ADR-040) are done: a save reparses on a worker, the UI re-lays out only the
 changed blocks before swapping (0.34 ms at 200 KB for one paragraph), and the view stays on what it showed. Not anchored
 yet: a resize (the same IR, laid out in place) keeps `scroll_64` as is. M2 is closed (review fixes, ADR-037).
 Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034), (3) run fallback reuse (ADR-035) and
@@ -410,9 +414,14 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
       until M4's status line (the M3 exit check reads it there and in the log).
 - [x] Layout memoisation by block key; scroll anchoring (§8). A layout that fails (resize or edit) keeps the last
       good one on screen and says why. ADR-040; 1/64 px scrolling; one paragraph edited in 200 KB: 0.34 ms.
-- [ ] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser.
-- [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn).
-- [ ] Per-stage tracing + edit-to-photon benchmark.
+- [x] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser. ADR-041: an `flock`
+      decides the instance; until M4 an OPEN replaces the shown document; BUFFER/CURSOR/CLOSE answer "not yet" (task 5);
+      the daemon's first OPEN is shown in 6 ms (small file) / 21 ms (59 KB README).
+- [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn) and the server side of BUFFER,
+      CURSOR and CLOSE (per-doc incoming slot, buffer-wins source of truth, DESIGN §8; ADR-041 leaves them answered
+      "not supported yet").
+- [ ] Per-stage tracing + edit-to-photon benchmark, and a bench row for the 30 ms open-in-running-instance budget
+      (today: the `… shown N ms after its OPEN` log line, ADR-041).
 - [ ] Glyph rasterisation off the critical path (DESIGN §7 "Glyph upload", open): a first scroll through CJK text
       meets ≳ 250 new glyphs per frame at 16 µs each. Rasterise ahead of the viewport on a worker, or cap it per frame.
 
