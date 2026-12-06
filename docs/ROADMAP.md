@@ -3,15 +3,8 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 task 6b-2 (the rest of the edit row; read ADR-044, ADR-043 and ADR-040 first). 6b-1 is done (ADR-044):
-`md/incremental.zig` splices a re-parsed window of top-level blocks into the shown IR (cut rules in `Window.settle`, cmark's
-own link definitions as a prelude via the `mdr_refs` extension, `zig build test -Dtest-filter=incremental` runs the
-differential test against full parses). Live, 250 of 250 versions splice and the parse stage is 0.30 ms; edit-to-photon
-p50 4.9 ms offscreen / 5.9 window (budget 8), p99 22.5 / 18.0 (budget 16). The bench now prints a p99 line per stage:
-the p99 is the frame's record + GPU stage (p99 18.5 offscreen / 13.4 window; `gpu.zig` stamps `submitted` after the
-fence, so it is record + GPU), plus the worker wait behind it (MDR_TRACE blocks the UI on the fence). The memo layout
-is 1.6 ms median live but 0.09 ms warm in the micro-bench: measure bytes vs per-block work before choosing a layout
-splice. Windowed cold start was over budget again (112 ms) with unchanged startup code. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
+**Next up:** M3's last task, glyph rasterisation off the critical path (DESIGN §7 "Glyph upload"; measure a first scroll through CJK text in `zig build bench` first), then the M3 review against the exit criteria (a fresh reviewer, AGENTS.md). 6b-2 is done (ADR-045): the edit row is **enforced** without the GPU time queued behind other clients (p50 3.34 / p99 8.13 ms offscreen, 2.42 / 5.24 window; raw 21 / 14 ms p99 printed beside it). On this iGPU, Ghostty redrawing while Claude Code streams takes ≈ 30 % of the GPU, and our ≈ 0.3 ms frame waits behind it: `MDR_TRACE=1` reads our own engine time from `/proc/self/fdinfo` (`gpu_busy=` in the trace line). A generation keeps its layout arena across versions (`layout.Document.reinit`): the memo layout's 1.6 ms was ≈ 890 page faults into a fresh arena (now 0.68 ms). Open: the windowed cold start is over budget on unchanged startup code (median 110 ms, min 72, max 153; spawn → `--first-frame-and-exit`, so a Wayland surface and the compositor's configure are in it; offscreen 63 ms). Reading `zig build test` output: `failed command: …/app` above a test's stderr is only the header of a
+passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
 instance 7.7 ms (enforced, 30), edit-to-photon reported OVER but not enforced until 6b (flip `photon_enforced`). Where
@@ -446,10 +439,10 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
       text, reparse only the changed top-level blocks and splice them into the IR. ADR-044: cut rules, cmark's own
       definitions as a prelude (`mdr_refs`), a differential test against full parses; one character typed in
       200 KB: 0.11 ms warm (full 5.3), live parse 0.30 ms; p50 4.9 ms offscreen / 5.9 window.
-- [ ] 6b-2: The rest of the edit row. Measure first: the memo layout (1.6 ms median live, 0.09 warm in the
-      micro-bench: bytes vs per-block work) and the p99 tail, which is now the frame's record + GPU stage (p99 18.5
-      offscreen / 13.4 window, `submitted` is stamped after the fence), then decide (layout splice, or the tail's
-      cause). Then enforce the edit row (`photon_enforced`).
+- [x] 6b-2: The rest of the edit row. ADR-045: the p99 tail was GPU time queued behind other clients on a shared
+      iGPU (our own ≈ 0.3 ms, from the kernel's DRM fdinfo), left out like the vsync wait; the memo layout's 1.6 ms
+      was page faults into a fresh arena per version (a generation now keeps it: 0.68 ms). Edit row enforced:
+      p50 3.34 / p99 8.13 ms offscreen, 2.42 / 5.24 window.
 - [ ] Glyph rasterisation off the critical path (DESIGN §7 "Glyph upload", open): a first scroll through CJK text
       meets ≳ 250 new glyphs per frame at 16 µs each. Rasterise ahead of the viewport on a worker, or cap it per frame.
 

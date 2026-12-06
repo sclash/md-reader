@@ -53,6 +53,13 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `createFile(dir, io, path, .{}) !File`, `createDirPath(dir, io, path)`, `openDirAbsolute(io, path, opts)`,
   `copyFile(src_dir, src_path, dst_dir, dst_path, io, .{})`. File writer: `std.Io.File.Writer.init(file, io, &buf)`,
   then `&w.interface`, and `flush()` at the end.
+- **[compiled]** `Dir.readFile(dir, io, path, buffer) ![]u8` reads with `readSliceShort`: a file larger than `buffer`
+  is **cut silently**, not an error (Dir.zig:756). Used on `/proc/self/fdinfo/<fd>` after
+  `std.Io.Dir.openDirAbsolute(io, "/proc/self/fdinfo", .{ .iterate = true })` (platform/gpu.zig, ADR-045).
+- **[src]** `std.time.Instant` is **gone** (not in std/time.zig): time with `core.trace.nowNs(io)` or the raw
+  `clock_gettime`. Per-thread counters: `std.os.linux.getrusage(who: i32, usage: *rusage) usize` with
+  `linux.rusage.THREAD` (= 1; `SELF` 0); `rusage.minflt: isize` counts minor page faults (how ADR-045 found the
+  layout arena's faults).
 - **[compiled]** `std.Io.Dir.cwd().deleteTree(io, path)` (absolute paths work through `cwd()`), `std.mem.indexOfScalarPos(u8, s, start, c) ?usize`,
   `std.hash.Wyhash.hash(seed, bytes) u64` (tools/nvim_plugin_test.zig, app/incoming.zig, app/cursor_sync.zig; M3 task 5).
 - **[src]** In-memory I/O: `var w: std.Io.Writer = .fixed(buf)` (full buffer → `error.WriteFailed`),

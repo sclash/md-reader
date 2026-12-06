@@ -288,10 +288,44 @@ pub const Document = struct {
     pub const LayoutError = error{ ShapeFailed, TooManyGlyphs, DocumentTooTall };
 
     /// Reserves everything `layout` will need for `doc` (later layouts must pass the same IR).
+    /// The reservation is rounded up to a power of two (address space only), so `reinit` keeps
+    /// it while an edited document grows a little.
     pub fn init(doc: *const ir.Doc) InitError!Document {
         const sizes: Sizes = .of(doc);
-        var arena: core.BoundedArena = try .init(sizes.reserveBytes());
+        var arena: core.BoundedArena = try .init(std.math.ceilPowerOfTwoAssert(usize, sizes.reserveBytes()));
         errdefer arena.deinit();
+        return carve(arena, sizes, doc);
+    }
+
+    /// `init` for a new IR (a new version of the document), keeping the arena and its touched
+    /// pages if the IR fits its reservation: the next layout writes pages that are already there,
+    /// not ≈ 900 fresh ones (≈ 1.6 ms of page faults per edit on 200 KB, ADR-045). Else a new
+    /// reservation. Every array is carved again: nothing of the previous layout survives.
+    pub fn reinit(document: *Document, doc: *const ir.Doc) InitError!void {
+        const sizes: Sizes = .of(doc);
+        if (!document.reinitKeeps(doc)) {
+            document.deinit();
+            document.* = try .init(doc);
+            return;
+        }
+        var arena = document.arena;
+        arena.reset(arena.usedBytes());
+        document.* = carve(arena, sizes, doc) catch |err| {
+            arena.deinit();
+            document.* = undefined;
+            return err;
+        };
+    }
+
+    /// Whether `reinit(doc)` keeps the arena (`doc` fits its reservation).
+    pub fn reinitKeeps(document: *const Document, doc: *const ir.Doc) bool {
+        return Sizes.of(doc).reserveBytes() <= document.arena.capacityBytes();
+    }
+
+    /// Lays the arrays for `sizes` out in `arena` (empty), which the document then owns.
+    fn carve(arena_in: core.BoundedArena, sizes: Sizes, doc: *const ir.Doc) error{ArenaCapacity}!Document {
+        assert(arena_in.usedBytes() == 0);
+        var arena = arena_in;
         const allocator = arena.allocator();
         var document: Document = .{
             .arena = undefined,

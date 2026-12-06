@@ -590,6 +590,7 @@ const Session = struct {
         stamp.acquired_ns = present.acquired_ns;
         stamp.submitted_ns = present.submitted_ns;
         stamp.gpu_done_ns = present.gpu_done_ns;
+        stamp.gpu_busy_ns = present.gpu_busy_ns;
         assert(stamp.received_ns <= stamp.started_ns and stamp.built_ns <= stamp.submitted_ns);
         log.debug("{t} shown {d:.2} ms after it arrived (vsync wait excluded)", .{ stamp.origin, @as(f64, @floatFromInt(stamp.photonNs())) / 1e6 });
         if (print) std.debug.print("{f}\n", .{stamp});

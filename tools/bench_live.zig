@@ -15,7 +15,10 @@
 //!   nvim's pace (one BUFFER every 16 ms, the plugin's throttle), cursor on it. An edit's latency
 //!   runs from before the client sends its BUFFER to the GPU finishing the first frame showing a
 //!   version that contains it (a coalesced edit counts at the version that folded it in), minus
-//!   the vsync wait. p50 and p99 enforced.
+//!   the vsync wait and the GPU time queued behind other clients' work (ADR-045: on a shared GPU,
+//!   such as an iGPU under a terminal that redraws, most of the fence wait is theirs; the kernel's
+//!   DRM statistics give our own share). p50 and p99 enforced; the latency with the queued time
+//!   is printed beside it.
 const std = @import("std");
 const app = @import("app");
 const platform = @import("platform");
@@ -47,10 +50,6 @@ pub const Outcome = enum { ok, over_budget, failed };
 /// polls every ≈ 1 ms), so each of the two wake-ups an edit needs costs ≈ 1 ms instead of ≈ 0.2:
 /// the rows read ≈ 1.3 ms high. `.window` (`-Dbench-window`): a real window, which flashes.
 pub const Mode = enum { offscreen, window };
-
-/// The edit-to-photon budget is reported but not enforced until incremental reparsing lands (M3
-/// task 6b): every edit reparses the whole 200 KB today (≈ 5.5 ms of the 8, ADR-043).
-const photon_enforced = false;
 
 pub const Inputs = struct {
     io: std.Io,
@@ -282,6 +281,7 @@ fn editRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client,
 
     var sent_ns: [edits + 1]u64 = undefined;
     var latency_ns: [edits + 1]u64 = undefined;
+    var own_ns: [edits + 1]u64 = undefined;
     var stamps: std.ArrayList(Stamp) = .empty;
     var resolved: u32 = 0; // Ticks ≤ this have a latency.
     const start_ns = core.trace.nowNs(io);
@@ -292,7 +292,7 @@ fn editRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client,
             const now_ns = core.trace.nowNs(io);
             if (now_ns >= due_ns) break;
             const stamp = try daemon.next(io, @intCast(@max(1, (due_ns - now_ns) / std.time.ns_per_ms))) orelse continue;
-            try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], &resolved);
+            try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], own_ns[0..], &resolved);
         }
         @memset(typed[at .. at + tick], 'x');
         @memcpy(typed[at + tick .. text.len + tick], text[at..]);
@@ -301,26 +301,34 @@ fn editRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client,
     }
     while (resolved < edits) {
         const stamp = try daemon.next(io, wait_ms_max) orelse return failed("the last edits were never shown");
-        try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], &resolved);
+        try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], own_ns[0..], &resolved);
     }
 
-    const sorted = latency_ns[1 .. edits + 1];
-    std.mem.sortUnstable(u64, sorted, {}, std.sort.asc(u64));
-    const p50_ms = ms(sorted[edits / 2]);
-    const p99_ms = ms(sorted[(edits * 99) / 100]);
-    const within = p50_ms <= photon_p50_ms_max and p99_ms <= photon_p99_ms_max;
-    const ok = within or !photon_enforced;
+    // Enforced: without the GPU time queued behind other clients (ADR-045); the raw latency,
+    // which includes it, is printed beside it and not bounded.
+    const own = percentiles(own_ns[1 .. edits + 1]);
+    const raw = percentiles(latency_ns[1 .. edits + 1]);
+    const within = own.p50_ms <= photon_p50_ms_max and own.p99_ms <= photon_p99_ms_max;
     try out.print("edit-to-photon, {d} KB doc, one paragraph typed at 16 ms ({d} edits, {d} versions shown): p50 {d:.2} ms, p99 {d:.2}, max {d:.2}; budget p50 {d} / p99 {d} ms {s}\n", .{
-        text.len / 1000, edits, stamps.items.len, p50_ms, p99_ms, ms(sorted[edits - 1]), photon_p50_ms_max, photon_p99_ms_max, if (within) "ok" else if (ok) "OVER (not enforced until M3 task 6b)" else "OVER",
+        text.len / 1000, edits, stamps.items.len, own.p50_ms, own.p99_ms, own.max_ms, photon_p50_ms_max, photon_p99_ms_max, if (within) "ok" else "OVER",
     });
+    const gpu = gpuShare(stamps.items);
+    if (gpu.known == 0) {
+        try out.print("  the GPU driver reports no engine time (DRM fdinfo): GPU time queued behind other clients is counted in\n", .{});
+    } else {
+        try out.print("  with the GPU time queued behind other clients (not enforced): p50 {d:.2} ms, p99 {d:.2}, max {d:.2}; {d:.0} % of the fence waits were queued\n", .{
+            raw.p50_ms, raw.p99_ms, raw.max_ms, gpu.queued_percent,
+        });
+    }
     try printStages(arena, out, stamps.items);
     try out.flush();
-    return ok;
+    return within;
 }
 
 /// A version shown: every edit it contains that had no latency yet gets one (coalesced edits
 /// count at the first version that folded them in).
-fn note(arena: std.mem.Allocator, stamps: *std.ArrayList(Stamp), stamp: Stamp, sent_ns: []const u64, latency_ns: []u64, resolved: *u32) !void {
+/// `own_ns`: the same, less the GPU time queued behind other clients (`Stamp.gpuQueuedNs`).
+fn note(arena: std.mem.Allocator, stamps: *std.ArrayList(Stamp), stamp: Stamp, sent_ns: []const u64, latency_ns: []u64, own_ns: []u64, resolved: *u32) !void {
     if (stamp.origin != .buffer) return;
     std.debug.assert(stamp.tick < sent_ns.len);
     try stamps.append(arena, stamp);
@@ -328,7 +336,37 @@ fn note(arena: std.mem.Allocator, stamps: *std.ArrayList(Stamp), stamp: Stamp, s
     while (resolved.* < stamp.tick) {
         resolved.* += 1;
         latency_ns[resolved.*] = done_ns - sent_ns[resolved.*];
+        own_ns[resolved.*] = latency_ns[resolved.*] - stamp.gpuQueuedNs();
     }
+}
+
+const Percentiles = struct { p50_ms: f64, p99_ms: f64, max_ms: f64 };
+
+/// Sorts `latency_ns` in place.
+fn percentiles(latency_ns: []u64) Percentiles {
+    std.debug.assert(latency_ns.len > 0);
+    std.mem.sortUnstable(u64, latency_ns, {}, std.sort.asc(u64));
+    return .{
+        .p50_ms = ms(latency_ns[latency_ns.len / 2]),
+        .p99_ms = ms(latency_ns[(latency_ns.len * 99) / 100]),
+        .max_ms = ms(latency_ns[latency_ns.len - 1]),
+    };
+}
+
+/// How many shown versions had their GPU engine time measured, and the share of all their fence
+/// waits spent queued behind other clients.
+fn gpuShare(stamps: []const Stamp) struct { known: usize, queued_percent: f64 } {
+    var known: usize = 0;
+    var queued_ns: u64 = 0;
+    var fence_ns: u64 = 0;
+    for (stamps) |stamp| {
+        if (stamp.gpu_busy_ns == 0) continue;
+        known += 1;
+        queued_ns += stamp.gpuQueuedNs();
+        fence_ns += stamp.gpu_done_ns -| stamp.submitted_ns;
+    }
+    const percent = 100 * @as(f64, @floatFromInt(queued_ns)) / @as(f64, @floatFromInt(@max(fence_ns, 1)));
+    return .{ .known = known, .queued_percent = percent };
 }
 
 /// The median of each stage over the versions shown.
@@ -395,13 +433,22 @@ test "a version shown resolves every edit it folded in, at its own time" {
     var stamps: std.ArrayList(Stamp) = .empty;
     const sent_ns = [_]u64{ 0, 100, 200, 300, 400 };
     var latency_ns: [5]u64 = @splat(0);
+    var own_ns: [5]u64 = @splat(0);
     var resolved: u32 = 0;
     // Edit 1 shown alone; edits 2 and 3 folded into one version (tick 3), done at 1 000 with 50 of vsync wait.
     const shown_1: Stamp = .{ .origin = .buffer, .tick = 1, .received_ns = 110, .built_ns = 400, .acquired_ns = 400, .submitted_ns = 500 };
     const shown_3: Stamp = .{ .origin = .buffer, .tick = 3, .received_ns = 310, .built_ns = 900, .acquired_ns = 950, .submitted_ns = 1_000 };
     const open: Stamp = .{ .origin = .open, .received_ns = 0, .submitted_ns = 1 };
-    for ([_]Stamp{ shown_1, open, shown_3 }) |stamp| try note(arena_state.allocator(), &stamps, stamp, &sent_ns, &latency_ns, &resolved);
+    for ([_]Stamp{ shown_1, open, shown_3 }) |stamp| try note(arena_state.allocator(), &stamps, stamp, &sent_ns, &latency_ns, &own_ns, &resolved);
     try std.testing.expectEqual(@as(u32, 3), resolved);
     try std.testing.expectEqualSlices(u64, &.{ 400, 750, 650 }, latency_ns[1..4]);
-    try std.testing.expectEqual(@as(usize, 2), stamps.items.len);
+    try std.testing.expectEqualSlices(u64, &.{ 400, 750, 650 }, own_ns[1..4]); // No GPU wait: nothing queued.
+    // Edit 4 shown by a frame whose fence wait was 500, 100 of it on our own GPU work.
+    const shown_4: Stamp = .{ .origin = .buffer, .tick = 4, .received_ns = 410, .built_ns = 1_100, .acquired_ns = 1_100, .submitted_ns = 1_200, .gpu_done_ns = 1_700, .gpu_busy_ns = 100 };
+    try note(arena_state.allocator(), &stamps, shown_4, &sent_ns, &latency_ns, &own_ns, &resolved);
+    try std.testing.expectEqual(@as(u64, 1_300), latency_ns[4]);
+    try std.testing.expectEqual(@as(u64, 900), own_ns[4]);
+    const share = gpuShare(stamps.items);
+    try std.testing.expectEqual(@as(usize, 1), share.known);
+    try std.testing.expectEqual(@as(f64, 80), share.queued_percent);
 }

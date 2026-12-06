@@ -352,6 +352,17 @@ fn expectMemoEdit(f: *Fixture, source: []const u8, edited: []const u8, width_px:
     defer reused.deinit();
     try reused.layoutReusing(&after.doc, f.pipeline(), page.content_width_64, scale, &previous);
     try expectSameLayout(&fresh, &reused);
+    // A generation's document is recycled (ADR-045): one that held the old version's layout,
+    // `reinit` for the new IR, lays it out the same; its pages hold the old layout's bytes.
+    var recycled: layout.Document = try .init(&before.doc);
+    defer recycled.deinit();
+    try recycled.layout(&before.doc, f.pipeline(), page.content_width_64, scale);
+    const kept = layout.Document.reinitKeeps(&recycled, &after.doc);
+    const memory_before = recycled.arena.memory.ptr;
+    try recycled.reinit(&after.doc);
+    try testing.expectEqual(kept, recycled.arena.memory.ptr == memory_before);
+    try recycled.layoutReusing(&after.doc, f.pipeline(), page.content_width_64, scale, &previous);
+    try expectSameLayout(&fresh, &recycled);
     // At another width nothing is reused, and the layout is still right.
     const other: layout.Page = .init(width_px + 100, scale);
     try fresh.layout(&after.doc, f.pipeline(), other.content_width_64, scale);

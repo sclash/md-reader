@@ -121,7 +121,10 @@ pub const Generation = struct {
     source: []const u8 = &.{},
     /// Valid while `filled`. Point at the arenas above: the generation must not move.
     doc: md.ir.Doc = undefined,
+    /// Laid out while `filled`; kept across versions once made (`document_made`), its arena's
+    /// touched pages included (`layout.Document.reinit`, ADR-045).
     document: layout.Document = undefined,
+    document_made: bool = false,
     filled: bool = false,
 
     pub const InitError = core.BoundedArena.InitError;
@@ -140,6 +143,7 @@ pub const Generation = struct {
 
     pub fn deinit(generation: *Generation) void {
         generation.clear();
+        if (generation.document_made) generation.document.deinit();
         generation.strings.deinit();
         generation.ir_arena.deinit();
         generation.source_arena.deinit();
@@ -203,7 +207,7 @@ pub const Generation = struct {
                 .spliced => |doc| {
                     generation.doc = doc;
                     errdefer generation.doc.deinit();
-                    generation.document = try .init(&generation.doc);
+                    try generation.makeDocument();
                     generation.filled = true;
                     return .window;
                 },
@@ -219,17 +223,25 @@ pub const Generation = struct {
         const tree = try md.cmark.parse(io, parse_arena, generation.source);
         generation.doc = try md.bridge.build(&generation.ir_arena, &generation.strings, generation.source, tree);
         errdefer generation.doc.deinit();
-        generation.document = try .init(&generation.doc);
+        try generation.makeDocument();
         generation.filled = true;
         return .full;
     }
 
+    /// Sizes the layout arrays for the new `doc`, reusing the generation's layout arena.
+    fn makeDocument(generation: *Generation) layout.Document.InitError!void {
+        if (generation.document_made) {
+            generation.document_made = false; // Until `reinit` succeeds: on error it holds nothing.
+            try generation.document.reinit(&generation.doc);
+        } else {
+            generation.document = try .init(&generation.doc);
+        }
+        generation.document_made = true;
+    }
+
     /// Empties the generation, keeping the arenas' touched pages for the next load.
     fn clear(generation: *Generation) void {
-        if (generation.filled) {
-            generation.document.deinit();
-            generation.doc.deinit();
-        }
+        if (generation.filled) generation.doc.deinit(); // The layout arena stays (`makeDocument`).
         generation.filled = false;
         generation.source = &.{};
         generation.strings.reset(generation.strings.usedBytes());

@@ -36,6 +36,11 @@ pub const PresentTrace = struct {
     acquired_ns: u64 = 0,
     submitted_ns: u64 = 0,
     gpu_done_ns: u64 = 0,
+    /// `wait_gpu` only: of `submitted_ns` → `gpu_done_ns`, the time the GPU spent on this
+    /// process's work (`ownGpuBusyNs` before the submit and after the fence); the rest was spent
+    /// behind other clients' work on a shared GPU, or on the submit. 0 = unknown (the driver
+    /// reports no engine time).
+    gpu_busy_ns: u64 = 0,
 
     fn now(trace: *const PresentTrace) u64 {
         const timestamp = std.Io.Timestamp.now(trace.io, .awake);
@@ -43,6 +48,50 @@ pub const PresentTrace = struct {
         return @intCast(timestamp.nanoseconds);
     }
 };
+
+/// The GPU time this process has used so far (ns), from the kernel's per-client DRM statistics
+/// (`/proc/self/fdinfo`, Linux "DRM client usage stats"): `drm-engine-render` (i915, xe) or
+/// `drm-engine-gfx` (amdgpu), counted once per `drm-client-id` (several fds may share one client).
+/// null if no fd reports either key. `MDR_TRACE=1` only (ADR-045): ≈ 20 small reads, no
+/// allocation. A file that doesn't fit `buffer` is cut, and the keys sit near the top.
+fn ownGpuBusyNs(io: std.Io) ?u64 {
+    var dir = std.Io.Dir.openDirAbsolute(io, "/proc/self/fdinfo", .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var clients: [8]u64 = undefined;
+    var client_count: usize = 0;
+    var total_ns: ?u64 = null;
+    var iterator = dir.iterate();
+    var buffer: [4096]u8 = undefined;
+    while (iterator.next(io) catch return total_ns) |entry| {
+        const text = dir.readFile(io, entry.name, &buffer) catch continue;
+        const client = fdinfoValue(text, "drm-client-id:") orelse continue;
+        const busy_ns = fdinfoValue(text, "drm-engine-render:") orelse fdinfoValue(text, "drm-engine-gfx:") orelse continue;
+        if (std.mem.indexOfScalar(u64, clients[0..client_count], client) != null) continue;
+        if (client_count == clients.len) break; // More clients than any GPU device opens: stop counting.
+        clients[client_count] = client;
+        client_count += 1;
+        total_ns = (total_ns orelse 0) + busy_ns;
+    }
+    return total_ns;
+}
+
+/// The number after `key` on its fdinfo line (`drm-engine-render:\t12345 ns`).
+fn fdinfoValue(text: []const u8, key: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, key)) continue;
+        var words = std.mem.tokenizeAny(u8, line[key.len..], " \t");
+        return std.fmt.parseInt(u64, words.next() orelse return null, 10) catch null;
+    }
+    return null;
+}
+
+test "fdinfoValue reads a DRM usage line" {
+    const text = "pos:\t0\nflags:\t02100002\ndrm-driver:\ti915\ndrm-client-id:\t41\ndrm-engine-render:\t9870654 ns\n";
+    try std.testing.expectEqual(@as(?u64, 41), fdinfoValue(text, "drm-client-id:"));
+    try std.testing.expectEqual(@as(?u64, 9870654), fdinfoValue(text, "drm-engine-render:"));
+    try std.testing.expectEqual(@as(?u64, null), fdinfoValue(text, "drm-engine-gfx:"));
+}
 
 /// Per-window presentation state chosen when the window is claimed.
 pub const Swapchain = struct {
@@ -139,6 +188,9 @@ pub const Gpu = struct {
             return .skipped;
         };
         std.debug.assert(width_px > 0 and height_px > 0); // An acquired image always has a size.
+        // Read before `acquired_ns`, so its cost (≈ 0.2 ms) falls in the vsync wait that
+        // edit-to-photon leaves out; no work of ours runs on the GPU in between (ADR-045).
+        const busy_before_ns: ?u64 = if (trace) |t| (if (t.wait_gpu) ownGpuBusyNs(t.io) else null) else null;
         if (trace) |t| t.acquired_ns = t.now();
         renderer.record(@ptrCast(command_buffer), @ptrCast(target), .{ .width_px = width_px, .height_px = height_px }, frame) catch |err| {
             // A swapchain texture was acquired, so the buffer can't be cancelled, only submitted.
@@ -146,9 +198,12 @@ pub const Gpu = struct {
             return err;
         };
         if (trace) |t| if (t.wait_gpu) {
+            // `submitted_ns` ends the recording; the submit itself is timed with the wait.
+            t.submitted_ns = t.now();
             try gpu.submitAndWait(command_buffer);
-            t.submitted_ns = t.now(); // The submit isn't timed apart from the wait.
-            t.gpu_done_ns = t.submitted_ns;
+            t.gpu_done_ns = t.now();
+            const busy_after_ns = ownGpuBusyNs(t.io);
+            t.gpu_busy_ns = if (busy_before_ns != null and busy_after_ns != null) busy_after_ns.? -| busy_before_ns.? else 0;
             return .presented;
         };
         if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) {
