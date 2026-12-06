@@ -21,10 +21,12 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 const workers_mod = @import("workers.zig");
 const Workers = workers_mod.Workers;
 const cursor_sync = @import("cursor_sync.zig");
+pub const edit_trace = @import("edit_trace.zig");
 const watcher_mod = @import("watcher.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
 pub const ipc = @import("ipc.zig");
 pub const incoming = @import("incoming.zig");
+pub const ipc_frame = @import("ipc_frame.zig");
 const md = @import("md");
 
 const sdl = platform.sdl;
@@ -42,6 +44,9 @@ pub const Options = struct {
     theme_mode: theme.Mode = .system,
     /// Draw one frame, report the time per startup phase, and exit (cold-start bench, DESIGN §16).
     first_frame_and_exit: bool = false,
+    /// `MDR_TRACE=1`: wait for the GPU after a frame that shows a new version and print its
+    /// `edit_trace` line to stderr (the edit-to-photon bench, ADR-043).
+    trace: bool = false,
     /// Render headless to a PNG instead of opening a window.
     render_png: ?RenderPng = null,
     /// This process is the single instance: serve IPC on its socket (window mode only). Null:
@@ -221,6 +226,11 @@ const Session = struct {
     cursor_line: ?u32 = null,
     /// The buffer the job in flight reads, if it reads one.
     job_buffer: ?StreamedBuffer = null,
+    /// What caused the next job, and when (ADR-043): the newest BUFFER or OPEN, else the first
+    /// file event or `:e` since the last launch.
+    pending_stamp: ?edit_trace.Stamp = null,
+    /// The version swapped in and not presented yet: its stamp, finished by the frame showing it.
+    shown_stamp: ?edit_trace.Stamp = null,
 
     const StreamedBuffer = struct {
         slot: incoming.SlotId,
@@ -384,7 +394,7 @@ const Session = struct {
         }
         switch (request.kind) {
             .focus => wake.raise = true,
-            .buffer => session.onBuffer(request.ticket),
+            .buffer => session.onBuffer(request),
             .cursor => {
                 session.cursor_line = request.line;
                 wake.cursor = true;
@@ -398,6 +408,7 @@ const Session = struct {
             },
             .open => {
                 session.opened_at = std.Io.Timestamp.now(session.io, .awake);
+                session.pending_stamp = .{ .origin = .open, .received_ns = request.received_ns };
                 if (request.flags.new_window) log.info("new windows come with M4: {s} replaces the shown document", .{path});
                 wake.show = true;
                 if (request.flags.focus) wake.raise = true;
@@ -411,13 +422,15 @@ const Session = struct {
 
     /// A BUFFER of the shown document: its text wins from now on (DESIGN §8). The same text again
     /// (nvim sends one after `:w`) is not parsed again.
-    fn onBuffer(session: *Session, ticket: incoming.Ticket) void {
+    fn onBuffer(session: *Session, request: *const ipc.Request) void {
+        const ticket = request.ticket;
         if (session.buffer) |current| {
             if (current.slot == ticket.slot and current.serial == ticket.serial and current.hash == ticket.hash) return;
         }
         if (session.buffer == null) log.info("{s}: following nvim's buffer", .{session.docPath()});
         session.buffer = .{ .slot = ticket.slot, .serial = ticket.serial, .hash = ticket.hash };
         session.buffer_dirty = true;
+        session.pending_stamp = .{ .origin = .buffer, .tick = request.tick, .received_ns = request.received_ns };
         session.requestReload();
     }
 
@@ -475,6 +488,7 @@ const Session = struct {
     fn requestReload(session: *Session) void {
         assert(session.workers_running);
         if (session.path_len == 0) return;
+        if (session.pending_stamp == null) session.pending_stamp = .{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
         const epoch = session.scheduler.request(doc_id) orelse return;
         session.launch(epoch);
     }
@@ -494,7 +508,10 @@ const Session = struct {
             .{ .file = .{ .path = session.jobPath() } };
         session.buffer_dirty = false;
         session.job_buffer = if (source == .buffer) session.buffer else null;
-        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .source = source });
+        // A follow-up nothing asked for since (a CLOSE lost to a full ring) is stamped now.
+        const stamp = session.pending_stamp orelse edit_trace.Stamp{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
+        session.pending_stamp = null;
+        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .source = source, .stamp = stamp });
     }
 
     /// The path for a job: the previous job finished (≤ 1 in flight), so nothing reads the copy.
@@ -509,7 +526,9 @@ const Session = struct {
     /// and launches the follow-up a request left pending. Returns whether a new IR is shown.
     fn drainResults(session: *Session, scroll_64: *i32) bool {
         var swapped = false;
-        while (session.workers.popResult()) |result| {
+        while (session.workers.popResult()) |popped| {
+            var result = popped;
+            result.stamp.popped_ns = core.trace.nowNs(session.io);
             assert(result.doc == doc_id);
             // The previous file's job, finished after an OPEN switched files: never shown (the
             // OPEN's own request is pending behind it).
@@ -537,6 +556,8 @@ const Session = struct {
                     scroll_64.* = scroll;
                     session.shown_serial = session.job_serial;
                     swapped = true;
+                    result.stamp.swapped_ns = core.trace.nowNs(session.io);
+                    session.shown_stamp = result.stamp;
                 } else |err| {
                     log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(), err });
                 }
@@ -550,10 +571,27 @@ const Session = struct {
 
     /// Lays out for this window width and scale if needed; returns the document height in px.
     fn layout(session: *Session, width_px: u32, scale: f32) Error!u32 {
-        return session.view.ensureLayout(&session.text, width_px, scale) catch |err| {
+        const height_px = session.view.ensureLayout(&session.text, width_px, scale) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
         };
+        if (session.shown_stamp) |*stamp| {
+            if (stamp.laid_ns == 0) stamp.laid_ns = core.trace.nowNs(session.io);
+        }
+        return height_px;
+    }
+
+    /// The frame showing the swapped-in version was presented: its stamp is complete (ADR-043).
+    /// `print`: `MDR_TRACE=1`, one line on stderr for the bench.
+    fn finishStamp(session: *Session, present: *const platform.gpu.PresentTrace, print: bool) void {
+        var stamp = session.shown_stamp orelse return;
+        session.shown_stamp = null;
+        stamp.acquired_ns = present.acquired_ns;
+        stamp.submitted_ns = present.submitted_ns;
+        stamp.gpu_done_ns = present.gpu_done_ns;
+        assert(stamp.received_ns <= stamp.started_ns and stamp.built_ns <= stamp.submitted_ns);
+        log.debug("{t} shown {d:.2} ms after it arrived (vsync wait excluded)", .{ stamp.origin, @as(f64, @floatFromInt(stamp.photonNs())) / 1e6 });
+        if (print) std.debug.print("{f}\n", .{stamp});
     }
 
     /// Builds the frame and checks the AGENTS.md rule: no allocation while building it. The
@@ -768,12 +806,16 @@ fn runWindow(
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, state.command_line, session.titleNotes());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
             const frame = session.buildFrame(.{ .size = state.size, .scale = state.scale, .scheme = state.scheme, .scroll_64 = state.scroll_64 });
-            const result = try gpu.presentFrame(swapchain, &renderer, frame);
+            // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
+            var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
+            if (session.shown_stamp) |*stamp| stamp.built_ns = core.trace.nowNs(session.io);
+            const result = try gpu.presentFrame(swapchain, &renderer, frame, if (session.shown_stamp != null) &present else null);
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
             if (result == .presented) {
                 state.dirty = false;
                 session.notePresented();
+                session.finishStamp(&present, options.trace);
             }
             if (options.first_frame_and_exit and result == .presented) {
                 phases.mark("first frame");
@@ -970,6 +1012,7 @@ test {
     _ = @import("ipc.zig");
     _ = @import("incoming.zig");
     _ = @import("cursor_sync.zig");
+    _ = edit_trace;
     _ = watcher_mod;
     _ = document_view;
 }

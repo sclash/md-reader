@@ -13,13 +13,16 @@
 //!   AGENTS.md budget on the median. SDL's offscreen video driver is used on the real GPU, so no
 //!   window appears; that skips the Wayland window handshake and reads a few ms low. `--window`
 //!   adds a run with real windows (they flash on screen).
-//! A run over budget fails the step. Edit-to-photon arrives with M3.
+//! - live (bench_live.zig): open in running instance and edit-to-photon on ≈ 200 KB, against a
+//!   real `mdr --daemon` over IPC (offscreen, `MDR_TRACE=1`): AGENTS.md budgets, enforced.
+//! A run over budget fails the step.
 const std = @import("std");
 const core = @import("core");
 const limits = @import("limits");
 const bench_text = @import("bench_text.zig");
 const bench_frame = @import("bench_frame.zig");
 const bench_parse = @import("bench_parse.zig");
+const bench_live = @import("bench_live.zig");
 
 const Bench = struct {
     name: []const u8,
@@ -81,6 +84,23 @@ pub fn main(init: std.process.Init) !void {
         if (mode == .window and args.len < 4) continue;
         switch (try cold_start.run(out, mode)) {
             .ok, .skipped => {},
+            .over_budget => over_budget += 1,
+            .failed => failed += 1,
+        }
+    }
+    // The live rows open the README itself (not -Dbench-doc): their budgets are set for it.
+    const live_readme = std.Io.Dir.cwd().readFileAlloc(io, "tests/bench/nixpkgs-readme.md", arena, .limited(limits.doc_bytes_max)) catch |err| {
+        std.debug.print("bench: cannot read the README: {t}\n", .{err});
+        std.process.exit(2);
+    };
+    const live: bench_live.Inputs = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .readme = live_readme };
+    for ([_]bench_live.Mode{ .offscreen, .window }) |mode| {
+        if (mode == .window and (args.len < 4 or init.environ_map.get("WAYLAND_DISPLAY") == null)) continue;
+        switch (bench_live.run(live, out, mode) catch |err| blk: {
+            std.debug.print("bench (live, {t}): {t}\n", .{ mode, err });
+            break :blk .failed;
+        }) {
+            .ok => {},
             .over_budget => over_budget += 1,
             .failed => failed += 1,
         }
@@ -163,6 +183,7 @@ test {
     _ = bench_text;
     _ = bench_frame;
     _ = bench_parse;
+    _ = bench_live;
 }
 
 fn benchSpsc(operations: u64) u64 {

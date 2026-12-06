@@ -26,7 +26,8 @@ style tokens, the block layout skeleton (task 5a: Chrome's rounding, checked box
 boxes (5b), lists (5c), code blocks, alerts and footnotes (5d: clipping by scissor segments), tables (5e), 1× hinted advances (5f) and runtime
 theme switching (`:set bg=`), the spec structure tests and the side-by-side pixel review (`zig build gh-compare`) are done; M2 is closed (review, ADR-037).
 M3 in progress: workers + coalescing scheduler, inotify watcher, layout memo + scroll anchoring, and the single-instance
-IPC server with `--daemon` and the Neovim plugin with buffer streaming and cursor sync (ADR-038–042) are done. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+IPC server with `--daemon`, the Neovim plugin with buffer streaming and cursor sync, and per-version tracing with the
+live benchmarks (ADR-038–043) are done. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
@@ -86,6 +87,7 @@ zig build golden -- --update         # rewrite goldens (only after LOOKING at th
 zig build bench                      # micro-benchmarks + cold start (median of 11, offscreen) vs budgets below
 zig build bench -Dbench-window       # also time cold start with real windows (they flash on screen)
 zig build bench -Dbench-doc=ja.md    # time another document (e.g. a CJK one) against the same rows
+MDR_TRACE=1 zig-out/bin/mdr --daemon # print one `trace:` line (per-stage times) per shown version (ADR-043)
 zig build size                       # ReleaseSmall + strip, print binary size
 zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)

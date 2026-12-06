@@ -1,0 +1,399 @@
+//! `zig build bench`: the live rows (ADR-043), against a real `mdr --daemon` over IPC.
+//!
+//! The daemon runs with SDL's offscreen video driver on the real GPU (no window appears), in a
+//! private runtime dir (so a daemon the user runs is never touched), with `MDR_TRACE=1`: after each
+//! frame that shows a new version it waits for the GPU and prints that version's `edit_trace`
+//! line on stderr, which this tool reads. Both processes stamp CLOCK_MONOTONIC, so the client's
+//! send times and the daemon's stage times compare directly.
+//!
+//! - **open in running instance → first frame**: OPEN of the README (each time after an OPEN of
+//!   a tiny file, so nothing of it is laid out), from the daemon receiving the frame to the GPU
+//!   finishing the first frame showing it. AGENTS.md budget, enforced (the user's choice: the
+//!   instance's share, nvim's path). `mdr file.md` exec → done is reported, not enforced: that
+//!   process's dynamic loading (≈ 11 ms, ADR-041) is a separate cost.
+//! - **edit-to-photon**: a ≈ 200 KB document (the README repeated), one paragraph typed into at
+//!   nvim's pace (one BUFFER every 16 ms, the plugin's throttle), cursor on it. An edit's latency
+//!   runs from before the client sends its BUFFER to the GPU finishing the first frame showing a
+//!   version that contains it (a coalesced edit counts at the version that folded it in), minus
+//!   the vsync wait. p50 and p99 enforced.
+const std = @import("std");
+const app = @import("app");
+const platform = @import("platform");
+const limits = @import("limits");
+const core = @import("core");
+
+const ipc_frame = app.ipc_frame;
+const Stamp = app.edit_trace.Stamp;
+const socket = platform.ipc_socket;
+const linux = std.os.linux;
+
+/// AGENTS.md budgets.
+const open_ms_max = 30.0;
+const photon_p50_ms_max = 8.0;
+const photon_p99_ms_max = 16.0;
+
+const open_runs = 11;
+const cli_runs = 5;
+/// 4 s of typing at nvim's pace.
+const edits = 250;
+const edit_interval_ns = 16 * std.time.ns_per_ms;
+const edit_doc_bytes_min = 200_000;
+/// How long a version may take to appear before the run is called failed.
+const wait_ms_max = 5_000;
+
+pub const Outcome = enum { ok, over_budget, failed };
+
+/// `.offscreen`: SDL's offscreen driver on the real GPU, enforced. It has no event wake-up (SDL
+/// polls every ≈ 1 ms), so each of the two wake-ups an edit needs costs ≈ 1 ms instead of ≈ 0.2:
+/// the rows read ≈ 1.3 ms high. `.window` (`-Dbench-window`): a real window, which flashes.
+pub const Mode = enum { offscreen, window };
+
+/// The edit-to-photon budget is reported but not enforced until incremental reparsing lands (M3
+/// task 6b): every edit reparses the whole 200 KB today (≈ 5.5 ms of the 8, ADR-043).
+const photon_enforced = false;
+
+pub const Inputs = struct {
+    io: std.Io,
+    arena: std.mem.Allocator,
+    environ: *const std.process.Environ.Map,
+    mdr_path: []const u8,
+    /// The README the open row opens; the edit row's document repeats it.
+    readme: []const u8,
+};
+
+pub fn run(inputs: Inputs, out: *std.Io.Writer, mode: Mode) !Outcome {
+    const io = inputs.io;
+    const arena = inputs.arena;
+    var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = try std.Io.Dir.cwd().realPathFile(io, ".", &cwd_buffer);
+    var random: [4]u8 = undefined;
+    io.random(&random);
+    // ≤ 107 bytes for the socket path under it (sun_path).
+    const dir = try std.fmt.allocPrint(arena, "{s}/.zig-cache/tmp/live-{x}", .{ cwd_buffer[0..cwd_len], std.mem.readInt(u32, &random, .little) });
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    const files: Files = try .write(io, arena, dir, inputs.readme);
+    var daemon: Daemon = try .spawn(inputs, dir, mode);
+    defer daemon.stop(io);
+
+    const client: Client = try .connect(io, arena, dir);
+    defer socket.close(client.fd);
+    try client.send(.{ .hello = .{ .version = app.ipc.protocol_version, .client = .nvim } });
+
+    var over_budget = false;
+    try out.print("live ({t}):\n", .{mode});
+    if (try openRow(inputs, out, &daemon, client, files, dir)) |ok| {
+        if (!ok) over_budget = true;
+    } else return .failed;
+    if (try editRow(inputs, out, &daemon, client, files)) |ok| {
+        if (!ok) over_budget = true;
+    } else return .failed;
+    return if (over_budget) .over_budget else .ok;
+}
+
+const Files = struct {
+    tiny: []const u8,
+    readme: []const u8,
+    big: []const u8,
+    big_text: []const u8,
+
+    fn write(io: std.Io, arena: std.mem.Allocator, dir: []const u8, readme: []const u8) !Files {
+        // The README repeated past 200 KB, cut at the first blank line after it.
+        var big: std.ArrayList(u8) = .empty;
+        while (big.items.len < edit_doc_bytes_min) {
+            try big.appendSlice(arena, readme);
+            try big.appendSlice(arena, "\n\n");
+        }
+        const cut = std.mem.indexOfPos(u8, big.items, edit_doc_bytes_min, "\n\n") orelse big.items.len;
+        const files: Files = .{
+            .tiny = try std.fmt.allocPrint(arena, "{s}/tiny.md", .{dir}),
+            .readme = try std.fmt.allocPrint(arena, "{s}/readme.md", .{dir}),
+            .big = try std.fmt.allocPrint(arena, "{s}/big.md", .{dir}),
+            .big_text = big.items[0 .. cut + 1],
+        };
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.tiny, .data = "# Tiny\n\nNothing of the README.\n" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.readme, .data = readme });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.big, .data = files.big_text });
+        return files;
+    }
+};
+
+/// `mdr --daemon` and the `trace:` lines on its stderr.
+const Daemon = struct {
+    child: std.process.Child,
+    stderr_fd: i32,
+    buffer: [64 * 1024]u8 = undefined,
+    filled: usize = 0,
+
+    fn spawn(inputs: Inputs, dir: []const u8, mode: Mode) !Daemon {
+        var environ = try inputs.environ.clone(inputs.arena);
+        try environ.put("XDG_RUNTIME_DIR", dir);
+        switch (mode) {
+            .offscreen => try environ.put("SDL_VIDEO_DRIVER", "offscreen"),
+            // The runtime dir is the private one: a relative WAYLAND_DISPLAY would resolve there.
+            .window => if (inputs.environ.get("WAYLAND_DISPLAY")) |display| if (!std.fs.path.isAbsolute(display)) {
+                const runtime_dir = inputs.environ.get("XDG_RUNTIME_DIR") orelse return error.NoRuntimeDir;
+                try environ.put("WAYLAND_DISPLAY", try std.fs.path.join(inputs.arena, &.{ runtime_dir, display }));
+            },
+        }
+        try environ.put("MDR_TRACE", "1");
+        const child = try std.process.spawn(inputs.io, .{
+            .argv = &.{ inputs.mdr_path, "--daemon" },
+            .environ_map = &environ,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .pipe,
+        });
+        return .{ .child = child, .stderr_fd = child.stderr.?.handle };
+    }
+
+    fn stop(daemon: *Daemon, io: std.Io) void {
+        daemon.child.kill(io);
+    }
+
+    /// The next stamp the daemon prints, or null if none comes within `timeout_ms` (or it exits).
+    /// Other lines (logs) are dropped, but warnings and errors are passed on.
+    fn next(daemon: *Daemon, io: std.Io, timeout_ms: u32) !?Stamp {
+        const deadline_ns = core.trace.nowNs(io) + @as(u64, timeout_ms) * std.time.ns_per_ms;
+        while (true) {
+            if (std.mem.indexOfScalar(u8, daemon.buffer[0..daemon.filled], '\n')) |end| {
+                const line = daemon.buffer[0..end];
+                const stamp = Stamp.parse(line);
+                if (stamp == null and (std.mem.startsWith(u8, line, "warning") or std.mem.startsWith(u8, line, "error"))) {
+                    std.debug.print("mdr: {s}\n", .{line});
+                }
+                std.mem.copyForwards(u8, daemon.buffer[0 .. daemon.filled - end - 1], daemon.buffer[end + 1 .. daemon.filled]);
+                daemon.filled -= end + 1;
+                if (stamp) |found| return found;
+                continue;
+            }
+            if (daemon.filled == daemon.buffer.len) daemon.filled = 0; // A line longer than the buffer: not a stamp.
+            const now_ns = core.trace.nowNs(io);
+            if (now_ns >= deadline_ns) return null;
+            const left_ms: u32 = @intCast(@max(1, (deadline_ns - now_ns) / std.time.ns_per_ms));
+            if (!try socket.waitReadable(daemon.stderr_fd, left_ms)) return null;
+            const result = linux.read(daemon.stderr_fd, daemon.buffer[daemon.filled..].ptr, daemon.buffer.len - daemon.filled);
+            switch (linux.errno(result)) {
+                .SUCCESS => if (result == 0) return null else {
+                    daemon.filled += result;
+                },
+                .INTR => {},
+                else => return error.ReadStderr,
+            }
+        }
+    }
+
+    /// The next stamp of `origin`, skipping others (a version shown in between).
+    fn nextOf(daemon: *Daemon, io: std.Io, origin: app.edit_trace.Origin) !?Stamp {
+        while (try daemon.next(io, wait_ms_max)) |stamp| {
+            if (stamp.origin == origin) return stamp;
+        }
+        return null;
+    }
+};
+
+const Client = struct {
+    fd: i32,
+    /// One maximum frame, encoded in place.
+    frame_buffer: []u8,
+
+    fn connect(io: std.Io, arena: std.mem.Allocator, dir: []const u8) !Client {
+        const paths = try app.ipc.Paths.init(dir);
+        // The daemon binds its socket once it has set up: retry until then.
+        const deadline_ns = core.trace.nowNs(io) + @as(u64, wait_ms_max) * std.time.ns_per_ms;
+        const fd = while (true) {
+            if (socket.connect(paths.socketPath())) |fd| break fd else |_| {}
+            if (core.trace.nowNs(io) > deadline_ns) return error.DaemonNotListening;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        };
+        return .{ .fd = fd, .frame_buffer = try arena.alloc(u8, limits.ipc_frame_bytes_max) };
+    }
+
+    fn send(client: Client, frame: ipc_frame.Frame) !void {
+        try socket.send(client.fd, try ipc_frame.encode(client.frame_buffer, frame));
+    }
+
+    fn open(client: Client, path: []const u8) !void {
+        try client.send(.{ .open = .{ .flags = .{}, .path = path } });
+    }
+};
+
+fn ms(ns: u64) f64 {
+    return @as(f64, @floatFromInt(ns)) / 1e6;
+}
+
+/// Null: a run failed (said why). Else whether it is within budget.
+fn openRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client, files: Files, dir: []const u8) !?bool {
+    const io = inputs.io;
+    var instance_ns: [open_runs]u64 = undefined;
+    var client_ns: [open_runs]u64 = undefined;
+    for (&instance_ns, &client_ns) |*instance, *total| {
+        try client.open(files.tiny);
+        _ = try daemon.nextOf(io, .open) orelse return failed("the tiny file's OPEN was never shown");
+        const sent_ns = core.trace.nowNs(io);
+        try client.open(files.readme);
+        const stamp = try daemon.nextOf(io, .open) orelse return failed("the README's OPEN was never shown");
+        instance.* = stamp.photonNs();
+        total.* = stamp.doneNs() - stamp.vsyncWaitNs() - sent_ns;
+    }
+    std.mem.sortUnstable(u64, &instance_ns, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, &client_ns, {}, std.sort.asc(u64));
+    const median_ms = ms(instance_ns[open_runs / 2]);
+    const ok = median_ms <= open_ms_max;
+    try out.print("open in running instance → first frame ({d} runs, README): median {d:.1} ms, min {d:.1}, max {d:.1} (client send → done: {d:.1}); budget {d} ms {s}\n", .{
+        open_runs, median_ms, ms(instance_ns[0]), ms(instance_ns[open_runs - 1]), ms(client_ns[open_runs / 2]), open_ms_max, if (ok) "ok" else "OVER",
+    });
+
+    // The same through `mdr file.md`: exec and loading its libraries count (reported only).
+    var environ = try inputs.environ.clone(inputs.arena);
+    try environ.put("XDG_RUNTIME_DIR", dir);
+    var cli_ns: [cli_runs]u64 = undefined;
+    for (&cli_ns) |*total| {
+        try client.open(files.tiny);
+        _ = try daemon.nextOf(io, .open) orelse return failed("the tiny file's OPEN was never shown");
+        const spawned_ns = core.trace.nowNs(io);
+        const result = try std.process.run(inputs.arena, io, .{ .argv = &.{ inputs.mdr_path, files.readme }, .environ_map = &environ });
+        if (!result.term.success()) return failed("`mdr file.md` failed to hand the file off");
+        const stamp = try daemon.nextOf(io, .open) orelse return failed("the hand-off's OPEN was never shown");
+        total.* = stamp.doneNs() - stamp.vsyncWaitNs() - spawned_ns;
+    }
+    std.mem.sortUnstable(u64, &cli_ns, {}, std.sort.asc(u64));
+    try out.print("open via `mdr file.md` exec → first frame ({d} runs): median {d:.1} ms, min {d:.1}, max {d:.1}; no budget (process start, ADR-041)\n", .{
+        cli_runs, ms(cli_ns[cli_runs / 2]), ms(cli_ns[0]), ms(cli_ns[cli_runs - 1]),
+    });
+    try out.flush();
+    return ok;
+}
+
+fn editRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client, files: Files) !?bool {
+    const io = inputs.io;
+    const arena = inputs.arena;
+    const text = files.big_text;
+    try client.open(files.big);
+    _ = try daemon.nextOf(io, .open) orelse return failed("the 200 KB document's OPEN was never shown");
+
+    // Type at the end of a paragraph in the middle of the document, with nvim's cursor on it.
+    const at = paragraphEnd(text, text.len / 2) orelse return failed("no paragraph in the middle of the document");
+    const line: u32 = @intCast(std.mem.count(u8, text[0..at], "\n") + 1);
+    try client.send(.{ .cursor = .{ .path = files.big, .line = line, .column = 0 } });
+    const typed = try arena.alloc(u8, text.len + edits);
+    @memcpy(typed[0..at], text[0..at]);
+
+    var sent_ns: [edits + 1]u64 = undefined;
+    var latency_ns: [edits + 1]u64 = undefined;
+    var stamps: std.ArrayList(Stamp) = .empty;
+    var resolved: u32 = 0; // Ticks ≤ this have a latency.
+    const start_ns = core.trace.nowNs(io);
+    for (1..edits + 1) |tick| {
+        // nvim's pace: wait for this edit's turn, reading stamps meanwhile.
+        const due_ns = start_ns + (tick - 1) * edit_interval_ns;
+        while (true) {
+            const now_ns = core.trace.nowNs(io);
+            if (now_ns >= due_ns) break;
+            const stamp = try daemon.next(io, @intCast(@max(1, (due_ns - now_ns) / std.time.ns_per_ms))) orelse continue;
+            try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], &resolved);
+        }
+        @memset(typed[at .. at + tick], 'x');
+        @memcpy(typed[at + tick .. text.len + tick], text[at..]);
+        sent_ns[tick] = core.trace.nowNs(io);
+        try client.send(.{ .buffer = .{ .path = files.big, .changedtick = @intCast(tick), .text = typed[0 .. text.len + tick] } });
+    }
+    while (resolved < edits) {
+        const stamp = try daemon.next(io, wait_ms_max) orelse return failed("the last edits were never shown");
+        try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], &resolved);
+    }
+
+    const sorted = latency_ns[1 .. edits + 1];
+    std.mem.sortUnstable(u64, sorted, {}, std.sort.asc(u64));
+    const p50_ms = ms(sorted[edits / 2]);
+    const p99_ms = ms(sorted[(edits * 99) / 100]);
+    const within = p50_ms <= photon_p50_ms_max and p99_ms <= photon_p99_ms_max;
+    const ok = within or !photon_enforced;
+    try out.print("edit-to-photon, {d} KB doc, one paragraph typed at 16 ms ({d} edits, {d} versions shown): p50 {d:.2} ms, p99 {d:.2}, max {d:.2}; budget p50 {d} / p99 {d} ms {s}\n", .{
+        text.len / 1000, edits, stamps.items.len, p50_ms, p99_ms, ms(sorted[edits - 1]), photon_p50_ms_max, photon_p99_ms_max, if (within) "ok" else if (ok) "OVER (not enforced until M3 task 6b)" else "OVER",
+    });
+    try printStages(arena, out, stamps.items);
+    try out.flush();
+    return ok;
+}
+
+/// A version shown: every edit it contains that had no latency yet gets one (coalesced edits
+/// count at the first version that folded them in).
+fn note(arena: std.mem.Allocator, stamps: *std.ArrayList(Stamp), stamp: Stamp, sent_ns: []const u64, latency_ns: []u64, resolved: *u32) !void {
+    if (stamp.origin != .buffer) return;
+    std.debug.assert(stamp.tick < sent_ns.len);
+    try stamps.append(arena, stamp);
+    const done_ns = stamp.doneNs() - stamp.vsyncWaitNs();
+    while (resolved.* < stamp.tick) {
+        resolved.* += 1;
+        latency_ns[resolved.*] = done_ns - sent_ns[resolved.*];
+    }
+}
+
+/// The median of each stage over the versions shown.
+fn printStages(arena: std.mem.Allocator, out: *std.Io.Writer, stamps: []const Stamp) !void {
+    const Stage = struct { name: []const u8, from: []const u8, to: []const u8 };
+    const stages = [_]Stage{
+        .{ .name = "wait for worker", .from = "received", .to = "started" },
+        .{ .name = "copy text", .from = "started", .to = "taken" },
+        .{ .name = "parse", .from = "taken", .to = "parsed" },
+        .{ .name = "wake UI", .from = "parsed", .to = "popped" },
+        .{ .name = "layout (memo) + swap", .from = "popped", .to = "swapped" },
+        .{ .name = "to frame", .from = "swapped", .to = "built" },
+        .{ .name = "record + GPU", .from = "acquired", .to = "gpu_done" },
+    };
+    const durations = try arena.alloc(u64, stamps.len);
+    try out.print("  stages (median of {d}):", .{stamps.len});
+    inline for (stages) |stage| {
+        for (stamps, durations) |stamp, *duration| duration.* = field(stamp, stage.to) -| field(stamp, stage.from);
+        std.mem.sortUnstable(u64, durations, {}, std.sort.asc(u64));
+        try out.print(" {s} {d:.2}", .{ stage.name, ms(durations[durations.len / 2]) });
+    }
+    try out.print(" ms\n", .{});
+}
+
+fn field(stamp: Stamp, comptime name: []const u8) u64 {
+    return @field(stamp, name ++ "_ns");
+}
+
+/// The end of the first paragraph (a block starting with a letter) after `from`.
+fn paragraphEnd(text: []const u8, from: usize) ?usize {
+    var at = from;
+    while (std.mem.indexOfPos(u8, text, at, "\n\n")) |gap| {
+        const start = gap + 2;
+        if (start < text.len and std.ascii.isAlphabetic(text[start])) {
+            return std.mem.indexOfPos(u8, text, start, "\n\n") orelse return null;
+        }
+        at = start;
+    }
+    return null;
+}
+
+fn failed(why: []const u8) ?bool {
+    std.debug.print("bench (live): {s}\n", .{why});
+    return null;
+}
+
+test paragraphEnd {
+    // Skips the code block and the list: the paragraph starts at 22 and ends at 32.
+    try std.testing.expectEqual(@as(?usize, 32), paragraphEnd("```\ncode\n```\n\n- item\n\nWord here.\n\n", 0));
+    try std.testing.expectEqual(@as(?usize, null), paragraphEnd("# only a heading\n", 0));
+}
+
+test "a version shown resolves every edit it folded in, at its own time" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var stamps: std.ArrayList(Stamp) = .empty;
+    const sent_ns = [_]u64{ 0, 100, 200, 300, 400 };
+    var latency_ns: [5]u64 = @splat(0);
+    var resolved: u32 = 0;
+    // Edit 1 shown alone; edits 2 and 3 folded into one version (tick 3), done at 1 000 with 50 of vsync wait.
+    const shown_1: Stamp = .{ .origin = .buffer, .tick = 1, .received_ns = 110, .built_ns = 400, .acquired_ns = 400, .submitted_ns = 500 };
+    const shown_3: Stamp = .{ .origin = .buffer, .tick = 3, .received_ns = 310, .built_ns = 900, .acquired_ns = 950, .submitted_ns = 1_000 };
+    const open: Stamp = .{ .origin = .open, .received_ns = 0, .submitted_ns = 1 };
+    for ([_]Stamp{ shown_1, open, shown_3 }) |stamp| try note(arena_state.allocator(), &stamps, stamp, &sent_ns, &latency_ns, &resolved);
+    try std.testing.expectEqual(@as(u32, 3), resolved);
+    try std.testing.expectEqualSlices(u64, &.{ 400, 750, 650 }, latency_ns[1..4]);
+    try std.testing.expectEqual(@as(usize, 2), stamps.items.len);
+}

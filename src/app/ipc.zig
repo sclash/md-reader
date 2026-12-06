@@ -179,6 +179,10 @@ pub const Request = struct {
     flags: ipc_frame.OpenFlags = .{},
     /// `.buffer`: where its text is.
     ticket: incoming_mod.Ticket = undefined,
+    /// `.buffer`: nvim's changedtick (edit-to-photon tracing, ADR-043).
+    tick: u32 = 0,
+    /// When the IPC thread had the whole frame (CLOCK_MONOTONIC ns, `edit_trace.Stamp.received_ns`).
+    received_ns: u64 = 0,
     /// `.cursor`: 1-based line, 0-based byte column (nvim's).
     line: u32 = 0,
     column: u32 = 0,
@@ -209,6 +213,7 @@ const Client = struct {
 };
 
 pub const Server = struct {
+    io: std.Io,
     listener: *const socket.Listener,
     /// The buffers clients stream (IPC thread: slots; workers: their text).
     incoming: incoming_mod.Incoming,
@@ -233,6 +238,7 @@ pub const Server = struct {
     pub fn start(server: *Server, io: std.Io, instance: *const Instance, waker: platform.sdl.Waker) StartError!void {
         try server.incoming.init(io);
         errdefer server.incoming.deinit();
+        server.io = io;
         server.listener = &instance.listener;
         server.waker = waker;
         server.requests.init();
@@ -347,11 +353,13 @@ pub const Server = struct {
             .open => |open| server.forward(fd, .{ .kind = .open, .flags = open.flags, .path_len = undefined, .path_buffer = undefined }, open.path),
             .focus => |path| server.forward(fd, .{ .kind = .focus, .path_len = undefined, .path_buffer = undefined }, path),
             .buffer => |buffer| {
+                // The whole frame is here: copying it into its slot is part of the edit's latency.
+                const received_ns = core.trace.nowNs(server.io);
                 const ticket = server.incoming.put(slot, buffer.path, buffer.text) catch |err| {
                     reply(fd, "cannot take the buffer of {s}: {t}", .{ buffer.path, err });
                     return true;
                 };
-                server.forward(fd, .{ .kind = .buffer, .ticket = ticket, .path_len = undefined, .path_buffer = undefined }, buffer.path);
+                server.forward(fd, .{ .kind = .buffer, .ticket = ticket, .tick = buffer.changedtick, .received_ns = received_ns, .path_len = undefined, .path_buffer = undefined }, buffer.path);
             },
             .cursor => |cursor| server.forward(fd, .{ .kind = .cursor, .line = cursor.line, .column = cursor.column, .path_len = undefined, .path_buffer = undefined }, cursor.path),
             .close => |path| if (server.incoming.find(path)) |id| server.closeBuffer(fd, id),
@@ -364,6 +372,7 @@ pub const Server = struct {
     fn forward(server: *Server, fd: ?i32, request_without_path: Request, path: []const u8) void {
         assert(path.len <= limits.ipc_path_bytes_max); // ipc_frame checked it.
         var request = request_without_path;
+        if (request.received_ns == 0) request.received_ns = core.trace.nowNs(server.io);
         request.path_len = @intCast(path.len);
         @memcpy(request.path_buffer[0..path.len], path);
         if (!server.requests.push(request)) {

@@ -3,8 +3,15 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 task 6 (per-stage tracing + the edit-to-photon benchmark on the 200 KB fixture, and a bench row for
-the 30 ms open-in-running-instance budget; read DESIGN §8, ADR-041 and ADR-042 first). Task 5 is done (ADR-042): nvim
+**Next up:** M3 task 6b (incremental reparse: edit-to-photon on 200 KB is p50 10.5 / p99 22 ms in a window against
+8 / 16; read ADR-043 and ADR-040 first). Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
+from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
+runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
+instance 7.7 ms (enforced, 30), edit-to-photon reported OVER but not enforced until 6b (flip `photon_enforced`). Where
+the time goes (window): parse 5.5 ms (cmark 2.4 + bridge/passes 2.7) and the memo layout 1.6 ms, of which 1.38 is copying
+the 738 unchanged blocks (0.37 ms warm in the micro-bench). Seen this session: the windowed cold start was over budget on
+the unchanged code too (median 105 ms, min 73; desktop state?), and one `app` test failure that 25 reruns didn't
+reproduce (as in task 5). Task 5 is done (ADR-042): nvim
 streams BUFFER/CURSOR through `editors/nvim` (`require("mdr").setup{}`; `auto` follows BufEnter), the text goes through
 per-path incoming slots (`app/incoming.zig`), the buffer wins until CLOSE or a disconnect, `:w` costs no parse (hash
 match), and cursor sync is `app/cursor_sync.zig`. `zig build nvim-test` checks the plugin headless; a live check drives
@@ -425,8 +432,14 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
 - [x] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn) and the server side of BUFFER,
       CURSOR and CLOSE (per-doc incoming slot, buffer-wins source of truth, DESIGN §8). ADR-042; `zig build nvim-test`
       runs the plugin headless against the real server; live: `:w` with both `backupcopy` settings isn't reparsed.
-- [ ] Per-stage tracing + edit-to-photon benchmark, and a bench row for the 30 ms open-in-running-instance budget
-      (today: the `… shown N ms after its OPEN` log line, ADR-041).
+- [x] Per-stage tracing + edit-to-photon benchmark, and a bench row for the 30 ms open-in-running-instance budget.
+      ADR-043: a stamp per version, `MDR_TRACE=1`, `tools/bench_live.zig` against a real daemon; open 7.7 ms (ok);
+      edit-to-photon p50 10.5 / p99 22 ms in a window: over, not enforced until 6b.
+- [ ] 6b: Incremental reparse (the user's choice over speeding up the bridge or a new budget): diff old and new text,
+      reparse only the changed top-level blocks and splice them into the IR (indices shifted, like ADR-040's
+      `copyLaid`); full parse when unsafe (link reference or footnote definitions touched, an unclosed fence or HTML
+      block, list/quote continuation, setext underlines). Splice the layout too instead of copying every unchanged
+      block (1.38 ms live). Estimate: parse 5.5 → ≈ 0.1 ms, p50 ≈ 4–5 ms. Then enforce the edit row.
 - [ ] Glyph rasterisation off the critical path (DESIGN §7 "Glyph upload", open): a first scroll through CJK text
       meets ≳ 250 new glyphs per frame at 16 µs each. Rasterise ahead of the viewport on a worker, or cap it per frame.
 

@@ -27,6 +27,23 @@ pub const PresentMode = enum { vsync, mailbox };
 
 pub const FrameResult = enum { presented, skipped };
 
+/// When a presented frame's steps ended (CLOCK_MONOTONIC ns), for the app's per-version tracing
+/// (ADR-043). `wait_gpu`: submit with a fence and wait for it, so `gpu_done_ns` is when the GPU
+/// finished (the bench only: it stalls the CPU for the frame's GPU time).
+pub const PresentTrace = struct {
+    io: std.Io,
+    wait_gpu: bool,
+    acquired_ns: u64 = 0,
+    submitted_ns: u64 = 0,
+    gpu_done_ns: u64 = 0,
+
+    fn now(trace: *const PresentTrace) u64 {
+        const timestamp = std.Io.Timestamp.now(trace.io, .awake);
+        std.debug.assert(timestamp.nanoseconds >= 0);
+        return @intCast(timestamp.nanoseconds);
+    }
+};
+
 /// Per-window presentation state chosen when the window is claimed.
 pub const Swapchain = struct {
     window: Window,
@@ -97,7 +114,7 @@ pub const Gpu = struct {
 
     /// Draws `frame` into the window and presents it. Blocks until a swapchain image is free,
     /// which bounds the frames in flight (SDL default 2).
-    pub fn presentFrame(gpu: Gpu, swapchain: Swapchain, renderer: *QuadRenderer, frame: Frame) error{GpuFrame}!FrameResult {
+    pub fn presentFrame(gpu: Gpu, swapchain: Swapchain, renderer: *QuadRenderer, frame: Frame, trace: ?*PresentTrace) error{GpuFrame}!FrameResult {
         const command_buffer = c.SDL_AcquireGPUCommandBuffer(gpu.sdlDevice()) orelse {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
@@ -122,16 +139,37 @@ pub const Gpu = struct {
             return .skipped;
         };
         std.debug.assert(width_px > 0 and height_px > 0); // An acquired image always has a size.
+        if (trace) |t| t.acquired_ns = t.now();
         renderer.record(@ptrCast(command_buffer), @ptrCast(target), .{ .width_px = width_px, .height_px = height_px }, frame) catch |err| {
             // A swapchain texture was acquired, so the buffer can't be cancelled, only submitted.
             _ = c.SDL_SubmitGPUCommandBuffer(command_buffer);
             return err;
         };
+        if (trace) |t| if (t.wait_gpu) {
+            try gpu.submitAndWait(command_buffer);
+            t.submitted_ns = t.now(); // The submit isn't timed apart from the wait.
+            t.gpu_done_ns = t.submitted_ns;
+            return .presented;
+        };
         if (!c.SDL_SubmitGPUCommandBuffer(command_buffer)) {
             sdl.logError("SDL_SubmitGPUCommandBuffer");
             return error.GpuFrame;
         }
+        if (trace) |t| t.submitted_ns = t.now();
         return .presented;
+    }
+
+    fn submitAndWait(gpu: Gpu, command_buffer: *c.SDL_GPUCommandBuffer) error{GpuFrame}!void {
+        const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer) orelse {
+            sdl.logError("SDL_SubmitGPUCommandBufferAndAcquireFence");
+            return error.GpuFrame;
+        };
+        defer c.SDL_ReleaseGPUFence(gpu.sdlDevice(), fence);
+        const fences = [_]?*c.SDL_GPUFence{fence};
+        if (!c.SDL_WaitForGPUFences(gpu.sdlDevice(), true, &fences, fences.len)) {
+            sdl.logError("SDL_WaitForGPUFences");
+            return error.GpuFrame;
+        }
     }
 
     pub fn createOffscreen(gpu: Gpu, size: sdl.SizePx) error{GpuOffscreen}!Offscreen {
@@ -199,17 +237,7 @@ pub const Gpu = struct {
         destination.rows_per_layer = offscreen.size.height_px;
         c.SDL_DownloadFromGPUTexture(copy_pass, &source, &destination);
         c.SDL_EndGPUCopyPass(copy_pass);
-
-        const fence = c.SDL_SubmitGPUCommandBufferAndAcquireFence(command_buffer) orelse {
-            sdl.logError("SDL_SubmitGPUCommandBufferAndAcquireFence");
-            return error.GpuFrame;
-        };
-        defer c.SDL_ReleaseGPUFence(gpu.sdlDevice(), fence);
-        const fences = [_]?*c.SDL_GPUFence{fence};
-        if (!c.SDL_WaitForGPUFences(gpu.sdlDevice(), true, &fences, fences.len)) {
-            sdl.logError("SDL_WaitForGPUFences");
-            return error.GpuFrame;
-        }
+        try gpu.submitAndWait(command_buffer);
         const mapped: [*]const u8 = @ptrCast(c.SDL_MapGPUTransferBuffer(gpu.sdlDevice(), offscreen.sdlDownload(), false) orelse {
             sdl.logError("SDL_MapGPUTransferBuffer");
             return error.GpuFrame;

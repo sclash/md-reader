@@ -66,6 +66,11 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** Processes: `std.process.run(gpa, io, .{ .argv, .environ_map = &map }) !RunResult{ term, stdout,
   stderr }`, `term.success()`. Child env: `var map = try init.environ_map.clone(gpa); try map.put(k, v);`
   (`init.environ_map.get(k) ?[]const u8`).
+- **[compiled]** A child with a pipe: `std.process.spawn(io, .{ .argv, .environ_map = &map, .stdin = .ignore,
+  .stdout = .ignore, .stderr = .pipe }) SpawnError!Child` (process.zig:462; `StdIo` = `inherit | file: File |
+  ignore | pipe | close`, :432). `child.stderr: ?File`, its fd `file.handle` (Io/File.zig:12, `posix.fd_t`);
+  `child.kill(io)` (Child.zig:134), `child.wait(io) WaitError!Term` (:150), `child.id: ?Id` (the pid). Read the
+  pipe with `std.os.linux.read(fd, ptr, len)` after a `poll` (tools/bench_live.zig).
 - **[src]** Compression (process/Child.zig, compress/flate/): `std.compress.flate.Compress.init(output: *Writer
   (buffer > 8 B), window: []u8 (≥ flate.max_window_len = 64 KiB), .zlib, .fastest) Writer.Error!Compress`.
   Write into `&compress.writer`, then `compress.finish()`. Don't move the struct after `init`. It falls back to

@@ -15,6 +15,7 @@ const platform = @import("platform");
 const document_view = @import("document_view.zig");
 const scheduler = @import("scheduler.zig");
 const incoming_mod = @import("incoming.zig");
+const edit_trace = @import("edit_trace.zig");
 
 const Generation = document_view.Generation;
 const assert = std.debug.assert;
@@ -26,6 +27,8 @@ pub const Job = struct {
     /// The back generation to fill. The job owns it until its result is popped.
     target: *Generation,
     source: Source,
+    /// What caused this version and when (ADR-043); the worker adds its own stages.
+    stamp: edit_trace.Stamp,
 };
 
 /// Where a job's text comes from (DESIGN §8 "Source of truth").
@@ -54,6 +57,8 @@ pub const Result = struct {
     skipped: ?Skip = null,
     /// The hash of the text taken (buffer jobs; the file's when `unchanged_hash` was given).
     hash: u64 = 0,
+    /// The job's stamp with `started_ns`, `taken_ns` and `parsed_ns` filled in.
+    stamp: edit_trace.Stamp,
 
     pub const Skip = enum {
         /// The file holds the text of the buffer last streamed: nothing to show.
@@ -151,7 +156,8 @@ pub const Workers = struct {
     }
 
     fn run(workers: *Workers, job: Job, parse_arena: *core.BoundedArena) void {
-        var result: Result = .{ .doc = job.doc, .epoch = job.epoch, .err = null };
+        var result: Result = .{ .doc = job.doc, .epoch = job.epoch, .err = null, .stamp = job.stamp };
+        result.stamp.started_ns = core.trace.nowNs(workers.io);
         load(workers.io, job, parse_arena, &result) catch |err| {
             result.err = err;
         };
@@ -189,7 +195,9 @@ fn load(io: std.Io, job: Job, parse_arena: *core.BoundedArena, result: *Result) 
             result.hash = taken.hash;
         },
     }
+    result.stamp.taken_ns = core.trace.nowNs(io);
     try target.parse(io, parse_arena);
+    result.stamp.parsed_ns = core.trace.nowNs(io);
 }
 
 const testing = std.testing;
@@ -217,8 +225,8 @@ test "a job parses its file on a worker, and its result wakes the UI thread" {
     const log_level = testing.log_level;
     testing.log_level = .err;
     defer testing.log_level = log_level;
-    workers.submit(.{ .doc = 0, .epoch = 1, .target = &generations[0], .source = .{ .file = .{ .path = path } } });
-    workers.submit(.{ .doc = 1, .epoch = 1, .target = &generations[1], .source = .{ .file = .{ .path = "no/such/file.md" } } });
+    workers.submit(.{ .doc = 0, .epoch = 1, .target = &generations[0], .source = .{ .file = .{ .path = path } }, .stamp = .{ .origin = .file, .received_ns = 0 } });
+    workers.submit(.{ .doc = 1, .epoch = 1, .target = &generations[1], .source = .{ .file = .{ .path = "no/such/file.md" } }, .stamp = .{ .origin = .file, .received_ns = 0 } });
     var results: [2]?Result = .{ null, null };
     var woken = false;
     while (results[0] == null or results[1] == null) {
@@ -257,6 +265,7 @@ test "a buffer job parses its slot's newest text; a file equal to the buffer, or
     try workers.start(io, try platform.sdl.registerWake());
     defer workers.stop();
 
+    const untraced: edit_trace.Stamp = .{ .origin = .file, .received_ns = 0 };
     const Run = struct {
         fn once(w: *Workers, job: Job) !Result {
             w.submit(job);
@@ -268,7 +277,7 @@ test "a buffer job parses its slot's newest text; a file equal to the buffer, or
     };
     _ = try incoming.put(0, "/doc.md", "# Typed\n\nunsaved");
     const ticket = try incoming.put(0, "/doc.md", "# Typed\n\nunsaved text");
-    const typed = try Run.once(workers, .{ .doc = 0, .epoch = 1, .target = &generation, .source = .{ .buffer = .{ .incoming = incoming, .slot = ticket.slot, .serial = ticket.serial } } });
+    const typed = try Run.once(workers, .{ .doc = 0, .epoch = 1, .target = &generation, .source = .{ .buffer = .{ .incoming = incoming, .slot = ticket.slot, .serial = ticket.serial } }, .stamp = untraced });
     try testing.expectEqual(@as(?Result.Skip, null), typed.skipped);
     try testing.expectEqual(ticket.hash, typed.hash);
     try testing.expectEqualStrings("# Typed\n\nunsaved text", generation.source);
@@ -276,16 +285,16 @@ test "a buffer job parses its slot's newest text; a file equal to the buffer, or
 
     // `:w` wrote the buffer: the file's text hashes like it, and isn't parsed again.
     const saved = incoming_mod.hash("# Saved\n");
-    const same = try Run.once(workers, .{ .doc = 0, .epoch = 2, .target = &generation, .source = .{ .file = .{ .path = path, .unchanged_hash = saved } } });
+    const same = try Run.once(workers, .{ .doc = 0, .epoch = 2, .target = &generation, .source = .{ .file = .{ .path = path, .unchanged_hash = saved } }, .stamp = untraced });
     try testing.expectEqual(@as(?Result.Skip, .same_as_buffer), same.skipped);
     try testing.expect(!generation.filled);
     // Another program wrote something else: parsed.
-    const other = try Run.once(workers, .{ .doc = 0, .epoch = 3, .target = &generation, .source = .{ .file = .{ .path = path, .unchanged_hash = ticket.hash } } });
+    const other = try Run.once(workers, .{ .doc = 0, .epoch = 3, .target = &generation, .source = .{ .file = .{ .path = path, .unchanged_hash = ticket.hash } }, .stamp = untraced });
     try testing.expectEqual(@as(?Result.Skip, null), other.skipped);
     try testing.expect(generation.filled);
 
     incoming.release(ticket.slot);
-    const released = try Run.once(workers, .{ .doc = 0, .epoch = 4, .target = &generation, .source = .{ .buffer = .{ .incoming = incoming, .slot = ticket.slot, .serial = ticket.serial } } });
+    const released = try Run.once(workers, .{ .doc = 0, .epoch = 4, .target = &generation, .source = .{ .buffer = .{ .incoming = incoming, .slot = ticket.slot, .serial = ticket.serial } }, .stamp = untraced });
     try testing.expectEqual(@as(?Result.Skip, .buffer_released), released.skipped);
     try testing.expectEqual(@as(?Generation.LoadError, null), released.err);
     try testing.expect(!generation.filled);
