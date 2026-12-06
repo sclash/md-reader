@@ -3,8 +3,8 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 fidelity follow-ups (2) inline code baseline and (3) run fallback reuse (§18 "Side-by-side review"),
-in a fresh session; then the M2 review. Follow-up (1), fallback advances (ADR-033), is done. Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
+**Next up:** M2 fidelity follow-ups (3) run fallback reuse and (4) `del code`'s line-through (§18); then the M2 review.
+Follow-ups (1) fallback advances (ADR-033) and (2) inline code baseline (ADR-034) are done. Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
 (ADR-032) and the side-by-side review (`zig build gh-compare`) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
 GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
@@ -362,12 +362,15 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
 - [x] Fidelity follow-up (1), **fallback advances** (ADR-033): faces outside GitHub's CSS stack sit on whole pixels
       at every scale (hinted for TrueType, rounded linear for CFF), kerning rounded apart, CJK runs shaped whole;
       `m1-mixed-scripts` and the new `m2-fallback` match Chromium's boxes at 3 scales; `→`/`∑` accepted (§18).
-- [ ] Fidelity follow-up (2), **inline code baseline**: inline code text 1 device px low at 1.25× when the baseline
-      falls at .75 (Blink's text painter in a padded inline box). Measure in Chromium first; check with
-      `zig build gh-compare` and `layout_test.zig`.
+- [x] Fidelity follow-up (2), **inline code baseline** (ADR-034): a run's baseline rounds against the box Blink
+      paints it from (code's padded box, sup's layer, an inline-block's line; else the line box). m2-inline's
+      `strong%` 0.105/0.226/0.218 → 0.051/0.078/0.197 at 1×/1.25×/2×, the table cell fixed, nothing else moved.
 - [ ] Fidelity follow-up (3), **a run's fallback face is reused** (§18, found in (1), user's choice to log it): Blink
       draws later characters of a script run with the fallback face of its first uncovered one (`한국어 ✓`: `✓` from
       Noto Sans CJK). Measure more cases first (several unshaped ranges, mixed scripts), then the itemizer.
+- [ ] Fidelity follow-up (4), **`del code`'s own line-through** (§18 under 5b, user's choice after (2)): GitHub's
+      `del code { text-decoration: inherit }` gives the code its own line-through, in its font's metrics, placed from
+      the code text's snapped origin (ADR-034). m2-inline's worst band at 1.25× (CSS y 260).
 
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.

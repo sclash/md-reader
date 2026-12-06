@@ -65,6 +65,12 @@ pub const Span = struct {
     shift_64: i32 = 0,
     /// `position: relative` (y down): moves the text only, after the line box is set.
     offset_64: i32 = 0,
+    /// When Blink paints the span's text inside a box of its own element (a box fragment: inline
+    /// code's background and padding, a `sup`'s layer, an inline-block's line box), how far that
+    /// box's top lies above the text's baseline (after `shift_64` and `offset_64`). Blink rounds the
+    /// text's baseline against that top (`Run.snap_top_64`). Null: a culled inline, whose text
+    /// rounds against its line box's top.
+    paint_top_64: ?i32 = null,
     /// Padding and border at the start and the end of the span's element. They take room before
     /// its first glyph and after its last, so a wrapped element has them only on its first and
     /// last fragment (`box-decoration-break: slice`).
@@ -170,6 +176,11 @@ pub const Run = struct {
     /// element's fragment reaches `inset_start_64` before the text and `inset_end_64` after it.
     inset_start_64: i32,
     inset_end_64: i32,
+    /// From the paragraph's top: the box Blink paints the run's text from (its line box's top, or
+    /// its element's box with `Span.paint_top_64`). Blink rounds that top to a whole pixel and
+    /// moves the text with it (`text_fragment_painter.cc`, `ComputePhysicalBoxGeometry`), then
+    /// rounds the baseline: a baseline at .75 px under a padded box at .35 px draws 1 px higher.
+    snap_top_64: i32,
 };
 
 pub const Line = struct {
@@ -357,6 +368,7 @@ pub fn layoutWith(
         const baseline_64: i32 = @intCast(top_64 + box.above_64);
         const extent = pass.placeLine(runs, start, end);
         const area = areaOf(runs, spans, strut, baseline_64);
+        snapTops(runs, spans, @intCast(top_64), baseline_64);
         buffers.lines[line_count] = .{
             .glyph_start = start,
             .glyph_end = end,
@@ -431,6 +443,19 @@ fn lineBox(runs: []const Run, spans: []const Span, strut: Strut) Extent {
     }
     assert(extent.above_64 + extent.below_64 >= strut.line_height_64);
     return extent;
+}
+
+/// Sets each run's `snap_top_64`: its element's box top when Blink paints it from one, else the
+/// line box's top (`line_top_64`, as `baseline_64`, from the paragraph's top).
+fn snapTops(runs: []Run, spans: []const Span, line_top_64: i32, baseline_64: i32) void {
+    assert(line_top_64 <= baseline_64);
+    for (runs) |*run| {
+        const span = spans[run.span];
+        run.snap_top_64 = if (span.paint_top_64) |above_64|
+            baseline_64 + span.shift_64 + span.offset_64 - above_64
+        else
+            line_top_64;
+    }
 }
 
 /// The union of the content areas of a line's text runs (top and bottom, from the paragraph's
@@ -654,6 +679,7 @@ fn cutRuns(buffers: *Buffers, pieces: []const Piece, spans: []const Span, piece:
             .width_64 = 0,
             .inset_start_64 = if (current.opens and glyph == piece_start) span.inset_start_64 else 0,
             .inset_end_64 = if (current.closes and run_end == current.glyph_end) span.inset_end_64 else 0,
+            .snap_top_64 = 0, // `snapTops`, once the line's baseline is known
         };
         count += 1;
         glyph = run_end;
@@ -1173,6 +1199,29 @@ test "layout: inline padding takes room at an element's ends only, sliced across
     try testing.expectEqual(@as(i32, 5 * 64), second.inset_end_64);
     // The second line starts with the element's text, no padding before it.
     try testing.expectEqual(@as(i32, 0), narrow.lines[1].x_64);
+}
+
+test "layout: a run's text rounds against its element's box, or its line box when culled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const text = "ab cd ef";
+    const mono: itemize.Format = .{ .family = .mono, .style = .regular };
+    // "ab " culled; "cd ef" a box fragment whose top is 13.4 px above its baseline (wraps).
+    const spans = [_]Span{
+        .{ .end = 3, .format = body, .size_64 = size_16px },
+        .{ .end = 8, .format = mono, .size_64 = size_16px, .paint_top_64 = 13 * 64 + 26 },
+    };
+    const paragraph = try layout(f.pipeline(), &f.buffers, text, &spans, unbounded, f.strut(), .subpixel);
+    try testing.expectEqual(@as(usize, 1), paragraph.lines.len);
+    const line = paragraph.lines[0];
+    try testing.expectEqual(line.top_64, paragraph.runs[0].snap_top_64);
+    try testing.expectEqual(line.baseline_64 - (13 * 64 + 26), paragraph.runs[1].snap_top_64);
+    // On a second line each run takes that line's tops.
+    const narrow = try layout(f.pipeline(), &f.buffers, text, &spans, paragraph.runs[1].x_64, f.strut(), .subpixel);
+    try testing.expect(narrow.lines.len >= 2);
+    const last = narrow.lines[narrow.lines.len - 1];
+    try testing.expectEqual(last.baseline_64 - (13 * 64 + 26), narrow.runs[last.run_start].snap_top_64);
 }
 
 test "layout: break-spaces keeps spaces, breaks after each and never hangs them" {

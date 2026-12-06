@@ -5,7 +5,8 @@
 //! Placement, as Chrome paints text: the paragraph's origin stays in 1/64 px (layout positions are
 //! fractional at fractional scales), the pen x (origin + glyph x) is snapped to the nearest
 //! subpixel bin (a quarter pixel when `subpixel`, else a whole pixel), the glyph's baseline is
-//! origin + `line.baseline_64` + `glyph.y_64` rounded once to a pixel, and the bitmap's top-left is
+//! origin + `line.baseline_64` + `glyph.y_64`, moved by the rounding of the box its text is painted
+//! from (`Run.snap_top_64`) and rounded once to a pixel, and the bitmap's top-left is
 //! pen + (left, -top). Each run draws in `colors[run.tag]` (layout tags runs with their paint).
 //! Hidden glyphs (hard breaks) and empty bitmaps (spaces) push nothing. Nothing allocates.
 //!
@@ -49,9 +50,13 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
         for (paragraph.runs[line.run_start..line.run_end]) |run| {
             assert(run.tag < colors.len);
             const color = colors[run.tag];
+            // Blink moves the text by its box's rounding (`Run.snap_top_64`), then rounds the baseline.
+            const box_top_64 = top_64 + run.snap_top_64;
+            const snap_64 = roundDiv64(box_top_64) * 64 - box_top_64;
+            assert(snap_64 > -32 and snap_64 <= 32);
             for (paragraph.glyphs[run.glyph_start..run.glyph_end]) |placed| {
                 if (placed.id == lines.Glyph.hidden) continue;
-                drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64), color) catch |err| switch (err) {
+                drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), color) catch |err| switch (err) {
                     error.AtlasFull => skipped += 1,
                     error.DrawListFull => return error.DrawListFull,
                 };

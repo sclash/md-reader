@@ -303,6 +303,7 @@ fn supSpan(s: Style, u: units.Units, f: Fonts, end: u32, key: u32) Styled {
     styled.span.size_64 = u.glyphSize(size_css_px);
     styled.span.box = .init(font, u.fontSize(size_css_px), 0, f.positioning);
     styled.span.offset_64 = -u.em(style.metrics.script.sup_raise_em, size_css_px);
+    styled.span.paint_top_64 = styled.span.box.?.area.ascent_64; // a layer: a box fragment
     return styled;
 }
 
@@ -337,6 +338,8 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         span.preserve_spaces = true;
         info.code = true;
         info.code_padding_y_64 = u.em(s.code_padding_y_em, size_css_px);
+        // A box fragment (background, padding): its top is the padding's.
+        span.paint_top_64 = span.box.?.area.ascent_64 + info.code_padding_y_64;
     } else if (footnote) {
         // `sup`: 75 %, `line-height: 0` (never grows a line), raised .5em after line layout.
         const size_css_px = s.font_css_px * style.metrics.script.size_em;
@@ -344,6 +347,7 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         const font = f.faces.font(fonts.FontSet.primaryId(s.family, font_style));
         span.box = .init(font, u.fontSize(size_css_px), 0, f.positioning);
         span.offset_64 = -u.em(style.metrics.script.sup_raise_em, size_css_px);
+        span.paint_top_64 = span.box.?.area.ascent_64; // `position: relative`: a layer, so a box fragment
         assert(run_index & Info.footnote_key_bit == 0);
         info.sup = true;
         info.link = Info.footnote_key_bit | run_index;
@@ -359,6 +363,8 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         // higher than with it at 1.25×).
         span.box = .init(f.faces.font(fonts.FontSet.emoji_id), font_64, line_height_64, .whole_pixel);
         span.shift_64 = u.em(-style.metrics.g_emoji.baseline_shift_em, size_css_px);
+        // An inline-block: its text is painted from its own line box, the box's top.
+        span.paint_top_64 = span.box.?.baseline_64;
         info.g_emoji = true;
     }
     return .{ .span = span, .info = info };
