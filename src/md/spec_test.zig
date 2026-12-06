@@ -16,12 +16,12 @@ const assert = std.debug.assert;
 
 const fence = "````````````````````````````````";
 
-const Example = struct { line: u32, markdown: []const u8 };
+pub const Example = struct { line: u32, markdown: []const u8 };
 
 /// Iterates a spec file's examples: the Markdown between a fence line that starts with
 /// `example` and the lone `.`, with `→` turned back into a tab. The expected HTML (written for
 /// cmark's default options, not ours) is skipped.
-const Examples = struct {
+pub const Examples = struct {
     rest: []const u8,
     line: u32 = 0,
 
@@ -35,7 +35,7 @@ const Examples = struct {
     }
 
     /// `buf` receives the Markdown; an example larger than it is a test bug.
-    fn next(self: *Examples, buf: []u8) ?Example {
+    pub fn next(self: *Examples, buf: []u8) ?Example {
         while (self.nextLine()) |opening| {
             if (!std.mem.startsWith(u8, opening, fence ++ " example")) continue;
             const line = self.line;

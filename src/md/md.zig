@@ -10,6 +10,7 @@ pub const passes = @import("passes.zig");
 pub const slug = @import("slug.zig");
 pub const dump = @import("dump.zig");
 pub const debug_html = @import("debug_html.zig");
+pub const incremental = @import("incremental.zig");
 
 test {
     _ = cmark;
@@ -23,6 +24,8 @@ test {
     _ = dump;
     _ = debug_html;
     _ = @import("bridge_test.zig");
+    _ = incremental;
+    _ = @import("incremental_test.zig");
     _ = @import("dump_test.zig");
     _ = @import("spec_test.zig");
 }

@@ -55,13 +55,89 @@ pub const version_string: []const u8 = c.CMARK_GFM_VERSION_STRING;
 /// The fixed parse options (DESIGN §4.2). Names verified against cmark-gfm.h 0.29.0.gfm.14.
 const options: c_int = c.CMARK_OPT_SOURCEPOS | c.CMARK_OPT_FOOTNOTES | c.CMARK_OPT_VALIDATE_UTF8;
 
-/// The extensions we attach, by their registered names.
-const extension_names = [_][:0]const u8{ "table", "strikethrough", "autolink", "tasklist" };
+/// The extensions we attach, by their registered names. `mdr_refs` is ours (ADR-044).
+const extension_names = [_][:0]const u8{ "table", "strikethrough", "autolink", "tasklist", "mdr_refs" };
 
-/// Registers the five core extensions with cmark's global registry. Idempotent, but not
+/// Registers the five core extensions and ours with cmark's global registry. Idempotent, but not
 /// thread-safe inside cmark: call once at startup (see the fault model).
 pub fn registerExtensions() void {
     c.cmark_gfm_core_extensions_ensure_registered();
+    if (c.cmark_find_syntax_extension("mdr_refs") == null) c.cmark_register_plugin(registerRefs);
+}
+
+// --- mdr_refs: the link reference definitions of a parse (ADR-044) ------------------------
+
+/// A link reference definition as cmark keeps it: the normalized label (case-folded, whitespace
+/// collapsed), and the destination and title after unescaping. In the parse's arena.
+pub const Definition = struct {
+    label: []const u8,
+    url: []const u8,
+    title: []const u8,
+};
+
+/// Every definition of a parse, in document order (duplicates too: cmark uses the first).
+/// `complete` is false when the parse may have refused a reference (cmark caps the text that
+/// references expand to at the document's size, min 100 000 bytes): a reparse of part of the
+/// document could then resolve one the full parse didn't. Also false if the copy didn't fit.
+pub const Definitions = struct {
+    list: []const Definition = &.{},
+    complete: bool = false,
+};
+
+/// Where `postprocessRefs` writes, for the parse running on this thread (set by `parse`).
+threadlocal var definitions_out: ?*Definitions = null;
+
+fn registerRefs(plugin: ?*c.cmark_plugin) callconv(.c) c_int {
+    const ext = c.cmark_syntax_extension_new("mdr_refs") orelse return 0;
+    c.cmark_syntax_extension_set_postprocess_func(ext, postprocessRefs);
+    return c.cmark_plugin_register_syntax_extension(plugin, ext);
+}
+
+/// cmark calls this after resolving every inline and before freeing its reference map: copies
+/// the map into the arena. Returns the root unchanged.
+fn postprocessRefs(ext: ?*c.cmark_syntax_extension, parser: ?*c.cmark_parser, root: ?*c.cmark_node) callconv(.c) ?*c.cmark_node {
+    _ = ext;
+    const out = definitions_out orelse return root;
+    const map: *c.cmark_map = parser.?.refmap orelse return root;
+    out.* = copyDefinitions(map, current_arena.?) catch .{};
+    return root;
+}
+
+fn copyDefinitions(map: *c.cmark_map, arena: *BoundedArena) error{ArenaCapacity}!Definitions {
+    var count: usize = 0;
+    var size_max: usize = 0;
+    var entry = map.refs;
+    while (entry) |e| : (entry = e.*.next) {
+        count += 1;
+        size_max = @max(size_max, e.*.size);
+    }
+    const list = try arena.allocSlice(Definition, count);
+    // The list is newest first (`cmark_reference_create` prepends): fill from the back.
+    var index = count;
+    entry = map.refs;
+    while (entry) |e| : (entry = e.*.next) {
+        index -= 1;
+        const reference: *c.cmark_reference = @ptrCast(@alignCast(e));
+        list[index] = .{
+            .label = try copyBytes(arena, std.mem.span(@as([*:0]const u8, @ptrCast(e.*.label)))),
+            .url = try copyBytes(arena, chunkBytes(reference.url)),
+            .title = try copyBytes(arena, chunkBytes(reference.title)),
+        };
+    }
+    assert(index == 0);
+    const refused_possible = map.max_ref_size != 0 and size_max > map.max_ref_size -| map.ref_size;
+    return .{ .list = list, .complete = !refused_possible };
+}
+
+fn chunkBytes(chunk: c.cmark_chunk) []const u8 {
+    if (chunk.len <= 0) return "";
+    return chunk.data[0..@intCast(chunk.len)];
+}
+
+fn copyBytes(arena: *BoundedArena, bytes: []const u8) error{ArenaCapacity}![]const u8 {
+    const copy = try arena.allocSlice(u8, bytes.len);
+    @memcpy(copy, bytes);
+    return copy;
 }
 
 // --- arena-backed cmark_mem ---------------------------------------------------------------
@@ -374,6 +450,8 @@ pub const SourcePos = struct {
 pub const Tree = struct {
     root: Node,
     arena: *BoundedArena,
+    /// The parse's link reference definitions (`mdr_refs`), in the arena.
+    definitions: Definitions = .{},
 
     /// Pre-order walker (ENTER/EXIT events). Allocates one small iterator block in the arena.
     pub fn iterator(self: Tree) error{ArenaCapacity}!Iterator {
@@ -468,8 +546,11 @@ pub fn parse(io: std.Io, arena: *BoundedArena, source: []const u8) error{ArenaCa
         if (c.cmark_parser_attach_syntax_extension(parser, ext) == 0) return error.ArenaCapacity;
     }
     c.cmark_parser_feed(parser, source.ptr, source.len);
+    var definitions: Definitions = .{};
+    definitions_out = &definitions;
+    defer definitions_out = null;
     const root = c.cmark_parser_finish(parser) orelse return error.ArenaCapacity;
-    return .{ .root = .{ .raw = root }, .arena = arena };
+    return .{ .root = .{ .raw = root }, .arena = arena, .definitions = definitions };
 }
 
 // --- tests --------------------------------------------------------------------------------

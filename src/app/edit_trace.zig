@@ -16,10 +16,16 @@ const assert = std.debug.assert;
 
 pub const Origin = enum { open, buffer, file };
 
+/// How the worker built the version's IR: a full parse, or a window of it spliced into the
+/// shown version's (incremental reparse, ADR-044).
+pub const Parse = enum { full, window };
+
 pub const Stamp = struct {
     origin: Origin,
     /// nvim's changedtick for `.buffer`, else 0.
     tick: u32 = 0,
+    /// Set by the worker with `parsed_ns`.
+    parse_kind: Parse = .full,
     /// The IPC thread has the whole frame (OPEN, BUFFER), or the UI thread saw the file event or `:e`.
     received_ns: u64,
     /// A worker took the job (the gap from `received_ns` is the wait behind a job in flight).
@@ -68,7 +74,7 @@ pub const Stamp = struct {
 
     /// `trace: origin=buffer tick=12 received=… started=… … gpu_done=…` (absolute ns).
     pub fn format(stamp: Stamp, writer: *std.Io.Writer) std.Io.Writer.Error!void {
-        try writer.print("trace: origin={t} tick={d} received={d}", .{ stamp.origin, stamp.tick, stamp.received_ns });
+        try writer.print("trace: origin={t} tick={d} parse={t} received={d}", .{ stamp.origin, stamp.tick, stamp.parse_kind, stamp.received_ns });
         inline for (stages) |name| try writer.print(" {s}={d}", .{ name, @field(stamp, name ++ "_ns") });
     }
 
@@ -88,6 +94,8 @@ pub const Stamp = struct {
                 stamp.origin = std.meta.stringToEnum(Origin, value) orelse return null;
             } else if (std.mem.eql(u8, key, "tick")) {
                 stamp.tick = std.fmt.parseInt(u32, value, 10) catch return null;
+            } else if (std.mem.eql(u8, key, "parse")) {
+                stamp.parse_kind = std.meta.stringToEnum(Parse, value) orelse return null;
             } else if (std.mem.eql(u8, key, "received")) {
                 stamp.received_ns = std.fmt.parseInt(u64, value, 10) catch return null;
             } else {
@@ -98,8 +106,8 @@ pub const Stamp = struct {
             }
             seen += 1;
         }
-        // origin, tick, received and every stage: a cut line is no stamp.
-        if (seen != 3 + stages.len) return null;
+        // origin, tick, parse, received and every stage: a cut line is no stamp.
+        if (seen != 4 + stages.len) return null;
         return stamp;
     }
 };

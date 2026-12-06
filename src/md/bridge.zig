@@ -24,6 +24,24 @@ pub const Error = error{ DocumentTooComplex, OutOfMemory, ArenaCapacity };
 
 /// Builds the IR for `source` (which `tree` was parsed from) in the two arenas.
 pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree) Error!ir.Doc {
+    var doc = try buildPart(ir_arena, strings, source, tree);
+    errdefer doc.deinit();
+    const gpa = ir_arena.allocator();
+    try doc.definitions.ensureTotalCapacityPrecise(gpa, tree.definitions.list.len);
+    for (tree.definitions.list) |definition| doc.definitions.appendAssumeCapacity(.{
+        .label = try doc.copyString(definition.label),
+        .url = try doc.copyString(definition.url),
+        .title = try doc.copyString(definition.title),
+    });
+    doc.definitions_complete = tree.definitions.complete;
+    try finish(&doc);
+    doc.strings_full_bytes = strings.usedBytes();
+    return doc;
+}
+
+/// The walk alone: blocks, runs and side tables, without memo keys or passes. Incremental
+/// reparse builds a window's IR with it, splices it in, then `finish`es the whole document.
+pub fn buildPart(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree) Error!ir.Doc {
     var doc: ir.Doc = .{ .source = source, .ir_arena = ir_arena, .strings = strings };
     errdefer doc.deinit();
     const gpa = ir_arena.allocator();
@@ -40,9 +58,31 @@ pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8
     defer scope.end();
     if (cmark.setjmp(&scope.env) != 0) return error.ArenaCapacity;
     try builder.walk(tree);
-    try builder.finishKeys();
-    try passes.run(&doc); // alerts, footnotes, slugs (DESIGN §4.3)
+    assert(doc.blocks.len == 0 or doc.tops.items.len == topLevelCount(&doc));
     return doc;
+}
+
+/// Memo keys (§4.5), then the passes (§4.3: alerts, footnotes, slugs), over the whole document.
+/// Only reads what the walk built, so a spliced IR finishes exactly like a fresh one.
+pub fn finish(doc: *ir.Doc) Error!void {
+    finishKeys(doc, null);
+    try passes.run(doc);
+}
+
+/// `finish` for a spliced IR (ADR-044) whose top-level blocks outside `window` (indices into
+/// `tops`) kept their keys: unless `defs_hash` changed from `old_defs_hash`, only the window's
+/// blocks and the footnotes section (its key counts references) are keyed again. A kept key is
+/// the one a full parse computes: same kind, bytes, list attributes and `defs_hash`.
+pub fn finishSpliced(doc: *ir.Doc, window: [2]u32, old_defs_hash: u64) Error!void {
+    finishKeys(doc, .{ .window = window, .old_defs_hash = old_defs_hash });
+    try passes.run(doc);
+}
+
+fn topLevelCount(doc: *const ir.Doc) usize {
+    var count: usize = 0;
+    var child = doc.blocks.items(.first_child)[0];
+    while (child != none) : (child = doc.blocks.items(.next_sibling)[child]) count += 1;
+    return count;
 }
 
 /// Line starts as cmark counts lines: after `\n`, `\r\n`, or a `\r` alone (a CR-only file,
@@ -157,16 +197,22 @@ const Builder = struct {
     fn enterBlock(self: *Builder, bk: ir.BlockKind, kind: cmark.Kind, node: cmark.Node) !void {
         if (self.doc.blocks.len >= limits.ir_blocks_max) return error.DocumentTooComplex;
         const pos = node.sourcepos();
-        const src_start = self.offset(pos.start_line, pos.start_column, false);
+        // cmark-gfm gives no position (line 0) to the paragraph a table interrupts (its last lines
+        // became the table's header): anchor it after what precedes it, which is where a parse of
+        // any text window holding it puts it too (ADR-044).
+        const unknown = pos.start_line == 0 and bk != .document;
+        const src_start = if (unknown) self.anchor() else self.offset(pos.start_line, pos.start_column, false);
         // cmark can report an HTML block's end column one before its start column on the same
         // line (e.g. a comment-only block); the IR invariant is src_end >= src_start.
-        const src_end = @max(src_start, self.offset(pos.end_line, pos.end_column, true));
+        const src_end = if (unknown) src_start else @max(src_start, self.offset(pos.end_line, pos.end_column, true));
         if (bk == .footnote_def and self.footnotes == none) try self.openFootnotes(src_start);
         const parent: u32 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].index else none;
         // Only definitions go straight into the section's list, and they come last.
         assert((self.footnotes != none and parent == self.footnotes + 1) == (bk == .footnote_def));
+        if (parent == 0) try self.doc.tops.append(self.gpa, self.doc.mark(@intCast(self.doc.blocks.len)));
         try self.appendBlock(bk, parent, src_start, src_end);
         const index: u32 = @intCast(self.doc.blocks.len - 1);
+        if (unknown) self.setField(index, .pos_unknown, true);
         // cmark's iterator emits ENTER only (no EXIT) for leaf nodes, so a leaf block is
         // finished here and never pushed; container blocks are pushed and popped on EXIT.
         const cmark_leaf = isCmarkLeafBlock(kind);
@@ -189,6 +235,7 @@ const Builder = struct {
         assert(self.block_stack.items.len == 1); // the document's direct children
         if (self.doc.blocks.len + 2 >= limits.ir_blocks_max) return error.DocumentTooComplex;
         self.footnotes = @intCast(self.doc.blocks.len);
+        try self.doc.tops.append(self.gpa, self.doc.mark(self.footnotes));
         try self.appendBlock(.footnotes, 0, src_start, src_start);
         try self.pushFrame(self.footnotes, false);
         try self.appendBlock(.list, self.footnotes, src_start, src_start);
@@ -196,6 +243,15 @@ const Builder = struct {
         const attr: u32 = @intCast(self.doc.lists.len);
         try self.doc.lists.append(self.gpa, .{ .start = 1, .tight = false, .ordered = true, .delim = '.', .depth = 0 });
         self.setField(self.footnotes + 1, .attr, attr);
+    }
+
+    /// Where a block without a position goes: after its previous sibling, else at its parent's start.
+    fn anchor(self: *const Builder) u32 {
+        const frames = self.block_stack.items;
+        if (frames.len == 0) return 0;
+        const top = frames[frames.len - 1];
+        const blocks = self.doc.blocks.slice();
+        return if (top.last_child != none) blocks.items(.src_end)[top.last_child] else blocks.items(.src_start)[top.index];
     }
 
     fn pushFrame(self: *Builder, index: u32, is_list: bool) !void {
@@ -657,67 +713,81 @@ const Builder = struct {
         }
         return processed;
     }
+};
 
-    // --- keys (DESIGN §4.5) ---
+// --- keys (DESIGN §4.5) ---
 
-    fn finishKeys(self: *Builder) !void {
-        self.doc.defs_hash = self.defsHash();
-        // Top-level blocks are the document's children (block 0 is the document).
-        if (self.doc.blocks.len == 0) return;
-        var child = self.doc.blocks.get(0).first_child;
-        while (child != none) {
-            const block = self.doc.blocks.get(child);
-            const key = self.blockKey(child, block);
-            self.setField(child, .key, key);
-            child = block.next_sibling;
-        }
+const Kept = struct { window: [2]u32, old_defs_hash: u64 };
+
+fn finishKeys(doc: *ir.Doc, kept: ?Kept) void {
+    doc.defs_hash = defsHash(doc);
+    // Top-level blocks are the document's children (block 0 is the document), filed in `tops`.
+    if (doc.blocks.len == 0) return;
+    const keys = doc.blocks.items(.key);
+    const kinds = doc.blocks.items(.kind);
+    const tops = doc.tops.items;
+    const only = if (kept) |k| (if (k.old_defs_hash == doc.defs_hash) k.window else null) else null;
+    for (tops, 0..) |mark, t| {
+        const in_window = if (only) |w| t >= w[0] and t < w[1] else true;
+        if (in_window or kinds[mark.block] == .footnotes) keys[mark.block] = blockKey(doc, mark.block);
     }
+}
 
-    fn defsHash(self: *Builder) u64 {
-        var h = std.hash.XxHash3.init(0);
-        for (0..self.doc.links.len) |i| {
-            const l = self.doc.links.get(@intCast(i));
-            h.update(self.doc.str(l.href_start, l.href_len));
-            h.update(self.doc.str(l.title_start, l.title_len));
-        }
-        for (0..self.doc.footnote_defs.len) |i| {
-            const f = self.doc.footnote_defs.get(@intCast(i));
-            h.update(self.doc.str(f.label_start, f.label_len));
-        }
-        return h.final();
+fn defsHash(doc: *const ir.Doc) u64 {
+    var h = std.hash.XxHash3.init(0);
+    const links = doc.links.slice();
+    for (links.items(.href_start), links.items(.href_len), links.items(.title_start), links.items(.title_len)) |hs, hl, ts, tl| {
+        h.update(doc.str(hs, hl));
+        h.update(doc.str(ts, tl));
     }
+    const defs = doc.footnote_defs.slice();
+    for (defs.items(.label_start), defs.items(.label_len)) |start, len| h.update(doc.str(start, len));
+    return h.final();
+}
 
-    fn blockKey(self: *Builder, index: u32, block: ir.Block) u64 {
-        var h = std.hash.XxHash3.init(0);
-        h.update(&[_]u8{@intFromEnum(block.kind)});
-        h.update(self.doc.source[block.src_start..block.src_end]);
-        if (block.kind == .list and block.attr != none) {
-            const la = self.doc.lists.get(block.attr);
-            h.update(std.mem.asBytes(&la.start));
-            h.update(&[_]u8{@intFromBool(la.tight)});
-            h.update(std.mem.asBytes(&la.depth));
-        }
-        if (self.usesRefs(index)) h.update(std.mem.asBytes(&self.doc.defs_hash));
-        return h.final();
+fn blockKey(doc: *const ir.Doc, index: u32) u64 {
+    const block = doc.blocks.get(index);
+    var h = std.hash.XxHash3.init(0);
+    // Keys come before the passes, so a full parse keys an alert as the quote it was parsed as;
+    // a spliced IR keys its unchanged alerts again (ADR-044). Alert-ness is in the span anyway.
+    const kind: ir.BlockKind = if (block.kind == .alert) .quote else block.kind;
+    h.update(&[_]u8{@intFromEnum(kind)});
+    h.update(doc.source[block.src_start..block.src_end]);
+    if (block.kind == .list and block.attr != none) {
+        const la = doc.lists.get(block.attr);
+        h.update(std.mem.asBytes(&la.start));
+        h.update(&[_]u8{@intFromBool(la.tight)});
+        h.update(std.mem.asBytes(&la.depth));
     }
-
-    /// A block depends on definitions if any run in its subtree is a link or footnote reference.
-    fn usesRefs(self: *Builder, index: u32) bool {
-        const end = self.doc.subtreeEnd(index);
-        var i = index;
-        while (i < end) : (i += 1) {
-            const b = self.doc.blocks.get(i);
-            if (b.run_len == 0) continue;
-            var r = b.run_start;
-            const run_end = b.run_start + b.run_len;
-            while (r < run_end) : (r += 1) {
-                const run = self.doc.runs.get(r);
-                if (run.link != none or run.kind == .footnote_ref or run.kind == .image) return true;
+    const end = doc.subtreeEnd(index);
+    if (usesRefs(doc, index, end)) h.update(std.mem.asBytes(&doc.defs_hash));
+    // A block without a position has no source bytes in the span above: hash its text.
+    if (std.mem.findScalar(bool, doc.blocks.items(.pos_unknown)[index..end], true) != null) {
+        const blocks = doc.blocks.slice();
+        for (blocks.items(.run_start)[index..end], blocks.items(.run_len)[index..end]) |run_start, run_len| {
+            for (run_start..run_start + run_len) |r| {
+                const run = doc.runs.get(r);
+                h.update(&[_]u8{@intFromEnum(run.kind)});
+                h.update(doc.str(run.text_start, run.text_len));
             }
         }
-        return false;
     }
-};
+    return h.final();
+}
+
+/// A block depends on definitions if any run in its subtree is a link or footnote reference.
+fn usesRefs(doc: *const ir.Doc, index: u32, end: u32) bool {
+    const blocks = doc.blocks.slice();
+    const kinds = doc.runs.items(.kind);
+    const links = doc.runs.items(.link);
+    for (blocks.items(.run_start)[index..end], blocks.items(.run_len)[index..end]) |run_start, run_len| {
+        if (run_len == 0) continue;
+        for (kinds[run_start..][0..run_len], links[run_start..][0..run_len]) |kind, link| {
+            if (link != none or kind == .footnote_ref or kind == .image) return true;
+        }
+    }
+    return false;
+}
 
 fn blockKind(kind: cmark.Kind) ?ir.BlockKind {
     return switch (kind) {

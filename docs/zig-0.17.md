@@ -187,7 +187,13 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** `std.mem.Allocator.VTable` = `alloc(ctx, len, alignment, ret_addr) ?[*]u8`,
   `resize(ctx, memory, alignment, new_len, ret_addr) bool`, `remap(…same…) ?[*]u8`,
   `free(ctx, memory, alignment, ret_addr) void`. Helpers `Allocator.noResize/noRemap/noFree`.
-- **[src]** `std.Random.DefaultPrng.init(seed)`, `.random().uintLessThan(T, n)`.
+- **[src]** `std.Random.DefaultPrng.init(seed)`, `.random().uintLessThan(T, n)`. `DefaultPrng = Xoshiro256`
+  (Random.zig:13); also `uintAtMost(T, n)`, `boolean()`, `intRangeAtMost(T, lo, hi)` (Random.zig:82–269).
+- **[compiled]** `std.MultiArrayList(T).resize(gpa, new_len)` (multi_array_list.zig:450) keeps the old
+  elements; `MultiArrayList(T).Field` = `std.meta.FieldEnum(T)` (:71): `inline for
+  (@typeInfo(T).@"struct".field_names) |name| list.items(@field(MultiArrayList(T).Field, name))` walks every
+  column (incremental reparse's `spliceTable`). Unmanaged `ArrayList.replaceRange(gpa, start, len, items)`
+  (array_list.zig:979), `insertSlice(gpa, index, items)` (:931).
 - **[src]** `std.fmt.bufPrint` / `bufPrintSentinel` are deprecated wrappers (fmt.zig:599-611) for
   `std.mem.print(buf, fmt, args) PrintError![]u8` and `std.mem.printSentinel(buf, fmt, args, comptime
   sentinel: u8) PrintError![:sentinel]u8` (mem.zig:5272). `{t}` formats an error or enum tag name.
@@ -269,7 +275,10 @@ notes · **[unverified]** inferred, so check it before relying on it.
   use `@typeInfo(T).@"struct".field_names` or `std.meta.fieldNames(T)` (meta.zig:309).
 - **[src]** `std.mem.indexOf*` are aliases of the new `find*` names: `find(T, haystack, needle)`,
   `findPos(T, haystack, start, needle)`, `findScalar(T, slice, value)`, `findScalarPos(T, slice, start, value)`,
-  `findAny`, `findNone` (std/mem.zig:1284–1604). Prefer the `find*` names in new code.
+  `findAny`, `findNone` (std/mem.zig:1284–1604). Prefer the `find*` names in new code. Also
+  `findDiff(T, a, b) ?usize` (= `indexOfDiff`, mem.zig:904: a plain scalar loop; a 32-byte `@Vector`
+  compare is faster for 200 KB), `findLastAny` (= `lastIndexOfAny`), `std.mem.trimStart`,
+  `std.ascii.findIgnoreCase(haystack, needle)` (ascii.zig:382), `startsWithIgnoreCase` (:363).
 - **[compiled]** A function whose body is a `comptime { … return … }` block fails when called at runtime
   ("function called at runtime cannot return value at comptime"): call it as `comptime f(…)`. Comptime string
   loops hit the 1000-backwards-branch quota fast (50 field names × ~30 chars): `@setEvalBranchQuota(10_000)`.

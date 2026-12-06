@@ -3,8 +3,15 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 task 6b (incremental reparse: edit-to-photon on 200 KB is p50 10.5 / p99 22 ms in a window against
-8 / 16; read ADR-043 and ADR-040 first). Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
+**Next up:** M3 task 6b-2 (the rest of the edit row; read ADR-044, ADR-043 and ADR-040 first). 6b-1 is done (ADR-044):
+`md/incremental.zig` splices a re-parsed window of top-level blocks into the shown IR (cut rules in `Window.settle`, cmark's
+own link definitions as a prelude via the `mdr_refs` extension, `zig build test -Dtest-filter=incremental` runs the
+differential test against full parses). Live, 250 of 250 versions splice and the parse stage is 0.30 ms; edit-to-photon
+p50 4.9 ms offscreen / 5.9 window (budget 8), p99 22.5 / 18.0 (budget 16). The bench now prints a p99 line per stage:
+the p99 is the frame's record + GPU stage (p99 18.5 offscreen / 13.4 window; `gpu.zig` stamps `submitted` after the
+fence, so it is record + GPU), plus the worker wait behind it (MDR_TRACE blocks the UI on the fence). The memo layout
+is 1.6 ms median live but 0.09 ms warm in the micro-bench: measure bytes vs per-block work before choosing a layout
+splice. Windowed cold start was over budget again (112 ms) with unchanged startup code. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
 instance 7.7 ms (enforced, 30), edit-to-photon reported OVER but not enforced until 6b (flip `photon_enforced`). Where
@@ -435,11 +442,14 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
 - [x] Per-stage tracing + edit-to-photon benchmark, and a bench row for the 30 ms open-in-running-instance budget.
       ADR-043: a stamp per version, `MDR_TRACE=1`, `tools/bench_live.zig` against a real daemon; open 7.7 ms (ok);
       edit-to-photon p50 10.5 / p99 22 ms in a window: over, not enforced until 6b.
-- [ ] 6b: Incremental reparse (the user's choice over speeding up the bridge or a new budget): diff old and new text,
-      reparse only the changed top-level blocks and splice them into the IR (indices shifted, like ADR-040's
-      `copyLaid`); full parse when unsafe (link reference or footnote definitions touched, an unclosed fence or HTML
-      block, list/quote continuation, setext underlines). Splice the layout too instead of copying every unchanged
-      block (1.38 ms live). Estimate: parse 5.5 → ≈ 0.1 ms, p50 ≈ 4–5 ms. Then enforce the edit row.
+- [x] 6b-1: Incremental reparse (the user's choice over speeding up the bridge or a new budget): diff old and new
+      text, reparse only the changed top-level blocks and splice them into the IR. ADR-044: cut rules, cmark's own
+      definitions as a prelude (`mdr_refs`), a differential test against full parses; one character typed in
+      200 KB: 0.11 ms warm (full 5.3), live parse 0.30 ms; p50 4.9 ms offscreen / 5.9 window.
+- [ ] 6b-2: The rest of the edit row. Measure first: the memo layout (1.6 ms median live, 0.09 warm in the
+      micro-bench: bytes vs per-block work) and the p99 tail, which is now the frame's record + GPU stage (p99 18.5
+      offscreen / 13.4 window, `submitted` is stamped after the fence), then decide (layout splice, or the tail's
+      cause). Then enforce the edit row (`photon_enforced`).
 - [ ] Glyph rasterisation off the critical path (DESIGN §7 "Glyph upload", open): a first scroll through CJK text
       meets ≳ 250 new glyphs per frame at 16 µs each. Rasterise ahead of the viewport on a worker, or cap it per frame.
 

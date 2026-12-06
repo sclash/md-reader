@@ -98,6 +98,8 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         bstage.blocks, bstage.runs, mbPerS(source.len, bsamples[passes / 2]),
     }));
 
+    try reparseRow(io, arena, out, source, &parse_arena);
+
     // Worst-case expansion probes: ~1 MiB each, one cold parse apiece. The largest factor
     // times doc_bytes_max, with margin, is what parse_arena_bytes must reserve.
     try out.print("parse expansion probes (arena bytes per source byte, cold):\n", .{});
@@ -202,6 +204,55 @@ const probes = [_]Probe{
     .{ .name = "fenced code block", .generate = genFencedCode },
     .{ .name = "1 000 nested blockquotes", .generate = genNestedQuotes },
 };
+
+/// Incremental reparse (ADR-044), warm: the live bench's edit (one character typed at the end of
+/// a paragraph mid-document, the README repeated past 200 KB) against a full parse of the same.
+fn reparseRow(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, readme: []const u8, parse_arena: *core.BoundedArena) !void {
+    var big: std.ArrayList(u8) = .empty;
+    while (big.items.len < 200_000) {
+        try big.appendSlice(arena, readme);
+        try big.appendSlice(arena, "\n\n");
+    }
+    const old_text = big.items[0 .. std.mem.indexOfPos(u8, big.items, 200_000, "\n\n") orelse big.items.len];
+    var at = old_text.len / 2;
+    const end = while (std.mem.indexOfPos(u8, old_text, at, "\n\n")) |gap| : (at = gap + 2) {
+        if (gap + 2 < old_text.len and std.ascii.isAlphabetic(old_text[gap + 2])) break std.mem.indexOfPos(u8, old_text, gap + 2, "\n\n").?;
+    } else return error.NoParagraph;
+    const new_text = try std.mem.concat(arena, u8, &.{ old_text[0..end], "x", old_text[end..] });
+
+    var arenas: [4]core.BoundedArena = undefined;
+    for (&arenas, 0..) |*a, i| a.* = try .init(if (i % 2 == 0) limits.ir_arena_bytes else limits.ir_strings_bytes);
+    defer for (&arenas) |*a| a.deinit();
+    parse_arena.reset(std.math.maxInt(usize));
+    var old = try md.bridge.build(&arenas[0], &arenas[1], old_text, try cmark.parse(io, parse_arena, old_text));
+    defer old.deinit();
+    var samples: [passes]u64 = undefined;
+    var finish_samples: [passes]u64 = undefined;
+    var spliced: bool = false;
+    for (0..passes + 1) |i| {
+        parse_arena.reset(std.math.maxInt(usize));
+        arenas[2].reset(std.math.maxInt(usize));
+        arenas[3].reset(std.math.maxInt(usize));
+        const start_ns = core.trace.nowNs(io);
+        const outcome = try md.incremental.reparse(io, parse_arena, &arenas[2], &arenas[3], &old, new_text);
+        const done_ns = core.trace.nowNs(io);
+        spliced = outcome == .spliced;
+        if (outcome == .spliced) {
+            var doc = outcome.spliced;
+            // `finish` again on the spliced IR: what keying every block and the passes would cost.
+            const finish_ns = core.trace.nowNs(io);
+            try md.bridge.finish(&doc);
+            if (i > 0) finish_samples[i - 1] = core.trace.nowNs(io) - finish_ns;
+            doc.deinit();
+        }
+        if (i > 0) samples[i - 1] = done_ns - start_ns; // the first pass commits pages
+    }
+    std.mem.sortUnstable(u64, &samples, {}, std.sort.asc(u64));
+    std.mem.sortUnstable(u64, &finish_samples, {}, std.sort.asc(u64));
+    try row(out, "reparse, one char typed, 200 KB (window)", ms(samples[passes / 2]), "ms", try note(arena, "{s}; a whole-document finish would add {d:.2} ms", .{
+        if (spliced) "spliced" else "FULL PARSE", ms(finish_samples[passes / 2]),
+    }));
+}
 
 fn row(out: *std.Io.Writer, name: []const u8, value: f64, unit: []const u8, extra: []const u8) !void {
     try out.print("  {s:<44} {d:>9.2} {s:<9} {s}\n", .{ name, value, unit, extra });

@@ -18,6 +18,7 @@ const scroll_anchor = @import("scroll_anchor.zig");
 const gpu = platform.gpu;
 const assert = std.debug.assert;
 const log = std.log.scoped(.view);
+const edit_trace = @import("edit_trace.zig");
 
 /// The text pipeline's long-lived state (DESIGN §5), created once at startup. It must not move
 /// after `init`: the face table points at the font set.
@@ -145,12 +146,12 @@ pub const Generation = struct {
         generation.* = undefined;
     }
 
-    /// Reads the file at `path` and parses it (a worker's job, or startup's). On error the
+    /// Reads the file at `path` and parses it in full (startup's, tools'). On error the
     /// generation is left empty. `parse_arena` is the calling thread's: cmark's tree lives there
     /// until the IR has copied what it needs.
     pub fn loadFile(generation: *Generation, io: std.Io, path: []const u8, parse_arena: *core.BoundedArena) LoadError!void {
         try generation.readFile(io, path);
-        try generation.parse(io, parse_arena);
+        _ = try generation.parse(io, parse_arena, null);
     }
 
     /// The first half of `loadFile`: empties the generation and reads the file into its source,
@@ -185,19 +186,42 @@ pub const Generation = struct {
         const copy = generation.source_arena.allocSlice(u8, source.len) catch return error.ArenaCapacity;
         @memcpy(copy, source);
         generation.source = copy;
-        try generation.parse(io, parse_arena);
+        _ = try generation.parse(io, parse_arena, null);
     }
 
-    pub fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena) ParseError!void {
+    /// Builds the IR of `source`: spliced from `previous`'s when that is safe (incremental
+    /// reparse, ADR-044), else parsed in full. `previous` is only read: a worker may read the
+    /// shown generation while the UI thread draws it (nothing changes a shown IR or its source).
+    pub fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena, previous: ?*const Generation) ParseError!edit_trace.Parse {
         assert(!generation.filled);
+        assert(previous != generation);
         // cmark's tree goes once the IR has copied it. Up to `parse_arena_retain_bytes` of its
         // pages stay touched for the next parse; a pathological document's go back to the OS.
         defer parse_arena.reset(@min(parse_arena.usedBytes(), limits.parse_arena_retain_bytes));
+        if (previous) |p| if (p.filled) {
+            switch (try md.incremental.reparse(io, parse_arena, &generation.ir_arena, &generation.strings, &p.doc, generation.source)) {
+                .spliced => |doc| {
+                    generation.doc = doc;
+                    errdefer generation.doc.deinit();
+                    generation.document = try .init(&generation.doc);
+                    generation.filled = true;
+                    return .window;
+                },
+                .full => |reason| {
+                    log.debug("full parse: {t}", .{reason});
+                    // What the attempt built is garbage: the full parse starts from empty arenas.
+                    generation.ir_arena.reset(generation.ir_arena.usedBytes());
+                    generation.strings.reset(generation.strings.usedBytes());
+                    parse_arena.reset(@min(parse_arena.usedBytes(), limits.parse_arena_retain_bytes));
+                },
+            }
+        };
         const tree = try md.cmark.parse(io, parse_arena, generation.source);
         generation.doc = try md.bridge.build(&generation.ir_arena, &generation.strings, generation.source, tree);
         errdefer generation.doc.deinit();
         generation.document = try .init(&generation.doc);
         generation.filled = true;
+        return .full;
     }
 
     /// Empties the generation, keeping the arenas' touched pages for the next load.

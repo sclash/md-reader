@@ -122,6 +122,10 @@ pub const Block = struct {
     attr: u32,
     /// Memo key (DESIGN §4.5); top-level blocks only, 0 otherwise.
     key: u64,
+    /// cmark gave no position (a paragraph whose last lines a GFM table took: start line 0).
+    /// `src_start == src_end` then sits at the previous sibling's end, or the parent's start, and
+    /// the enclosing top-level block's key hashes its text instead (ADR-044).
+    pos_unknown: bool = false,
 };
 
 pub const Run = struct {
@@ -197,6 +201,26 @@ pub const FootnoteDef = struct {
 /// A (start, len) pair into `source` or, with `strings_flag`, the strings arena.
 pub const StrRef = struct { start: u32, len: u32 };
 
+/// A link reference definition as cmark kept it (`cmark.Definition`): normalized label, then
+/// destination and title unescaped. Never drawn: incremental reparse parses a window after them.
+pub const Definition = struct { label: StrRef, url: StrRef, title: StrRef };
+
+/// Where a top-level block's entries start in every table (the tables' lengths when the bridge
+/// entered it). The bridge appends in walk order, so top-level block t owns the entries from its
+/// mark to the next one's: incremental reparse (`incremental.zig`) splices whole ranges by them.
+pub const TopMark = struct {
+    block: u32,
+    runs: u32,
+    links: u32,
+    images: u32,
+    headings: u32,
+    lists: u32,
+    codes: u32,
+    tables: u32,
+    table_aligns: u32,
+    footnote_defs: u32,
+};
+
 pub const Doc = struct {
     source: []const u8,
     blocks: std.MultiArrayList(Block) = .{},
@@ -214,8 +238,18 @@ pub const Doc = struct {
     line_starts: std.ArrayList(u32) = .empty,
     ir_arena: *BoundedArena,
     strings: *BoundedArena,
+    /// One per top-level block, in order (the `footnotes` section's last).
+    tops: std.ArrayList(TopMark) = .empty,
+    /// Every link reference definition, in document order (ADR-044).
+    definitions: std.ArrayList(Definition) = .empty,
+    /// False when the parse may have refused a reference (`cmark.Definitions.complete`):
+    /// incremental reparse then parses in full.
+    definitions_complete: bool = false,
     /// Hash of all link targets + footnote labels (DESIGN §4.5 defs_hash).
     defs_hash: u64 = 0,
+    /// The strings arena's use after the last full parse. A spliced IR keeps the replaced
+    /// blocks' strings (the arena is copied whole), so incremental reparse stops at twice it.
+    strings_full_bytes: u64 = 0,
 
     pub fn deinit(self: *Doc) void {
         const gpa = self.ir_arena.allocator();
@@ -230,6 +264,24 @@ pub const Doc = struct {
         self.footnote_defs.deinit(gpa);
         self.table_aligns.deinit(gpa);
         self.line_starts.deinit(gpa);
+        self.tops.deinit(gpa);
+        self.definitions.deinit(gpa);
+    }
+
+    /// The tables' lengths now, as a mark for a top-level block about to be entered.
+    pub fn mark(self: *const Doc, block: u32) TopMark {
+        return .{
+            .block = block,
+            .runs = @intCast(self.runs.len),
+            .links = @intCast(self.links.len),
+            .images = @intCast(self.images.len),
+            .headings = @intCast(self.headings.len),
+            .lists = @intCast(self.lists.len),
+            .codes = @intCast(self.codes.len),
+            .tables = @intCast(self.tables.len),
+            .table_aligns = @intCast(self.table_aligns.items.len),
+            .footnote_defs = @intCast(self.footnote_defs.len),
+        };
     }
 
     /// Copies `text` into the strings arena (`error.DocumentTooComplex` past
@@ -280,9 +332,10 @@ pub const Doc = struct {
     /// Pre-order contiguity: the subtree of `index` is the range [index, end). Every block in
     /// it has a parent ≥ `index`; the first block whose parent is outside ends the range.
     pub fn subtreeEnd(self: *const Doc, index: u32) u32 {
+        const parents = self.blocks.items(.parent);
         var end = index + 1;
-        while (end < self.blocks.len) : (end += 1) {
-            const parent = self.blocks.get(end).parent;
+        while (end < parents.len) : (end += 1) {
+            const parent = parents[end];
             if (parent == none or parent < index) break;
         }
         return end;

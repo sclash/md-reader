@@ -341,15 +341,23 @@ fn printStages(arena: std.mem.Allocator, out: *std.Io.Writer, stamps: []const St
         .{ .name = "wake UI", .from = "parsed", .to = "popped" },
         .{ .name = "layout (memo) + swap", .from = "popped", .to = "swapped" },
         .{ .name = "to frame", .from = "swapped", .to = "built" },
-        .{ .name = "record + GPU", .from = "acquired", .to = "gpu_done" },
+        .{ .name = "record", .from = "acquired", .to = "submitted" },
+        .{ .name = "GPU", .from = "submitted", .to = "gpu_done" },
     };
     const durations = try arena.alloc(u64, stamps.len);
+    var p99: [stages.len]f64 = undefined;
     try out.print("  stages (median of {d}):", .{stamps.len});
-    inline for (stages) |stage| {
+    inline for (stages, 0..) |stage, i| {
         for (stamps, durations) |stamp, *duration| duration.* = field(stamp, stage.to) -| field(stamp, stage.from);
         std.mem.sortUnstable(u64, durations, {}, std.sort.asc(u64));
         try out.print(" {s} {d:.2}", .{ stage.name, ms(durations[durations.len / 2]) });
+        p99[i] = ms(durations[(durations.len * 99) / 100]);
     }
+    var windows: usize = 0;
+    for (stamps) |stamp| windows += @intFromBool(stamp.parse_kind == .window);
+    try out.print(" ms; {d} of {d} versions spliced from a parsed window (ADR-044)\n", .{ windows, stamps.len });
+    try out.print("  stages (p99 each):", .{});
+    inline for (stages, p99) |stage, value| try out.print(" {s} {d:.2}", .{ stage.name, value });
     try out.print(" ms\n", .{});
 }
 

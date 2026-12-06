@@ -129,17 +129,20 @@ pub fn slugs(doc: *ir.Doc) Error!void {
             try slug.appendBase(&buf, gpa, doc.str(r.text_start, r.text_len));
         }
         const gop = seen.getOrPutAssumeCapacity(buf.items);
-        const ref = if (gop.found_existing) blk: {
+        if (gop.found_existing) {
             gop.value_ptr.* += 1;
             var suffix: [11]u8 = undefined;
             try buf.appendSlice(gpa, std.fmt.bufPrint(&suffix, "-{d}", .{gop.value_ptr.*}) catch unreachable); // ≤ "-" + 10 digits
-            break :blk try doc.copyString(buf.items);
-        } else blk: {
-            gop.value_ptr.* = 0;
-            const r = try doc.copyString(buf.items);
-            gop.key_ptr.* = doc.str(r.start, r.len); // the scratch buffer is reused: key the copy
-            break :blk r;
-        };
+        } else gop.value_ptr.* = 0;
+        // A spliced IR (incremental reparse, ADR-044) still holds the unchanged headings' slugs:
+        // keep one that is the same, so each edit doesn't copy every slug again.
+        const current = doc.str(doc.headings.items(.slug_start)[h], doc.headings.items(.slug_len)[h]);
+        const ref: ir.StrRef = if (current.len > 0 and std.mem.eql(u8, current, buf.items))
+            .{ .start = doc.headings.items(.slug_start)[h], .len = doc.headings.items(.slug_len)[h] }
+        else
+            try doc.copyString(buf.items);
+        // The scratch buffer is reused: key a base by the stored slug, never by the buffer.
+        if (!gop.found_existing) gop.key_ptr.* = doc.str(ref.start, ref.len);
         doc.headings.items(.slug_start)[h] = ref.start;
         doc.headings.items(.slug_len)[h] = ref.len;
     }

@@ -11,3 +11,7 @@
 #include "strikethrough.h"
 #include "autolink.h"
 #include "tasklist.h"
+/* Private: the parser's reference map, read by the `mdr_refs` postprocess callback (ADR-044). */
+#include "parser.h"
+#include "references.h"
+#include "registry.h"

@@ -40,6 +40,9 @@ const Modules = struct {
     main: *std.Build.Module,
 };
 
+/// Every fixture in tests/fixtures (the md module's differential test edits each one).
+const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md" };
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -265,6 +268,10 @@ fn createModules(
         md.addAnonymousImport(b.fmt("cmark-{s}", .{name}), .{ .root_source_file = cmark.dep.path(b.fmt("test/{s}", .{name})) });
     }
     md.addAnonymousImport("nixpkgs-readme.md", .{ .root_source_file = b.path("tests/bench/nixpkgs-readme.md") });
+    // Test-only: every fixture, for incremental reparse's differential test (src/md/incremental_test.zig).
+    for (md_fixtures) |name| {
+        md.addAnonymousImport(b.fmt("fixture:{s}", .{name}), .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{name})) });
+    }
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,

@@ -26,6 +26,10 @@ pub const Job = struct {
     epoch: scheduler.Epoch,
     /// The back generation to fill. The job owns it until its result is popped.
     target: *Generation,
+    /// The shown generation, whose IR the new one is spliced from when safe (ADR-044), or null.
+    /// Only read: the UI thread doesn't change a shown IR, and swaps only when this job's result
+    /// is popped (≤ 1 job per document).
+    previous: ?*const Generation = null,
     source: Source,
     /// What caused this version and when (ADR-043); the worker adds its own stages.
     stamp: edit_trace.Stamp,
@@ -196,7 +200,7 @@ fn load(io: std.Io, job: Job, parse_arena: *core.BoundedArena, result: *Result) 
         },
     }
     result.stamp.taken_ns = core.trace.nowNs(io);
-    try target.parse(io, parse_arena);
+    result.stamp.parse_kind = try target.parse(io, parse_arena, job.previous);
     result.stamp.parsed_ns = core.trace.nowNs(io);
 }
 

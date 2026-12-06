@@ -511,7 +511,8 @@ const Session = struct {
         // A follow-up nothing asked for since (a CLOSE lost to a full ring) is stamped now.
         const stamp = session.pending_stamp orelse edit_trace.Stamp{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
         session.pending_stamp = null;
-        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .source = source, .stamp = stamp });
+        const shown = session.view.shown();
+        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .previous = if (shown.filled) shown else null, .source = source, .stamp = stamp });
     }
 
     /// The path for a job: the previous job finished (≤ 1 in flight), so nothing reads the copy.
