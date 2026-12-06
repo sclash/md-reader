@@ -18,11 +18,21 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage, .{});
         std.process.exit(2);
     };
-    app.run(init.io, arena, start, options) catch |err| {
+    app.run(init.io, arena, benchStart(init.environ_map, options, start), options) catch |err| {
         // The failing call and its message were logged where it happened.
         std.debug.print("mdr: {s}\n", .{@errorName(err)});
         std.process.exit(1);
     };
+}
+
+/// The cold-start bench times from before it spawns us (exec and loading ~60 shared libraries
+/// take 10–20 ms before `main`, M2 review): it passes that instant on the shared monotonic clock.
+fn benchStart(environ: *const std.process.Environ.Map, options: app.Options, start: std.Io.Timestamp) std.Io.Timestamp {
+    if (!options.first_frame_and_exit) return start;
+    const text = environ.get("MDR_BENCH_SPAWN_NS") orelse return start;
+    const spawn_ns = std.fmt.parseInt(i96, text, 10) catch return start;
+    if (spawn_ns > start.nanoseconds or start.nanoseconds - spawn_ns > std.time.ns_per_s * 10) return start;
+    return .{ .nanoseconds = spawn_ns };
 }
 
 /// A repeated flag is a usage error rather than "last one wins": `--width 900 … --width 4` is

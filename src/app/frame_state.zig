@@ -138,7 +138,7 @@ pub const FrameState = struct {
             ' ' => state.pending_leader = true,
             'j' => state.scrollTo(state.scroll_px +| line_px),
             'k' => state.scrollTo(state.scroll_px -| line_px),
-            'G' => state.scrollTo(state.scroll_max_px),
+            // `G` arrives as 'g' + shift: SDL key codes are unshifted (measured, M2).
             'g' => if (key.shift) {
                 state.scrollTo(state.scroll_max_px);
             } else if (pending_g) {
@@ -201,12 +201,12 @@ fn nextMode(mode: theme.Mode) theme.Mode {
     };
 }
 
-/// SDL key codes the command line reads by `keycode` (`SDLK_*`, SDL_keycode.h); typed characters
-/// come from `KeyPress.char`.
-const key_return: u32 = 0x0d;
-const key_escape: u32 = 0x1b;
-const key_backspace: u32 = 0x08;
-const key_keypad_enter: u32 = 0x4000_0058;
+/// Keys the command line reads by `keycode` (named by `platform.sdl`); typed characters come from
+/// `KeyPress.char`.
+const key_return = sdl.keycode.enter;
+const key_escape = sdl.keycode.escape;
+const key_backspace = sdl.keycode.backspace;
+const key_keypad_enter = sdl.keycode.keypad_enter;
 
 pub const CommandError = vim.command.ParseError || error{CommandLineFull};
 
@@ -487,7 +487,7 @@ test "j k gg G scroll within [0, scroll_max_px], and a scroll that changes nothi
     press(&state, 'j', false);
     try testing.expectEqual(@as(i32, 30), state.scroll_px); // 24 css px at 1.25×
     try testing.expect(state.wantsFrame());
-    press(&state, 'G', false);
+    press(&state, 'g', true); // G: SDL sends 'g' + shift (key codes are unshifted)
     try testing.expectEqual(@as(i32, 100), state.scroll_px);
     state.dirty = false;
     press(&state, 'j', false); // Already at the bottom.

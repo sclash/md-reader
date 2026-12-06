@@ -101,6 +101,13 @@ notes · **[unverified]** inferred, so check it before relying on it.
   Futex is **methods on `io`**: `io.futexWait(T, ptr, expected)`, `io.futexWaitTimeout(…)`,
   `io.futexWaitUncancelable(…)`. Lock-free code uses `std.atomic` directly.
 - **[notes]** Removed: `std.once`, `Thread.Mutex.Recursive`.
+- **[compiled]** `std.Io.Mutex` (std/Io.zig:1716): `var m: std.Io.Mutex = .init;` (a valid global initialiser),
+  `m.lockUncancelable(io)` (no error), `m.lock(io) Cancelable!void`, `m.tryLock() bool`, `m.unlock(io)`. Every
+  lock call needs an `io`; tests pass `std.testing.io` (md/cmark.zig `parse_mutex`, M2 review).
+- **[compiled]** `std.process.Init.environ_map: *Environ.Map` (`.get(name) ?[]const u8`); a child's environment is
+  `std.process.run(…, .{ .argv, .environ_map = &map })`, with `map.put(k, v)` on a `clone(arena)` (tools/bench.zig).
+  `std.Io.Timestamp.now(io, .awake)` returns `std.Io.Timestamp{ .nanoseconds: i96 }`; `.awake` is the shared
+  monotonic clock, comparable across processes.
 - **[src]** `std.Thread.spawn(config: SpawnConfig, comptime function, args) SpawnError!Thread`
   (`.{}` for defaults), `thread.join()`. `std.atomic.spinLoopHint()`.
 - **[src]** `std.atomic.Value(T)`: `.init(v)`, `load(order)`, `store(v, order)`, `swap`,
@@ -172,6 +179,10 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** The test runner fails a test that logs at `.err`, whatever `std.testing.log_level` says
   (compiler/test_runner.zig:353 counts every `.err` call; `log_level` only filters printing). So test the
   decision as a pure function and keep the `log.err` in a thin caller (`app.renderSizeProblem`).
+
+- **[compiled]** `std.mem.countScalar(T, slice, value) usize` (std/mem.zig:1721); `std.ascii.endsWithIgnoreCase(
+  haystack, needle) bool` (std/ascii.zig:372). Repeating a string at comptime without `**`: `comptime blk: { var t:
+  []const u8 = ""; for (0..n) |_| t = t ++ s; break :blk t; }`.
 
 ## Linux specifics
 - **[src]** `std.os.linux.inotify_init1(flags)`, `inotify_add_watch(fd, path: [*:0]const u8, mask)`,

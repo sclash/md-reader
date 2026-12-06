@@ -25,7 +25,7 @@ const Doc = struct {
         errdefer self.ia.deinit();
         self.sa = try core.BoundedArena.init(limits.ir_strings_bytes);
         errdefer self.sa.deinit();
-        const tree = try cmark.parse(&self.pa, source);
+        const tree = try cmark.parse(std.testing.io, &self.pa, source);
         self.doc = try bridge.build(&self.ia, &self.sa, source, tree);
     }
     fn deinit(self: *Doc) void {
@@ -92,7 +92,7 @@ test "debug html: escapes text and emits raw HTML blocks verbatim" {
     var sa = try core.BoundedArena.init(limits.ir_strings_bytes);
     defer sa.deinit();
     const src = "a < b & c\n\n<div class=\"x\">raw</div>\n";
-    const tree = try cmark.parse(&pa, src);
+    const tree = try cmark.parse(std.testing.io, &pa, src);
     var doc = try bridge.build(&ia, &sa, src, tree);
     defer doc.deinit();
     var buf: [4096]u8 = undefined;

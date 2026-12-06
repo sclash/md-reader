@@ -24,7 +24,7 @@ const TestDoc = struct {
         errdefer self.ir_arena.deinit();
         self.strings = try core.BoundedArena.init(limits.ir_strings_bytes);
         errdefer self.strings.deinit();
-        const tree = try cmark.parse(&self.parse_arena, source);
+        const tree = try cmark.parse(std.testing.io, &self.parse_arena, source);
         self.doc = try bridge.build(&self.ir_arena, &self.strings, source, tree);
     }
 
@@ -309,4 +309,132 @@ test "bridge: code under a del records its parent element (GitHub's `del code { 
         const first = td.doc.runs.get(p.run_start).style;
         try testing.expectEqual(case.code.strike_in_link, first.strike_in_link);
     }
+}
+
+// --- M2 review regressions: each input is the reviewer's probe ---
+
+/// The top-level block `n` (0-based) of a parsed document.
+fn topLevel(d: *const ir.Doc, n: u32) ir.Block {
+    var index = d.blocks.get(0).first_child;
+    for (0..n) |_| index = d.blocks.get(index).next_sibling;
+    return d.blocks.get(index);
+}
+
+test "bridge: a task item whose first child is a setext heading keeps the marker as text (GitHub)" {
+    var td: TestDoc = undefined;
+    try td.init("- [ ] Title\n  ---\n  more\n"); // asserted at bridge.zig:192 (M2 review)
+    defer td.deinit();
+    const d = &td.doc;
+    try testing.expectEqualSlices(ir.BlockKind, &.{ .document, .list, .item, .heading, .paragraph }, td.kinds());
+    // `<h2>[ ] Title</h2>` on GitHub: the marker is the heading's text; no checkbox anywhere.
+    const heading = d.blocks.get(3);
+    try testing.expectEqual(ir.RunKind.text, d.runs.get(heading.run_start).kind);
+    const marker = d.runs.get(heading.run_start);
+    try testing.expectEqualStrings("[ ] ", d.str(marker.text_start, marker.text_len));
+    for (d.runs.items(.kind)) |kind| try testing.expect(kind != .checkbox_checked and kind != .checkbox_unchecked);
+}
+
+test "bridge: list nesting past cmark's per-line cap (≈ 300 levels across lines) builds with exact depths" {
+    // cmark caps list nesting at 100 per line; tab-indented continuations stack it further. The
+    // depth used to be a scan of the whole stack per list (quadratic), overflowing u16 at 65 536;
+    // it now rides on the block stack and saturates (`+|`). This size guards the bookkeeping, not
+    // the overflow (65 536 levels need ≈ 2 GB of tabs) nor the old cost (M2 review re-probe).
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    for (0..6) |k| {
+        try source.appendNTimes(testing.allocator, '\t', k * 99 / 2);
+        for (0..99) |_| try source.appendSlice(testing.allocator, "- ");
+        try source.appendSlice(testing.allocator, "x\n");
+    }
+    var td: TestDoc = undefined;
+    try td.init(source.items);
+    defer td.deinit();
+    // Lists come in pre-order, and each one here nests in the one before: depths 0, 1, 2, …
+    for (td.doc.lists.items(.depth), 0..) |depth, i| try testing.expectEqual(@as(u16, @intCast(i)), depth);
+    try testing.expect(td.doc.lists.len >= 200);
+}
+
+test "bridge: a bare CR ends a line (offsets and keys follow the right block)" {
+    var a: TestDoc = undefined;
+    try a.init("a\r\rbbb\r");
+    defer a.deinit();
+    var b: TestDoc = undefined;
+    try b.init("a\r\rccc\r");
+    defer b.deinit();
+    const second_a = topLevel(&a.doc, 1);
+    try testing.expectEqual(@as(u32, 3), second_a.src_start);
+    try testing.expectEqual(@as(u32, 6), second_a.src_end);
+    try testing.expect(second_a.key != topLevel(&b.doc, 1).key);
+}
+
+test "bridge: offsets past NULs and invalid UTF-8 are raw bytes (cmark counts U+FFFD's 3)" {
+    var td: TestDoc = undefined;
+    try td.init("a\x00\x00\x00\x00\x00\x00\x00\x00b\n\nsecond\n\n| a\xff | b |\n|---|---|\n| \x00c | d |\n");
+    defer td.deinit();
+    const first = topLevel(&td.doc, 0);
+    try testing.expectEqual(@as(u32, 0), first.src_start);
+    try testing.expectEqual(@as(u32, 10), first.src_end);
+    const second = topLevel(&td.doc, 1);
+    try testing.expectEqualStrings("second", td.doc.source[second.src_start..second.src_end]);
+    // The cell after a NUL on its row: `d`, at its raw columns.
+    const table = topLevel(&td.doc, 2);
+    const body_row = td.doc.blocks.get(table.first_child).next_sibling;
+    const last_cell = td.doc.blocks.get(td.doc.blocks.get(td.doc.blocks.get(body_row).first_child).next_sibling);
+    try testing.expectEqualStrings(" d ", td.doc.source[last_cell.src_start..last_cell.src_end]);
+}
+
+test "bridge: a dirty source maps offsets in O(log n), and a sequence cut by the line's end swallows the rest of it as cmark does" {
+    // `\xF0` then `A` at a line's end: cmark's check sees the line only, so U+FFFD takes both bytes.
+    var td: TestDoc = undefined;
+    try td.init("ab\xF0A\n\nnext\n");
+    defer td.deinit();
+    const first = topLevel(&td.doc, 0);
+    try testing.expectEqual(@as(u32, 4), first.src_end);
+    try testing.expectEqualStrings("next", td.doc.source[topLevel(&td.doc, 1).src_start..topLevel(&td.doc, 1).src_end]);
+    // 3 000 nested quotes, one invalid byte later: offsets used to re-walk the line per block.
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    for (0..3000) |_| try source.appendSlice(testing.allocator, "> ");
+    try source.appendSlice(testing.allocator, "x\n\nend \xff\n");
+    var deep: TestDoc = undefined;
+    try deep.init(source.items);
+    defer deep.deinit();
+    const last = topLevel(&deep.doc, 1);
+    try testing.expectEqual(@as(u32, @intCast(source.items.len - 1)), last.src_end);
+}
+
+test "bridge: a NUL after a cut UTF-8 lead is U+FFFD before validation, as in cmark (M2 re-probe)" {
+    // cmark sees `ab F0 EF BF BD c`: F0 is invalid (EF is no continuation), the NUL's U+FFFD
+    // stays: 9 processed bytes for 5 raw ones.
+    var td: TestDoc = undefined;
+    try td.init("ab\xF0\x00c\n\nnext\n");
+    defer td.deinit();
+    const first = topLevel(&td.doc, 0);
+    try testing.expectEqual(@as(u32, 0), first.src_start);
+    try testing.expectEqual(@as(u32, 5), first.src_end);
+    const second = topLevel(&td.doc, 1);
+    try testing.expectEqualStrings("next", td.doc.source[second.src_start..second.src_end]);
+}
+
+test "bridge: an invalid 4-byte sequence is one 3-byte U+FFFD: processed shorter than raw (M2 re-probe)" {
+    for ([_][]const u8{ "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\xF5\x8F\x90\x8F" }) |bad| {
+        for ([_]bool{ true, false }) |at_line_start| {
+            var source: std.ArrayList(u8) = .empty;
+            defer source.deinit(testing.allocator);
+            try source.appendSlice(testing.allocator, "x\n\n");
+            if (!at_line_start) try source.appendSlice(testing.allocator, "ab");
+            try source.appendSlice(testing.allocator, bad);
+            try source.appendSlice(testing.allocator, "b\n\nnext\n");
+            var td: TestDoc = undefined;
+            try td.init(source.items);
+            defer td.deinit();
+            const second = topLevel(&td.doc, 1);
+            try testing.expectEqual(@as(u32, 3), second.src_start);
+            try testing.expectEqualStrings(source.items[3 .. std.mem.indexOfScalarPos(u8, source.items, 3, '\n').?], td.doc.source[second.src_start..second.src_end]);
+            try testing.expectEqualStrings("next", td.doc.source[topLevel(&td.doc, 2).src_start..topLevel(&td.doc, 2).src_end]);
+        }
+    }
+    var lone: TestDoc = undefined;
+    try lone.init("\xF5\x8F\x90\x8F"); // the reviewer's minimal fuzz input
+    defer lone.deinit();
 }

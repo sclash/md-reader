@@ -26,7 +26,7 @@ const Doc = struct {
         errdefer self.ia.deinit();
         self.sa = try core.BoundedArena.init(limits.ir_strings_bytes);
         errdefer self.sa.deinit();
-        const tree = try cmark.parse(&self.pa, source);
+        const tree = try cmark.parse(std.testing.io, &self.pa, source);
         self.doc = try bridge.build(&self.ia, &self.sa, source, tree);
     }
     fn deinit(self: *Doc) void {
@@ -254,4 +254,18 @@ test "alertKind: exact marker, any case" {
     try testing.expect(passes.alertKind("[NOTE]") == null);
     try testing.expect(passes.alertKind("[!]") == null);
     try testing.expect(passes.alertKind("[!NOTE] x") == null);
+}
+
+test "footnotes: the section's key changes when references reorder its definitions (M2 review)" {
+    const tail = "\n\n[^a]: AAA\n[^b]: BBB\n";
+    var keys: [2]u64 = undefined;
+    for ([_][]const u8{ "x[^a] y[^b]" ++ tail, "x[^b] y[^a]" ++ tail }, &keys) |source, *key| {
+        var d: Doc = undefined;
+        try d.init(source);
+        defer d.deinit();
+        const kinds = d.doc.blocks.items(.kind);
+        const section = std.mem.indexOfScalar(ir.BlockKind, kinds, .footnotes).?;
+        key.* = d.doc.blocks.items(.key)[section];
+    }
+    try testing.expect(keys[0] != keys[1]);
 }

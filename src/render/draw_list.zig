@@ -81,6 +81,9 @@ pub const DrawList = struct {
     len: u32 = 0,
     /// Pushes refused since the last `reset` because the list was full.
     dropped: u32 = 0,
+    /// Clip changes refused since the last `reset` because every segment was taken (each scroll
+    /// container in view takes one: ≈ 1 000 code blocks in one headless render, M2 review).
+    segments_dropped: u32 = 0,
     segments: []Segment,
     segment_len: u32 = 0,
     /// The clip of the instances pushed from here on.
@@ -105,6 +108,7 @@ pub const DrawList = struct {
     pub fn reset(list: *DrawList) void {
         list.len = 0;
         list.dropped = 0;
+        list.segments_dropped = 0;
         list.segment_len = 0;
         list.clip = null;
     }
@@ -117,7 +121,7 @@ pub const DrawList = struct {
         if (std.meta.eql(clip, list.clip)) return;
         if (list.len > list.segmentStart()) {
             if (list.segment_len + 1 >= list.segments.len) {
-                list.dropped += 1;
+                list.segments_dropped += 1;
                 return error.DrawListFull;
             }
             list.segments[list.segment_len] = .{ .end = list.len, .clip = list.clip };
@@ -235,7 +239,8 @@ test "DrawList: a full segment list refuses a new clip and keeps one segment for
     try list.setClip(box);
     try list.rect(0, 0, 1, 1, ink, .{});
     try std.testing.expectError(error.DrawListFull, list.setClip(null));
-    try std.testing.expectEqual(@as(u32, 1), list.dropped);
+    try std.testing.expectEqual(@as(u32, 1), list.segments_dropped);
+    try std.testing.expectEqual(@as(u32, 0), list.dropped); // quads and segments are reported apart
     try std.testing.expectEqual(@as(?ClipRect, box), list.clip);
     const done = list.finish();
     try std.testing.expectEqual(@as(usize, 2), done.len);

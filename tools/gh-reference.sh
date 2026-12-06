@@ -6,7 +6,8 @@
 #
 # GitHub's HTML comes from `gh api markdown` (mode gfm) and is cached next to the fixtures in
 # tests/reference/<name>.gh.html, so references are reproducible offline and a change on GitHub's
-# side shows up as a diff; --refresh fetches it again. The page wraps it in the pinned
+# side shows up as a diff; --refresh fetches it again. <name>.gh.sha256 holds the hash of the
+# Markdown that was sent: an edited fixture is fetched again on its own (M2 review). The page wraps it in the pinned
 # github-markdown-css (build.zig.zon, extracted by zig into zig-pkg/) plus the GitHub.com overrides
 # of ADR-025, inside the `.markdown-body` wrapper of the stylesheet's readme (980 px max, 45 px
 # padding, 15 px below 768 px). --inject appends a script (tools/chrome-boxes.sh uses it).
@@ -35,31 +36,35 @@ esac
 css=$(ls "$root"/zig-pkg/*/github-markdown-"$theme".css 2>/dev/null | head -n1)
 [ -n "$css" ] || { echo "pinned CSS not found under zig-pkg/: run zig build once" >&2; exit 1; }
 cache="$root/tests/reference/$(basename "$md" .md).gh.html"
-if [ "$refresh" = 1 ] || [ ! -f "$cache" ]; then
-  mkdir -p "$(dirname "$cache")"
-  # Only mode=gfm has task lists, alerts and GitHub's footnotes markup, but it is the comment
-  # renderer: every soft break becomes <br>. A README renders soft breaks as spaces. So each real
-  # hard break (2+ trailing spaces or a trailing backslash, before a non-blank line, outside fences,
-  # not on a heading or table row) is first rewritten as a literal <br>; then every <br> GitHub puts
-  # at a line end is a soft break and goes back to a newline. Fixtures must stay inside that rule.
-  awk '
-    function flush(next_line,   l) {
-      l = held
-      if (!in_fence && l !~ /^ {0,3}(#|\|)/ && next_line !~ /^[ >]*$/ && (l ~ /  +$/ || l ~ /[^\\]\\$/)) {
-        sub(/( +|\\)$/, "<br>", l)
-      }
-      print l
+mkdir -p "$(dirname "$cache")"
+sent=$(mktemp)
+trap 'rm -f "$sent"' EXIT
+# Only mode=gfm has task lists, alerts and GitHub's footnotes markup, but it is the comment
+# renderer: every soft break becomes <br>. A README renders soft breaks as spaces. So each real
+# hard break (2+ trailing spaces or a trailing backslash, before a non-blank line, outside fences,
+# not on a heading or table row) is first rewritten as a literal <br>; then every <br> GitHub puts
+# at a line end is a soft break and goes back to a newline. Fixtures must stay inside that rule.
+awk '
+  function flush(next_line,   l) {
+    l = held
+    if (!in_fence && l !~ /^ {0,3}(#|\|)/ && next_line !~ /^[ >]*$/ && (l ~ /  +$/ || l ~ /[^\\]\\$/)) {
+      sub(/( +|\\)$/, "<br>", l)
     }
-    {
-      if (NR > 1) flush($0)
-      if (match(held, /^ {0,3}(```+|~~~+)/)) in_fence = !in_fence
-      held = $0
-    }
-    END { if (NR > 0) flush("") }
-  ' "$md" > "$cache.md"
-  gh api markdown -f mode=gfm -F text=@"$cache.md" | sed -e 's/<br>$//' > "$cache.tmp"
-  rm "$cache.md"
+    print l
+  }
+  {
+    if (NR > 1) flush($0)
+    if (match(held, /^ {0,3}(```+|~~~+)/)) in_fence = !in_fence
+    held = $0
+  }
+  END { if (NR > 0) flush("") }
+' "$md" > "$sent"
+hash=$(sha256sum < "$sent" | cut -d' ' -f1)
+stamp="${cache%.html}.sha256"
+if [ "$refresh" = 1 ] || [ ! -f "$cache" ] || [ "$(cat "$stamp" 2>/dev/null)" != "$hash" ]; then
+  gh api markdown -f mode=gfm -F text=@"$sent" | sed -e 's/<br>$//' > "$cache.tmp"
   mv "$cache.tmp" "$cache"
+  printf '%s\n' "$hash" > "$stamp"
 fi
 cat <<EOF
 <!doctype html>

@@ -7,7 +7,12 @@
 //!
 //! Memory model (ADR-023): `cmark_mem` carries no context pointer, so its three callbacks read
 //! the arena from a thread-local set for the duration of each allocating call (`enter`/`leave`).
-//! One parse per thread at a time; the scheduler may run parses on different threads in parallel.
+//! One parse per thread at a time, and **one parse per process at a time**: cmark-gfm's inline
+//! parser writes the process-global `SPECIAL_CHARS`/`SKIP_CHARS` tables (inlines.c, through
+//! `cmark_manage_extensions_special_characters`, called by `process_inlines` before and after
+//! each parse), so two parses on different threads corrupt each other's inlines (measured by
+//! the M2 review: 6 482 of 12 000 parses wrong with 4 threads). `parse` holds `parse_mutex`
+//! (≈ 1.3 ms for a 57 KB README); the bridge, layout and shaping still run in parallel.
 //! Every block carries a 16-byte header holding its size, because `realloc(ptr, new)` gets no old
 //! size: it allocates fresh, copies, and leaves the old block dead (the arena reclaims on reset).
 //! `free` is a no-op. `calloc` zeroes. Blocks are 16-aligned (≥ max_align_t).
@@ -17,9 +22,12 @@
 //!   through the calloc result; `cmark_strbuf_grow` through the realloc result). Returning null
 //!   mid-parse would crash, so an exhausted arena `longjmp`s back to `parse`, which returns
 //!   `error.ArenaCapacity` — the explicit "document too complex" limit (ADR-023). This is safe
-//!   because every mutable state a parse touches lives in the arena (parser, nodes, buffers,
-//!   maps, extension per-parse data); the global registry is written only by
-//!   `registerExtensions`, before any parse. `limits.parse_arena_bytes` is sized for realistic
+//!   because every other mutable state a parse touches lives in the arena (parser, nodes,
+//!   buffers, maps, extension per-parse data); the global registry is written only by
+//!   `registerExtensions`, before any parse. A jump during inline parsing skips cmark's removal
+//!   of the extensions' special characters (`~`, `:`, `w`) from the global tables; every parse
+//!   attaches the same extensions and adds them again, so the leftover entries are the ones the
+//!   next parse sets anyway. `limits.parse_arena_bytes` is sized for realistic
 //!   documents (the bench probes measure the expansion); pathological ones hit the limit
 //!   cleanly instead of committing gigabytes. Every allocating cmark call (`parse`,
 //!   `Iterator.init`) runs under a jump scope; the callbacks return null only when no scope is
@@ -69,6 +77,15 @@ pub extern "c" fn setjmp(env: *JmpBuf) c_int;
 extern "c" fn longjmp(env: *JmpBuf, val: c_int) noreturn;
 
 threadlocal var current_jmp: ?*JmpBuf = null;
+
+/// The getters that may allocate run only where an exhausted arena has somewhere to jump.
+fn assertAllocScope() void {
+    assert(current_arena != null and current_jmp != null);
+}
+
+/// Serialises `parse` across threads: cmark-gfm's inline tables are process-global (see the
+/// header). The one deliberate global in this module; it guards C state, not ours.
+var parse_mutex: std.Io.Mutex = .init;
 
 /// One jump scope per allocating cmark call: an exhausted arena jumps back to the `setjmp`
 /// in the caller's own frame. `arm`/`end` only manage the thread-local; **setjmp must be
@@ -154,7 +171,9 @@ fn allocBlock(size_bytes: usize, zero: bool) ?[*]u8 {
 // --- node tree ----------------------------------------------------------------------------
 
 /// A node in the parsed tree. Borrows the parse arena: valid until the arena is reset.
-/// Accessors are pure (no allocation); the allocating calls take the arena explicitly.
+/// Most accessors are pure; `literal`, `url`, `title` and the footnote label may allocate a
+/// null-terminated copy through the arena (`cmark_chunk_to_cstr`), so they must run inside
+/// `enter`/`leave` and a jump scope (asserted).
 pub const Node = struct {
     raw: *c.cmark_node,
 
@@ -209,6 +228,7 @@ pub const Node = struct {
     /// The node's literal content (text, code, HTML, fence info is separate), or null for
     /// non-leaf nodes. Valid UTF-8 (VALIDATE_UTF8). Borrows the arena.
     pub fn literal(self: Node) ?[]const u8 {
+        assertAllocScope(); // may allocate (`cmark_chunk_to_cstr`)
         const ptr = c.cmark_node_get_literal(self.raw) orelse return null;
         return std.mem.span(ptr);
     }
@@ -266,12 +286,14 @@ pub const Node = struct {
 
     /// Link/image node: the (resolved, unescaped) destination. Borrows the arena.
     pub fn url(self: Node) []const u8 {
+        assertAllocScope(); // may allocate (`cmark_chunk_to_cstr`)
         const ptr = c.cmark_node_get_url(self.raw) orelse return "";
         return std.mem.span(ptr);
     }
 
     /// Link/image node: the title, or empty. Borrows the arena.
     pub fn title(self: Node) []const u8 {
+        assertAllocScope(); // may allocate (`cmark_chunk_to_cstr`)
         const ptr = c.cmark_node_get_title(self.raw) orelse return "";
         return std.mem.span(ptr);
     }
@@ -279,6 +301,7 @@ pub const Node = struct {
     /// Code-block node: the fence info string (empty for indented code). Borrows the arena.
     pub fn fenceInfo(self: Node) []const u8 {
         assert(self.kind() == .code_block);
+        assertAllocScope(); // `cmark_chunk_to_cstr` too (the info chunk is owned today, so it doesn't allocate)
         const ptr = c.cmark_node_get_fence_info(self.raw) orelse return "";
         return std.mem.span(ptr);
     }
@@ -425,9 +448,11 @@ pub const Iterator = struct {
 /// means the document is too complex for `limits.parse_arena_bytes` (the fault model): show
 /// it to the user; the arena is left as-is and reusable. Register extensions once at startup
 /// before calling this from workers (`registerExtensions`).
-pub fn parse(arena: *BoundedArena, source: []const u8) error{ArenaCapacity}!Tree {
+pub fn parse(io: std.Io, arena: *BoundedArena, source: []const u8) error{ArenaCapacity}!Tree {
     assert(source.len <= limits.doc_bytes_max); // the loader refuses larger files
     registerExtensions(); // idempotent; startup has usually done it already
+    parse_mutex.lockUncancelable(io);
+    defer parse_mutex.unlock(io); // after `scope.end` and `leave` (defers run in reverse)
     enter(arena);
     defer leave();
     var scope: JmpScope = .{};
@@ -545,7 +570,7 @@ test "parse: GFM extensions produce their node types" {
         \\
         \\[^1]: the note
     ;
-    const tree = try parse(&arena, source);
+    const tree = try parse(testing.io, &arena, source);
     var counts = std.EnumArray(Kind, u32).initFill(0);
     var iter = try tree.iterator();
     defer iter.deinit();
@@ -589,9 +614,16 @@ test "parse: GFM extensions produce their node types" {
 test "parse: sourcepos is set on blocks, literals are valid UTF-8 even on malformed input" {
     var arena = try BoundedArena.init(1 << 20);
     defer arena.deinit();
-    const tree = try parse(&arena, "first paragraph\n\nsecond \xFF\xFE paragraph\n");
+    const tree = try parse(testing.io, &arena, "first paragraph\n\nsecond \xFF\xFE paragraph\n");
     var iter = try tree.iterator();
     defer iter.deinit();
+    // `literal` may allocate: the walk runs in an arena + jump scope, as the bridge's does.
+    enter(&arena);
+    defer leave();
+    var scope: JmpScope = .{};
+    scope.arm();
+    defer scope.end();
+    if (setjmp(&scope.env) != 0) return error.ArenaCapacity;
     var paragraphs: u32 = 0;
     while (iter.next()) |step| {
         if (step.event != .enter) continue;
@@ -612,6 +644,40 @@ test "parse: sourcepos is set on blocks, literals are valid UTF-8 even on malfor
     try testing.expect(std.mem.indexOf(u8, text.literal().?, "\u{FFFD}") != null);
 }
 
+test "parse: parallel parses don't corrupt each other (cmark's global inline tables)" {
+    // M2 review: without `parse_mutex`, 4 threads got 6 482 of 12 000 parses wrong.
+    registerExtensions(); // before the threads (cmark's registry isn't thread-safe)
+    const line = "a ~~b~~ c ~~d~~ e ~~f~~ g ~~h~~\n";
+    const source = comptime blk: { // one paragraph, 160 strikethroughs (`**` is gone in 0.17)
+        var text: []const u8 = "";
+        for (0..40) |_| text = text ++ line;
+        break :blk text;
+    };
+    const Racer = struct {
+        wrong: u32 = 0,
+        fn run(racer: *@This()) void {
+            var arena = BoundedArena.init(1 << 20) catch return;
+            defer arena.deinit();
+            for (0..200) |_| {
+                arena.reset(0);
+                const tree = parse(testing.io, &arena, source) catch return;
+                var iter = tree.iterator() catch return;
+                defer iter.deinit();
+                var count: u32 = 0;
+                while (iter.next()) |step| {
+                    if (step.event == .enter and step.node.kind() == .strikethrough) count += 1;
+                }
+                if (count != 160) racer.wrong += 1;
+            }
+        }
+    };
+    var racers: [4]Racer = @splat(.{});
+    var threads: [4]std.Thread = undefined;
+    for (&threads, &racers) |*t, *r| t.* = try std.Thread.spawn(.{}, Racer.run, .{r});
+    for (threads) |t| t.join();
+    for (racers) |r| try testing.expectEqual(@as(u32, 0), r.wrong);
+}
+
 test "parse: deep nesting walks without recursion limits" {
     var arena = try BoundedArena.init(8 << 20);
     defer arena.deinit();
@@ -625,7 +691,7 @@ test "parse: deep nesting walks without recursion limits" {
     }
     source[depth * 2] = 'x';
     source[depth * 2 + 1] = '\n';
-    const tree = try parse(&arena, source);
+    const tree = try parse(testing.io, &arena, source);
     var iter = try tree.iterator();
     defer iter.deinit();
     var quotes: u32 = 0;
@@ -645,18 +711,18 @@ test "parse: arena exhaustion is a clean error, not a crash (longjmp fault model
     defer testing.allocator.free(source);
     const unit = "a\n\n";
     for (0..source.len / unit.len) |i| @memcpy(source[i * unit.len ..][0..unit.len], unit);
-    try testing.expectError(error.ArenaCapacity, parse(&arena, source));
+    try testing.expectError(error.ArenaCapacity, parse(testing.io, &arena, source));
     // The thread-local is cleared: a fresh parse on a big arena still works afterwards.
     var big = try BoundedArena.init(64 << 20);
     defer big.deinit();
-    const tree = try parse(&big, "# still works\n");
+    const tree = try parse(testing.io, &big, "# still works\n");
     try testing.expectEqual(Kind.heading, tree.root.firstChild().?.kind());
 }
 
 test "iterator: exhaustion on a spent arena is a clean error" {
     var arena = try BoundedArena.init(std.heap.pageSize());
     defer arena.deinit();
-    const tree = try parse(&arena, "x\n");
+    const tree = try parse(testing.io, &arena, "x\n");
     _ = try arena.alloc(arena.capacityBytes() - arena.usedBytes(), .@"1"); // spend the rest
     try testing.expectError(error.ArenaCapacity, tree.iterator());
 }
@@ -664,12 +730,12 @@ test "iterator: exhaustion on a spent arena is a clean error" {
 test "parse: two parses reuse the arena after reset" {
     var arena = try BoundedArena.init(1 << 20);
     defer arena.deinit();
-    const first = try parse(&arena, "# one\n");
+    const first = try parse(testing.io, &arena, "# one\n");
     const first_used = arena.usedBytes();
     try testing.expect(first_used > 0);
     try testing.expectEqual(@as(u8, 1), first.root.firstChild().?.headingLevel());
     arena.reset(std.math.maxInt(usize));
-    const second = try parse(&arena, "## two\n");
+    const second = try parse(testing.io, &arena, "## two\n");
     try testing.expectEqual(@as(u8, 2), second.root.firstChild().?.headingLevel());
     // Warm pages: the second parse costs no new commits (used stays in the same ballpark).
     try testing.expect(arena.usedBytes() <= first_used * 2);

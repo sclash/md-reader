@@ -158,11 +158,15 @@ pub fn build(b: *std.Build) void {
     atlas_dump_run.has_side_effects = true;
     b.step("atlas-dump", "Rasterise a paragraph and dump the glyph atlases as PNG (dev-only)").dependOn(&atlas_dump_run.step);
 
+    // The dump tools are how hostile inputs get probed: their modules keep safety checks on
+    // (ReleaseFast's hid a layout panic from the M2 review's probes).
+    const safe = createModules(b, target, .ReleaseSafe, null, shaders, gemoji);
+
     // zig build ir-dump -- <file.md> [--html]: dev-only IR text dump / debug HTML of the bridge.
     const ir_dump_tool = addTool(b, "ir-dump", "tools/ir_dump.zig", .ReleaseSafe, &.{
-        .{ .name = "core", .module = fast.core },
-        .{ .name = "limits", .module = fast.limits },
-        .{ .name = "md", .module = fast.md },
+        .{ .name = "core", .module = safe.core },
+        .{ .name = "limits", .module = safe.limits },
+        .{ .name = "md", .module = safe.md },
     });
     const ir_dump_run = b.addRunArtifact(ir_dump_tool);
     ir_dump_run.addPassthruArgs();
@@ -173,9 +177,9 @@ pub fn build(b: *std.Build) void {
     // zig build layout-dump -- <file.md> [--width 900] [--scale 1]: dev-only, our boxes in the
     // format of tools/chrome-boxes.sh, to diff against Chromium's.
     const layout_dump_tool = addTool(b, "layout-dump", "tools/layout_dump.zig", .ReleaseSafe, &.{
-        .{ .name = "limits", .module = fast.limits },
-        .{ .name = "layout", .module = fast.layout },
-        .{ .name = "app", .module = fast.app },
+        .{ .name = "limits", .module = safe.limits },
+        .{ .name = "layout", .module = safe.layout },
+        .{ .name = "app", .module = safe.app },
     });
     const layout_dump_run = b.addRunArtifact(layout_dump_tool);
     layout_dump_run.addPassthruArgs();

@@ -91,10 +91,17 @@ pub const Viewport = struct {
 pub const Shortfall = struct {
     /// Glyphs left out because an atlas page was full of this frame's glyphs.
     glyphs_skipped: u32 = 0,
-    draw_list_full: bool = false,
+    /// The draw list ran out of quads (`limits.draw_instances_max`) or of clip segments
+    /// (`limits.draw_segments_max`): the rest of the frame is not drawn.
+    instances_full: bool = false,
+    segments_full: bool = false,
+
+    pub fn any(shortfall: Shortfall) bool {
+        return shortfall.glyphs_skipped > 0 or shortfall.instances_full or shortfall.segments_full;
+    }
 };
 
-const dirty_rects_max = limits.glyph_atlas_px / 4;
+const dirty_rects_max = limits.atlas_dirty_rects_max;
 
 pub const DocumentView = struct {
     /// cmark's tree for one parse; reset once the bridge has copied it into the IR.
@@ -116,7 +123,7 @@ pub const DocumentView = struct {
     pub const InitError = core.BoundedArena.InitError || error{ ArenaCapacity, DocumentTooComplex, OutOfMemory };
 
     /// Parses `source` (which must outlive the view) into the IR and reserves its layout, in place.
-    pub fn init(view: *DocumentView, source: []const u8) InitError!void {
+    pub fn init(view: *DocumentView, io: std.Io, source: []const u8) InitError!void {
         view.* = .{ .parse_arena = undefined, .ir_arena = undefined, .strings = undefined, .doc = undefined, .document = undefined };
         view.parse_arena = try .init(limits.parse_arena_bytes);
         errdefer view.parse_arena.deinit();
@@ -127,7 +134,7 @@ pub const DocumentView = struct {
         // Idempotent; cmark's registry isn't thread-safe, and this is the only parsing thread until
         // M3's workers (which must register before they start).
         md.cmark.registerExtensions();
-        const tree = try md.cmark.parse(&view.parse_arena, source);
+        const tree = try md.cmark.parse(io, &view.parse_arena, source);
         view.doc = try md.bridge.build(&view.ir_arena, &view.strings, source, tree);
         errdefer view.doc.deinit();
         // The IR copied what it needs: cmark's tree goes, and its pages go back to the OS.
@@ -161,6 +168,9 @@ pub const DocumentView = struct {
                 }),
                 error.ShapeFailed, error.TooManyGlyphs => |other| return other,
             };
+            if (view.document.too_wide_count > 0) log.warn("{d} tables or code blocks are wider than {d} px: they are cut at that width", .{
+                view.document.too_wide_count, limits.layout_height_px_max,
+            });
             view.laid_width_px = width_px;
             view.laid_scale = scale;
         }
@@ -209,7 +219,8 @@ pub const DocumentView = struct {
         const colors = paletteOf(viewport.scheme);
         const origin_y_64 = view.page.padding_64 - viewport.scroll_px * 64;
         shortfall.glyphs_skipped = render.block_draw.drawDocument(target, &view.document, view.page.content_x_64, origin_y_64, &colors) catch blk: {
-            shortfall.draw_list_full = true;
+            shortfall.segments_full = list.segments_dropped > 0;
+            shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;
         };
     }
@@ -242,7 +253,7 @@ test "the page height covers the laid-out blocks and the wrapper's padding" {
     try system.init();
     defer system.deinit();
     var view: DocumentView = undefined;
-    try view.init("one\n\ntwo\n\nthree");
+    try view.init(std.testing.io, "one\n\ntwo\n\nthree");
     defer view.deinit();
     // Three 24 px paragraphs with 16 px between them, 45 px of padding above and below.
     try std.testing.expectEqual(@as(u32, 45 + 3 * 24 + 2 * 16 + 45), try view.ensureLayout(&system, 900, 1));

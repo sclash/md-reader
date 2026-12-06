@@ -113,6 +113,9 @@ const ColdStart = struct {
         }
         var totals_ms: [cold_start_runs]f64 = undefined;
         for (&totals_ms) |*total_ms| {
+            // mdr's `total` then starts here: spawn, exec and dynamic loading count (M2 review).
+            const spawn = std.Io.Timestamp.now(cold_start.io, .awake);
+            try environ.put("MDR_BENCH_SPAWN_NS", try std.fmt.allocPrint(cold_start.arena, "{d}", .{spawn.nanoseconds}));
             const result = std.process.run(cold_start.arena, cold_start.io, .{
                 .argv = &.{ cold_start.mdr_path, "--first-frame-and-exit", cold_start.document_path },
                 .environ_map = &environ,

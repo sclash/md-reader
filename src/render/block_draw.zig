@@ -141,10 +141,15 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
         if (top_64 >= bottom_64) break;
         // A table's rects are clipped to its box: one draw segment for the run of them.
         var rect_clip: u32 = layout.document.Text.no_clip;
+        var clip_x0: i32 = std.math.minInt(i32);
+        var clip_x1: i32 = std.math.maxInt(i32);
         for (document.rects[laid.rect_start..laid.rect_end]) |rect| {
             assert(@intFromEnum(rect.fill) < colors.len);
             if (rect.clip != rect_clip) {
-                try target.list.setClip(if (rect.clip == layout.document.Text.no_clip) null else snapClip(document.clips[rect.clip], origin_x_64, top_64));
+                const clip: ?draw_list.ClipRect = if (rect.clip == layout.document.Text.no_clip) null else snapClip(document.clips[rect.clip], origin_x_64, top_64);
+                try target.list.setClip(clip);
+                clip_x0 = if (clip) |c| c.x_px else std.math.minInt(i32);
+                clip_x1 = if (clip) |c| c.x_px + c.width_px else std.math.maxInt(i32);
                 rect_clip = rect.clip;
             }
             const x0 = roundDiv64(origin_x_64 + rect.x_64);
@@ -153,6 +158,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             const x1 = roundDiv64(origin_x_64 + rect.x_64 + rect.width_64);
             const y1 = roundDiv64(y_64 + rect.height_64);
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
+            if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
             switch (rect.shape) {
                 .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), colors[@intFromEnum(rect.fill)], .{
                     .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
@@ -190,8 +196,14 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
         for (laid.text_start..laid.text_end) |text_index| {
             const t = document.texts[text_index];
             const clipped = t.clip != layout.document.Text.no_clip;
-            if (clipped) try target.list.setClip(snapClip(document.clips[t.clip], origin_x_64, top_64));
-            skipped += try text_draw.drawParagraph(target, document.paragraph(@intCast(text_index)), origin_x_64 + t.x_64, top_64 + t.y_64, colors);
+            var text_target = target;
+            if (clipped) {
+                const clip = snapClip(document.clips[t.clip], origin_x_64, top_64);
+                try target.list.setClip(clip);
+                text_target.x_min_px = clip.x_px;
+                text_target.x_max_px = clip.x_px + clip.width_px;
+            }
+            skipped += try text_draw.drawParagraph(text_target, document.paragraph(@intCast(text_index)), origin_x_64 + t.x_64, top_64 + t.y_64, colors);
             if (clipped) try target.list.setClip(null);
         }
     }

@@ -58,7 +58,7 @@ const Parsed = struct {
         p.ir_arena = try .init(64 * 1024 * 1024);
         p.strings = try .init(16 * 1024 * 1024);
         md.cmark.registerExtensions();
-        p.doc = try md.bridge.build(&p.ir_arena, &p.strings, source, try md.cmark.parse(&p.parse_arena, source));
+        p.doc = try md.bridge.build(&p.ir_arena, &p.strings, source, try md.cmark.parse(std.testing.io, &p.parse_arena, source));
     }
 
     fn deinit(p: *Parsed) void {
@@ -234,4 +234,71 @@ test "m1-mixed-scripts: Hangul, kana and emoji lines match Chromium's at 1×, 1.
 
 test "m2-fallback: fallback faces advance by whole pixels at every scale, hinted for TrueType, rounded linear for CFF" {
     try expectFixture("m2-fallback", null);
+}
+
+// --- M2 review regressions: each input is the reviewer's probe ---
+
+/// Lays `source` out at `width_px` and `scale` in a fresh document; returns it for inspection.
+fn layOut(f: *Fixture, parsed: *Parsed, source: []const u8, width_px: u32, scale: f32) !layout.Document {
+    try parsed.init(source);
+    errdefer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    errdefer document.deinit();
+    const page: layout.Page = .init(width_px, scale);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, scale);
+    return document;
+}
+
+test "footnotes ending in a heading or code block: each takes a marker, its text and a back-link line" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // 4 such footnotes overflowed `texts` (sized one per block): a panic, or memory corruption
+    // in ReleaseSmall.
+    for ([_][]const u8{ "# h", "```\n    code\n    ```" }) |last_child| { // continuation lines indented into the footnote
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(testing.allocator);
+        try source.appendSlice(testing.allocator, "a[^1][^2][^3][^4][^5][^6]\n");
+        for (1..7) |n| try source.print(testing.allocator, "\n[^{d}]: {s}\n", .{ n, last_child });
+        var parsed: Parsed = undefined;
+        var document = try layOut(&f, &parsed, source.items, 900, 1);
+        defer parsed.deinit();
+        defer document.deinit();
+        try testing.expect(document.counts.texts <= document.texts.len);
+        try testing.expectEqual(@as(u32, 1 + 3 * 6), document.counts.texts);
+    }
+}
+
+test "a table column of zero-width text lays out (content width ≥ 1 px)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "| &shy; |\n|---|\n", "| &#8203; |\n|---|\n", "| \u{2060} |\n|---|\n" }) |source| {
+        var parsed: Parsed = undefined;
+        var document = try layOut(&f, &parsed, source, 900, 1);
+        defer parsed.deinit();
+        defer document.deinit();
+        try testing.expectEqual(@as(u32, 1), document.laid_count);
+    }
+}
+
+test "a table or code line wider than the layout limit is cut, counted, and the rest laid out" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    // At 4×, 300 000 body `W` (≈ 58 px each) pass 2^24 px: a cell's max-content line overflowed an i32,
+    // and a grid past the limit reported "too tall" and dropped what followed (M2 review).
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "before\n\n| a |\n|---|\n| ");
+    try source.appendNTimes(testing.allocator, 'W', 300_000);
+    try source.appendSlice(testing.allocator, " |\n\n```\n");
+    try source.appendNTimes(testing.allocator, 'W', 600_000); // monospace: ≈ 33 px each at 4×
+    try source.appendSlice(testing.allocator, "\n```\n\nafter\n");
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, source.items, 900, 4);
+    defer parsed.deinit();
+    defer document.deinit();
+    try testing.expectEqual(@as(u32, 4), document.laid_count);
+    try testing.expectEqual(@as(u32, 2), document.too_wide_count);
 }

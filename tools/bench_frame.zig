@@ -49,16 +49,37 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     var outcome: Outcome = .ok;
     for (scales) |scale| {
         var scene: Scene = undefined;
-        try scene.init(source, scale);
+        try scene.init(io, source, scale);
         defer scene.deinit();
         try firstFrame(io, out, gpu, offscreen, &renderer, &scene, "document");
-        if (try scroll(io, out, gpu, offscreen, &renderer, &scene) == .over_budget) outcome = .over_budget;
+        if (try scroll(io, out, gpu, offscreen, &renderer, &scene, "document") == .over_budget) outcome = .over_budget;
+    }
+    // A code block 2 000 characters wide: its lines run far past the clip, which must cull them
+    // sideways (before, every glyph was pushed and scissored: p99 9.5 ms, M2 review).
+    const wide = try wideCodeSource(arena);
+    for (scales) |scale| {
+        var scene: Scene = undefined;
+        try scene.init(io, wide, scale);
+        defer scene.deinit();
+        if (try scroll(io, out, gpu, offscreen, &renderer, &scene, "wide code") == .over_budget) outcome = .over_budget;
     }
     var cjk: Scene = undefined;
-    try cjk.init(try cjkSource(arena), 1);
+    try cjk.init(io, try cjkSource(arena), 1);
     defer cjk.deinit();
     try firstFrame(io, out, gpu, offscreen, &renderer, &cjk, "CJK screen");
     return outcome;
+}
+
+/// A fenced code block of 120 lines of 2 000 characters (240 KB).
+fn wideCodeSource(arena: std.mem.Allocator) ![]const u8 {
+    var source: std.ArrayList(u8) = .empty;
+    try source.appendSlice(arena, "```\n");
+    for (0..120) |line| {
+        for (0..2000) |column| try source.append(arena, "abcdefghijklmnopqrstuvwxyz0123456789"[(line + column) % 36]);
+        try source.append(arena, '\n');
+    }
+    try source.appendSlice(arena, "```\n");
+    return source.items;
 }
 
 /// `cjk_glyphs` consecutive ideographs as one paragraph (each one is a break opportunity).
@@ -81,12 +102,12 @@ const Scene = struct {
     scale: f32,
     scroll_max_px: i32,
 
-    fn init(scene: *Scene, source: []const u8, scale: f32) !void {
+    fn init(scene: *Scene, io: std.Io, source: []const u8, scale: f32) !void {
         scene.counting = .init(std.heap.page_allocator);
         scene.scale = scale;
         try scene.system.init();
         errdefer scene.system.deinit();
-        try scene.view.init(source);
+        try scene.view.init(io, source);
         errdefer scene.view.deinit();
         scene.list = try .init(scene.counting.allocator());
         errdefer scene.list.deinit(scene.counting.allocator());
@@ -110,7 +131,7 @@ const Scene = struct {
             .scroll_px = scroll_px,
         }, &shortfall);
         // A 4K screen of the README or of 4 000 ideographs fits; a ReleaseFast assert wouldn't check it.
-        if (shortfall.glyphs_skipped != 0 or shortfall.draw_list_full) @panic("bench: the frame didn't fit the atlas or the draw list");
+        if (shortfall.any()) @panic("bench: the frame didn't fit the atlas or the draw list");
         return frame;
     }
 
@@ -145,7 +166,7 @@ fn firstFrame(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu
 }
 
 /// Scrolls through the document; returns whether the 99th percentile stayed within the budget.
-fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene) !Outcome {
+fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8) !Outcome {
     var build_ns: [pass_count * frames_per_pass]u64 = undefined;
     var submit_ns: [pass_count * frames_per_pass]u64 = undefined;
     var total_ns: [pass_count * frames_per_pass]u64 = undefined;
@@ -175,9 +196,10 @@ fn scroll(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Off
         @intFromBool(!std.meta.eql(footprint_after, footprint_before));
     const p99_ms = nsToMs(percentile(&total_ns, 99));
     const ok = p99_ms <= frame_cpu_ms_max and allocations == 0;
-    try out.print("  document {d}×, scrolling: frame CPU p50 {d:.2} ms, p99 {d:.2} ms, max {d:.2} ms " ++
+    try out.print("  {s} {d}×, scrolling: frame CPU p50 {d:.2} ms, p99 {d:.2} ms, max {d:.2} ms " ++
         "(build p50 {d:.2} / p99 {d:.2}, submit p50 {d:.2} / p99 {d:.2}); ≤ {d} quads, " ++
         "{d} glyphs rasterised on the way, {d} allocations; budget {d} ms {s}\n", .{
+        label,
         scene.scale,
         nsToMs(percentile(&total_ns, 50)),
         p99_ms,

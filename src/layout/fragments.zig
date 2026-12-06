@@ -68,6 +68,7 @@ pub const Error = error{TooManyGlyphs};
 pub fn emit(ctx: Context, paragraph: lines.Paragraph, x_64: i32, y_64: i32, out: Out) Error!void {
     assert(ctx.spans.len == ctx.infos.len);
     const fragment_start = out.fragment_count.*;
+    var starts: ElementStarts = .{};
     for (paragraph.lines) |line| {
         const runs = paragraph.runs[line.run_start..line.run_end];
         const baseline_64 = y_64 + line.baseline_64;
@@ -80,7 +81,7 @@ pub fn emit(ctx: Context, paragraph: lines.Paragraph, x_64: i32, y_64: i32, out:
                 }
                 var last = first;
                 while (last + 1 < runs.len and sameElement(ctx, kind, runs[last], runs[last + 1])) last += 1;
-                try fragment(ctx, kind, runs[first], runs[last], x_64, baseline_64, out);
+                try fragment(ctx, kind, runs[first], runs[last], x_64, baseline_64, out, &starts);
                 first = last + 1;
             }
         }
@@ -131,29 +132,45 @@ fn sameElement(ctx: Context, kind: Kind, a: lines.Run, b: lines.Run) bool {
     };
 }
 
+/// The last answer of `elementStart` per kind. `emit` asks in increasing span order (line by
+/// line, left to right), so each walk back stops at the previous query: linear per paragraph.
+/// Without it, one link over 150 000 spans laid out in 5.1 s, quadratic (M2 review).
+const ElementStarts = struct {
+    span: [std.enums.values(Kind).len]u32 = @splat(ir.none),
+    start: [std.enums.values(Kind).len]u32 = @splat(ir.none),
+};
+
 /// The span where the element of `kind` around span `index` starts.
-fn elementStart(ctx: Context, kind: Kind, index: u32) u32 {
+fn elementStart(ctx: Context, kind: Kind, index: u32, starts: *ElementStarts) u32 {
+    const k = @intFromEnum(kind);
+    const known = starts.span[k];
     var start = index;
-    switch (kind) {
-        .code, .g_emoji, .checkbox => {},
+    const result = switch (kind) {
+        .code, .g_emoji, .checkbox => index,
         .svg => unreachable,
         // A footnote reference's `sup` holds its `a`; a back-link's `a` holds its `sup` (`↩²`).
         .sup => while (start > 0 and ctx.infos[start - 1].sup and ctx.infos[start - 1].link == ctx.infos[index].link) {
+            if (start == known) break starts.start[k];
             start -= 1;
-        },
+        } else start,
         .link => while (start > 0 and ctx.infos[start - 1].link == ctx.infos[index].link) {
+            if (start == known) break starts.start[k];
             start -= 1;
-        },
+        } else start,
         .strike => while (start > 0 and ctx.infos[start - 1].strike) {
+            if (start == known) break starts.start[k];
             start -= 1;
-        },
-    }
-    return start;
+        } else start,
+    };
+    assert(result <= index);
+    starts.span[k] = index;
+    starts.start[k] = result;
+    return result;
 }
 
 /// The fragment of the element of `kind` made of the runs `first`..`last` of one line, and the
 /// background of a code fragment.
-fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i32, baseline_64: i32, out: Out) Error!void {
+fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i32, baseline_64: i32, out: Out, starts: *ElementStarts) Error!void {
     const span = ctx.spans[first.span];
     const info = ctx.infos[first.span];
     if (kind == .checkbox) return checkbox(span, info.checkbox.?, first, x_64, baseline_64, out);
@@ -178,7 +195,7 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
     if (out.fragment_count.* == out.fragments.len) return error.TooManyGlyphs;
     out.fragments[out.fragment_count.*] = .{
         .kind = kind,
-        .element = elementStart(ctx, kind, first.span),
+        .element = elementStart(ctx, kind, first.span, starts),
         .x_64 = left_64,
         .y_64 = vertical.top_64,
         .width_64 = right_64 - left_64,

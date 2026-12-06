@@ -749,7 +749,9 @@ const Pass = struct {
     /// LayoutUnits, rounded up, and places the next one after it. Measured at 1.25× and 2×: without
     /// it, positions after n spans fell up to n/64 px short of Chromium's.
     /// Only hanging spaces run past the line's width, without bound (millions of them overflowed an
-    /// i32, M1 review); they draw nothing, so their positions stop at the layout limit.
+    /// i32, M1 review); they draw nothing, so their positions stop at the layout limit. So do the
+    /// extents of an unbounded line (a table cell's max-content pass over a 4 MiB word, M2
+    /// review): the caller sees a line 2^24 px wide and reports the limit.
     fn placeLine(pass: *const Pass, runs: []Run, start: u32, end: u32) struct { x_64: i32, width_64: i32 } {
         assert(runs.len > 0 and runs[0].glyph_start == start and runs[runs.len - 1].glyph_end == end);
         const origin_16 = pass.pen_16[start];
@@ -773,8 +775,10 @@ const Pass = struct {
             const last = @min(run.glyph_end, visible_end);
             var x_16 = pass.pen_16[first] - origin_16 + grid_16;
             if (first == run.glyph_start) x_16 += @as(i64, run.inset_start_64) * 1024;
+            x_16 = @min(x_16, x_max_16);
             var end_16 = pass.pen_16[last] - origin_16 + grid_16;
             if (last == run.glyph_end) end_16 -= @as(i64, run.inset_end_64) * 1024;
+            end_16 = @min(end_16, x_max_16);
             // An item's end rounds up (its LayoutUnit width), and so does the element's fragment.
             run.x_64 = to64(x_16);
             run.width_64 = @max(to64Ceil(end_16) - run.x_64, 0);

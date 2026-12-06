@@ -185,6 +185,15 @@ pub const WindowScale = struct { window: Window, scale: f32 };
 /// scroll keys read `keycode`; M4's vim machine replaces both with text input.
 pub const KeyPress = struct { window: Window, keycode: u32, char: u32, shift: bool, repeat: bool };
 
+/// The `KeyPress.keycode`s the control plane names (SDL's `SDLK_*`), so no SDL value is
+/// hard-coded past this module. Letters and digits are their own unshifted ASCII codes.
+pub const keycode = struct {
+    pub const enter: u32 = c.SDLK_RETURN;
+    pub const keypad_enter: u32 = c.SDLK_KP_ENTER;
+    pub const escape: u32 = c.SDLK_ESCAPE;
+    pub const backspace: u32 = c.SDLK_BACKSPACE;
+};
+
 /// The events mdr reacts to, as plain Zig values. Anything that needs a follow-up query
 /// (scale, theme) is resolved here, so the control plane can fold events with a pure function.
 pub const Event = union(enum) {

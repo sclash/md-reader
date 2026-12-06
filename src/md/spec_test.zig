@@ -190,7 +190,7 @@ fn compare(arenas: *Arenas, markdown: []const u8, theirs: *std.Io.Writer.Allocat
     theirs.clearRetainingCapacity();
     ours.clearRetainingCapacity();
     raw.clearRetainingCapacity();
-    const tree = try cmark.parse(&arenas.parse, markdown);
+    const tree = try cmark.parse(std.testing.io, &arenas.parse, markdown);
     var doc = try bridge.build(&arenas.ir, &arenas.strings, markdown, tree);
     defer doc.deinit();
     try canonicalize(try tree.renderHtml(), &theirs.writer);

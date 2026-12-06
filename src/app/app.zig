@@ -66,6 +66,7 @@ pub const Error = error{
     DocumentTooLarge,
     DocumentLayout,
     RenderTooLarge,
+    RenderIncomplete,
     OutputCreate,
     PngTooLarge,
     WriteFailed,
@@ -137,9 +138,12 @@ const Session = struct {
     text: TextSystem,
     view: DocumentView,
     list: render.DrawList,
+    /// What the last `buildFrame` could not draw (already logged).
+    shortfall: document_view.Shortfall = .{},
 
     fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: []const u8) Error!void {
         session.counting = counting;
+        session.shortfall = .{};
         const gpa = counting.allocator();
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
@@ -153,7 +157,7 @@ const Session = struct {
         };
         errdefer gpa.free(session.source);
         assert(session.source.len <= limits.doc_bytes_max);
-        session.view.init(session.source) catch |err| {
+        session.view.init(io, session.source) catch |err| {
             log.err("cannot parse {s}: {t}", .{ path, err });
             return error.OutOfMemory;
         };
@@ -189,7 +193,9 @@ const Session = struct {
         assert(session.counting.count == allocations);
         assert(std.meta.eql(document_view.Footprint.of(&session.text, &session.view), footprint));
         if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
-        if (shortfall.draw_list_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
+        if (shortfall.instances_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
+        if (shortfall.segments_full) log.warn("the draw list has no clip segment left ({d}, one per code block or table in view): the rest of this frame is not drawn", .{limits.draw_segments_max});
+        session.shortfall = shortfall;
         return frame;
     }
 };
@@ -425,6 +431,9 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     const rgba = try gpu.renderAndRead(offscreen, &renderer, frame);
     defer gpu.unmapOffscreen(offscreen);
     try writePng(io, session.counting.allocator(), render_png.output_path, size, rgba);
+    // The PNG is written for inspection, but a render that left something out fails (goldens
+    // and scripts must not pass on a truncated image; the warning above says what).
+    if (session.shortfall.any()) return error.RenderIncomplete;
 }
 
 fn writePng(io: std.Io, gpa: std.mem.Allocator, path: []const u8, size: sdl.SizePx, rgba: []const u8) Error!void {

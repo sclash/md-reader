@@ -205,6 +205,8 @@ const BoxStyle = struct {
 
 pub const Document = struct {
     arena: core.BoundedArena,
+    /// The IR's block count at `init`: `layout` takes that same IR (its arrays are sized for it).
+    ir_blocks: usize = 0,
     inline_scratch: inline_.Scratch,
     lines_scratch: lines.Buffers,
     boxes: []Box,
@@ -231,6 +233,10 @@ pub const Document = struct {
     height_64: i32 = 0,
     /// The display scale of the last `layout` (Chrome paints native controls in CSS px).
     scale: f32 = 1,
+    /// Tables and code blocks of the last `layout` wider than `limits.layout_height_px_max` px:
+    /// a table's columns are cut to fit it, a code line wraps at it. The view reports them (a
+    /// limit is never silent; M2 review).
+    too_wide_count: u32 = 0,
 
     const Counts = struct {
         boxes: u32 = 0,
@@ -256,6 +262,7 @@ pub const Document = struct {
         const allocator = arena.allocator();
         var document: Document = .{
             .arena = undefined,
+            .ir_blocks = doc.blocks.len,
             .inline_scratch = .{
                 .text = allocator.alloc(u8, sizes.longest) catch return error.ArenaCapacity,
                 .spans = allocator.alloc(lines.Span, sizes.longest) catch return error.ArenaCapacity,
@@ -264,7 +271,7 @@ pub const Document = struct {
             .lines_scratch = lines.Buffers.init(allocator, sizes.longest, sizes.paragraphGlyphsMax()) catch return error.ArenaCapacity,
             .boxes = allocator.alloc(Box, sizes.boxesMax()) catch return error.ArenaCapacity,
             .rects = allocator.alloc(Rect, sizes.rectsMax()) catch return error.ArenaCapacity,
-            .texts = allocator.alloc(Text, sizes.blocks) catch return error.ArenaCapacity,
+            .texts = allocator.alloc(Text, sizes.texts) catch return error.ArenaCapacity,
             .glyphs = allocator.alloc(lines.Glyph, sizes.glyphsMax()) catch return error.ArenaCapacity,
             .runs = allocator.alloc(lines.Run, sizes.runsMax()) catch return error.ArenaCapacity,
             .lines = allocator.alloc(lines.Line, sizes.glyphsMax()) catch return error.ArenaCapacity,
@@ -304,9 +311,11 @@ pub const Document = struct {
     /// `layout` with another height limit (tests).
     pub fn layoutUpTo(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, height_px_max: u32) LayoutError!void {
         assert(width_64 > 0 and height_px_max <= limits.layout_height_px_max);
+        assert(doc.blocks.len == document.ir_blocks); // the IR `init` sized the arrays for
         document.counts = .{};
         document.laid_count = 0;
         document.height_64 = 0;
+        document.too_wide_count = 0;
         document.scale = scale;
         if (doc.blocks.len == 0) return;
         assert(doc.blocks.items(.kind)[0] == .document);
@@ -354,6 +363,13 @@ pub const Document = struct {
         if (end_64 > ctx.height_max_64) return error.DocumentTooTall;
         document.height_64 = @intCast(end_64);
         assert(document.laid_count == topLevelCount(doc));
+    }
+
+    /// Appends a text fragment; `Sizes.texts` bounds them (a miscount is a bug, never input).
+    fn pushText(document: *Document, t: Text) void {
+        assert(document.counts.texts < document.texts.len);
+        document.texts[document.counts.texts] = t;
+        document.counts.texts += 1;
     }
 
     /// The lines of text fragment `index`.
@@ -598,6 +614,8 @@ const Context = struct {
             error.ParagraphTooTall => return error.DocumentTooTall,
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
+        // A `pre` line wraps only at the width limit: more lines than the text's own.
+        if (s.preformatted and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.too_wide_count += 1;
         lines.alignLines(&document.lines_scratch, laid_out, width_64, s.text_align);
         const counts = &document.counts;
         var t = try ctx.storeText(laid_out, x_64, y_64);
@@ -610,8 +628,7 @@ const Context = struct {
             .fragment_count = &counts.fragments,
         });
         t.fragment_end = counts.fragments;
-        document.texts[counts.texts] = t;
-        counts.texts += 1;
+        document.pushText(t);
         return laid_out.height_64;
     }
 
@@ -687,8 +704,7 @@ const Context = struct {
         document.fragments[counts.fragments] = .{ .kind = .svg, .element = 0, .x_64 = x_64, .y_64 = icon_top_64, .width_64 = icon_64, .height_64 = icon_64 };
         counts.fragments += 1;
         t.fragment_end = counts.fragments;
-        document.texts[counts.texts] = t;
-        counts.texts += 1;
+        document.pushText(t);
         document.boxes[box_slot] = .{
             .block = alert,
             .depth = depth,
@@ -756,10 +772,24 @@ const Context = struct {
             sum_min_64 += min;
             sum_max_64 += max;
         }
+        if (sum_min_64 + 2 * half_64 > unbounded_width_64) {
+            // Wider than the limit even at min-content: every column is cut to an equal share of
+            // it (its cells overflow, clipped by the scroll container), and the view says so.
+            const share_64: i32 = @intCast(@divFloor(unbounded_width_64 - 2 * half_64, @as(i32, @intCast(columns))));
+            sum_min_64 = 0;
+            sum_max_64 = 0;
+            for (mins, maxes) |*min, *max| {
+                min.* = @min(min.*, share_64);
+                max.* = @min(max.*, share_64);
+                sum_min_64 += min.*;
+                sum_max_64 += max.*;
+            }
+            document.too_wide_count += 1;
+        }
         const sized = table.widths(sum_min_64, sum_max_64, 2 * half_64, width_64);
         const column_widths = document.column_widths[0..columns];
         table.distribute(mins, maxes, sized.grid_64, column_widths);
-        if (sized.grid_64 > unbounded_width_64) return error.DocumentTooTall;
+        assert(sized.grid_64 + 2 * half_64 <= unbounded_width_64);
         const grid_width_64: i32 = @intCast(sized.grid_64);
 
         const counts = &document.counts;
@@ -792,7 +822,9 @@ const Context = struct {
                 counts.boxes += 1;
                 const text_before = counts.texts;
                 const content_y_64 = row_y + half_64 + padding_y_64;
-                const content_64 = try ctx.layoutInline(doc.blocks.get(cell), cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 0), cellStyle(inherited, row_ordinal == 0, aligns, column), 0);
+                // A column of zero-width text only (`| &shy; |`) is as wide as the cell's frame;
+                // lines need a positive width, as `layoutBox` gives its blocks (≥ 1 px).
+                const content_64 = try ctx.layoutInline(doc.blocks.get(cell), cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 64), cellStyle(inherited, row_ordinal == 0, aligns, column), 0);
                 cell_heights[column] = content_64 + frame_y_64;
                 row_height_64 = @max(row_height_64, cell_heights[column]);
                 document.boxes[cell_box] = .{ .block = cell, .depth = depth + 2, .x_64 = cell_x_64, .y_64 = row_y, .width_64 = column_widths[column], .height_64 = 0, .text = if (counts.texts > text_before) text_before else ir.none };
@@ -933,8 +965,7 @@ const Context = struct {
         const line = laid_out.lines[0];
         var t = try ctx.storeText(laid_out, content_x_64 - (line.x_64 + line.width_64), marker_top_64);
         t.marker = true;
-        ctx.document.texts[ctx.document.counts.texts] = t;
-        ctx.document.counts.texts += 1;
+        ctx.document.pushText(t);
         return height_64;
     }
 
@@ -1393,9 +1424,13 @@ const Sizes = struct {
     alerts: u32,
     /// Columns of the widest table (≥ 1).
     columns: u32,
+    /// Text fragments: one per block at most (a leaf's lines, an item's marker, an alert's
+    /// title), plus a footnote's back-link line when its last child isn't a paragraph (the
+    /// footnote also has its marker).
+    texts: u32,
 
     fn of(doc: *const ir.Doc) Sizes {
-        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1 };
+        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)) };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
             if (block.kind == .code) sizes.clips += 1;
@@ -1420,6 +1455,7 @@ const Sizes = struct {
                 0;
             sizes.bytes += backlink_bytes;
             sizes.decorated += backlink_bytes;
+            if (backlinkLine(doc, @intCast(index)) != null) sizes.texts += 1;
             const last_paragraph = backlinksAfter(doc, @intCast(index)) > 0;
             if (backlink_bytes > 0 and !last_paragraph) sizes.longest = @max(sizes.longest, backlink_bytes);
             if (block.run_len == 0) continue;
@@ -1476,7 +1512,7 @@ const Sizes = struct {
         const scratch = longest * (1 + @sizeOf(lines.Span) + @sizeOf(inline_.Info) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
             paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
-        const per_block = @as(usize, sizes.blocks) * (@sizeOf(Text) + @sizeOf(Laid)) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
+        const per_block = @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
             @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Document.Counts)) + @sizeOf(Document.Counts);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
             sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment);

@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
     try system.init();
     defer system.deinit();
     const view = try arena.create(DocumentView);
-    try view.init(source);
+    try view.init(io, source);
     defer view.deinit();
     _ = try view.ensureLayout(system, width_px, scale);
 

@@ -97,6 +97,13 @@ pub fn footnotes(doc: *ir.Doc) void {
     assert(doc.blocks.items(.kind)[section] == .footnotes);
     const key = &doc.blocks.items(.key)[section];
     key.* = std.hash.XxHash3.hash(key.*, std.mem.sliceAsBytes(defs.items(.ref_count)));
+    // The section's span hash covers the definitions' text, not their order, which cmark sets by
+    // first reference: `x[^a] y[^b]` and `x[^b] y[^a]` reorder it (M2 review). Fold in each
+    // definition's source start, in section order.
+    const src_starts = doc.blocks.items(.src_start);
+    for (defs.items(.block)) |block| {
+        key.* = std.hash.XxHash3.hash(key.*, std.mem.asBytes(&src_starts[block]));
+    }
 }
 
 /// Slug for every heading, deduplicated like GitHub: the n-th repeat of a base slug gets

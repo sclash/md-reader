@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** the M2 review (fresh-context reviewers against the Definition of Done and M2's exit criteria), in a fresh session.
+**Next up:** M3 (live update), in a fresh session: start with its first task. M2 is closed (review fixes, ADR-037).
 Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034), (3) run fallback reuse (ADR-035) and
 (4) `del code`'s lines (ADR-036) are done. Which face Chromium draws a string with: `CSS.getPlatformFontsForNode` over `chromium --headless=new
 --remote-debugging-pipe` (fds 3/4, NUL-separated JSON; a stdlib Python client is enough, ADR-035). Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
@@ -376,13 +376,34 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       boxes and decoration rows match Chromium); m2-inline `strong%` 0.051/0.078/0.197 → 0.040/0.058/0.178; m2-tables'
       struck cell 1 px high at 1× fixed.
 
+- [x] M2 review (ADR-037): three fresh reviewers (md / text+layout / render+app+tools, separate worktrees) found
+      20 issues; every one is fixed with its probe as a regression test, except the two noted below.
+      *Crashes on small inputs: four footnotes ending in a heading or code block overflowed `texts` (corruption in
+      ReleaseSmall); `| &shy; |` hit a zero-width assert; `- [ ] Title\n  ---` hit a bridge assert (GitHub keeps
+      `[ ]` as heading text: so does the IR). cmark-gfm's global inline tables made parallel parses corrupt each
+      other (now a process-wide parse mutex, user's choice). Wrong offsets/keys: bare CR, NUL/invalid UTF-8,
+      footnote order. Silent limits made explicit: tables/code wider than 2^24 px, the draw list's segments,
+      `--render-png` exits non-zero on a shortfall. Speed: horizontal culling (wide code p99 9.5 → 1.1 ms, new bench
+      rows), a long link laid out linearly (150 000 spans: 5.1 → 0.66 s, 0.56 s without the link). The cold-start bench times from spawn
+      (65 ms median). `classifyLink` parses RFC 3986 schemes (user's choice: the allow-list waits for M4).
+      Deferred: a layout error after a resize still quits (not reproduced; M3's live update needs the same
+      "keep the last good layout"), and four functions past ~70 lines (`layoutTable`, `boxStyle`,
+      `inline.assemble`, `lines.layoutWith`).*
+
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.
+
+**M2 closed (2026-12-06).** Exit criteria met: goldens 66/66, the 728 spec structure tests pass, cold start 65 ms from
+spawn. A second fresh reviewer re-probed the fixes over three rounds and found three more bugs in the new offset
+mapping: quadratic on a dirty source; a NUL is U+FFFD before cmark validates UTF-8; an invalid 4-byte sequence
+shrinks to 3 bytes, so shifts are signed. All three are fixed with tests. The final fuzz (3 600 documents, ReleaseSafe,
+paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
 
 ## M3: Live update
 - [ ] Worker threads + job/result rings + scheduler with coalescing (≤ 1 in flight + 1 pending per doc).
 - [ ] inotify watcher on parent dirs (in-place, rename and delete patterns).
-- [ ] Layout memoisation by block key; scroll anchoring (§8).
+- [ ] Layout memoisation by block key; scroll anchoring (§8). A layout that fails (resize or edit) keeps the last
+      good one on screen and says why (M2 review: `app.zig` still quits on `ShapeFailed`/`TooManyGlyphs`).
 - [ ] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser.
 - [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn).
 - [ ] Per-stage tracing + edit-to-photon benchmark.
@@ -399,7 +420,9 @@ edited block visible · deleting the file shows the "deleted" state.
 - [ ] Hint mode (links, anchors, footnotes, code copy, `<details>`, wide tables/code).
 - [ ] Caret mode, charwise/linewise visual, yank (per DESIGN §17), clipboard + primary selection.
 - [ ] Doc/View/Tab/Window model. `gt gT :e :tabnew :win :b :bn :bp :ls :q :qa`. Tab bar, status line.
-- [ ] Links: anchors + jumplist, local `.md` (same view / `F` new tab), external links via xdg-open.
+- [ ] Links: anchors + jumplist, local `.md` (same view / `F` new tab), external links via xdg-open behind a
+      scheme allow-list (`http`, `https`, `mailto`; others refused with a message): the IR classes every scheme,
+      `file:` and `javascript:` included, as external (ADR-037).
 - [ ] Marks, `gO` outline, zoom, `za`, theme toggle key (DESIGN §17; `<leader>t` is bound since M2, re-home it).
 
 **Exit:** Machine tests green · input handling does zero allocations (asserted) · manual checklist passes: open 3 docs

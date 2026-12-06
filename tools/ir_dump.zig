@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init) !void {
     defer strings.deinit();
 
     md.cmark.registerExtensions();
-    const tree = try md.cmark.parse(&parse_arena, source);
+    const tree = try md.cmark.parse(io, &parse_arena, source);
     var doc = try md.bridge.build(&ir_arena, &strings, source, tree);
     defer doc.deinit();
 

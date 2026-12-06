@@ -30,6 +30,7 @@ pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8
     try buildLineStarts(&doc, gpa, source);
 
     var builder: Builder = .{ .doc = &doc, .gpa = gpa };
+    try builder.findReplacements(source);
     // cmark's getters lazily allocate through the tree's arena, so the walk runs under the
     // same enter/leave + jump scope as a parse (exhaustion → clean error.ArenaCapacity).
     cmark.enter(tree.arena);
@@ -44,14 +45,59 @@ pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8
     return doc;
 }
 
+/// Line starts as cmark counts lines: after `\n`, `\r\n`, or a `\r` alone (a CR-only file,
+/// or a stray CR, would otherwise map every later block to the wrong line: M2 review).
 fn buildLineStarts(doc: *ir.Doc, gpa: std.mem.Allocator, source: []const u8) !void {
     try doc.line_starts.append(gpa, 0);
     for (source, 0..) |byte, i| {
-        if (byte == '\n' and i + 1 < source.len) try doc.line_starts.append(gpa, @intCast(i + 1));
+        const line_end = byte == '\n' or (byte == '\r' and (i + 1 == source.len or source[i + 1] != '\n'));
+        if (line_end and i + 1 < source.len) try doc.line_starts.append(gpa, @intCast(i + 1));
     }
+    assert(doc.line_starts.items[0] == 0);
 }
 
-const BlockFrame = struct { index: u32, last_child: u32 };
+/// `lists`: lists among this block and its ancestors, saturating (cmark caps list nesting per
+/// line, not per document: tab-indented continuations stack it without bound, M2 review). Layout
+/// lays anything past `limits.layout_nesting_max` flat, and markers past depth 2 are all squares.
+/// cmark's `utf8proc_valid`: the sequence's length, or minus the bytes an invalid one skips.
+fn utf8Valid(b: []const u8) i32 {
+    const length: u32 = switch (b[0]) {
+        0xC0...0xDF => 2,
+        0xE0...0xEF => 3,
+        0xF0...0xF7 => 4,
+        else => return -1, // a continuation byte, or 0xF8...0xFF
+    };
+    if (length > b.len) return -@as(i32, @intCast(b.len));
+    for (1..length) |k| {
+        if (b[k] & 0xC0 != 0x80) return -@as(i32, @intCast(k));
+    }
+    const bad = switch (length) {
+        2 => b[0] < 0xC2, // overlong
+        3 => (b[0] == 0xE0 and b[1] < 0xA0) or (b[0] == 0xED and b[1] >= 0xA0), // overlong, surrogate
+        else => (b[0] == 0xF0 and b[1] < 0x90) or (b[0] >= 0xF4 and (b[0] > 0xF4 or b[1] >= 0x90)),
+    };
+    return if (bad) -@as(i32, @intCast(length)) else @intCast(length);
+}
+
+/// Where cmark's processed text differs from the raw source: one per replaced sequence (a NUL or
+/// an invalid UTF-8 sequence, which became a 3-byte U+FFFD), in source order. `raw_end` and
+/// `processed_end` are both offsets from the start of the source, just past the sequence.
+/// Replacements that end at or before raw offset `raw` (they are sorted, and don't overlap).
+fn countBefore(fixes: []const Replacement, raw: u32) usize {
+    var low: usize = 0;
+    var high: usize = fixes.len;
+    while (low < high) {
+        const mid = low + (high - low) / 2;
+        if (fixes[mid].raw_end <= raw) low = mid + 1 else high = mid;
+    }
+    return low;
+}
+
+/// Processed can be shorter than raw: an invalid 4-byte sequence becomes one 3-byte U+FFFD (M2
+/// re-probe), so shifts between the two are signed.
+const Replacement = struct { raw_start: u32, raw_end: u32, processed_end: u64 };
+
+const BlockFrame = struct { index: u32, last_child: u32, lists: u16 };
 const InlineFrame = struct { style: ir.Style, link: u32, parent: ir.Style.CodeParent };
 
 const Builder = struct {
@@ -73,6 +119,9 @@ const Builder = struct {
     /// Task item whose checkbox is still to be emitted (as the first run of its first child
     /// paragraph), or none. cmark consumed the `[ ]` marker, so only the tree knows the state.
     task_item: u32 = none,
+    /// The source holds a NUL or invalid UTF-8, so cmark's columns aren't byte columns.
+    /// cmark's replacements in a dirty source (a NUL or invalid UTF-8), empty for a clean one.
+    replacements: std.ArrayList(Replacement) = .empty,
     task_checked: bool = false,
     /// The `footnotes` section, once the first definition opened it (cmark moves every
     /// definition to the end of the document, in reference order), or none.
@@ -121,7 +170,7 @@ const Builder = struct {
         // cmark's iterator emits ENTER only (no EXIT) for leaf nodes, so a leaf block is
         // finished here and never pushed; container blocks are pushed and popped on EXIT.
         const cmark_leaf = isCmarkLeafBlock(kind);
-        if (!cmark_leaf) try self.block_stack.append(self.gpa, .{ .index = index, .last_child = none });
+        if (!cmark_leaf) try self.pushFrame(index, bk == .list);
         if (bk == .footnote_def) {
             // The section and its list span the definitions' source, which cmark reorders by
             // first reference: the earliest start to the latest end.
@@ -141,12 +190,17 @@ const Builder = struct {
         if (self.doc.blocks.len + 2 >= limits.ir_blocks_max) return error.DocumentTooComplex;
         self.footnotes = @intCast(self.doc.blocks.len);
         try self.appendBlock(.footnotes, 0, src_start, src_start);
-        try self.block_stack.append(self.gpa, .{ .index = self.footnotes, .last_child = none });
+        try self.pushFrame(self.footnotes, false);
         try self.appendBlock(.list, self.footnotes, src_start, src_start);
-        try self.block_stack.append(self.gpa, .{ .index = self.footnotes + 1, .last_child = none });
+        try self.pushFrame(self.footnotes + 1, true);
         const attr: u32 = @intCast(self.doc.lists.len);
         try self.doc.lists.append(self.gpa, .{ .start = 1, .tight = false, .ordered = true, .delim = '.', .depth = 0 });
         self.setField(self.footnotes + 1, .attr, attr);
+    }
+
+    fn pushFrame(self: *Builder, index: u32, is_list: bool) !void {
+        const outer: u16 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].lists else 0;
+        try self.block_stack.append(self.gpa, .{ .index = index, .last_child = none, .lists = outer +| @intFromBool(is_list) });
     }
 
     /// Appends a block under `parent` (the newest child: pre-order), not yet pushed.
@@ -183,16 +237,26 @@ const Builder = struct {
             self.task_item = index;
             self.task_checked = node.tasklistChecked();
         }
+        // The task item's first child decides its checkbox: GitHub puts it at the start of a
+        // leading paragraph; an item whose first child is anything else (a code block, or a
+        // setext heading: `- [ ] Title\n  ---`) gets none (DESIGN §18).
+        const checkbox = parent != none and parent == self.task_item;
+        if (checkbox) {
+            assert(self.doc.blocks.get(parent).first_child == index);
+            self.task_item = none;
+        }
         if (isLeafText(bk)) {
             self.cur_leaf = index;
             self.setField(index, .run_start, @as(u32, @intCast(self.doc.runs.len)));
-            if (bk == .paragraph and parent != none and parent == self.task_item) {
-                // GitHub puts the checkbox at the start of the item; an item whose first child
-                // is not a paragraph (e.g. a code block) gets none (DESIGN §18).
-                assert(self.doc.blocks.get(parent).first_child == index);
+            if (checkbox and bk == .paragraph) {
                 const kind_run: ir.RunKind = if (self.task_checked) .checkbox_checked else .checkbox_unchecked;
                 try self.appendRun(.{ .kind = kind_run, .text_start = 0, .text_len = 0, .style = .{}, .link = none });
-                self.task_item = none;
+            } else if (checkbox and bk == .heading) {
+                // GitHub keeps the consumed marker as the heading's text (`<h2>[ ] Title</h2>`).
+                if (self.taskMarker(index)) |marker| {
+                    const ref = try self.copyStrings(marker);
+                    try self.appendRun(.{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = .{}, .link = none });
+                }
             }
             if (bk == .code or bk == .html) try self.emitLeafContent(node);
             if (cmark_leaf) {
@@ -236,12 +300,10 @@ const Builder = struct {
             .list => blk: {
                 const a: u32 = @intCast(self.doc.lists.len);
                 const info = node.listInfo();
-                // Depth = ancestor lists (the current list is already on the stack).
-                var depth: u16 = 0;
-                for (self.block_stack.items) |f| {
-                    if (self.doc.blocks.get(f.index).kind == .list) depth += 1;
-                }
-                depth -= 1;
+                // Depth = ancestor lists (the current list is already on the stack, top).
+                const top = self.block_stack.items[self.block_stack.items.len - 1];
+                assert(top.index == index and top.lists >= 1);
+                const depth: u16 = top.lists - 1;
                 try self.doc.lists.append(self.gpa, .{ .start = info.start, .tight = info.tight, .ordered = info.ordered, .delim = info.delim, .depth = depth });
                 break :blk a;
             },
@@ -467,20 +529,133 @@ const Builder = struct {
     // --- helpers ---
 
 
+    /// The `[ ] ` / `[x] ` marker cmark consumed before block `index`'s text, from the source:
+    /// the bytes from the `[` on the same line up to the block's start, or null if not found.
+    fn taskMarker(self: *Builder, index: u32) ?[]const u8 {
+        const src = self.doc.source;
+        const end = self.doc.blocks.get(index).src_start;
+        assert(end <= src.len);
+        var i = end;
+        while (i > 0) {
+            i -= 1;
+            if (src[i] == '\n' or src[i] == '\r') return null;
+            if (src[i] == '[') return if (end - i >= 4) src[i..end] else null;
+        }
+        return null;
+    }
+
     /// Copy bytes into the strings arena, returning a flagged reference.
     fn copyStrings(self: *Builder, text: []const u8) !ir.StrRef {
         return self.doc.copyString(text);
     }
 
     /// sourcepos (1-based line/column) → byte offset. `end` selects the exclusive end convention.
+    /// cmark's columns count its processed line, where each NUL and each invalid UTF-8 sequence
+    /// became a 3-byte U+FFFD; a dirty source maps them back to raw bytes (M2 review). A binary
+    /// search over the replacements: O(log n) whatever the query order (a walk from the line's
+    /// start was quadratic under deep nesting, M2 review re-probe).
     fn offset(self: *Builder, line: u32, column: u32, end: bool) u32 {
         if (line == 0) return 0;
         const line_index = line - 1;
-        if (line_index >= self.doc.line_starts.items.len) return @intCast(self.doc.source.len);
+        const src = self.doc.source;
+        if (line_index >= self.doc.line_starts.items.len) return @intCast(src.len);
         const base = self.doc.line_starts.items[line_index];
         const col = if (end) column else column -| 1;
-        const off = @as(u64, base) + col;
-        return @intCast(@min(off, self.doc.source.len));
+        const fixes = self.replacements.items;
+        // The line's end: cmark's column never passes it (the old walk stopped there too), and a
+        // span clamped to it can't run into the next block whatever the mapping says.
+        var line_end: usize = if (line_index + 1 < self.doc.line_starts.items.len) self.doc.line_starts.items[line_index + 1] else src.len;
+        while (line_end > base and (src[line_end - 1] == '\n' or src[line_end - 1] == '\r')) line_end -= 1;
+        assert(line_end <= src.len);
+        if (fixes.len == 0) return @intCast(@max(@min(@as(u64, base) + col, line_end), base));
+        // The line's start in processed bytes: replacements before it shift it.
+        const before = countBefore(fixes, base);
+        const shift: i64 = if (before == 0) 0 else @as(i64, @intCast(fixes[before - 1].processed_end)) - fixes[before - 1].raw_end;
+        const target_signed: i64 = @as(i64, base) + shift + col;
+        assert(target_signed >= 0);
+        const target: u64 = @intCast(target_signed);
+        // The last replacement that ends at or before the target, then identity from its end.
+        var low: usize = before;
+        var high: usize = fixes.len;
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if (fixes[mid].processed_end <= target) low = mid + 1 else high = mid;
+        }
+        const from_raw: u64 = if (low == 0) 0 else fixes[low - 1].raw_end;
+        const from_processed: u64 = if (low == 0) 0 else fixes[low - 1].processed_end;
+        // `from` ends on this line before the target, or before the line: never past the target.
+        assert(target >= from_processed);
+        var raw: u64 = from_raw + (target - from_processed);
+        // A target inside the next replacement's U+FFFD lands past its raw bytes.
+        if (low < fixes.len and raw > fixes[low].raw_start) raw = fixes[low].raw_end;
+        const result: u32 = @intCast(@min(raw, line_end));
+        assert(result >= base or line_end < base);
+        return @max(result, base);
+    }
+
+    /// Records cmark's replacements, line by line as cmark processes them: `S_parser_feed` first
+    /// turns each NUL into U+FFFD, then `cmark_utf8proc_check` validates the line without its end
+    /// (so a sequence cut by the line's end, or by a NUL's U+FFFD, is invalid there; M2 re-probe:
+    /// `ab\xF0\x00c`). A line holding a NUL is rebuilt as cmark sees it, in two scratch lists
+    /// (IR arena, ≤ 3× + 4× its length, once per such line: dirty sources only).
+    fn findReplacements(self: *Builder, source: []const u8) !void {
+        var processed: u64 = 0;
+        var i: usize = 0;
+        var line_bytes: std.ArrayList(u8) = .empty;
+        var line_raw: std.ArrayList(u32) = .empty;
+        while (i < source.len) {
+            const line_end = std.mem.indexOfAnyPos(u8, source, i, "\r\n") orelse source.len;
+            const line = source[i..line_end];
+            if (std.mem.indexOfScalar(u8, line, 0) == null) {
+                processed = try self.checkLine(line, null, i, processed);
+            } else {
+                line_bytes.clearRetainingCapacity();
+                line_raw.clearRetainingCapacity();
+                for (line, i..) |byte, raw| {
+                    const as_seen: []const u8 = if (byte == 0) "\u{FFFD}" else &.{byte};
+                    try line_bytes.appendSlice(self.gpa, as_seen);
+                    try line_raw.appendNTimes(self.gpa, @intCast(raw), as_seen.len);
+                }
+                processed = try self.checkLine(line_bytes.items, line_raw.items, i, processed);
+            }
+            i = line_end;
+            // The line's end, as is.
+            while (i < source.len and (source[i] == '\r' or source[i] == '\n')) {
+                i += 1;
+                processed += 1;
+            }
+        }
+    }
+
+    /// `cmark_utf8proc_check` over one line as cmark has it (no NUL left): each valid sequence
+    /// passes, each invalid one becomes U+FFFD. `raw_of` maps the line's bytes to the source's
+    /// (null: the line is the source's bytes from `raw_base`). Records every step whose raw and
+    /// processed lengths differ; returns the processed offset after the line.
+    fn checkLine(self: *Builder, line: []const u8, raw_of: ?[]const u32, raw_base: usize, processed_start: u64) !u64 {
+        assert(raw_of == null or raw_of.?.len == line.len);
+        var processed = processed_start;
+        var v: usize = 0;
+        while (v < line.len) {
+            assert(line[v] != 0);
+            var n: usize = 1;
+            var out: u32 = 1;
+            if (line[v] >= 0x80) {
+                const valid = utf8Valid(line[v..]);
+                n = @abs(valid);
+                out = if (valid > 0) @intCast(valid) else 3;
+            }
+            // A NUL's U+FFFD is never split: its lead is no continuation byte, and a valid
+            // 3-byte sequence takes it whole.
+            if (raw_of) |map| assert(v + n == line.len or map[v + n] != map[v + n - 1]);
+            const raw_start = if (raw_of) |map| map[v] else raw_base + v;
+            const raw_end = if (raw_of) |map| map[v + n - 1] + 1 else raw_base + v + n;
+            processed += out;
+            if (raw_end - raw_start != out) {
+                try self.replacements.append(self.gpa, .{ .raw_start = @intCast(raw_start), .raw_end = @intCast(raw_end), .processed_end = processed });
+            }
+            v += n;
+        }
+        return processed;
     }
 
     // --- keys (DESIGN §4.5) ---
@@ -580,14 +755,28 @@ fn isFencedSource(rest: []const u8) bool {
     return std.mem.startsWith(u8, rest[i..], "```") or std.mem.startsWith(u8, rest[i..], "~~~");
 }
 
-/// Link classification (DESIGN §4.4): anchor, local Markdown, local file, or external.
+/// Link classification (DESIGN §4.4): anchor, local Markdown, local file, or external. A URI with
+/// a scheme (RFC 3986: a letter, then letters, digits, `+`, `-`, `.`, then `:`, before any `/`,
+/// `?` or `#`), or a network-path reference (`//host/x`, which GitHub resolves against https), is
+/// external whatever the scheme: `file:`, `javascript:` and `vscode:` included. Which schemes may
+/// be opened is the link-following milestone's allow-list, not the IR's (M2 review). Anything else
+/// is a path; `.md`/`.markdown` (any case) before its `?query` or `#fragment` → local_md.
 pub fn classifyLink(href: []const u8) ir.LinkKind {
     if (std.mem.startsWith(u8, href, "#")) return .anchor;
-    if (std.mem.indexOf(u8, href, "://") != null or std.mem.startsWith(u8, href, "mailto:")) return .external;
-    // A scheme-less path: relative (or absolute) file. `.md`/`.markdown` → local_md.
-    const path = std.mem.sliceTo(href, '#');
-    if (std.mem.endsWith(u8, path, ".md") or std.mem.endsWith(u8, path, ".markdown")) return .local_md;
+    if (hasScheme(href) or std.mem.startsWith(u8, href, "//")) return .external;
+    const path_end = std.mem.indexOfAny(u8, href, "?#") orelse href.len;
+    const path = href[0..path_end];
+    if (std.ascii.endsWithIgnoreCase(path, ".md") or std.ascii.endsWithIgnoreCase(path, ".markdown")) return .local_md;
     return .local_file;
+}
+
+fn hasScheme(href: []const u8) bool {
+    if (href.len == 0 or !std.ascii.isAlphabetic(href[0])) return false;
+    for (href[1..]) |byte| {
+        if (byte == ':') return true;
+        if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
+    }
+    return false;
 }
 
 test "classifyLink" {
@@ -598,4 +787,16 @@ test "classifyLink" {
     try std.testing.expectEqual(ir.LinkKind.local_md, classifyLink("dir/other.md#x"));
     try std.testing.expectEqual(ir.LinkKind.local_file, classifyLink("image.png"));
     try std.testing.expectEqual(ir.LinkKind.local_file, classifyLink("/abs/path"));
+    // M2 review: schemes in any case, scheme-relative links, and paths with a query.
+    for ([_][]const u8{ "MAILTO:a@b.c", "tel:+1", "data:text/plain,x", "javascript:x()", "file:///etc/passwd", "vscode://x", "//evil.example/x" }) |href| {
+        try std.testing.expectEqual(ir.LinkKind.external, classifyLink(href));
+    }
+    for ([_][]const u8{ "README.MD", "a.md?plain=1", "docs/Guide.Markdown#top" }) |href| {
+        try std.testing.expectEqual(ir.LinkKind.local_md, classifyLink(href));
+    }
+    for ([_][]const u8{ "a:b/../c.png", "./x:y", "1http://x" }) |href| {
+        _ = classifyLink(href); // total: never crashes
+    }
+    try std.testing.expectEqual(ir.LinkKind.local_file, classifyLink("./x:y"));
+    try std.testing.expectEqual(ir.LinkKind.local_file, classifyLink("1http://x"));
 }

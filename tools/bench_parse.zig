@@ -21,11 +21,12 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     cmark.registerExtensions();
 
     const Parse = struct {
+        io: std.Io,
         arena: *core.BoundedArena,
         source: []const u8,
 
         fn stage_run(stage: @This()) !u64 {
-            const tree = try cmark.parse(stage.arena, stage.source);
+            const tree = try cmark.parse(stage.io, stage.arena, stage.source);
             var iter = try tree.iterator();
             defer iter.deinit();
             var nodes: u64 = 0;
@@ -35,7 +36,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
             return nodes;
         }
     };
-    var stage: Parse = .{ .arena = &parse_arena, .source = source };
+    var stage: Parse = .{ .io = io, .arena = &parse_arena, .source = source };
     // The first pass commits pages; the median over warm passes measures the parser.
     _ = try stage.stage_run();
     parse_arena.reset(std.math.maxInt(usize));
@@ -63,6 +64,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     var strings = try core.BoundedArena.init(limits.ir_strings_bytes);
     defer strings.deinit();
     const Bridge = struct {
+        io: std.Io,
         pa: *core.BoundedArena,
         ia: *core.BoundedArena,
         sa: *core.BoundedArena,
@@ -72,7 +74,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
 
         fn stage_run(s: *@This()) !u64 {
             s.pa.reset(std.math.maxInt(usize));
-            const tree = try cmark.parse(s.pa, s.source);
+            const tree = try cmark.parse(s.io, s.pa, s.source);
             var doc = try md.bridge.build(s.ia, s.sa, s.source, tree);
             s.blocks = doc.blocks.len;
             s.runs = doc.runs.len;
@@ -83,7 +85,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
             return n;
         }
     };
-    var bstage: Bridge = .{ .pa = &parse_arena, .ia = &ir_arena, .sa = &strings, .source = source };
+    var bstage: Bridge = .{ .io = io, .pa = &parse_arena, .ia = &ir_arena, .sa = &strings, .source = source };
     _ = try bstage.stage_run();
     var bsamples: [passes]u64 = undefined;
     for (&bsamples) |*sample| {
@@ -104,7 +106,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     inline for (probes) |probe| {
         const text = try probe.generate(arena, probe_bytes);
         parse_arena.reset(0);
-        const tree = try cmark.parse(&parse_arena, text);
+        const tree = try cmark.parse(io, &parse_arena, text);
         var iter = try tree.iterator();
         defer iter.deinit();
         var nodes: u64 = 0;

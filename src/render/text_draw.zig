@@ -32,6 +32,11 @@ pub const Target = struct {
     subpixel: bool,
     /// Lines entirely outside [0, viewport_height_px) are skipped.
     viewport_height_px: i32,
+    /// Runs and glyphs entirely outside [x_min_px, x_max_px) are skipped: a scroll container's
+    /// clip (a `pre` line of 2 000 characters pushed every glyph, then the scissor dropped them:
+    /// frame p99 9.5 ms, M2 review). Unclipped text stays within the page.
+    x_min_px: i32 = std.math.minInt(i32),
+    x_max_px: i32 = std.math.maxInt(i32),
 };
 
 /// Draws `paragraph` with its top-left at (`x_64`, `top_64`), in the target's physical 1/64 px.
@@ -47,15 +52,22 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
         const baseline_px = roundDiv64(top_64 + line.baseline_64);
         const margin_px = ceilDiv64(line.height_64);
         if (baseline_px + margin_px <= 0 or baseline_px - margin_px >= target.viewport_height_px) continue;
+        // The same margin sideways (an emoji or an italic overhang spills past its advance).
+        const lo_64: i64 = (@as(i64, target.x_min_px) - margin_px) * 64 - x_64;
+        const hi_64: i64 = (@as(i64, target.x_max_px) + margin_px) * 64 - x_64;
         for (paragraph.runs[line.run_start..line.run_end]) |run| {
             assert(run.tag < colors.len);
+            if (run.x_64 + @as(i64, run.width_64) < lo_64 or run.x_64 > hi_64) continue;
             const color = colors[run.tag];
             // Blink moves the text by its box's rounding (`Run.snap_top_64`), then rounds the baseline.
             const box_top_64 = top_64 + run.snap_top_64;
             const snap_64 = roundDiv64(box_top_64) * 64 - box_top_64;
             assert(snap_64 > -32 and snap_64 <= 32);
-            for (paragraph.glyphs[run.glyph_start..run.glyph_end]) |placed| {
+            const glyphs = paragraph.glyphs[run.glyph_start..run.glyph_end];
+            const visible = visibleRange(glyphs, lo_64, hi_64);
+            for (glyphs[visible.start..visible.end]) |placed| {
                 if (placed.id == lines.Glyph.hidden) continue;
+                if (placed.x_64 < lo_64 or placed.x_64 > hi_64) continue;
                 drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), color) catch |err| switch (err) {
                     error.AtlasFull => skipped += 1,
                     error.DrawListFull => return error.DrawListFull,
@@ -64,6 +76,30 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
         }
     }
     return skipped;
+}
+
+/// The glyphs of a run whose pen x may fall in [lo_64, hi_64]. A left-to-right run's pens
+/// increase, so two binary searches bound it; any other run (RTL, marks) is scanned whole and
+/// the caller filters each glyph.
+fn visibleRange(glyphs: []const lines.Glyph, lo_64: i64, hi_64: i64) struct { start: usize, end: usize } {
+    if (glyphs.len < 32 or glyphs[0].x_64 > glyphs[glyphs.len - 1].x_64) return .{ .start = 0, .end = glyphs.len };
+    var start: usize = 0;
+    var end: usize = glyphs.len;
+    var low: usize = 0;
+    var high: usize = glyphs.len;
+    while (low < high) { // the first pen ≥ lo
+        const mid = low + (high - low) / 2;
+        if (glyphs[mid].x_64 < lo_64) low = mid + 1 else high = mid;
+    }
+    start = low;
+    high = glyphs.len;
+    while (low < high) { // the first pen > hi
+        const mid = low + (high - low) / 2;
+        if (glyphs[mid].x_64 <= hi_64) low = mid + 1 else high = mid;
+    }
+    end = low;
+    assert(start <= end and end <= glyphs.len);
+    return .{ .start = start, .end = end };
 }
 
 fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_64: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {

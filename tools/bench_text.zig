@@ -27,7 +27,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     try system.init();
     defer system.deinit();
     const view = try arena.create(DocumentView);
-    try view.init(source);
+    try view.init(io, source);
     defer view.deinit();
     const paragraphs = try leafTexts(arena, view, &system.faces);
     var longest: u32 = 1;
