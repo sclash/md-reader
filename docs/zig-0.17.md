@@ -108,6 +108,11 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `std.process.run(…, .{ .argv, .environ_map = &map })`, with `map.put(k, v)` on a `clone(arena)` (tools/bench.zig).
   `std.Io.Timestamp.now(io, .awake)` returns `std.Io.Timestamp{ .nanoseconds: i96 }`; `.awake` is the shared
   monotonic clock, comparable across processes.
+- **[compiled]** Futex (std/Io.zig:1681–1705): `io.futexWait(T, ptr: *align(@alignOf(u32)) const T, expected) Cancelable!void`,
+  `io.futexWaitUncancelable(T, ptr, expected) void`, `io.futexWake(T, ptr, max_waiters: u32) void` (T must be 4 bytes).
+  On a `std.atomic.Value(u32)` pass `&value.raw` (the field is `raw: T`). `std.Thread.getCpuCount() !usize`
+  (std/Thread.zig:293). Tests: `std.testing.log_level` is a `pub var` (default `.warn`): lower it around an expected
+  warning so the runner's output stays clean (app/workers.zig, M3 task 1).
 - **[src]** `std.Thread.spawn(config: SpawnConfig, comptime function, args) SpawnError!Thread`
   (`.{}` for defaults), `thread.join()`. `std.atomic.spinLoopHint()`.
 - **[src]** `std.atomic.Value(T)`: `.init(v)`, `load(order)`, `store(v, order)`, `swap`,

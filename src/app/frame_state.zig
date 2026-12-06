@@ -45,6 +45,11 @@ pub const FrameState = struct {
     title_dirty: bool = false,
     /// The last command that failed to parse (the app logs it, then clears this).
     command_error: ?CommandError = null,
+    /// `:e` was entered: the app asks the scheduler to read the file again, then clears this.
+    reload_requested: bool = false,
+    /// A worker (or, from M3 tasks 2 and 4, the watcher or IPC) has something for the UI: the app
+    /// drains its queues, then clears this. Draining may set `dirty`; the wake alone doesn't.
+    woken: bool = false,
 
     /// `j`/`k` move one body line: GitHub's 16 px text at line-height 1.5.
     pub const scroll_line_css_px = 24;
@@ -90,6 +95,7 @@ pub const FrameState = struct {
                 if (key.window.id != state.window.id) return;
                 state.applyKey(key);
             },
+            .wake => state.woken = true,
             .other => {},
         }
     }
@@ -172,6 +178,7 @@ pub const FrameState = struct {
                 switch (command) {
                     .none => {},
                     .set_bg => |mode| state.setMode(mode),
+                    .reload => state.reload_requested = true,
                 }
             },
             else => switch (key.char) {
@@ -387,6 +394,18 @@ test ":set bg=dark Enter switches the theme; the keys typed don't scroll" {
     typeLine(&state, ":set bg=system");
     press(&state, key_keypad_enter, false);
     try testing.expectEqual(theme.Scheme.light, state.scheme);
+}
+
+test ":e Enter asks for a reload and draws nothing yet; a wake is noted and draws nothing either" {
+    var state = stateTest();
+    state.dirty = false;
+    typeLine(&state, ":e");
+    press(&state, key_return, false);
+    try testing.expect(state.reload_requested);
+    try testing.expect(!state.wantsFrame()); // The new IR, when it arrives, is what redraws.
+    state.apply(.wake);
+    try testing.expect(state.woken);
+    try testing.expect(!state.wantsFrame());
 }
 
 test "Esc cancels the command line; Backspace edits it and closes it when empty" {

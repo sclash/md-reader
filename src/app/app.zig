@@ -17,6 +17,9 @@ const schemeOf = @import("frame_state.zig").schemeOf;
 const CommandLine = @import("frame_state.zig").CommandLine;
 const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const Workers = @import("workers.zig").Workers;
+const md = @import("md");
 
 const sdl = platform.sdl;
 const Gpu = platform.gpu.Gpu;
@@ -62,6 +65,7 @@ pub const Error = error{
     GpuFrame,
     EventWait,
     FontsInit,
+    WorkersStart,
     DocumentOpen,
     DocumentTooLarge,
     DocumentLayout,
@@ -127,6 +131,8 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         phases.mark("worker wait");
         try startup.result;
         startup.notePhases(&phases);
+        // After the first frame's work: the workers serve reloads (`:e`; M3 task 2 adds the watcher).
+        try session.startWorkers(io);
         try runWindow(gpu, window, &session, narrowing, &phases, options);
     }
 }
@@ -134,44 +140,97 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
 /// Everything one document needs, created at startup (M1: one document, one window).
 const Session = struct {
     counting: *core.CountingAllocator,
-    source: []u8,
+    /// The document's path, as given (it lives as long as the process's arguments).
+    path: []const u8,
     text: TextSystem,
     view: DocumentView,
     list: render.DrawList,
     /// What the last `buildFrame` could not draw (already logged).
     shortfall: document_view.Shortfall = .{},
+    scheduler: Scheduler = .{},
+    /// Started by `startWorkers` in window mode; headless renders parse once, at startup.
+    workers: Workers = undefined,
+    workers_running: bool = false,
+
+    /// M3 has one document; M4's document table gives each its own id.
+    const doc_id = 0;
 
     fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: []const u8) Error!void {
-        session.counting = counting;
-        session.shortfall = .{};
+        session.* = .{ .counting = counting, .path = path, .text = undefined, .view = undefined, .list = undefined };
         const gpa = counting.allocator();
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
         };
         errdefer session.text.deinit();
-        // checkDocument already refused oversized files; the limit here covers a race with a writer.
-        session.source = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(limits.doc_bytes_max)) catch |err| {
-            log.err("cannot read {s}: {t}", .{ path, err });
-            return error.DocumentOpen;
-        };
-        errdefer gpa.free(session.source);
-        assert(session.source.len <= limits.doc_bytes_max);
-        session.view.init(io, session.source) catch |err| {
-            log.err("cannot parse {s}: {t}", .{ path, err });
-            return error.OutOfMemory;
-        };
+        session.view.init() catch return error.OutOfMemory;
         errdefer session.view.deinit();
+        // Idempotent but not thread-safe (cmark's registry): here, before any worker exists.
+        md.cmark.registerExtensions();
+        // Startup's own parse arena: the workers bring theirs.
+        var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
+        defer parse_arena.deinit();
+        // checkDocument already refused oversized files; the limit here covers a race with a writer.
+        session.view.shown().loadFile(io, path, &parse_arena) catch |err| {
+            log.err("cannot load {s}: {t}", .{ path, err });
+            return switch (err) {
+                error.DocumentOpen, error.DocumentRead => error.DocumentOpen,
+                error.DocumentTooLarge => error.DocumentTooLarge,
+                error.ArenaCapacity, error.ArenaReserveFailed, error.DocumentTooComplex, error.OutOfMemory => error.OutOfMemory,
+            };
+        };
         session.list = try render.DrawList.init(gpa);
     }
 
     fn deinit(session: *Session) void {
-        const gpa = session.counting.allocator();
-        session.list.deinit(gpa);
+        // Workers first: a job in flight writes into the view's back generation.
+        if (session.workers_running) session.workers.stop();
+        session.list.deinit(session.counting.allocator());
         session.view.deinit();
-        gpa.free(session.source);
         session.text.deinit();
         session.* = undefined;
+    }
+
+    fn startWorkers(session: *Session, io: std.Io) Error!void {
+        assert(!session.workers_running);
+        const waker = sdl.registerWake() catch return error.WorkersStart;
+        session.workers.start(io, waker) catch |err| {
+            log.err("cannot start the worker threads: {t}", .{err});
+            return error.WorkersStart;
+        };
+        session.workers_running = true;
+        log.debug("{d} workers", .{session.workers.count});
+    }
+
+    /// The document changed (`:e` today; the watcher and nvim from M3 tasks 2 and 4): parse it
+    /// again on a worker, or fold the request into the pending one if a parse is running.
+    fn requestReload(session: *Session) void {
+        assert(session.workers_running);
+        const epoch = session.scheduler.request(doc_id) orelse return;
+        session.launch(epoch);
+    }
+
+    fn launch(session: *Session, epoch: u32) void {
+        assert(session.scheduler.inFlight(doc_id));
+        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .path = session.path });
+    }
+
+    /// Takes every finished job: shows each new IR, keeps the last good one on a failure, and
+    /// launches the follow-up a request left pending. Returns whether a new IR is shown.
+    fn drainResults(session: *Session) bool {
+        var swapped = false;
+        while (session.workers.popResult()) |result| {
+            assert(result.doc == doc_id);
+            const completion = session.scheduler.complete(result.doc, result.epoch, result.err == null);
+            if (result.err) |err| log.warn("cannot reload {s} ({t}): the last good render stays", .{ session.path, err });
+            // Swap before the follow-up: its target is then the generation just retired.
+            if (completion.show) {
+                session.view.swap();
+                swapped = true;
+            }
+            if (completion.launch) |epoch| session.launch(epoch);
+        }
+        return swapped;
     }
 
     /// Lays out for this window width and scale if needed; returns the document height in px.
@@ -392,6 +451,10 @@ fn runWindow(
         state.apply(try sdl.waitEvent());
         while (sdl.pollEvent()) |event| state.apply(event);
         if (state.quit) return;
+        if (state.reload_requested) session.requestReload();
+        state.reload_requested = false;
+        if (state.woken and session.drainResults()) state.dirty = true;
+        state.woken = false;
         if (state.command_error) |err| log.warn("command line: {t}", .{err});
         state.command_error = null;
         if (state.title_dirty) showCommandLine(window, state.command_line);
@@ -539,5 +602,7 @@ const Phases = struct {
 
 test {
     _ = @import("frame_state.zig");
+    _ = @import("scheduler.zig");
+    _ = @import("workers.zig");
     _ = document_view;
 }

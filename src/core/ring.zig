@@ -6,6 +6,8 @@
 //!   watcher → UI). Lamport queue with acquire/release indices.
 //! - `MpscRing`: many producers, one consumer (workers → UI result ring). Vyukov's bounded
 //!   queue: a per-slot sequence number publishes each slot, producers claim slots with one CAS.
+//! - `MpmcRing`: many producers, many consumers (UI → the workers' shared job ring). The same
+//!   queue, with consumers also claiming slots with one CAS on `head`.
 //!
 //! Both are large structs: initialise them in place with `init(self)`, never copy them.
 //!
@@ -100,26 +102,7 @@ pub fn MpscRing(comptime T: type, comptime capacity: u32) type {
 
         /// Any producer. `false` when full: the item was not enqueued.
         pub fn push(self: *Self, item: T) bool {
-            var position = self.tail.load(.monotonic);
-            while (true) {
-                const slot = &self.slots[position & mask];
-                const sequence = slot.sequence.load(.acquire); // pairs with pop's release
-                const lag: i64 = @bitCast(sequence -% position);
-                if (lag == 0) {
-                    // Free for this lap. Claim it (the sequence handshake orders the data).
-                    if (self.tail.cmpxchgWeak(position, position +% 1, .monotonic, .monotonic)) |seen| {
-                        position = seen;
-                        continue;
-                    }
-                    slot.item = item;
-                    slot.sequence.store(position +% 1, .release); // publishes the item
-                    return true;
-                }
-                // lag < 0: the consumer has not freed this slot since the previous lap → full.
-                if (lag < 0) return false;
-                // lag > 0: another producer claimed `position` first; reload and retry.
-                position = self.tail.load(.monotonic);
-            }
+            return vyukovPush(Slot, capacity, &self.slots, &self.tail, item);
         }
 
         /// Single consumer only. `null` when empty (or the next producer is still mid-write).
@@ -133,6 +116,91 @@ pub fn MpscRing(comptime T: type, comptime capacity: u32) type {
             slot.sequence.store(self.head +% capacity, .release); // free for the next lap
             self.head +%= 1;
             return item;
+        }
+    };
+}
+
+/// Vyukov's bounded-queue push, shared by `MpscRing` and `MpmcRing`: claim `tail` with one CAS,
+/// write the item, publish it through the slot's sequence. `false` when full.
+fn vyukovPush(comptime Slot: type, comptime capacity: u32, slots: *[capacity]Slot, tail: *std.atomic.Value(u64), item: anytype) bool {
+    const mask: u64 = capacity - 1;
+    var position = tail.load(.monotonic);
+    while (true) {
+        const slot = &slots[position & mask];
+        const sequence = slot.sequence.load(.acquire); // pairs with pop's release
+        const lag: i64 = @bitCast(sequence -% position);
+        if (lag == 0) {
+            // Free for this lap. Claim it (the sequence handshake orders the data).
+            if (tail.cmpxchgWeak(position, position +% 1, .monotonic, .monotonic)) |seen| {
+                position = seen;
+                continue;
+            }
+            slot.item = item;
+            slot.sequence.store(position +% 1, .release); // publishes the item
+            return true;
+        }
+        // lag < 0: the consumer has not freed this slot since the previous lap → full.
+        if (lag < 0) return false;
+        // lag > 0: another producer claimed `position` first; reload and retry.
+        position = tail.load(.monotonic);
+    }
+}
+
+pub fn MpmcRing(comptime T: type, comptime capacity: u32) type {
+    assert_mod.comptimeAssert(assert_mod.isPowerOfTwo(capacity), "ring capacity must be a power of two");
+    return struct {
+        const Self = @This();
+        const mask: u64 = capacity - 1;
+
+        const Slot = struct {
+            /// == position: free for the producer of that position.
+            /// == position + 1: holds that position's item, ready for a consumer.
+            sequence: std.atomic.Value(u64),
+            item: T,
+        };
+
+        /// Next position to claim. Producers race on it with CAS.
+        tail: std.atomic.Value(u64) align(cache_line),
+        /// Next position to read. Consumers race on it with CAS.
+        head: std.atomic.Value(u64) align(cache_line),
+        slots: [capacity]Slot align(cache_line),
+
+        pub fn init(self: *Self) void {
+            self.tail = .init(0);
+            self.head = .init(0);
+            for (&self.slots, 0..) |*slot, position| {
+                slot.sequence = .init(position);
+                slot.item = undefined;
+            }
+        }
+
+        /// Any producer. `false` when full: the item was not enqueued.
+        pub fn push(self: *Self, item: T) bool {
+            return vyukovPush(Slot, capacity, &self.slots, &self.tail, item);
+        }
+
+        /// Any consumer. `null` when empty (or the next producer is still mid-write).
+        pub fn pop(self: *Self) ?T {
+            var position = self.head.load(.monotonic);
+            while (true) {
+                const slot = &self.slots[position & mask];
+                const sequence = slot.sequence.load(.acquire); // pairs with push's release
+                const lag: i64 = @bitCast(sequence -% (position +% 1));
+                if (lag == 0) {
+                    // Published for this lap. Claim it; the loser of the race retries.
+                    if (self.head.cmpxchgWeak(position, position +% 1, .monotonic, .monotonic)) |seen| {
+                        position = seen;
+                        continue;
+                    }
+                    const item = slot.item;
+                    slot.sequence.store(position +% capacity, .release); // free for the next lap
+                    return item;
+                }
+                // lag < 0: not published yet for this lap → empty.
+                if (lag < 0) return null;
+                // lag > 0: another consumer took `position` first; reload and retry.
+                position = self.head.load(.monotonic);
+            }
         }
     };
 }
@@ -221,5 +289,61 @@ test "MpscRing: four producers, nothing lost or duplicated, per-producer order k
         received += 1;
     }
     for (threads) |thread| thread.join();
+    try testing.expectEqual(@as(?u64, null), ring.pop());
+}
+
+test "MpmcRing: FIFO, full, empty, wraparound" {
+    var ring: MpmcRing(u32, 4) = undefined;
+    ring.init();
+    try testing.expectEqual(@as(?u32, null), ring.pop());
+    for (0..10) |lap| {
+        const base: u32 = @intCast(lap * 4);
+        for (0..4) |i| try testing.expect(ring.push(base + @as(u32, @intCast(i))));
+        try testing.expect(!ring.push(999));
+        for (0..4) |i| try testing.expectEqual(@as(?u32, base + @as(u32, @intCast(i))), ring.pop());
+        try testing.expectEqual(@as(?u32, null), ring.pop());
+    }
+}
+
+test "MpmcRing: two producers, three consumers, every item arrives exactly once" {
+    const producers_count = 2;
+    const consumers_count = 3;
+    const items_per_producer: u64 = 50_000;
+    const items_count = producers_count * items_per_producer;
+    const Ring = MpmcRing(u64, 64);
+    var ring: Ring = undefined;
+    ring.init();
+    // One flag per item: a duplicate sets it twice, a loss leaves it clear.
+    var seen: [items_count]std.atomic.Value(u8) = undefined;
+    for (&seen) |*flag| flag.* = .init(0);
+    var received: std.atomic.Value(u64) = .init(0);
+    var threads: [producers_count + consumers_count]std.Thread = undefined;
+    for (threads[0..producers_count], 0..) |*thread, producer_index| {
+        thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(r: *Ring, first: u64) void {
+                var item = first;
+                while (item < first + items_per_producer) {
+                    if (r.push(item)) item += 1 else std.atomic.spinLoopHint();
+                }
+            }
+        }.run, .{ &ring, @as(u64, producer_index) * items_per_producer });
+    }
+    for (threads[producers_count..]) |*thread| {
+        thread.* = try std.Thread.spawn(.{}, struct {
+            fn run(r: *Ring, flags: *[items_count]std.atomic.Value(u8), count: *std.atomic.Value(u64)) void {
+                while (count.load(.monotonic) < items_count) {
+                    const item = r.pop() orelse {
+                        std.atomic.spinLoopHint();
+                        continue;
+                    };
+                    _ = flags[item].fetchAdd(1, .monotonic);
+                    _ = count.fetchAdd(1, .monotonic);
+                }
+            }
+        }.run, .{ &ring, &seen, &received });
+    }
+    for (threads) |thread| thread.join();
+    try testing.expectEqual(items_count, received.load(.monotonic));
+    for (&seen) |*flag| try testing.expectEqual(@as(u8, 1), flag.load(.monotonic));
     try testing.expectEqual(@as(?u64, null), ring.pop());
 }

@@ -1,7 +1,8 @@
 //! One open document and what it takes to draw it (M2: one window). The control plane's side of
 //! rendering: it owns the text system, the document's IR and its layout, decides when to lay out
 //! again (width or scale changed) and asks the data plane (`md`, `layout`, `render.block_draw`) to
-//! do the work. M3 moves parsing to workers; M4 splits this into `Doc` and `View` (DESIGN §9).
+//! do the work. Parsing fills a back `Generation` on a worker (M3); M4 splits this into `Doc` and
+//! `View` (DESIGN §9).
 const std = @import("std");
 const limits = @import("limits");
 const core = @import("core");
@@ -71,9 +72,11 @@ pub const Footprint = struct {
     arena_bytes: usize,
     faces_opened: u32,
 
+    /// Only the shown generation: a worker may be filling the back one meanwhile.
     pub fn of(system: *const TextSystem, view: *const DocumentView) Footprint {
+        const shown = view.shownConst();
         var arena_bytes = system.memo.arena.usedBytes() + system.shapes.arena.usedBytes() + system.glyphs.arena.usedBytes() +
-            view.document.arena.usedBytes() + view.ir_arena.usedBytes() + view.strings.usedBytes() + view.parse_arena.usedBytes();
+            shown.document.arena.usedBytes() + shown.ir_arena.usedBytes() + shown.strings.usedBytes() + shown.source_arena.usedBytes();
         for (&system.glyphs.pages) |*page| arena_bytes += page.arena.usedBytes();
         return .{ .arena_bytes = arena_bytes, .faces_opened = system.faces.openedCount() };
     }
@@ -103,15 +106,125 @@ pub const Shortfall = struct {
 
 const dirty_rects_max = limits.atlas_dirty_rects_max;
 
-pub const DocumentView = struct {
-    /// cmark's tree for one parse; reset once the bridge has copied it into the IR.
-    parse_arena: core.BoundedArena,
+/// One parsed version of the document: its source bytes, its IR (zero-copy into the source) and
+/// the layout arrays sized for that IR. A view has two. The front one is shown; the back one
+/// belongs to a worker while a job fills it (the scheduler keeps ≤ 1 job per document), then the
+/// UI thread swaps them. Each arena is reset, not unmapped, between loads: re-parsing while the
+/// user types touches pages that are already there.
+pub const Generation = struct {
+    source_arena: core.BoundedArena,
     ir_arena: core.BoundedArena,
     strings: core.BoundedArena,
-    /// Points at the arenas above: the view must not move after `init`.
-    doc: md.ir.Doc,
-    document: layout.Document,
-    /// The window width (physical px) and scale of the current layout; 0 before the first one.
+    source: []const u8 = &.{},
+    /// Valid while `filled`. Point at the arenas above: the generation must not move.
+    doc: md.ir.Doc = undefined,
+    document: layout.Document = undefined,
+    filled: bool = false,
+
+    pub const InitError = core.BoundedArena.InitError;
+    pub const LoadError = error{ DocumentOpen, DocumentRead, DocumentTooLarge } || ParseError;
+    pub const ParseError = error{ ArenaCapacity, DocumentTooComplex, OutOfMemory } || layout.Document.InitError;
+
+    /// Reserves the arenas (address space only), in place. Nothing is loaded.
+    pub fn init(generation: *Generation) InitError!void {
+        generation.* = .{ .source_arena = undefined, .ir_arena = undefined, .strings = undefined };
+        generation.source_arena = try .init(limits.doc_bytes_max);
+        errdefer generation.source_arena.deinit();
+        generation.ir_arena = try .init(limits.ir_arena_bytes);
+        errdefer generation.ir_arena.deinit();
+        generation.strings = try .init(limits.ir_strings_bytes);
+    }
+
+    pub fn deinit(generation: *Generation) void {
+        generation.clear();
+        generation.strings.deinit();
+        generation.ir_arena.deinit();
+        generation.source_arena.deinit();
+        generation.* = undefined;
+    }
+
+    /// Reads the file at `path` and parses it (a worker's job, or startup's). On error the
+    /// generation is left empty. `parse_arena` is the calling thread's: cmark's tree lives there
+    /// until the IR has copied what it needs.
+    pub fn loadFile(generation: *Generation, io: std.Io, path: []const u8, parse_arena: *core.BoundedArena) LoadError!void {
+        generation.clear();
+        generation.source = try readSource(io, path, &generation.source_arena);
+        try generation.parse(io, parse_arena);
+    }
+
+    /// Copies `source` and parses it (tools and tests; M3's IPC BUFFER frames).
+    pub fn loadBytes(generation: *Generation, io: std.Io, source: []const u8, parse_arena: *core.BoundedArena) LoadError!void {
+        generation.clear();
+        if (source.len > limits.doc_bytes_max) return error.DocumentTooLarge;
+        const copy = generation.source_arena.allocSlice(u8, source.len) catch return error.ArenaCapacity;
+        @memcpy(copy, source);
+        generation.source = copy;
+        try generation.parse(io, parse_arena);
+    }
+
+    fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena) ParseError!void {
+        assert(!generation.filled);
+        // cmark's tree goes once the IR has copied it. Up to `parse_arena_retain_bytes` of its
+        // pages stay touched for the next parse; a pathological document's go back to the OS.
+        defer parse_arena.reset(@min(parse_arena.usedBytes(), limits.parse_arena_retain_bytes));
+        const tree = try md.cmark.parse(io, parse_arena, generation.source);
+        generation.doc = try md.bridge.build(&generation.ir_arena, &generation.strings, generation.source, tree);
+        errdefer generation.doc.deinit();
+        generation.document = try .init(&generation.doc);
+        generation.filled = true;
+    }
+
+    /// Empties the generation, keeping the arenas' touched pages for the next load.
+    fn clear(generation: *Generation) void {
+        if (generation.filled) {
+            generation.document.deinit();
+            generation.doc.deinit();
+        }
+        generation.filled = false;
+        generation.source = &.{};
+        generation.strings.reset(generation.strings.usedBytes());
+        generation.ir_arena.reset(generation.ir_arena.usedBytes());
+        generation.source_arena.reset(generation.source_arena.usedBytes());
+    }
+};
+
+/// The whole file, in one allocation of its exact size from `arena`. A file that grows between
+/// the size check and the read is cut at the size checked (the watcher's next event reloads it);
+/// one that shrinks is taken as read. Logs the OS error: the worker's result carries only its kind.
+fn readSource(io: std.Io, path: []const u8, arena: *core.BoundedArena) Generation.LoadError![]const u8 {
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        log.warn("cannot open {s}: {t}", .{ path, err });
+        return error.DocumentOpen;
+    };
+    defer file.close(io);
+    const size_bytes = file.length(io) catch |err| {
+        log.warn("cannot read {s}: {t}", .{ path, err });
+        return error.DocumentRead;
+    };
+    if (size_bytes > limits.doc_bytes_max) {
+        log.warn("{s} is {d} bytes; the limit is {d}", .{ path, size_bytes, limits.doc_bytes_max });
+        return error.DocumentTooLarge;
+    }
+    const buffer = arena.allocSlice(u8, @intCast(size_bytes)) catch return error.ArenaCapacity;
+    var read_bytes: usize = 0;
+    while (read_bytes < buffer.len) {
+        const count = file.readPositional(io, &.{buffer[read_bytes..]}, read_bytes) catch |err| {
+            log.warn("cannot read {s}: {t}", .{ path, err });
+            return error.DocumentRead;
+        };
+        if (count == 0) break; // Shrank since `length`.
+        read_bytes += count;
+    }
+    assert(read_bytes <= size_bytes);
+    return buffer[0..read_bytes];
+}
+
+pub const DocumentView = struct {
+    generations: [2]Generation,
+    /// Index of the shown generation; the other is the back one.
+    front: u1 = 0,
+    /// The window width (physical px) and scale of the current layout; 0 before the first one,
+    /// and after a swap (the new IR has never been laid out).
     laid_width_px: u32 = 0,
     laid_scale: f32 = 0,
     page: layout.Page = undefined,
@@ -120,35 +233,53 @@ pub const DocumentView = struct {
     dirty_atlas: [2][dirty_rects_max]text.atlas.Rect = undefined,
     dirty_gpu: [2][dirty_rects_max]gpu.Rect = undefined,
 
-    pub const InitError = core.BoundedArena.InitError || error{ ArenaCapacity, DocumentTooComplex, OutOfMemory };
+    pub const InitError = Generation.InitError;
 
-    /// Parses `source` (which must outlive the view) into the IR and reserves its layout, in place.
-    pub fn init(view: *DocumentView, io: std.Io, source: []const u8) InitError!void {
-        view.* = .{ .parse_arena = undefined, .ir_arena = undefined, .strings = undefined, .doc = undefined, .document = undefined };
-        view.parse_arena = try .init(limits.parse_arena_bytes);
-        errdefer view.parse_arena.deinit();
-        view.ir_arena = try .init(limits.ir_arena_bytes);
-        errdefer view.ir_arena.deinit();
-        view.strings = try .init(limits.ir_strings_bytes);
-        errdefer view.strings.deinit();
-        // Idempotent; cmark's registry isn't thread-safe, and this is the only parsing thread until
-        // M3's workers (which must register before they start).
-        md.cmark.registerExtensions();
-        const tree = try md.cmark.parse(io, &view.parse_arena, source);
-        view.doc = try md.bridge.build(&view.ir_arena, &view.strings, source, tree);
-        errdefer view.doc.deinit();
-        // The IR copied what it needs: cmark's tree goes, and its pages go back to the OS.
-        view.parse_arena.reset(0);
-        view.document = try .init(&view.doc);
+    /// Reserves both generations, in place; nothing is loaded (`shown().filled` is false).
+    pub fn init(view: *DocumentView) InitError!void {
+        view.* = .{ .generations = undefined };
+        try view.generations[0].init();
+        errdefer view.generations[0].deinit();
+        try view.generations[1].init();
+    }
+
+    /// `init`, then parses `source` into the shown generation with a parse arena of its own
+    /// (tools and tests; the app loads from a path).
+    pub fn initFromSource(view: *DocumentView, io: std.Io, source: []const u8) (InitError || Generation.LoadError)!void {
+        try view.init();
+        errdefer view.deinit();
+        var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+        defer parse_arena.deinit();
+        try view.shown().loadBytes(io, source, &parse_arena);
     }
 
     pub fn deinit(view: *DocumentView) void {
-        view.document.deinit();
-        view.doc.deinit();
-        view.strings.deinit();
-        view.ir_arena.deinit();
-        view.parse_arena.deinit();
+        view.generations[1].deinit();
+        view.generations[0].deinit();
         view.* = undefined;
+    }
+
+    pub fn shown(view: *DocumentView) *Generation {
+        return &view.generations[view.front];
+    }
+
+    pub fn shownConst(view: *const DocumentView) *const Generation {
+        return &view.generations[view.front];
+    }
+
+    /// The generation a job may fill: never the one on screen.
+    pub fn back(view: *DocumentView) *Generation {
+        return &view.generations[view.front ^ 1];
+    }
+
+    /// Shows the back generation (a job just filled it); the next `ensureLayout` lays it out.
+    /// The retired one becomes the back: the next job's target.
+    pub fn swap(view: *DocumentView) void {
+        assert(view.back().filled);
+        view.front ^= 1;
+        view.laid_width_px = 0;
+        view.laid_scale = 0;
+        assert(view.shown().filled);
     }
 
     pub const LayoutError = error{ ShapeFailed, TooManyGlyphs };
@@ -159,23 +290,27 @@ pub const DocumentView = struct {
     /// out, with a warning (a limit is never silent); the view still draws what fits.
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
+        const generation = view.shown();
+        assert(generation.filled);
+        const document = &generation.document;
+        const doc = &generation.doc;
         if (width_px != view.laid_width_px or scale != view.laid_scale) {
             view.page = .init(width_px, scale);
-            view.document.layout(&view.doc, system.pipeline(), view.page.content_width_64, scale) catch |err| switch (err) {
+            document.layout(doc, system.pipeline(), view.page.content_width_64, scale) catch |err| switch (err) {
                 error.DocumentTooTall => log.warn("the document is taller than {d} px at {d} px wide: the last {d} of its {d} top-level blocks are left out", .{
                     limits.layout_height_px_max,                                     width_px,
-                    layout.Document.topLevelCount(&view.doc) - view.document.laid_count, layout.Document.topLevelCount(&view.doc),
+                    layout.Document.topLevelCount(doc) - document.laid_count, layout.Document.topLevelCount(doc),
                 }),
                 error.ShapeFailed, error.TooManyGlyphs => |other| return other,
             };
-            if (view.document.too_wide_count > 0) log.warn("{d} tables or code blocks are wider than {d} px: they are cut at that width", .{
-                view.document.too_wide_count, limits.layout_height_px_max,
+            if (document.too_wide_count > 0) log.warn("{d} tables or code blocks are wider than {d} px: they are cut at that width", .{
+                document.too_wide_count, limits.layout_height_px_max,
             });
             view.laid_width_px = width_px;
             view.laid_scale = scale;
         }
-        assert(view.document.height_64 <= @as(i64, limits.layout_height_px_max) * 64);
-        const page_64: i64 = 2 * @as(i64, view.page.padding_64) + view.document.height_64;
+        assert(document.height_64 <= @as(i64, limits.layout_height_px_max) * 64);
+        const page_64: i64 = 2 * @as(i64, view.page.padding_64) + document.height_64;
         return @intCast(@divFloor(page_64 + 63, 64));
     }
 
@@ -218,7 +353,7 @@ pub const DocumentView = struct {
         };
         const colors = paletteOf(viewport.scheme);
         const origin_y_64 = view.page.padding_64 - viewport.scroll_px * 64;
-        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, &view.document, view.page.content_x_64, origin_y_64, &colors) catch blk: {
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, &view.shown().document, view.page.content_x_64, origin_y_64, &colors) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;
@@ -253,11 +388,11 @@ test "the page height covers the laid-out blocks and the wrapper's padding" {
     try system.init();
     defer system.deinit();
     var view: DocumentView = undefined;
-    try view.init(std.testing.io, "one\n\ntwo\n\nthree");
+    try view.initFromSource(std.testing.io, "one\n\ntwo\n\nthree");
     defer view.deinit();
     // Three 24 px paragraphs with 16 px between them, 45 px of padding above and below.
     try std.testing.expectEqual(@as(u32, 45 + 3 * 24 + 2 * 16 + 45), try view.ensureLayout(&system, 900, 1));
-    try std.testing.expectEqual(@as(u32, 3), view.document.laid_count);
+    try std.testing.expectEqual(@as(u32, 3), view.shown().document.laid_count);
     // At 1.25× (56.25 px padding, 30 px lines, 20 px gaps): 112.5 + 130 = 242.5 → 243.
     try std.testing.expectEqual(@as(u32, 243), try view.ensureLayout(&system, 1125, 1.25));
 }

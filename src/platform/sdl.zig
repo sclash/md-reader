@@ -209,9 +209,39 @@ pub const Event = union(enum) {
     window_display_scale: WindowScale,
     system_theme: SystemTheme,
     key_press: KeyPress,
+    /// A thread asked the UI thread to look at its queues (`Waker.wake`): worker results today,
+    /// the watcher and IPC from M3 tasks 2 and 4. Carries nothing: the queues hold the data.
+    wake,
     /// Everything mdr doesn't handle yet (mouse motion, focus, key releases, …).
     other,
 };
+
+/// Wakes the UI thread from any thread (`SDL_PushEvent` is thread-safe): it then returns from
+/// `waitEvent` with `.wake`. A plain value, so worker threads can hold a copy.
+pub const Waker = struct {
+    event_type: u32,
+
+    /// Pushes one `.wake` event. SDL's queue holds 65 535 events, and a full queue fails the push:
+    /// that is logged and harmless, because the UI drains every queue on any `.wake` and the
+    /// queue being full means one is already waiting.
+    pub fn wake(waker: Waker) void {
+        var event: c.SDL_Event = std.mem.zeroes(c.SDL_Event);
+        event.user.type = waker.event_type;
+        if (!c.SDL_PushEvent(&event)) logError("SDL_PushEvent");
+    }
+};
+
+/// Reserves mdr's wake event type (after `init`). mdr registers exactly one user event, so every
+/// event in SDL's user range translates to `.wake`.
+pub fn registerWake() error{SdlInit}!Waker {
+    const event_type = c.SDL_RegisterEvents(1);
+    if (event_type == 0) {
+        logError("SDL_RegisterEvents");
+        return error.SdlInit;
+    }
+    std.debug.assert(event_type >= c.SDL_EVENT_USER and event_type < c.SDL_EVENT_LAST);
+    return .{ .event_type = event_type };
+}
 
 /// Blocks until an event arrives. This is how the idle app uses 0 % CPU.
 pub fn waitEvent() error{EventWait}!Event {
@@ -249,6 +279,7 @@ fn translate(raw: *const c.SDL_Event) Event {
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
         c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
         => {},
+        c.SDL_EVENT_USER...c.SDL_EVENT_LAST - 1 => return .wake,
         else => return .other,
     }
     std.debug.assert(raw.window.windowID != 0); // SDL window events always name their window.
@@ -314,4 +345,16 @@ test "translate: window events name live windows, and a destroyed window's event
     try std.testing.expectEqual(Event.quit, translate(&raw));
     raw.type = c.SDL_EVENT_MOUSE_MOTION;
     try std.testing.expectEqual(Event.other, translate(&raw));
+}
+
+test "Waker: a wake pushed from another thread arrives as .wake" {
+    try initHeadless();
+    defer deinit();
+    const waker = try registerWake();
+    while (pollEvent()) |_| {} // Startup events (display added, …).
+    const thread = try std.Thread.spawn(.{}, Waker.wake, .{waker});
+    thread.join();
+    var woke = false;
+    while (pollEvent()) |event| woke = woke or event == .wake;
+    try std.testing.expect(woke);
 }

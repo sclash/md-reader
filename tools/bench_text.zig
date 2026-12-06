@@ -27,7 +27,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     try system.init();
     defer system.deinit();
     const view = try arena.create(DocumentView);
-    try view.init(io, source);
+    try view.initFromSource(io, source);
     defer view.deinit();
     const paragraphs = try leafTexts(arena, view, &system.faces);
     var longest: u32 = 1;
@@ -47,7 +47,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     // The first layout pays for opening fallback faces and shaping every distinct word.
     var stage: Layout = .{ .system = &system, .view = view, .scale = 1 };
     const cold_ns = try once(io, &stage);
-    const glyphs = view.document.counts.glyphs;
+    const glyphs = view.shown().document.counts.glyphs;
     const shapes = &system.shapes;
     try row(out, "layout, cold (fresh caches)", ms(cold_ns), "ms", try note(arena, "shape cache: {d} words, {d:.2} MiB of ring", .{
         shapes.stats.misses, @as(f64, @floatFromInt(shapes.head - shapes.tail)) / (1024 * 1024),
@@ -78,7 +78,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     const subpixel_ns = try median(io, &stage);
     stage.scale = 1;
     const whole_ns = try median(io, &stage);
-    const blocks = view.doc.blocks.len;
+    const blocks = view.shown().doc.blocks.len;
     try row(out, "layout, warm (1×: whole-pixel advances)", ms(whole_ns), "ms", try note(arena, "{d:.1} ns/byte, {d} glyphs, {d:.2} µs per block", .{
         perByte(whole_ns, bytes), glyphs, perUnit(whole_ns, blocks) / 1000,
     }));
@@ -265,15 +265,15 @@ const Layout = struct {
 
     fn run(stage: *Layout) !u64 {
         const width_64: i32 = @intFromFloat(@as(f32, content_width_px * 64) * stage.scale);
-        try stage.view.document.layout(&stage.view.doc, stage.system.pipeline(), width_64, stage.scale);
-        return @intCast(stage.view.document.height_64);
+        try stage.view.shown().document.layout(&stage.view.shown().doc, stage.system.pipeline(), width_64, stage.scale);
+        return @intCast(stage.view.shown().document.height_64);
     }
 };
 
 /// Every leaf block's text as layout assembles it (white space collapsed, breaks as spaces and
 /// line feeds), set as body text: the input of the text stages.
 fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView, faces: *text.FaceTable) ![]const []const u8 {
-    const doc = &view.doc;
+    const doc = &view.shownConst().doc;
     const inline_text = layout.inline_text;
     var longest: u32 = 1;
     var count: usize = 0;

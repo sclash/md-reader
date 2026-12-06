@@ -26,6 +26,14 @@ pub const ipc_clients_max: u32 = 16;
 /// Ring capacities must be powers of two (index = position & mask).
 pub const job_ring_capacity: u32 = 256;
 pub const result_ring_capacity: u32 = 256;
+/// Worker threads, fixed at startup: min(this, cores − 1), at least 1 (DESIGN §2). Parses run one
+/// at a time anyway (ADR-037's cmark mutex); more workers pay off once highlight, math and image
+/// jobs exist (M6+).
+pub const workers_max: u32 = 4;
+/// Parse-arena bytes a worker keeps touched between parses, so re-parsing a document while the
+/// user types faults no pages (a 200 KB document expands ≈ 17.6× ≈ 3.5 MiB). Above it the pages
+/// go back to the OS: one pathological parse doesn't pin 2 GiB.
+pub const parse_arena_retain_bytes: u64 = 64 * MiB;
 
 // Text.
 /// Side of each square glyph atlas: R8 (masks) and RGBA8 (colour emoji). No growth, LRU eviction.
@@ -130,6 +138,11 @@ comptime {
         std.debug.assert(std.math.isPowerOfTwo(capacity));
     }
     std.debug.assert(windows_max <= docs_max);
+    // The scheduler keeps ≤ 1 job in flight per document (DESIGN §2), and each job yields one
+    // result: neither ring can fill, so a full ring is an invariant violation, not a shed case.
+    std.debug.assert(docs_max <= job_ring_capacity and docs_max <= result_ring_capacity);
+    std.debug.assert(workers_max >= 1);
+    std.debug.assert(parse_arena_retain_bytes <= parse_arena_bytes);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);

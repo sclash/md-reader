@@ -3,7 +3,8 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 (live update), in a fresh session: start with its first task. M2 is closed (review fixes, ADR-037).
+**Next up:** M3 task 2 (inotify watcher). M3 task 1 is done (workers, rings, coalescing scheduler, `:e`, ADR-038): the
+watcher only has to call `Session.requestReload` from the UI thread after a `.wake`. M2 is closed (review fixes, ADR-037).
 Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034), (3) run fallback reuse (ADR-035) and
 (4) `del code`'s lines (ADR-036) are done. Which face Chromium draws a string with: `CSS.getPlatformFontsForNode` over `chromium --headless=new
 --remote-debugging-pipe` (fds 3/4, NUL-separated JSON; a stdlib Python client is enough, ADR-035). Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
@@ -15,8 +16,8 @@ goldens and a pixel diff against a Chromium screenshot of `tools/gh-reference.sh
 https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. Per-glyph advances in Chromium:
 a page that measures 10 and 20 repeats of a letter (`chromium --headless=new --dump-dom`, ADR-031). Still open: a nested bullet list in a
 footnote's tight item (§18); headless renders stop at
-16 384 px (tiling); M3 items (CJK first-scroll rasterisation, FIFO document path, cmark extension registration before
-workers).
+16 384 px (tiling); M3 items (CJK first-scroll rasterisation, FIFO document path). Live checks on Hyprland: send keys to one window with
+`hl.dispatch(hl.dsp.send_shortcut({mods='SHIFT', key='semicolon', window='address:0x…'}))` (it can type `:`, unlike wtype).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -400,7 +401,8 @@ shrinks to 3 bytes, so shifts are signed. All three are fixed with tests. The fi
 paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
 
 ## M3: Live update
-- [ ] Worker threads + job/result rings + scheduler with coalescing (≤ 1 in flight + 1 pending per doc).
+- [x] Worker threads + job/result rings + scheduler with coalescing (≤ 1 in flight + 1 pending per doc). ADR-038;
+      bare `:e` reloads from disk (the manual trigger until the watcher).
 - [ ] inotify watcher on parent dirs (in-place, rename and delete patterns).
 - [ ] Layout memoisation by block key; scroll anchoring (§8). A layout that fails (resize or edit) keeps the last
       good one on screen and says why (M2 review: `app.zig` still quits on `ShapeFailed`/`TooManyGlyphs`).

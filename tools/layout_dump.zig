@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
     try system.init();
     defer system.deinit();
     const view = try arena.create(DocumentView);
-    try view.init(io, source);
+    try view.initFromSource(io, source);
     defer view.deinit();
     _ = try view.ensureLayout(system, width_px, scale);
 
@@ -49,7 +49,7 @@ pub fn main(init: std.process.Init) !void {
     var file_writer = std.Io.File.Writer.init(.stdout(), io, &buffer);
     const out = &file_writer.interface;
     try out.print("dpr {d} width {d}\n", .{ scale, width_px });
-    try layout.dump.write(&view.document, &view.doc, view.page, out);
+    try layout.dump.write(&view.shown().document, &view.shown().doc, view.page, out);
     try out.flush();
 }
 
