@@ -30,6 +30,13 @@ pub const result_ring_capacity: u32 = 256;
 /// at a time anyway (ADR-037's cmark mutex); more workers pay off once highlight, math and image
 /// jobs exist (M6+).
 pub const workers_max: u32 = 4;
+/// (directory watch, name) → document entries: one per open document (M5 adds local images).
+pub const watches_max: u32 = docs_max;
+/// Watcher → UI raw events between two UI wakes. A save is 2–3 events; past it the watcher
+/// sheds events and the UI reloads every document (ADR-039).
+pub const watch_events_ring_capacity: u32 = 1024;
+/// One inotify `read`: ≈ 60 events with short names (16 B header + name padded to 16–32 B).
+pub const watcher_read_bytes: u32 = 4096;
 /// Parse-arena bytes a worker keeps touched between parses, so re-parsing a document while the
 /// user types faults no pages (a 200 KB document expands ≈ 17.6× ≈ 3.5 MiB). Above it the pages
 /// go back to the OS: one pathological parse doesn't pin 2 GiB.
@@ -134,7 +141,7 @@ pub const grammars_max: u32 = 64;
 pub const trace_spans_max: u32 = 4096;
 
 comptime {
-    for (.{ job_ring_capacity, result_ring_capacity, trace_spans_max, shape_cache_bytes }) |capacity| {
+    for (.{ job_ring_capacity, result_ring_capacity, watch_events_ring_capacity, trace_spans_max, shape_cache_bytes }) |capacity| {
         std.debug.assert(std.math.isPowerOfTwo(capacity));
     }
     std.debug.assert(windows_max <= docs_max);
@@ -142,6 +149,8 @@ comptime {
     // result: neither ring can fill, so a full ring is an invariant violation, not a shed case.
     std.debug.assert(docs_max <= job_ring_capacity and docs_max <= result_ring_capacity);
     std.debug.assert(workers_max >= 1);
+    // inotify(7): a read buffer must hold one event with the longest name (NAME_MAX = 255).
+    std.debug.assert(watcher_read_bytes >= 16 + 256);
     std.debug.assert(parse_arena_retain_bytes <= parse_arena_bytes);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));

@@ -19,6 +19,7 @@ const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const Workers = @import("workers.zig").Workers;
+const watcher_mod = @import("watcher.zig");
 const md = @import("md");
 
 const sdl = platform.sdl;
@@ -132,7 +133,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         try startup.result;
         startup.notePhases(&phases);
         // After the first frame's work: the workers serve reloads (`:e`; M3 task 2 adds the watcher).
-        try session.startWorkers(io);
+        try session.startLive(io);
         try runWindow(gpu, window, &session, narrowing, &phases, options);
     }
 }
@@ -148,9 +149,15 @@ const Session = struct {
     /// What the last `buildFrame` could not draw (already logged).
     shortfall: document_view.Shortfall = .{},
     scheduler: Scheduler = .{},
-    /// Started by `startWorkers` in window mode; headless renders parse once, at startup.
+    /// Started by `startLive` in window mode; headless renders parse once, at startup.
     workers: Workers = undefined,
     workers_running: bool = false,
+    /// Started by `startLive` too. Without it (no inotify) saves aren't seen, but `:e` works.
+    watcher: watcher_mod.Watcher = undefined,
+    watcher_running: bool = false,
+    /// The file was deleted or renamed away: the last render stays, and the title says so
+    /// (M4's status line will). Cleared when a reload succeeds.
+    gone: bool = false,
 
     /// M3 has one document; M4's document table gives each its own id.
     const doc_id = 0;
@@ -185,14 +192,16 @@ const Session = struct {
     fn deinit(session: *Session) void {
         // Workers first: a job in flight writes into the view's back generation.
         if (session.workers_running) session.workers.stop();
+        if (session.watcher_running) session.watcher.stop();
         session.list.deinit(session.counting.allocator());
         session.view.deinit();
         session.text.deinit();
         session.* = undefined;
     }
 
-    fn startWorkers(session: *Session, io: std.Io) Error!void {
-        assert(!session.workers_running);
+    /// The live-update threads: workers (required) and the file watcher (best effort).
+    fn startLive(session: *Session, io: std.Io) Error!void {
+        assert(!session.workers_running and !session.watcher_running);
         const waker = sdl.registerWake() catch return error.WorkersStart;
         session.workers.start(io, waker) catch |err| {
             log.err("cannot start the worker threads: {t}", .{err});
@@ -200,6 +209,36 @@ const Session = struct {
         };
         session.workers_running = true;
         log.debug("{d} workers", .{session.workers.count});
+        session.watcher.start(waker) catch |err| {
+            log.warn("cannot watch files ({t}): saves won't show until `:e`", .{err});
+            return;
+        };
+        session.watcher_running = true;
+        session.watcher.watch(doc_id, session.path) catch |err| {
+            log.warn("cannot watch {s} ({t}): saves won't show until `:e`", .{ session.path, err });
+        };
+    }
+
+    /// After a `.wake`: the watcher's events first (they may request reloads), then the
+    /// workers' results. Says whether the frame or the title must change.
+    fn onWake(session: *Session) struct { redraw: bool, title: bool } {
+        const was_gone = session.gone;
+        if (session.watcher_running) session.watcher.drain(session);
+        const redraw = session.drainResults();
+        return .{ .redraw = redraw, .title = was_gone != session.gone };
+    }
+
+    /// The watcher's verdict on one event for one document (`Watcher.drain`).
+    pub fn onAction(session: *Session, doc: watcher_mod.DocId, action: watcher_mod.Action) void {
+        assert(doc == doc_id);
+        switch (action) {
+            .ignore => {},
+            .reload, .reload_all => session.requestReload(),
+            .gone => if (!session.gone) {
+                session.gone = true;
+                log.warn("{s} was deleted or moved away: showing its last render", .{session.path});
+            },
+        }
     }
 
     /// The document changed (`:e` today; the watcher and nvim from M3 tasks 2 and 4): parse it
@@ -221,12 +260,16 @@ const Session = struct {
         var swapped = false;
         while (session.workers.popResult()) |result| {
             assert(result.doc == doc_id);
-            const completion = session.scheduler.complete(result.doc, result.epoch, result.err == null);
+            const filled_empty = result.err == null and session.view.back().source.len == 0 and session.view.shown().source.len > 0;
+            const outcome: Scheduler.Outcome = if (result.err != null) .failed else if (filled_empty) .filled_empty else .filled;
+            const completion = session.scheduler.complete(result.doc, result.epoch, outcome);
             if (result.err) |err| log.warn("cannot reload {s} ({t}): the last good render stays", .{ session.path, err });
             // Swap before the follow-up: its target is then the generation just retired.
             if (completion.show) {
                 session.view.swap();
                 swapped = true;
+                if (session.gone) log.info("{s} is back", .{session.path});
+                session.gone = false;
             }
             if (completion.launch) |epoch| session.launch(epoch);
         }
@@ -453,11 +496,15 @@ fn runWindow(
         if (state.quit) return;
         if (state.reload_requested) session.requestReload();
         state.reload_requested = false;
-        if (state.woken and session.drainResults()) state.dirty = true;
+        if (state.woken) {
+            const woke = session.onWake();
+            if (woke.redraw) state.dirty = true;
+            if (woke.title) state.title_dirty = true;
+        }
         state.woken = false;
         if (state.command_error) |err| log.warn("command line: {t}", .{err});
         state.command_error = null;
-        if (state.title_dirty) showCommandLine(window, state.command_line);
+        if (state.title_dirty) showTitle(window, state.command_line, session.gone);
         state.title_dirty = false;
         if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
@@ -468,11 +515,15 @@ fn runWindow(
     }
 }
 
-/// M2's blind command line is echoed in the window title ("mdr — :set bg=dar") until M4 draws it.
-fn showCommandLine(window: sdl.Window, command_line: ?CommandLine) void {
-    var title: [limits.command_line_bytes_max + 16]u8 = undefined;
-    const line = command_line orelse return window.setTitle(title_default);
-    const shown = std.mem.printSentinel(&title, "{s} — :{s}", .{ title_default, line.text() }, 0) catch unreachable; // Sized for the longest line.
+/// M2's blind command line is echoed in the window title ("mdr — :set bg=dar"), and M3's
+/// "deleted" state shown there, until M4 draws a status line.
+fn showTitle(window: sdl.Window, command_line: ?CommandLine, gone: bool) void {
+    var title: [limits.command_line_bytes_max + 32]u8 = undefined;
+    const note = if (gone) " (deleted)" else "";
+    const shown = if (command_line) |line|
+        std.mem.printSentinel(&title, "{s}{s} — :{s}", .{ title_default, note, line.text() }, 0) catch unreachable // Sized for the longest line.
+    else
+        std.mem.printSentinel(&title, "{s}{s}", .{ title_default, note }, 0) catch unreachable;
     window.setTitle(shown);
 }
 
@@ -604,5 +655,6 @@ test {
     _ = @import("frame_state.zig");
     _ = @import("scheduler.zig");
     _ = @import("workers.zig");
+    _ = watcher_mod;
     _ = document_view;
 }

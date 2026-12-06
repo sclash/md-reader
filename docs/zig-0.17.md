@@ -113,6 +113,14 @@ notes · **[unverified]** inferred, so check it before relying on it.
   On a `std.atomic.Value(u32)` pass `&value.raw` (the field is `raw: T`). `std.Thread.getCpuCount() !usize`
   (std/Thread.zig:293). Tests: `std.testing.log_level` is a `pub var` (default `.warn`): lower it around an expected
   warning so the runner's output stays clean (app/workers.zig, M3 task 1).
+- **[compiled]** Raw Linux syscalls (std/os/linux.zig) return `usize`; check with `linux.errno(r) != .SUCCESS`
+  (`.INTR`, `.AGAIN` are tags). `inotify_init1(flags: u32)`, `inotify_add_watch(fd, pathname: [*:0]const u8, mask: u32)`,
+  `eventfd(count: u32, flags: u32)`, `poll(fds: [*]pollfd, n, timeout: i32)`, `read(fd, buf: [*]u8, count)`,
+  `write(fd, buf: [*]const u8, count)`, `close(fd)`. Constants: `linux.IN.{CLOSE_WRITE, MOVED_TO, …, CLOEXEC}`,
+  `linux.EFD.CLOEXEC`, `linux.POLL.IN`; `linux.pollfd{ .fd, .events: i16, .revents }`; `linux.inotify_event{ wd, mask,
+  cookie, len }` + `getName()` (NUL-padded name follows). `std.fs.path.dirname(p) ?[]const u8`, `basename(p)`;
+  `std.fmt.bufPrintSentinel(buf, fmt, args, 0)`; `dir.rename(old, new_dir, new, io)`, `dir.deleteFile(io, path)`
+  (platform/inotify.zig, M3 task 2).
 - **[src]** `std.Thread.spawn(config: SpawnConfig, comptime function, args) SpawnError!Thread`
   (`.{}` for defaults), `thread.join()`. `std.atomic.spinLoopHint()`.
 - **[src]** `std.atomic.Value(T)`: `.init(v)`, `load(order)`, `store(v, order)`, `swap`,

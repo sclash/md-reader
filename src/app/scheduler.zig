@@ -51,6 +51,17 @@ pub const Scheduler = struct {
         return slot.launch();
     }
 
+    /// What a finished job produced.
+    pub const Outcome = enum {
+        /// No new IR (unreadable, too large, too complex): the last good one stays.
+        failed,
+        filled,
+        /// A new IR of a 0-byte file while the one shown has content. Usually a reader racing
+        /// a writer that truncated the file and hasn't written yet (DESIGN §8): shown only when
+        /// no newer request is pending, so an emptied file still shows as empty.
+        filled_empty,
+    };
+
     pub const Completion = struct {
         /// Swap the job's IR in. Even when a follow-up is pending: while the user types, each
         /// finished parse is shown at once instead of only the last one, and the follow-up's
@@ -60,15 +71,20 @@ pub const Scheduler = struct {
         launch: ?Epoch,
     };
 
-    /// The in-flight job of `doc` finished; `ok` = it produced a new IR. A failed job shows
-    /// nothing: the last good render stays (the app logs why).
-    pub fn complete(scheduler: *Scheduler, doc: DocId, epoch: Epoch, ok: bool) Completion {
+    /// The in-flight job of `doc` finished. A failed job shows nothing: the last good render
+    /// stays (the app logs why).
+    pub fn complete(scheduler: *Scheduler, doc: DocId, epoch: Epoch, outcome: Outcome) Completion {
         const slot = &scheduler.slots[doc];
         assert(slot.in_flight);
         assert(epoch == slot.epoch); // ≤ 1 in flight: a result is always the current job's.
         slot.in_flight = false;
         const follow_up: ?Epoch = if (slot.pending) slot.launch() else null;
-        return .{ .show = ok, .launch = follow_up };
+        const show = switch (outcome) {
+            .failed => false,
+            .filled => true,
+            .filled_empty => follow_up == null,
+        };
+        return .{ .show = show, .launch = follow_up };
     }
 
     /// Whether `doc` has a job running (its back generation belongs to that job).
@@ -84,7 +100,7 @@ test "an idle document launches at once; epochs count from 1" {
     var scheduler: Scheduler = .{};
     try testing.expectEqual(@as(?Epoch, 1), scheduler.request(0));
     try testing.expect(scheduler.inFlight(0));
-    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(0, 1, true));
+    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(0, 1, .filled));
     try testing.expect(!scheduler.inFlight(0));
     try testing.expectEqual(@as(?Epoch, 2), scheduler.request(0));
 }
@@ -94,17 +110,27 @@ test "a burst of requests while a job runs folds into one follow-up (a fast typi
     try testing.expectEqual(@as(?Epoch, 1), scheduler.request(3));
     for (0..1000) |_| try testing.expectEqual(@as(?Epoch, null), scheduler.request(3));
     // The finished job is shown, and exactly one follow-up starts.
-    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = 2 }, scheduler.complete(3, 1, true));
-    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(3, 2, true));
+    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = 2 }, scheduler.complete(3, 1, .filled));
+    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(3, 2, .filled));
 }
 
 test "a failed job shows nothing, and a pending request still runs" {
     var scheduler: Scheduler = .{};
     _ = scheduler.request(0);
-    try testing.expectEqual(Scheduler.Completion{ .show = false, .launch = null }, scheduler.complete(0, 1, false));
+    try testing.expectEqual(Scheduler.Completion{ .show = false, .launch = null }, scheduler.complete(0, 1, .failed));
     _ = scheduler.request(0);
     _ = scheduler.request(0);
-    try testing.expectEqual(Scheduler.Completion{ .show = false, .launch = 3 }, scheduler.complete(0, 2, false));
+    try testing.expectEqual(Scheduler.Completion{ .show = false, .launch = 3 }, scheduler.complete(0, 2, .failed));
+}
+
+test "an empty read is skipped while a newer save is pending, and shown when it is the last word" {
+    var scheduler: Scheduler = .{};
+    _ = scheduler.request(0);
+    _ = scheduler.request(0); // The writer's CLOSE_WRITE arrived while we read the truncated file.
+    try testing.expectEqual(Scheduler.Completion{ .show = false, .launch = 2 }, scheduler.complete(0, 1, .filled_empty));
+    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(0, 2, .filled));
+    _ = scheduler.request(0); // The user emptied the file on purpose.
+    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(0, 3, .filled_empty));
 }
 
 test "documents are independent" {
@@ -112,7 +138,7 @@ test "documents are independent" {
     try testing.expectEqual(@as(?Epoch, 1), scheduler.request(0));
     try testing.expectEqual(@as(?Epoch, 1), scheduler.request(limits.docs_max - 1));
     try testing.expectEqual(@as(?Epoch, null), scheduler.request(0));
-    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(limits.docs_max - 1, 1, true));
+    try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(limits.docs_max - 1, 1, .filled));
     try testing.expect(scheduler.inFlight(0));
 }
 
