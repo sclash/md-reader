@@ -3,9 +3,12 @@
 //!
 //! A word is a run of grapheme clusters with one face and one script. It ends after a space
 //! (U+0020, kept with the word, as Chrome's word cache does), when the face or script changes, or
-//! at `limits.shape_item_bytes_max`. Clusters of per-character scripts (Han, Hiragana, Katakana,
-//! Bopomofo) and emoji clusters are words of their own: every one is a line-break opportunity, and
-//! single characters repeat, so they hit the cache.
+//! at `limits.shape_item_bytes_max`. Emoji clusters are words of their own. CJK text is not cut
+//! per character (ADR-033): Chrome shapes a whole run, so GPOS kerning applies across kana
+//! (`キス` is −0.6 px at 1.25×, 487 of 30 976 kana pairs in Noto Sans CJK kern); a line may still
+//! break inside the word (`lines.zig`). Measured on a 20 KB Japanese README: per-character words
+//! took 4 307 HarfBuzz calls (2.7 ms uncached), runs take 2 052 (2.1 ms), 811 distinct words cached
+//! instead of 745.
 //!
 //! Face: an emoji-presentation cluster goes to the emoji face as a whole (VS16, ZWJ sequences with
 //! a pictograph, flags, skin tones, tag sequences, or a base with Emoji_Presentation and no VS15).
@@ -97,7 +100,7 @@ pub fn shapeWord(
 const Cluster = struct {
     face: fonts.FaceId,
     script: hb.Script,
-    /// A word of its own (per-character scripts and emoji).
+    /// A word of its own (emoji).
     alone: bool,
     /// U+0020: ends the word it joins.
     space: bool,
@@ -169,7 +172,7 @@ fn classify(memo: *FaceMemo, coverage: anytype, format: Format, cluster: []const
     return .{
         .face = memo.faceFor(coverage, format.family, format.style, base),
         .script = script,
-        .alone = script == .han or script == .hiragana or script == .katakana or script == .bopomofo,
+        .alone = false,
         .space = false,
     };
 }
@@ -262,6 +265,7 @@ const Fixture = struct {
 
     fn expectWords(f: *Fixture, text: []const u8, words: []const Word, expected: []const []const u8) !void {
         _ = f;
+        errdefer for (words) |word| std.debug.print("[{s}] ", .{text[word.start..word.end]});
         try testing.expectEqual(expected.len, words.len);
         for (words, expected) |word, string| try testing.expectEqualStrings(string, text[word.start..word.end]);
     }
@@ -269,7 +273,7 @@ const Fixture = struct {
 
 const body: Format = .{ .family = .body, .style = .regular };
 
-test "itemize: words end after spaces; emoji and CJK characters stand alone" {
+test "itemize: words end after spaces; emoji stand alone; CJK runs of one script and face are words" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -280,13 +284,14 @@ test "itemize: words end after spaces; emoji and CJK characters stand alone" {
     const mixed = "Hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}! 日本語です caf\u{00E9} cafe\u{0301}";
     const words = f.run(body, mixed);
     try f.expectWords(mixed, words, &.{
-        "Hi ", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "! ", "日", "本", "語", "で", "す", " ", "caf\u{00E9} ", "cafe\u{0301}",
+        "Hi ", "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", "! ", "日本語", "です", " ", "caf\u{00E9} ", "cafe\u{0301}",
     });
     try testing.expectEqual(FontSet.emoji_id, words[1].face);
     try testing.expectEqual(FontSet.primaryId(.body, .regular), words[0].face);
     try testing.expect(std.mem.indexOf(u8, f.set.face(words[3].face).path, "CJK") != null);
     try testing.expectEqual(hb.Script.han, words[3].script);
-    try testing.expectEqual(hb.Script.latin, words[10].script);
+    try testing.expectEqual(hb.Script.hiragana, words[4].script);
+    try testing.expectEqual(hb.Script.latin, words[7].script);
 }
 
 test "itemize: the family and style pick the primary; a neutral word takes the next script" {
@@ -338,11 +343,11 @@ test "shapeWord: a mixed paragraph shapes once, then hits the cache" {
         for (glyphs) |glyph| try testing.expect(glyph.id != 0); // No tofu: every face covers its word.
         glyph_count += glyphs.len;
     }
-    // Words: "Hello ", family, " ", 日, 本, " ", "Hello ". The second " " and "Hello " are hits.
+    // Words: "Hello ", family, " ", 日本, " ", "Hello ". The second " " and "Hello " are hits.
     // The family emoji is one glyph.
-    try testing.expectEqual(@as(usize, 7), words.len);
+    try testing.expectEqual(@as(usize, 6), words.len);
     try testing.expectEqual(@as(u64, 2), cache.stats.hits);
-    try testing.expectEqual(@as(usize, 6 + 1 + 1 + 1 + 1 + 1 + 6), glyph_count);
+    try testing.expectEqual(@as(usize, 6 + 1 + 1 + 2 + 1 + 6), glyph_count);
     for (words) |word| _ = try shapeWord(&cache, &shaper, &faces, text, word, scratch);
     try testing.expectEqual(@as(u64, 2 + words.len), cache.stats.hits);
 }

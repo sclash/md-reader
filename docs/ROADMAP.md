@@ -3,8 +3,8 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 "Fidelity follow-ups from the review" (CFF fallback advances + inline code baseline, §18 "Side-by-side
-review"), in a fresh session; then the M2 review. Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
+**Next up:** M2 fidelity follow-ups (2) inline code baseline and (3) run fallback reuse (§18 "Side-by-side review"),
+in a fresh session; then the M2 review. Follow-up (1), fallback advances (ADR-033), is done. Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
 (ADR-032) and the side-by-side review (`zig build gh-compare`) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
 GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
@@ -12,7 +12,7 @@ and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build 
 goldens and a pixel diff against a Chromium screenshot of `tools/gh-reference.sh`'s page. Blink's source: `curl
 https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. Per-glyph advances in Chromium:
 a page that measures 10 and 20 repeats of a letter (`chromium --headless=new --dump-dom`, ADR-031). Still open: a nested bullet list in a
-footnote's tight item (§18); the M1 fallback-face finding (§18: `→`, `∑`, CFF advances); headless renders stop at
+footnote's tight item (§18); headless renders stop at
 16 384 px (tiling); M3 items (CJK first-scroll rasterisation, FIFO document path, cmark extension registration before
 workers).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
@@ -359,11 +359,15 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
       *Done 2026-12-06: `zig build gh-compare` (`tools/gh_compare.zig`, DESIGN §16) over 8 fixtures × 2 themes × 3
       scales; heights, breaks and boxes match everywhere; glyph-edge differences measured and accepted (§18 "Side-by-side
       review"). Two open fidelity items, scoped by the user into the next task.*
-- [ ] Fidelity follow-ups from the review (§18, user's choice: before the M2 review): (1) **CFF fallback advances**:
-      Chrome rounds Noto Sans CJK's advances to whole device px above 1× (Hangul lines 2–5 px wider in ours), plus
-      the 1 px `日本語のテキスト` gap and the `→`/`∑` fallback-face item of 5d; (2) **inline code baseline**: inline
-      code text 1 device px low at 1.25× when the baseline falls at .75 (Blink's text painter in a padded inline
-      box). Measure in Chromium first; check with `zig build gh-compare` and `layout_test.zig`.
+- [x] Fidelity follow-up (1), **fallback advances** (ADR-033): faces outside GitHub's CSS stack sit on whole pixels
+      at every scale (hinted for TrueType, rounded linear for CFF), kerning rounded apart, CJK runs shaped whole;
+      `m1-mixed-scripts` and the new `m2-fallback` match Chromium's boxes at 3 scales; `→`/`∑` accepted (§18).
+- [ ] Fidelity follow-up (2), **inline code baseline**: inline code text 1 device px low at 1.25× when the baseline
+      falls at .75 (Blink's text painter in a padded inline box). Measure in Chromium first; check with
+      `zig build gh-compare` and `layout_test.zig`.
+- [ ] Fidelity follow-up (3), **a run's fallback face is reused** (§18, found in (1), user's choice to log it): Blink
+      draws later characters of a script run with the fallback face of its first uncovered one (`한국어 ✓`: `✓` from
+      Noto Sans CJK). Measure more cases first (several unshaped ranges, mixed scripts), then the itemizer.
 
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.

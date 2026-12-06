@@ -135,7 +135,9 @@ pub fn build(b: *std.Build) void {
     const bench_run = b.addRunArtifact(bench_tool);
     bench_run.addArtifactArg(exe_fast);
     // The AGENTS.md budgets are set for a 50 KB README (tests/bench/README.md says where it's from).
-    bench_run.addArg("tests/bench/nixpkgs-readme.md");
+    // -Dbench-doc times another document (e.g. a CJK one) against the same rows.
+    const bench_doc = b.option([]const u8, "bench-doc", "bench: the document to time (default: the 50 KB README)") orelse "tests/bench/nixpkgs-readme.md";
+    bench_run.addArg(bench_doc);
     if (bench_window) bench_run.addArg("--window");
     bench_run.setCwd(b.path("."));
     bench_run.has_side_effects = true;
@@ -290,7 +292,7 @@ fn createModules(
     });
     // Test-only: each fixture and Chromium's boxes for it at 1×, 1.25× and 2×, imported as
     // "<name>.md" and "<name>@<scale>x.boxes" (src/layout/layout_test.zig).
-    for ([_][]const u8{ "m2-blocks", "m2-inline", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables" }) |name| {
+    for ([_][]const u8{ "m2-blocks", "m2-inline", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables", "m1-mixed-scripts", "m2-fallback" }) |name| {
         const md_name = b.fmt("{s}.md", .{name});
         layout.addAnonymousImport(md_name, .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{md_name})) });
         for ([_][]const u8{ "1", "1.25", "2" }) |scale| {

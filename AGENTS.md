@@ -82,6 +82,7 @@ zig build golden                     # render tests/fixtures/*.md headless, diff
 zig build golden -- --update         # rewrite goldens (only after LOOKING at the new PNGs)
 zig build bench                      # micro-benchmarks + cold start (median of 11, offscreen) vs budgets below
 zig build bench -Dbench-window       # also time cold start with real windows (they flash on screen)
+zig build bench -Dbench-doc=ja.md    # time another document (e.g. a CJK one) against the same rows
 zig build size                       # ReleaseSmall + strip, print binary size
 zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)

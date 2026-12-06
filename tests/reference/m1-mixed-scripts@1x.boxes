@@ -1,0 +1,9 @@
+dpr 1 width 900
+p y=45 x=45 w=810 h=48
+  line y=46 h=22 x=45 w=685
+  line y=70 h=22 x=45 w=439
+  a y=70 h=22 x=45 w=188
+p y=109 x=45 w=810 h=72
+  line y=110 h=22 x=45 w=769
+  line y=134 h=22 x=45 w=799
+  line y=158 h=22 x=45 w=60

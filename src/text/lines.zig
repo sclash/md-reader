@@ -157,6 +157,9 @@ pub const Run = struct {
     /// The `Span.tag` of the glyphs.
     tag: u32,
     face: fonts.FaceId,
+    /// Its face is a system fallback for its span (`FontSet.inStack`): Chrome draws it at whole
+    /// pixels (no subpixel bins), as it advances it (ADR-033).
+    fallback: bool,
     /// Its span: an index into the spans `layout` was given.
     span: u32,
     /// Its text on the line, from the line's left edge: the pen before its first glyph to the pen
@@ -264,6 +267,8 @@ pub const Piece = struct {
     size_64: u32,
     tag: u32,
     face: fonts.FaceId,
+    /// See `Run.fallback`.
+    fallback: bool,
     span: u32,
     /// It holds its span's first (last) glyph.
     opens: bool,
@@ -532,6 +537,7 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                 .size_64 = span.size_64,
                 .tag = span.tag,
                 .face = fonts.FontSet.primaryId(span.format.family, span.format.style),
+                .fallback = false,
                 .span = @intCast(span_index),
                 .opens = true,
                 .closes = true,
@@ -548,9 +554,11 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
             const font = pipeline.faces.font(word.face);
             const upem = font.upem;
             // Bitmap glyphs (colour emoji) sit on whole pixels at every scale (measured: Noto Color
-            // Emoji is 31 px wide at 25 px in Chromium at 1.25×, not 31.13).
-            const bitmap = pipeline.set.face(word.face).bitmap;
-            const word_positioning: Positioning = if (bitmap) .whole_pixel else positioning;
+            // Emoji is 31 px wide at 25 px in Chromium at 1.25×, not 31.13), and so do the faces
+            // Chrome reaches through system fallback (ADR-033: Hangul `다` 18 px at 1.25×, not 18.4).
+            const face = pipeline.set.face(word.face);
+            const fallback = !fonts.FontSet.inStack(span.format.family, word.face);
+            const word_positioning: Positioning = if (face.bitmap or fallback) .whole_pixel else positioning;
             for (shaped) |glyph| {
                 const cluster = span_start + word.start + glyph.cluster;
                 const invisible = invisibility(text[cluster..]);
@@ -581,17 +589,14 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                     const advance_16 = scale16(glyph.x_advance, upem, span.size_64);
                     pen_16 += switch (word_positioning) {
                         .subpixel => advance_16,
-                        // Chrome at 1×: the hinted advance plus the kerning rounded on its own
-                        // (ADR-022, ADR-031). The nominal advance comes from the shape cache (a
-                        // HarfBuzz lookup here cost ≈ 15 ns per glyph). Bitmap faces keep the
-                        // rounded nominal advance (they have no hinting).
+                        // Chrome at 1× and for fallback faces: the whole-pixel advance plus the
+                        // kerning rounded on its own (ADR-022, ADR-031, ADR-033: `キス`'s −0.59 px
+                        // kern is −1 at 1.25×). The nominal advance comes from the shape cache (a
+                        // HarfBuzz lookup here cost ≈ 15 ns per glyph).
                         .whole_pixel => blk: {
                             const nominal_16 = scale16(glyph.nominal_advance, upem, span.size_64);
-                            const hinted_16 = if (bitmap)
-                                roundToPixel16(nominal_16)
-                            else
-                                hintedAdvance16(pipeline, word.face, glyph.id, span.size_64, nominal_16);
-                            break :blk hinted_16 + roundToPixel16(advance_16 - nominal_16);
+                            const whole_16 = wholePixelAdvance16(pipeline, word.face, face, glyph.id, glyph.nominal_advance, upem, span.size_64);
+                            break :blk whole_16 + roundToPixel16(advance_16 - nominal_16);
                         },
                     };
                 }
@@ -606,6 +611,7 @@ fn shapeSpans(pipeline: Pipeline, buffers: *Buffers, text: []const u8, spans: []
                     .size_64 = span.size_64,
                     .tag = span.tag,
                     .face = word.face,
+                    .fallback = fallback,
                     .span = @intCast(span_index),
                     .opens = piece_count == first_piece,
                     .closes = false,
@@ -642,6 +648,7 @@ fn cutRuns(buffers: *Buffers, pieces: []const Piece, spans: []const Span, piece:
             .size_64 = current.size_64,
             .tag = current.tag,
             .face = current.face,
+            .fallback = current.fallback,
             .span = current.span,
             .x_64 = 0,
             .width_64 = 0,
@@ -810,9 +817,36 @@ fn isHardBreak(text: []const u8) bool {
     };
 }
 
-/// Chrome's advance before kerning at a device scale ≤ 1 (ADR-031): FreeType's light-hinted
-/// advance of `glyph` in `face` at `size_64`, in 1/65536 px, from the advance cache. A miss loads
-/// the glyph (≈ 2.5 µs); a glyph FreeType can't load keeps its rounded `nominal_16`.
+/// Chrome's advance before kerning when a glyph sits on whole pixels (at a device scale ≤ 1, and
+/// in bitmap and fallback faces at every scale), in 1/65536 px. Measured in Chromium 158 on 48
+/// glyphs whose two candidates differ (ADR-033): a TrueType face takes FreeType's light-hinted
+/// advance (ADR-031: Noto Sans `O` 13 px at 16 px), a CFF face its linear advance rounded
+/// (Noto Sans Symbols 2 `❀` 14 px, hinted 15; `∬` 23 px, its linear advance a hair under 23.5,
+/// `freetypeLinear16`), and a bitmap face its nominal advance rounded (it has no hinting). The CFF
+/// and bitmap paths never touch FreeType.
+fn wholePixelAdvance16(pipeline: Pipeline, id: fonts.FaceId, face: fonts.Face, glyph: u32, units: i32, upem: u32, size_64: u32) i64 {
+    assert(size_64 > 0);
+    const nominal_16 = scale16(units, upem, size_64);
+    if (face.bitmap) return roundToPixel16(nominal_16);
+    if (face.cff) return roundToPixel16(freetypeLinear16(units, upem, size_64));
+    const advance_16 = hintedAdvance16(pipeline, id, glyph, size_64, nominal_16);
+    assert(@mod(advance_16, 65536) == 0);
+    return advance_16;
+}
+
+/// FreeType's `linearHoriAdvance` of `units` design units at `size_64`, in 1/65536 px: its scale
+/// is a rounded 16.16 ratio (`FT_DivFix`) and the product rounds again (`FT_MulDiv`), so 1175
+/// units at 20 px in a 1000-unit em come to 23.49999 px, not 23.5, which Chrome rounds to 23
+/// (Noto Sans Math `∬` at 1.25×, measured). Skia takes this value for a CFF face.
+fn freetypeLinear16(units: i32, upem: u32, size_64: u32) i64 {
+    assert(units >= 0 and upem > 0);
+    const x_scale: i64 = @divFloor(@as(i64, size_64) * 65536 + upem / 2, upem);
+    return @divFloor(@as(i64, units) * x_scale + 32, 64);
+}
+
+/// FreeType's light-hinted advance of `glyph` in `face` at `size_64`, in 1/65536 px, from the
+/// advance cache. A miss loads the glyph (≈ 2.5 µs); a glyph FreeType can't load keeps its rounded
+/// `nominal_16`.
 fn hintedAdvance16(pipeline: Pipeline, face: fonts.FaceId, glyph: u32, size_64: u32, nominal_16: i64) i64 {
     const key: AdvanceCache.Key = .{ .glyph = @intCast(glyph), .size_64 = @intCast(size_64), .face = face };
     if (pipeline.advances.get(key)) |advance_px| return @as(i64, advance_px) * 65536;

@@ -221,3 +221,13 @@ test "m2-tables: column widths, collapsed borders, alignment, overflow and short
     // 7 px where the rounded linear advance is 6, which made the header columns 1 px narrow.
     try expectFixture("m2-tables", null);
 }
+
+test "m1-mixed-scripts: Hangul, kana and emoji lines match Chromium's at 1×, 1.25× and 2×" {
+    // Before ADR-033 the Hangul lines were 2.2–4.8 px wide of Chrome's above 1×: Noto Sans CJK is a
+    // system fallback face, which Chrome advances by whole pixels at every scale.
+    try expectFixture("m1-mixed-scripts", null);
+}
+
+test "m2-fallback: fallback faces advance by whole pixels at every scale, hinted for TrueType, rounded linear for CFF" {
+    try expectFixture("m2-fallback", null);
+}

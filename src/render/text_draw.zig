@@ -62,7 +62,9 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
 }
 
 fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_64: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {
-    const bin_64: i32 = if (target.subpixel) 16 else 64;
+    // A fallback face isn't subpixel-positioned in Chrome, and Skia rounds such a glyph's origin to a
+    // whole pixel (ADR-033).
+    const bin_64: i32 = if (target.subpixel and !run.fallback) 16 else 64;
     const snapped_64 = @divFloor(x_64 + placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
     const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
     assert(target.subpixel or bin == 0);

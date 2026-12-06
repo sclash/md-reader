@@ -54,6 +54,9 @@ pub const Face = struct {
     /// Glyphs are bitmaps, not outlines (CBDT, like the pinned Noto Color Emoji): Chrome positions
     /// them on whole pixels at every scale (M2 task 5b, measured at 1.25× and 2×).
     bitmap: bool = false,
+    /// CFF outlines (fontconfig's `fontformat`): Chrome's whole-pixel advance for such a face is
+    /// its linear advance rounded, never FreeType's hinted one (ADR-033).
+    cff: bool = false,
 };
 
 pub const Error = error{ FontConfigLoad, FontMatch, OutOfMemory };
@@ -101,6 +104,17 @@ pub const FontSet = struct {
         };
         assert(id < emoji_id);
         return id;
+    }
+
+    /// Whether GitHub's CSS stack for `family` names face `id` (the primaries; the body stack ends
+    /// with the emoji fonts). Chrome reaches every other face through system fallback, and
+    /// positions those on whole pixels at every scale (ADR-033): Noto Sans CJK, the math face,
+    /// and Noto Sans when it draws a glyph Liberation Mono lacks in code.
+    pub fn inStack(family: Family, id: FaceId) bool {
+        return switch (family) {
+            .body => id < body_styles_len or id == emoji_id,
+            .mono => id >= body_styles_len and id < emoji_id,
+        };
     }
 
     /// Loads fontconfig's configuration (it reads `FONTCONFIG_FILE`, which the dev shell pins)
@@ -231,6 +245,9 @@ fn entryOf(pattern: *const c.FcPattern) Error!FontSet.Entry {
     if (c.FcPatternGetBool(pattern, c.FC_COLOR, 0, &color) != c.FcResultMatch) color = c.FcFalse;
     var outline: c.FcBool = c.FcTrue;
     if (c.FcPatternGetBool(pattern, c.FC_OUTLINE, 0, &outline) != c.FcResultMatch) outline = c.FcTrue;
+    var format: ?*c.FcChar8 = null;
+    if (c.FcPatternGetString(pattern, c.FC_FONTFORMAT, 0, &format) != c.FcResultMatch) format = null;
+    const cff = if (format) |name| std.mem.eql(u8, std.mem.span(@as([*:0]const u8, @ptrCast(name))), "CFF") else false;
     var charset: ?*c.FcCharSet = null;
     if (c.FcPatternGetCharSet(pattern, c.FC_CHARSET, 0, &charset) != c.FcResultMatch) {
         return error.FontMatch;
@@ -242,6 +259,7 @@ fn entryOf(pattern: *const c.FcPattern) Error!FontSet.Entry {
             .index = @intCast(index),
             .color = color != c.FcFalse,
             .bitmap = outline == c.FcFalse,
+            .cff = cff,
         },
         .charset = charset orelse return error.FontMatch,
     };
