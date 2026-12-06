@@ -75,6 +75,12 @@ pub const Rect = struct {
     /// The scroll container that clips it (`Document.clips`), or `Text.no_clip`: a table's
     /// backgrounds, borders and inline rects.
     clip: u32 = Text.no_clip,
+    /// The top (from its top-level block, as `y_64`) of the box whose rounding moves the rect as
+    /// it moves text (ADR-034): a line-through follows the text it is painted on (ADR-036).
+    /// `no_snap`: none.
+    snap_top_64: i32 = no_snap,
+
+    pub const no_snap = std.math.minInt(i32);
 };
 
 pub const Shape = enum(u8) {
@@ -1057,14 +1063,11 @@ const Context = struct {
     }
 
     fn fragmentContext(ctx: *const Context, assembled: inline_.Assembled, strut: lines.Strut, s: inline_.Style) fragments.Context {
-        const font = ctx.pipeline.faces.font(fonts.FontSet.primaryId(s.family, if (s.bold) .bold else .regular));
-        const extents = font.extents();
         return .{
             .spans = assembled.spans,
             .infos = assembled.infos,
             .strut = strut,
             .size_64 = ctx.units.fontSize(s.font_css_px),
-            .ascent_em = @as(f32, @floatFromInt(extents.ascender)) / @as(f32, @floatFromInt(font.upem)),
             .scale = ctx.units.scale,
             .paint = s.paint,
             .code_radius_64 = ctx.units.length(metrics.code_inline.radius_px),

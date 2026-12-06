@@ -3,9 +3,9 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M2 fidelity follow-up (4) `del code`'s line-through (§18), in a fresh session; then the M2 review.
-Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034) and (3) run fallback reuse (ADR-035)
-are done. Which face Chromium draws a string with: `CSS.getPlatformFontsForNode` over `chromium --headless=new
+**Next up:** the M2 review (fresh-context reviewers against the Definition of Done and M2's exit criteria), in a fresh session.
+Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034), (3) run fallback reuse (ADR-035) and
+(4) `del code`'s lines (ADR-036) are done. Which face Chromium draws a string with: `CSS.getPlatformFontsForNode` over `chromium --headless=new
 --remote-debugging-pipe` (fds 3/4, NUL-separated JSON; a stdlib Python client is enough, ADR-035). Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
 (ADR-032) and the side-by-side review (`zig build gh-compare`) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
 900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
@@ -370,9 +370,11 @@ inspected) · frame building does zero allocations (asserted) · cold-start numb
 - [x] Fidelity follow-up (3), **a run's fallback face is reused** (ADR-035): Blink's hint rule per script run,
       checked on 29 strings with DevTools' platform fonts; `m2-fallback` gains a paragraph of such runs (boxes match
       Chromium at 3 scales). Runs stopping at span edges accepted (§18).
-- [ ] Fidelity follow-up (4), **`del code`'s own line-through** (§18 under 5b, user's choice after (2)): GitHub's
-      `del code { text-decoration: inherit }` gives the code its own line-through, in its font's metrics, placed from
-      the code text's snapped origin (ADR-034). m2-inline's worst band at 1.25× (CSS y 260).
+- [x] Fidelity follow-up (4), **`del code`'s lines** (ADR-036): a line-through is placed from the text it is
+      painted on (its snapped line-over + 2/3 of the decorating box's rounded ascent), code under a `del` inherits
+      its parent's lines, a decoration takes its decorating box's colour. New fixture `m2-decorations` (5 nestings,
+      boxes and decoration rows match Chromium); m2-inline `strong%` 0.051/0.078/0.197 → 0.040/0.058/0.178; m2-tables'
+      struck cell 1 px high at 1× fixed.
 
 **Exit:** fixtures match the GitHub references when reviewed side by side, with every accepted difference listed
 in DESIGN §18 · spec structure tests pass · cold open of a 50 KB README ≤ 100 ms.

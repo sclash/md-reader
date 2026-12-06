@@ -94,7 +94,16 @@ pub const Style = packed struct(u16) {
     link: bool = false,
     /// A VS16 emoji sequence (`vs16.zig`): GitHub's `<g-emoji>`, drawn at 1.25em in its own box.
     g_emoji: bool = false,
-    _pad: u5 = 0,
+    /// Inside a `del` that is itself inside a link (`a del`): the `del`'s line takes the link's
+    /// colour (a decoration is painted in its decorating box's colour).
+    strike_in_link: bool = false,
+    /// Inline code under a `del` (GitHub's `del code { text-decoration: inherit }`): the element it
+    /// inherits its own decoration lines from. `.other` (no lines) when its parent is `strong` or
+    /// `em` (`text-decoration` isn't inherited, so they pass on none) or when no `del` encloses it.
+    code_parent: CodeParent = .other,
+    _pad: u2 = 0,
+
+    pub const CodeParent = enum(u2) { other, del, link };
 };
 
 pub const Block = struct {

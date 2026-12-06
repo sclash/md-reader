@@ -43,10 +43,8 @@ pub const Context = struct {
     spans: []const lines.Span,
     infos: []const inline_.Info,
     strut: lines.Strut,
-    /// The block's font size (the `a` and `del` around its text) and the unrounded ascent per em
-    /// of its primary font.
+    /// The block's font size (the `a` and `del` around its text; their ascent is the strut's).
     size_64: u32,
-    ascent_em: f32,
     scale: f32,
     /// The block's text paint: a strike's colour.
     paint: Paint,
@@ -90,8 +88,10 @@ pub fn emit(ctx: Context, paragraph: lines.Paragraph, x_64: i32, y_64: i32, out:
         for (runs) |run| {
             const info = ctx.infos[run.span];
             if (run.width_64 == 0 or info.g_emoji) continue;
-            if (info.link != ir.none) previous = try decorate(ctx, .underline, run, x_64, baseline_64, previous, out);
-            if (info.strike) previous = try decorate(ctx, .line_through, run, x_64, baseline_64, previous, out);
+            const at: Placement = .{ .x_64 = x_64, .y_64 = y_64, .baseline_64 = baseline_64 };
+            if (info.link != ir.none) previous = try decorate(ctx, .link, run, at, previous, out);
+            if (info.code_line != null) previous = try decorate(ctx, .code, run, at, previous, out);
+            if (info.strike) previous = try decorate(ctx, .del, run, at, previous, out);
         }
     }
     // Chrome's order: elements in document order (outer first), each one's fragments line by line.
@@ -225,24 +225,64 @@ fn areaHeight(area: lines.ContentArea) i32 {
     return area.ascent_64 + area.descent_64;
 }
 
-/// An underline or a strike under (through) one run's text. It extends the previous decoration
-/// rect when that one ends where this starts at the same height (a link across spans).
-fn decorate(ctx: Context, kind: decoration.Kind, run: lines.Run, x_64: i32, baseline_64: i32, previous: ?u32, out: Out) Error!u32 {
+/// The decorating box a line belongs to: a link's `a` (underline), a `del` (line-through), or
+/// inline code that inherits its parent's line (`Info.code_line`).
+const Decorator = enum { link, del, code };
+
+/// Where a line's run sits: the paragraph's top-left in its top-level block and the line's
+/// baseline (from the block's top).
+const Placement = struct { x_64: i32, y_64: i32, baseline_64: i32 };
+
+/// The line `decorator` paints on one run's text (`decoration.zig`). It extends the previous
+/// decoration rect when that one ends where this starts at the same height (a link across spans).
+fn decorate(ctx: Context, decorator: Decorator, run: lines.Run, at: Placement, previous: ?u32, out: Out) Error!u32 {
     const span = ctx.spans[run.span];
     const info = ctx.infos[run.span];
-    // A footnote reference's `a` has the sup's size and moves with it.
-    const sup = kind == .underline and info.sup;
-    const geometry = decoration.line(kind, if (sup) span.size_64 else ctx.size_64, ctx.ascent_em, ctx.scale);
-    const rect: Rect = .{
-        .x_64 = x_64 + run.x_64,
-        .y_64 = baseline_64 + (if (sup) span.offset_64 else 0) + geometry.offset_64,
-        .width_64 = run.width_64,
-        .height_64 = geometry.rows * 64,
-        .fill = if (kind == .underline) .fg_accent else ctx.paint,
+    const kind: decoration.Kind = switch (decorator) {
+        .link => .underline,
+        .del => .line_through,
+        .code => info.code_line.?,
     };
+    // The decorating box's font: the block's for `a` and `del`, except a footnote reference's
+    // `a`, inside its `sup` (the sup's size, moved with it); the code's own for code.
+    const sup = decorator == .link and info.sup;
+    const own = decorator == .code or sup;
+    const size_64 = if (own) span.size_64 else ctx.size_64;
+    const area = if (own) span.box.?.area else ctx.strut.area;
+    var rect: Rect = .{
+        .x_64 = at.x_64 + run.x_64,
+        .y_64 = undefined,
+        .width_64 = run.width_64,
+        .height_64 = undefined,
+        .fill = switch (decorator) {
+            .link => .fg_accent,
+            .del => if (info.strike_in_link) .fg_accent else ctx.paint,
+            .code => @enumFromInt(span.tag), // the code's colour (a link's, inside one)
+        },
+    };
+    switch (kind) {
+        .underline => {
+            // From the decorating box's baseline: the line's, or the code's or sup's own.
+            const geometry = decoration.underline(size_64, ctx.scale);
+            const baseline_64 = at.baseline_64 + (if (own) span.shift_64 + span.offset_64 else 0);
+            rect.y_64 = baseline_64 + geometry.offset_64;
+            rect.height_64 = geometry.rows * 64;
+        },
+        .line_through => {
+            // From the run's own text's line-over, which moves with its paint box (ADR-034).
+            const geometry = decoration.lineThrough(size_64, area.ascent_64);
+            const text_area = if (span.box) |box| box.area else ctx.strut.area;
+            const line_over_64 = at.baseline_64 + span.shift_64 + span.offset_64 - text_area.ascent_64;
+            rect.y_64 = line_over_64 + geometry.offset_64;
+            rect.height_64 = geometry.rows * 64;
+            rect.snap_top_64 = at.y_64 + run.snap_top_64;
+        },
+    }
     if (previous) |index| {
         const last = &out.rects[index];
-        if (last.y_64 == rect.y_64 and last.height_64 == rect.height_64 and last.fill == rect.fill and last.x_64 + last.width_64 == rect.x_64) {
+        if (last.y_64 == rect.y_64 and last.height_64 == rect.height_64 and last.fill == rect.fill and
+            last.snap_top_64 == rect.snap_top_64 and last.x_64 + last.width_64 == rect.x_64)
+        {
             last.width_64 += rect.width_64;
             return index;
         }

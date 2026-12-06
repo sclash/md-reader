@@ -278,3 +278,35 @@ test "bridge: src_end never precedes src_start (cmark HTML-block edge, README bu
         try testing.expect(b.src_end <= src.len);
     }
 }
+
+test "bridge: code under a del records its parent element (GitHub's `del code { text-decoration: inherit }`)" {
+    // The five cases measured in Chromium (M2 fidelity follow-up 4): only a `del` or an `a` as the
+    // code's parent passes lines on; `strong` in between passes none; a `del` inside a link is
+    // marked so its line takes the link's colour.
+    const cases = [_]struct { source: []const u8, code: ir.Style }{
+        .{ .source = "~~a `x` b~~\n", .code = .{ .strike = true, .code = true, .code_parent = .del } },
+        .{ .source = "~~a **`x`** b~~\n", .code = .{ .strike = true, .bold = true, .code = true } },
+        .{ .source = "**~~a `x` b~~**\n", .code = .{ .strike = true, .bold = true, .code = true, .code_parent = .del } },
+        .{ .source = "~~a [`x`](#y) b~~\n", .code = .{ .strike = true, .link = true, .code = true, .code_parent = .link } },
+        .{ .source = "[~~a `x` b~~](#y)\n", .code = .{ .strike = true, .link = true, .strike_in_link = true, .code = true, .code_parent = .del } },
+        .{ .source = "a `x` [`y`](#z)\n", .code = .{ .code = true } }, // no del: no inherited lines
+    };
+    for (cases) |case| {
+        var td: TestDoc = undefined;
+        try td.init(case.source);
+        defer td.deinit();
+        const p = td.doc.blocks.get(1);
+        var found = false;
+        for (p.run_start..p.run_start + p.run_len) |i| {
+            const r = td.doc.runs.get(@intCast(i));
+            if (!r.style.code) continue;
+            try testing.expectEqual(case.code, r.style);
+            found = true;
+            break;
+        }
+        try testing.expect(found);
+        // The del's own text ("a "): marked as in a link only when the link encloses the del.
+        const first = td.doc.runs.get(p.run_start).style;
+        try testing.expectEqual(case.code.strike_in_link, first.strike_in_link);
+    }
+}

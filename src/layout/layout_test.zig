@@ -154,6 +154,10 @@ test "m2-inline: code, links, strikes, footnote refs and emoji match Chromium's 
     try expectFixture("m2-inline", null);
 }
 
+test "m2-decorations: code under del, strong and links matches Chromium's boxes at 1×, 1.25× and 2×" {
+    try expectFixture("m2-decorations", null);
+}
+
 test "m2-lists: markers' boxes, tight and loose items, nesting and task checkboxes match Chromium's at 1×, 1.25× and 2×" {
     try expectFixture("m2-lists", null);
 }

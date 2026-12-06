@@ -81,6 +81,9 @@ fn styleSummary(style: ir.Style, out: *std.Io.Writer) !void {
         .{ "code", style.code },   .{ "sup", style.sup },       .{ "sub", style.sub },
         .{ "mark", style.mark },   .{ "kbd", style.kbd },       .{ "underline", style.underline },
         .{ "link", style.link },   .{ "g-emoji", style.g_emoji },
+        .{ "strike-in-link", style.strike_in_link },
+        .{ "code-in-del", style.code_parent == .del },
+        .{ "code-in-a", style.code_parent == .link },
     };
     var first = true;
     for (bits) |bit| {

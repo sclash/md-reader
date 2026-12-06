@@ -52,7 +52,7 @@ fn buildLineStarts(doc: *ir.Doc, gpa: std.mem.Allocator, source: []const u8) !vo
 }
 
 const BlockFrame = struct { index: u32, last_child: u32 };
-const InlineFrame = struct { style: ir.Style, link: u32 };
+const InlineFrame = struct { style: ir.Style, link: u32, parent: ir.Style.CodeParent };
 
 const Builder = struct {
     doc: *ir.Doc,
@@ -61,6 +61,8 @@ const Builder = struct {
     inline_stack: std.ArrayList(InlineFrame) = .empty,
     cur_style: ir.Style = .{},
     cur_link: u32 = none,
+    /// The innermost open inline element, as inline code's `code_parent` names it.
+    cur_parent: ir.Style.CodeParent = .other,
     /// The leaf block currently collecting runs (paragraph/heading/cell/code), or none.
     cur_leaf: u32 = none,
     /// Image alt collection: while set, inline text appends here instead of emitting runs.
@@ -299,14 +301,20 @@ const Builder = struct {
     fn enterInline(self: *Builder, kind: cmark.Kind, node: cmark.Node) !void {
         switch (kind) {
             .emph, .strong, .strikethrough, .link => {
-                try self.inline_stack.append(self.gpa, .{ .style = self.cur_style, .link = self.cur_link });
+                try self.inline_stack.append(self.gpa, .{ .style = self.cur_style, .link = self.cur_link, .parent = self.cur_parent });
+                self.cur_parent = .other;
                 switch (kind) {
                     .emph => self.cur_style.italic = true,
                     .strong => self.cur_style.bold = true,
-                    .strikethrough => self.cur_style.strike = true,
+                    .strikethrough => {
+                        self.cur_style.strike = true;
+                        self.cur_style.strike_in_link = self.cur_style.link;
+                        self.cur_parent = .del;
+                    },
                     .link => {
                         self.cur_link = try self.addLink(node);
                         self.cur_style.link = true;
+                        self.cur_parent = .link;
                     },
                     else => unreachable,
                 }
@@ -326,7 +334,11 @@ const Builder = struct {
                     return;
                 }
                 var style = self.cur_style;
-                if (kind == .code) style.code = true;
+                if (kind == .code) {
+                    style.code = true;
+                    // `del code` matches any code under a `del`; `inherit` takes its parent's lines.
+                    if (style.strike) style.code_parent = self.cur_parent;
+                }
                 try self.emitText(text, style);
             },
             .soft_break => {
@@ -374,6 +386,7 @@ const Builder = struct {
                 const frame = self.inline_stack.pop().?;
                 self.cur_style = frame.style;
                 self.cur_link = frame.link;
+                self.cur_parent = frame.parent;
             },
             .image => {
                 if (self.alt_depth > 0) {

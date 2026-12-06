@@ -102,6 +102,16 @@ fn drawIcon(target: text_draw.Target, box: Snapped, icon: text.octicons.Icon, co
     return 0;
 }
 
+/// How far a rect moves with its paint box's rounding (`Rect.snap_top_64`), as `text_draw` moves
+/// a run's text: the box top rounded to a whole pixel, minus the box top.
+fn snapOf(top_64: i32, rect: layout.document.Rect) i32 {
+    if (rect.snap_top_64 == layout.document.Rect.no_snap) return 0;
+    const box_top_64 = top_64 + rect.snap_top_64;
+    const snap_64 = roundDiv64(box_top_64) * 64 - box_top_64;
+    assert(snap_64 > -32 and snap_64 <= 32);
+    return snap_64;
+}
+
 /// A scroll container's clip in target pixels: its padding box with each edge rounded, as Chrome
 /// snaps the overflow clip (`PixelSnappedIntRect`). Its rounded corners don't clip: text never
 /// reaches them (16 px of padding against a 6 px radius).
@@ -138,9 +148,10 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 rect_clip = rect.clip;
             }
             const x0 = roundDiv64(origin_x_64 + rect.x_64);
-            const y0 = roundDiv64(top_64 + rect.y_64);
+            const y_64 = top_64 + rect.y_64 + snapOf(top_64, rect);
+            const y0 = roundDiv64(y_64);
             const x1 = roundDiv64(origin_x_64 + rect.x_64 + rect.width_64);
-            const y1 = roundDiv64(top_64 + rect.y_64 + rect.height_64);
+            const y1 = roundDiv64(y_64 + rect.height_64);
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             switch (rect.shape) {
                 .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), colors[@intFromEnum(rect.fill)], .{

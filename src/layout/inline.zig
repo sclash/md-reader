@@ -15,6 +15,7 @@ const text = @import("text");
 const fonts = @import("fonts");
 const style = @import("style");
 const units = @import("units.zig");
+const decoration = @import("decoration.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
@@ -134,6 +135,12 @@ pub const Info = struct {
     link: u32 = ir.none,
     /// Inside `del` (struck through).
     strike: bool = false,
+    /// The `del` is inside a link: its line takes the link's colour, not the block's.
+    strike_in_link: bool = false,
+    /// Inline code's own decoration line, inherited from its parent element (GitHub's
+    /// `del code { text-decoration: inherit }`: a `del` parent gives a line-through, an `a` one an
+    /// underline), in the code's metrics and colour. Null: none.
+    code_line: ?decoration.Kind = null,
     /// A footnote reference: a `sup` holding an `a`.
     sup: bool = false,
     /// A VS16 emoji (`g-emoji`): an inline-block, so no decoration reaches into it.
@@ -320,7 +327,7 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         .size_64 = u.glyphSize(s.font_css_px),
         .tag = @intFromEnum(paint),
     };
-    var info: Info = .{ .strike = bits.strike, .link = if (bits.link) run.link else ir.none };
+    var info: Info = .{ .strike = bits.strike, .strike_in_link = bits.strike_in_link, .link = if (bits.link) run.link else ir.none };
     if (s.preformatted) {
         span.preserve_spaces = true;
         span.tab_size = style.metrics.code_block.tab_size;
@@ -337,6 +344,11 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         span.inset_end_64 = span.inset_start_64;
         span.preserve_spaces = true;
         info.code = true;
+        info.code_line = switch (bits.code_parent) {
+            .other => null,
+            .del => .line_through,
+            .link => .underline,
+        };
         info.code_padding_y_64 = u.em(s.code_padding_y_em, size_css_px);
         // A box fragment (background, padding): its top is the padding's.
         span.paint_top_64 = span.box.?.area.ascent_64 + info.code_padding_y_64;
