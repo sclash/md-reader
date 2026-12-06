@@ -149,9 +149,33 @@ pub const Generation = struct {
     /// generation is left empty. `parse_arena` is the calling thread's: cmark's tree lives there
     /// until the IR has copied what it needs.
     pub fn loadFile(generation: *Generation, io: std.Io, path: []const u8, parse_arena: *core.BoundedArena) LoadError!void {
+        try generation.readFile(io, path);
+        try generation.parse(io, parse_arena);
+    }
+
+    /// The first half of `loadFile`: empties the generation and reads the file into its source,
+    /// unparsed (`parse` follows, unless the worker finds the text unchanged and stops).
+    pub fn readFile(generation: *Generation, io: std.Io, path: []const u8) LoadError!void {
         generation.clear();
         generation.source = try readSource(io, path, &generation.source_arena);
-        try generation.parse(io, parse_arena);
+    }
+
+    /// Empties the generation; its source is then set by `setSource` from bytes copied into
+    /// `sourceArena()` (an IPC buffer, copied under its slot's lock), and parsed by `parse`.
+    pub fn sourceArena(generation: *Generation) *core.BoundedArena {
+        generation.clear();
+        return &generation.source_arena;
+    }
+
+    pub fn setSource(generation: *Generation, source: []const u8) void {
+        assert(!generation.filled and generation.source.len == 0);
+        generation.source = source;
+    }
+
+    /// Drops a source that `readFile` or `setSource` gave without parsing it.
+    pub fn discardSource(generation: *Generation) void {
+        assert(!generation.filled);
+        generation.clear();
     }
 
     /// Copies `source` and parses it (tools and tests; M3's IPC BUFFER frames).
@@ -164,7 +188,7 @@ pub const Generation = struct {
         try generation.parse(io, parse_arena);
     }
 
-    fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena) ParseError!void {
+    pub fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena) ParseError!void {
         assert(!generation.filled);
         // cmark's tree goes once the IR has copied it. Up to `parse_arena_retain_bytes` of its
         // pages stay touched for the next parse; a pathological document's go back to the OS.

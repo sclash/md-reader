@@ -18,10 +18,13 @@ const CommandLine = @import("frame_state.zig").CommandLine;
 const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const Workers = @import("workers.zig").Workers;
+const workers_mod = @import("workers.zig");
+const Workers = workers_mod.Workers;
+const cursor_sync = @import("cursor_sync.zig");
 const watcher_mod = @import("watcher.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
 pub const ipc = @import("ipc.zig");
+pub const incoming = @import("incoming.zig");
 const md = @import("md");
 
 const sdl = platform.sdl;
@@ -209,6 +212,23 @@ const Session = struct {
     /// The file was deleted or renamed away: the last render stays, and the title says so
     /// (M4's status line will). Cleared when a reload succeeds.
     gone: bool = false,
+    /// Where the document's text comes from (DESIGN §8 "Source of truth"): its file, or the
+    /// buffer an nvim client streams for it, which wins until CLOSE.
+    buffer: ?StreamedBuffer = null,
+    /// What the next job reads: a newer buffer, or the disk (`launch` decides between them).
+    buffer_dirty: bool = false,
+    /// nvim's cursor line in the document (1-based), kept in view after every new version.
+    cursor_line: ?u32 = null,
+    /// The buffer the job in flight reads, if it reads one.
+    job_buffer: ?StreamedBuffer = null,
+
+    const StreamedBuffer = struct {
+        slot: incoming.SlotId,
+        serial: u32,
+        /// The newest text's hash: a disk version with the same text isn't parsed, and a BUFFER
+        /// repeating it (nvim's after `:w`) isn't either.
+        hash: u64,
+    };
 
     /// M3 has one document; M4's document table gives each its own id.
     const doc_id = 0;
@@ -289,7 +309,7 @@ const Session = struct {
         session.workers_running = true;
         log.debug("{d} workers", .{session.workers.count});
         if (instance) |serving| {
-            if (session.server.start(serving, waker)) {
+            if (session.server.start(io, serving, waker)) {
                 session.server_running = true;
             } else |err| {
                 log.warn("cannot start the IPC server ({t}): `mdr file.md` will start a second instance", .{err});
@@ -318,32 +338,63 @@ const Session = struct {
         show: bool = false,
         /// An OPEN or FOCUS asked for focus.
         raise: bool = false,
+        /// A CURSOR arrived for the shown document.
+        cursor: bool = false,
     };
 
     /// After a `.wake`: IPC requests and the watcher's events first (they may request reloads),
     /// then the workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
-    /// anchoring), a new file resets it, and the frame or the title may have to change.
-    fn onWake(session: *Session, scroll_64: *i32) Wake {
+    /// anchoring, then cursor sync), a new file resets it, and the frame or the title may have to
+    /// change. `view_height_px`: the window's, for cursor sync.
+    fn onWake(session: *Session, scroll_64: *i32, view_height_px: u32) Wake {
         const notes = session.titleNotes();
+        const scroll_before = scroll_64.*;
         var wake: Wake = .{};
         if (session.server_running) {
             while (session.server.popRequest()) |request| session.onRequest(&request, &wake);
         }
         if (session.watcher_running) session.watcher.drain(session);
         wake.redraw = session.drainResults(scroll_64);
+        if (wake.redraw or wake.cursor) session.followCursor(scroll_64, view_height_px);
+        wake.redraw = wake.redraw or scroll_64.* != scroll_before;
         wake.title = !std.meta.eql(notes, session.titleNotes());
         return wake;
     }
 
-    /// One OPEN or FOCUS from another process (policy, ADR-041). Until M4's tabs an OPEN replaces
-    /// the shown document; an OPEN of the shown file reloads it. A FOCUS of another file is
-    /// ignored (it isn't shown anywhere).
+    /// Cursor sync (`cursor_sync.zig`): moves `scroll_64` so nvim's cursor line is in view, in the
+    /// version shown (which may trail the buffer by one parse; the next swap corrects it).
+    fn followCursor(session: *Session, scroll_64: *i32, view_height_px: u32) void {
+        const line = session.cursor_line orelse return;
+        if (session.view.laid_width_px == 0) return; // Not laid out yet: the first frame shows the top.
+        if (session.shown_serial != session.open_serial) return; // The previous file is still shown.
+        const shown = session.view.shownConst();
+        scroll_64.* = cursor_sync.keepVisible(&shown.document, &shown.doc, shown.source, line, session.view.page.padding_64, scroll_64.*, @intCast(@as(u64, view_height_px) * 64));
+    }
+
+    /// One request from another process (policy, ADR-041 and ADR-042). Until M4's tabs an OPEN
+    /// replaces the shown document; an OPEN of the shown file reloads it. A FOCUS, BUFFER, CURSOR
+    /// or CLOSE of another file is ignored (it isn't shown anywhere; nvim's plugin OPENs a buffer
+    /// on entering it, so the one being edited is the one shown).
     fn onRequest(session: *Session, request: *const ipc.Request, wake: *Wake) void {
         const path = request.path();
         const shown = std.mem.eql(u8, path, session.docPath());
+        if (!shown and request.kind != .open) {
+            if (request.kind != .cursor) log.debug("{t} of {s}, which isn't shown: ignored", .{ request.kind, path });
+            return;
+        }
         switch (request.kind) {
-            .focus => {
-                if (shown) wake.raise = true else log.debug("FOCUS of {s}, which isn't shown: ignored", .{path});
+            .focus => wake.raise = true,
+            .buffer => session.onBuffer(request.ticket),
+            .cursor => {
+                session.cursor_line = request.line;
+                wake.cursor = true;
+            },
+            .close => if (session.buffer != null) {
+                // Back to the file: a CLOSE with unsaved edits shows the disk's text again.
+                log.info("{s}: nvim let go of its buffer, showing the file", .{path});
+                session.buffer = null;
+                session.buffer_dirty = false;
+                session.requestReload();
             },
             .open => {
                 session.opened_at = std.Io.Timestamp.now(session.io, .awake);
@@ -351,9 +402,23 @@ const Session = struct {
                 wake.show = true;
                 if (request.flags.focus) wake.raise = true;
                 if (!shown) session.switchTo(path);
-                session.requestReload();
+                // nvim OPENs on every BufEnter: while its buffer streams, the buffer stays the
+                // source (a reload from disk would drop unsaved edits).
+                if (session.buffer == null) session.requestReload();
             },
         }
+    }
+
+    /// A BUFFER of the shown document: its text wins from now on (DESIGN §8). The same text again
+    /// (nvim sends one after `:w`) is not parsed again.
+    fn onBuffer(session: *Session, ticket: incoming.Ticket) void {
+        if (session.buffer) |current| {
+            if (current.slot == ticket.slot and current.serial == ticket.serial and current.hash == ticket.hash) return;
+        }
+        if (session.buffer == null) log.info("{s}: following nvim's buffer", .{session.docPath()});
+        session.buffer = .{ .slot = ticket.slot, .serial = ticket.serial, .hash = ticket.hash };
+        session.buffer_dirty = true;
+        session.requestReload();
     }
 
     /// The last OPEN's file is shown, or its job ended without one (the last good render stays).
@@ -378,6 +443,10 @@ const Session = struct {
         session.path_len = @intCast(path.len);
         session.open_serial +%= 1;
         session.gone = false;
+        // Another file: its own buffer (if nvim streams one) follows the OPEN.
+        session.buffer = null;
+        session.buffer_dirty = false;
+        session.cursor_line = null;
         if (session.watcher_running) session.watchPath();
         log.debug("switching to {s}", .{path});
     }
@@ -400,9 +469,9 @@ const Session = struct {
         }
     }
 
-    /// The document changed (`:e`, the watcher, an OPEN): parse it again on a worker, or fold
-    /// the request into the pending one if a parse is running. The daemon's empty document
-    /// has no file to read.
+    /// The document changed (`:e`, the watcher, an OPEN, a BUFFER, a CLOSE): parse it again on a
+    /// worker, or fold the request into the pending one if a parse is running (`launch` picks the
+    /// source when the job starts). The daemon's empty document has no file to read.
     fn requestReload(session: *Session) void {
         assert(session.workers_running);
         if (session.path_len == 0) return;
@@ -413,11 +482,26 @@ const Session = struct {
     fn launch(session: *Session, epoch: u32) void {
         assert(session.scheduler.inFlight(doc_id));
         assert(session.path_len > 0);
-        // The previous job finished (≤ 1 in flight): nothing reads the job's path copy now.
+        session.job_serial = session.open_serial;
+        // A newer buffer wins over the disk (and folds a disk event pending with it: the buffer
+        // is the source while nvim streams it). Otherwise the file, unless it holds the buffer's
+        // text (`:w`).
+        const source: workers_mod.Source = if (session.buffer) |buffer| if (session.buffer_dirty)
+            .{ .buffer = .{ .incoming = session.server.buffers(), .slot = buffer.slot, .serial = buffer.serial } }
+        else
+            .{ .file = .{ .path = session.jobPath(), .unchanged_hash = buffer.hash } }
+        else
+            .{ .file = .{ .path = session.jobPath() } };
+        session.buffer_dirty = false;
+        session.job_buffer = if (source == .buffer) session.buffer else null;
+        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .source = source });
+    }
+
+    /// The path for a job: the previous job finished (≤ 1 in flight), so nothing reads the copy.
+    fn jobPath(session: *Session) []const u8 {
         const job_path = session.job_path_buffer[0..session.path_len];
         @memcpy(job_path, session.docPath());
-        session.job_serial = session.open_serial;
-        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .path = job_path });
+        return job_path;
     }
 
     /// Takes every finished job: shows each new IR (laid out before it is shown, `scroll_64` moved
@@ -432,9 +516,18 @@ const Session = struct {
             const stale = session.job_serial != session.open_serial;
             const new_file = session.job_serial != session.shown_serial;
             const filled_empty = result.err == null and session.view.back().source.len == 0 and session.view.shown().source.len > 0;
-            const outcome: Scheduler.Outcome = if (result.err != null or stale) .failed else if (filled_empty and !new_file) .filled_empty else .filled;
+            const outcome: Scheduler.Outcome = if (result.err != null or result.skipped != null or stale) .failed else if (filled_empty and !new_file) .filled_empty else .filled;
+            const released = result.skipped == .buffer_released and session.buffer != null and
+                session.job_buffer.?.slot == session.buffer.?.slot and session.job_buffer.?.serial == session.buffer.?.serial;
+            if (released and !stale) {
+                // Its CLOSE was lost (a full request ring): revert to the file all the same.
+                session.buffer = null;
+                session.buffer_dirty = false;
+                _ = session.scheduler.request(doc_id); // Folded into the follow-up launched below.
+            }
             const completion = session.scheduler.complete(result.doc, result.epoch, outcome);
             assert(!stale or completion.launch != null);
+            if (result.skipped == .same_as_buffer) log.debug("{s} on disk holds the streamed buffer's text: not parsed again", .{session.docPath()});
             if (result.err != null and !stale) log.warn("cannot read {s} ({t}): the last good render stays", .{ session.docPath(), result.err.? });
             // Show before the follow-up: its target is then the generation just retired, and the new
             // layout copies blocks from the shown one, which the follow-up would empty.
@@ -697,7 +790,7 @@ fn runWindow(
         if (state.reload_requested) session.requestReload();
         state.reload_requested = false;
         if (state.woken) {
-            const woke = session.onWake(&state.scroll_64);
+            const woke = session.onWake(&state.scroll_64, state.size.height_px);
             if (woke.redraw) state.dirty = true;
             if (woke.title) state.title_dirty = true;
             if (woke.show and !mapped) {
@@ -875,6 +968,8 @@ test {
     _ = @import("workers.zig");
     _ = @import("ipc_frame.zig");
     _ = @import("ipc.zig");
+    _ = @import("incoming.zig");
+    _ = @import("cursor_sync.zig");
     _ = watcher_mod;
     _ = document_view;
 }

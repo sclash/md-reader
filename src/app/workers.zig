@@ -14,6 +14,7 @@ const core = @import("core");
 const platform = @import("platform");
 const document_view = @import("document_view.zig");
 const scheduler = @import("scheduler.zig");
+const incoming_mod = @import("incoming.zig");
 
 const Generation = document_view.Generation;
 const assert = std.debug.assert;
@@ -24,15 +25,42 @@ pub const Job = struct {
     epoch: scheduler.Epoch,
     /// The back generation to fill. The job owns it until its result is popped.
     target: *Generation,
-    /// Must outlive the job (the app's document path).
-    path: []const u8,
+    source: Source,
+};
+
+/// Where a job's text comes from (DESIGN §8 "Source of truth").
+pub const Source = union(enum) {
+    file: struct {
+        /// Must outlive the job (the app's copy of the document path).
+        path: []const u8,
+        /// While an nvim client streams the document, the hash of its last buffer: a file with
+        /// the same text (the buffer just written) isn't parsed again.
+        unchanged_hash: ?u64 = null,
+    },
+    /// The newest text of an IPC buffer slot (`incoming.zig`), copied when the job starts.
+    buffer: struct {
+        incoming: *incoming_mod.Incoming,
+        slot: incoming_mod.SlotId,
+        serial: u32,
+    },
 };
 
 pub const Result = struct {
     doc: scheduler.DocId,
     epoch: scheduler.Epoch,
-    /// Null: `target` is filled. Otherwise it is empty, and the last good IR stays on screen.
+    /// Null: `target` is filled, unless `skipped` says why not. Otherwise it is empty, and the last
+    /// good IR stays on screen.
     err: ?Generation.LoadError,
+    skipped: ?Skip = null,
+    /// The hash of the text taken (buffer jobs; the file's when `unchanged_hash` was given).
+    hash: u64 = 0,
+
+    pub const Skip = enum {
+        /// The file holds the text of the buffer last streamed: nothing to show.
+        same_as_buffer,
+        /// The buffer slot was released (CLOSE, or its client went away) before the job took it.
+        buffer_released,
+    };
 };
 
 pub const Workers = struct {
@@ -124,15 +152,45 @@ pub const Workers = struct {
 
     fn run(workers: *Workers, job: Job, parse_arena: *core.BoundedArena) void {
         var result: Result = .{ .doc = job.doc, .epoch = job.epoch, .err = null };
-        job.target.loadFile(workers.io, job.path, parse_arena) catch |err| {
+        load(workers.io, job, parse_arena, &result) catch |err| {
             result.err = err;
         };
-        assert((result.err == null) == job.target.filled);
+        assert((result.err == null and result.skipped == null) == job.target.filled);
         const pushed = workers.results.push(result); // ≤ 1 result per document: room (`limits.zig`).
         assert(pushed);
         workers.waker.wake();
     }
 };
+
+/// Reads or copies the job's text, then parses it unless it is known already.
+fn load(io: std.Io, job: Job, parse_arena: *core.BoundedArena, result: *Result) Generation.LoadError!void {
+    const target = job.target;
+    switch (job.source) {
+        .file => |file| {
+            try target.readFile(io, file.path);
+            if (file.unchanged_hash) |buffer_hash| {
+                result.hash = incoming_mod.hash(target.source);
+                if (result.hash == buffer_hash) {
+                    target.discardSource();
+                    result.skipped = .same_as_buffer;
+                    return;
+                }
+            }
+        },
+        .buffer => |buffer| {
+            const taken = buffer.incoming.take(buffer.slot, buffer.serial, target.sourceArena()) catch |err| switch (err) {
+                error.Released => {
+                    result.skipped = .buffer_released;
+                    return;
+                },
+                error.ArenaCapacity => return error.ArenaCapacity,
+            };
+            target.setSource(taken.text);
+            result.hash = taken.hash;
+        },
+    }
+    try target.parse(io, parse_arena);
+}
 
 const testing = std.testing;
 
@@ -159,8 +217,8 @@ test "a job parses its file on a worker, and its result wakes the UI thread" {
     const log_level = testing.log_level;
     testing.log_level = .err;
     defer testing.log_level = log_level;
-    workers.submit(.{ .doc = 0, .epoch = 1, .target = &generations[0], .path = path });
-    workers.submit(.{ .doc = 1, .epoch = 1, .target = &generations[1], .path = "no/such/file.md" });
+    workers.submit(.{ .doc = 0, .epoch = 1, .target = &generations[0], .source = .{ .file = .{ .path = path } } });
+    workers.submit(.{ .doc = 1, .epoch = 1, .target = &generations[1], .source = .{ .file = .{ .path = "no/such/file.md" } } });
     var results: [2]?Result = .{ null, null };
     var woken = false;
     while (results[0] == null or results[1] == null) {
@@ -174,4 +232,61 @@ test "a job parses its file on a worker, and its result wakes the UI thread" {
     try testing.expectEqual(@as(usize, 3), generations[0].doc.blocks.len); // document, heading, paragraph
     try testing.expectEqual(@as(?Generation.LoadError, error.DocumentOpen), results[1].?.err);
     try testing.expect(!generations[1].filled);
+}
+
+test "a buffer job parses its slot's newest text; a file equal to the buffer, or a released slot, is skipped" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.md", .data = "# Saved\n" });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/doc.md", .{tmp.sub_path});
+
+    const workers = try testing.allocator.create(Workers);
+    defer testing.allocator.destroy(workers);
+    const incoming = try testing.allocator.create(incoming_mod.Incoming);
+    defer testing.allocator.destroy(incoming);
+    try incoming.init(io);
+    defer incoming.deinit();
+    var generation: Generation = undefined;
+    try generation.init();
+    defer generation.deinit();
+    @import("md").cmark.registerExtensions();
+    try workers.start(io, try platform.sdl.registerWake());
+    defer workers.stop();
+
+    const Run = struct {
+        fn once(w: *Workers, job: Job) !Result {
+            w.submit(job);
+            while (true) {
+                _ = try platform.sdl.waitEvent();
+                if (w.popResult()) |result| return result;
+            }
+        }
+    };
+    _ = try incoming.put(0, "/doc.md", "# Typed\n\nunsaved");
+    const ticket = try incoming.put(0, "/doc.md", "# Typed\n\nunsaved text");
+    const typed = try Run.once(workers, .{ .doc = 0, .epoch = 1, .target = &generation, .source = .{ .buffer = .{ .incoming = incoming, .slot = ticket.slot, .serial = ticket.serial } } });
+    try testing.expectEqual(@as(?Result.Skip, null), typed.skipped);
+    try testing.expectEqual(ticket.hash, typed.hash);
+    try testing.expectEqualStrings("# Typed\n\nunsaved text", generation.source);
+    try testing.expect(generation.filled);
+
+    // `:w` wrote the buffer: the file's text hashes like it, and isn't parsed again.
+    const saved = incoming_mod.hash("# Saved\n");
+    const same = try Run.once(workers, .{ .doc = 0, .epoch = 2, .target = &generation, .source = .{ .file = .{ .path = path, .unchanged_hash = saved } } });
+    try testing.expectEqual(@as(?Result.Skip, .same_as_buffer), same.skipped);
+    try testing.expect(!generation.filled);
+    // Another program wrote something else: parsed.
+    const other = try Run.once(workers, .{ .doc = 0, .epoch = 3, .target = &generation, .source = .{ .file = .{ .path = path, .unchanged_hash = ticket.hash } } });
+    try testing.expectEqual(@as(?Result.Skip, null), other.skipped);
+    try testing.expect(generation.filled);
+
+    incoming.release(ticket.slot);
+    const released = try Run.once(workers, .{ .doc = 0, .epoch = 4, .target = &generation, .source = .{ .buffer = .{ .incoming = incoming, .slot = ticket.slot, .serial = ticket.serial } } });
+    try testing.expectEqual(@as(?Result.Skip, .buffer_released), released.skipped);
+    try testing.expectEqual(@as(?Generation.LoadError, null), released.err);
+    try testing.expect(!generation.filled);
 }

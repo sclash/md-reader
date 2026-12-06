@@ -49,7 +49,7 @@ pub fn restore(anchor: Anchor, document: *const layout.Document, doc: *const md.
 
 /// The last laid block whose source starts at or before `src_start` (the first one if none does):
 /// top-level blocks are in source order, so a binary search finds it.
-fn lastStartingBy(document: *const layout.Document, doc: *const md.ir.Doc, src_start: u32) u32 {
+pub fn lastStartingBy(document: *const layout.Document, doc: *const md.ir.Doc, src_start: u32) u32 {
     assert(document.laid_count > 0);
     const starts = doc.blocks.items(.src_start);
     var low: u32 = 0;

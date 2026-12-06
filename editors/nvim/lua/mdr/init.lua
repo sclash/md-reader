@@ -1,0 +1,414 @@
+-- mdr.nvim: live preview of Markdown buffers in mdr (DESIGN §8, ADR-042).
+--
+--   require("mdr").setup{ auto = true }
+--
+-- With `auto`, entering a Markdown buffer shows it in mdr (an OPEN without focus: the editor keeps
+-- it), and from then on every change streams the whole buffer (BUFFER) and every cursor motion its
+-- line (CURSOR), each throttled to one per `throttle_ms` with a trailing edge, so the last state
+-- always arrives. `:w` sends a final BUFFER, unloading the buffer a CLOSE (mdr goes back to the
+-- file). Without `auto`, only buffers given to `:MdrOpen` are followed.
+--
+-- Commands: `:MdrOpen` (show and follow this buffer, raise mdr's window), `:MdrClose` (stop
+-- following it: mdr shows the file again), `:MdrToggleSync` (pause or resume all streaming).
+--
+-- Transport: one `vim.uv` pipe to `$XDG_RUNTIME_DIR/mdr.sock` (else `/tmp/mdr-$UID.sock`). If no
+-- mdr listens, `mdr --daemon` is started once and the connection retried for up to 2 s. Frames
+-- are `u32 LE length | u8 type | payload`, built with `string.char` + `bit` (LuaJIT has no
+-- `string.pack`). While the connection is down nothing queues: on connecting, the current buffer
+-- is sent whole again. Estimate (200 KiB buffer, measured): `nvim_buf_get_lines` 176 µs +
+-- `table.concat` 55 µs per BUFFER; the write itself is asynchronous.
+local M = {}
+
+local uv = vim.uv or vim.loop
+local bit = require("bit")
+
+local config = {
+  auto = true,
+  throttle_ms = 16,
+  cmd = "mdr",
+  filetypes = { markdown = true },
+  -- Unsent writes past this (mdr not reading) skip BUFFER frames until they drain: the newest
+  -- text is sent then (latest wins, nothing queues behind a stalled reader).
+  write_queue_bytes_max = 8 * 1024 * 1024,
+}
+
+local TYPE = { hello = 0x01, open = 0x02, buffer = 0x03, cursor = 0x04, close = 0x05, focus = 0x06, error = 0x7F }
+local CLIENT_NVIM = 1
+local PROTOCOL_VERSION = 1
+
+local state = {
+  pipe = nil, -- connected pipe, or nil
+  connecting = false,
+  -- Counts connections: a buffer shown on this one isn't shown again by `on_connected` (`:edit`
+  -- can run the event loop, so the connection may complete before the BufEnter that asked for it).
+  connection = 0,
+  spawned = false,
+  sync = true,
+  -- bufnr → { path, sent_tick, buffer_timer, cursor_timer, last_buffer_ns, last_cursor_ns }
+  attached = {},
+  received = "", -- partial frames from mdr (ERROR messages)
+}
+
+-- Frames ----------------------------------------------------------------------------------------
+
+local function u32(n)
+  return string.char(bit.band(n, 0xFF), bit.band(bit.rshift(n, 8), 0xFF), bit.band(bit.rshift(n, 16), 0xFF), bit.band(bit.rshift(n, 24), 0xFF))
+end
+
+local function frame(type, payload)
+  return u32(#payload + 1) .. string.char(type) .. payload
+end
+
+local function hello()
+  return frame(TYPE.hello, string.char(bit.band(PROTOCOL_VERSION, 0xFF), bit.rshift(PROTOCOL_VERSION, 8), CLIENT_NVIM))
+end
+
+local function open_frame(path, focus)
+  return frame(TYPE.open, string.char(focus and 2 or 0) .. path)
+end
+
+M._frames = { u32 = u32, frame = frame, hello = hello, open = open_frame } -- for tests
+
+-- Paths and text --------------------------------------------------------------------------------
+
+local function socket_path()
+  local dir = os.getenv("XDG_RUNTIME_DIR")
+  if dir and dir:sub(1, 1) == "/" then
+    return dir .. "/mdr.sock"
+  end
+  return "/tmp/mdr-" .. uv.getuid() .. ".sock"
+end
+
+-- The absolute path mdr knows the file by (the CLI sends `realpath` too), or nil for a buffer
+-- without a file on disk yet (mdr has nothing to OPEN until the first `:w`).
+local function buffer_path(buf)
+  local name = vim.api.nvim_buf_get_name(buf)
+  if name == "" then
+    return nil
+  end
+  return uv.fs_realpath(name)
+end
+
+-- The text as `:w` would write it, so that mdr sees the same bytes in the buffer and on disk and
+-- skips the reparse after a write (`fileformat=dos` and a BOM are not reproduced: they only cost
+-- that one reparse).
+local function buffer_text(buf)
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, true)
+  local text = table.concat(lines, "\n")
+  local bo = vim.bo[buf]
+  if (bo.eol or bo.fixeol) and not bo.binary then
+    text = text .. "\n"
+  end
+  return text
+end
+
+local function wanted(buf)
+  return vim.api.nvim_buf_is_valid(buf) and config.filetypes[vim.bo[buf].filetype] == true
+end
+
+-- Connection ------------------------------------------------------------------------------------
+
+local on_connected -- forward
+
+local function disconnect()
+  if state.pipe then
+    if not state.pipe:is_closing() then
+      state.pipe:close()
+    end
+  end
+  state.pipe = nil
+  state.received = ""
+end
+
+local function on_read(err, data)
+  if err or not data then
+    vim.schedule(disconnect)
+    return
+  end
+  state.received = state.received .. data
+  while #state.received >= 5 do
+    local b1, b2, b3, b4 = state.received:byte(1, 4)
+    local length = b1 + b2 * 0x100 + b3 * 0x10000 + b4 * 0x1000000
+    if #state.received < 4 + length then
+      break
+    end
+    local type = state.received:byte(5)
+    local payload = state.received:sub(6, 4 + length)
+    state.received = state.received:sub(5 + length)
+    if type == TYPE.error then
+      vim.schedule(function()
+        vim.notify("mdr: " .. payload, vim.log.levels.WARN)
+      end)
+    end
+  end
+end
+
+local function spawn_daemon()
+  state.spawned = true
+  local handle, pid_or_err = uv.spawn(config.cmd, { args = { "--daemon" }, detached = true, stdio = { nil, nil, nil } }, function() end)
+  if not handle then
+    vim.schedule(function()
+      vim.notify("mdr: cannot start `" .. config.cmd .. " --daemon`: " .. tostring(pid_or_err), vim.log.levels.ERROR)
+    end)
+    return false
+  end
+  handle:unref()
+  return true
+end
+
+-- Connects (starting the daemon once if nobody listens), then calls `on_connected`.
+local function connect()
+  if state.pipe or state.connecting then
+    return
+  end
+  state.connecting = true
+  local path = socket_path()
+  local attempts = 0
+  local function try()
+    local pipe = uv.new_pipe(false)
+    pipe:connect(path, function(err)
+      if not err then
+        state.connecting = false
+        state.pipe = pipe
+        state.connection = state.connection + 1
+        pipe:write(hello())
+        pipe:read_start(on_read)
+        vim.schedule(on_connected)
+        return
+      end
+      pipe:close()
+      attempts = attempts + 1
+      if attempts == 1 and not state.spawned then
+        if not spawn_daemon() then
+          state.connecting = false
+          return
+        end
+      end
+      if attempts > 200 then
+        state.connecting = false
+        vim.schedule(function()
+          vim.notify("mdr: no instance answers on " .. path, vim.log.levels.ERROR)
+        end)
+        return
+      end
+      local timer = uv.new_timer()
+      timer:start(10, 0, function()
+        timer:close()
+        try()
+      end)
+    end)
+  end
+  try()
+end
+
+local function send(data)
+  if not state.pipe then
+    connect()
+    return false
+  end
+  state.pipe:write(data)
+  return true
+end
+
+-- Streaming -------------------------------------------------------------------------------------
+
+local function send_buffer(buf)
+  local entry = state.attached[buf]
+  if not entry or not state.sync or not vim.api.nvim_buf_is_valid(buf) then
+    return
+  end
+  if not state.pipe then
+    connect() -- `on_connected` sends the buffer whole
+    return
+  end
+  if state.pipe:get_write_queue_size() > config.write_queue_bytes_max then
+    entry.buffer_dirty = true -- retried by the next change or cursor motion
+    return
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  entry.buffer_dirty = false
+  entry.sent_tick = tick
+  send(frame(TYPE.buffer, entry.path .. "\0" .. u32(tick) .. buffer_text(buf)))
+end
+
+local function send_cursor(buf)
+  local entry = state.attached[buf]
+  if not entry or not state.sync or buf ~= vim.api.nvim_get_current_buf() then
+    return
+  end
+  if entry.buffer_dirty then
+    send_buffer(buf)
+  end
+  local position = vim.api.nvim_win_get_cursor(0)
+  send(frame(TYPE.cursor, entry.path .. "\0" .. u32(position[1]) .. u32(position[2])))
+end
+
+-- Leading + trailing throttle: the first event in a quiet period is sent at once; the ones that
+-- follow within `throttle_ms` become one send at the end of it.
+local function throttled(entry, key, fn)
+  local now = uv.hrtime()
+  local timer_key, last_key = key .. "_timer", key .. "_ns"
+  if entry[timer_key] then
+    return -- a trailing send is already scheduled; it reads the newest state
+  end
+  local since_ms = (now - (entry[last_key] or 0)) / 1e6
+  if since_ms >= config.throttle_ms then
+    entry[last_key] = now
+    fn()
+    return
+  end
+  local timer = uv.new_timer()
+  entry[timer_key] = timer
+  timer:start(math.ceil(config.throttle_ms - since_ms), 0, function()
+    timer:close()
+    vim.schedule(function()
+      entry[timer_key] = nil
+      entry[last_key] = uv.hrtime()
+      fn()
+    end)
+  end)
+end
+
+local function attach(buf)
+  local path = buffer_path(buf)
+  if not path then
+    return nil
+  end
+  local entry = state.attached[buf]
+  if entry and entry.path == path then
+    return entry
+  end
+  entry = { path = path, sent_tick = -1 }
+  state.attached[buf] = entry
+  return entry
+end
+
+-- Shows `buf` in mdr: OPEN, then its unsaved text if it has any, then the cursor.
+local function show(buf, focus)
+  local entry = attach(buf)
+  if not entry or not state.sync then
+    return
+  end
+  if not send(open_frame(entry.path, focus)) then
+    return -- `on_connected` shows it
+  end
+  entry.connection = state.connection
+  if vim.bo[buf].modified then
+    send_buffer(buf)
+  end
+  send_cursor(buf)
+end
+
+on_connected = function()
+  local buf = vim.api.nvim_get_current_buf()
+  local entry = state.attached[buf]
+  if entry and entry.connection == state.connection then
+    return -- shown on this connection already
+  end
+  if entry or (config.auto and wanted(buf)) then
+    show(buf, false)
+  end
+end
+
+local function detach(buf)
+  local entry = state.attached[buf]
+  if not entry then
+    return
+  end
+  for _, key in ipairs({ "buffer_timer", "cursor_timer" }) do
+    if entry[key] and not entry[key]:is_closing() then
+      entry[key]:close()
+    end
+  end
+  state.attached[buf] = nil
+  if state.pipe then
+    state.pipe:write(frame(TYPE.close, entry.path))
+  end
+end
+
+-- Setup -----------------------------------------------------------------------------------------
+
+function M.setup(options)
+  config = vim.tbl_extend("force", config, options or {})
+  local group = vim.api.nvim_create_augroup("mdr", { clear = true })
+  vim.api.nvim_create_autocmd("BufEnter", {
+    group = group,
+    callback = function(args)
+      if config.auto and wanted(args.buf) then
+        show(args.buf, false)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "TextChangedP" }, {
+    group = group,
+    callback = function(args)
+      local entry = state.attached[args.buf]
+      if entry then
+        throttled(entry, "buffer", function()
+          send_buffer(args.buf)
+        end)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+    group = group,
+    callback = function(args)
+      local entry = state.attached[args.buf]
+      if entry then
+        throttled(entry, "cursor", function()
+          send_cursor(args.buf)
+        end)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = group,
+    callback = function(args)
+      -- A new file exists from its first write on: show it then.
+      local entry = state.attached[args.buf] or ((config.auto and wanted(args.buf)) and attach(args.buf))
+      if entry then
+        if entry.connection ~= state.connection then
+          show(args.buf, false)
+        end
+        send_buffer(args.buf) -- the text just written: mdr skips the file event that follows
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "BufUnload", "BufDelete" }, {
+    group = group,
+    callback = function(args)
+      detach(args.buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = group,
+    callback = function()
+      disconnect() -- mdr releases every buffer of this client: each goes back to its file
+    end,
+  })
+
+  vim.api.nvim_create_user_command("MdrOpen", function()
+    local buf = vim.api.nvim_get_current_buf()
+    if not attach(buf) then
+      vim.notify("mdr: this buffer has no file on disk yet (write it first)", vim.log.levels.WARN)
+      return
+    end
+    show(buf, true)
+  end, { desc = "Show this buffer in mdr and follow it" })
+  vim.api.nvim_create_user_command("MdrClose", function()
+    detach(vim.api.nvim_get_current_buf())
+  end, { desc = "Stop following this buffer (mdr shows the file again)" })
+  vim.api.nvim_create_user_command("MdrToggleSync", function()
+    state.sync = not state.sync
+    if state.sync then
+      local buf = vim.api.nvim_get_current_buf()
+      if state.attached[buf] then
+        show(buf, false)
+        send_buffer(buf)
+      end
+    end
+    vim.notify("mdr: sync " .. (state.sync and "on" or "off"))
+  end, { desc = "Pause or resume streaming to mdr" })
+end
+
+return M

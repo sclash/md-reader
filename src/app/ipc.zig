@@ -10,15 +10,19 @@
 //!
 //! **Server** (one thread): `poll` over the listener and ≤ `limits.ipc_clients_max` clients.
 //! Each client slot owns a receive buffer of one maximum frame (reserved address space: pages are
-//! touched only as bytes arrive). Frames are parsed in place (`ipc_frame.parse`); OPEN and FOCUS
-//! go to the UI thread through an SPSC ring plus one SDL wake per batch. The UI thread owns the
-//! policy (what an OPEN does to the shown document); the server only checks and forwards.
+//! touched only as bytes arrive). Frames are parsed in place (`ipc_frame.parse`); every
+//! request goes to the UI thread through an SPSC ring plus one SDL wake per batch. A BUFFER's text
+//! goes into its path's incoming slot first (`incoming.zig`, latest wins), and the ring carries
+//! only the slot's ticket. The UI thread owns the policy (what an OPEN does to the shown document,
+//! which source wins); the server only checks and forwards. A client that disconnects releases
+//! its buffers: each becomes a CLOSE.
 //!
 //! Fault model: a malformed or oversize frame, a missing HELLO, an unsupported version or a
 //! peer of another user gets `ERROR` (where a reply is possible) and the connection is closed;
 //! nothing a client sends reaches the UI unchecked. A full request ring answers `ERROR` "busy"
-//! and keeps the connection (shed at the edge). BUFFER, CURSOR and CLOSE are valid frames that
-//! this version answers with `ERROR` (their handling is M3 task 5's).
+//! and keeps the connection (shed at the edge; a BUFFER's text is in its slot all the same, and
+//! the next keystroke's request brings it). More than `limits.docs_max` streamed buffers, or one
+//! over `limits.doc_bytes_max`, gets `ERROR` and keeps the connection.
 //!
 //! Estimate (CLI hand-off): connect + 2 frames (≈ 60 B) + one wake ≈ 50–100 µs on the server
 //! side, then the UI's reload job (README: ≈ 1.5 ms parse + layout). No allocation: every buffer
@@ -28,6 +32,7 @@ const limits = @import("limits");
 const core = @import("core");
 const platform = @import("platform");
 const ipc_frame = @import("ipc_frame.zig");
+const incoming_mod = @import("incoming.zig");
 
 const socket = platform.ipc_socket;
 const assert = std.debug.assert;
@@ -168,12 +173,27 @@ fn handOff(fd: i32, open: ?Open) ClaimError!void {
     if (refused) return error.InstanceRefused;
 }
 
-/// IPC thread → UI: an OPEN or a FOCUS, with its path copied out of the client's buffer.
+/// IPC thread → UI: one request, with its path copied out of the client's buffer.
 pub const Request = struct {
-    kind: enum { open, focus },
-    flags: ipc_frame.OpenFlags,
+    kind: Kind,
+    flags: ipc_frame.OpenFlags = .{},
+    /// `.buffer`: where its text is.
+    ticket: incoming_mod.Ticket = undefined,
+    /// `.cursor`: 1-based line, 0-based byte column (nvim's).
+    line: u32 = 0,
+    column: u32 = 0,
     path_len: u16,
     path_buffer: [limits.ipc_path_bytes_max]u8,
+
+    pub const Kind = enum {
+        open,
+        focus,
+        buffer,
+        cursor,
+        /// The buffer at the path was detached (CLOSE, or its client disconnected): its slot is
+        /// released, and the disk is the source again.
+        close,
+    };
 
     pub fn path(request: *const Request) []const u8 {
         return request.path_buffer[0..request.path_len];
@@ -190,6 +210,8 @@ const Client = struct {
 
 pub const Server = struct {
     listener: *const socket.Listener,
+    /// The buffers clients stream (IPC thread: slots; workers: their text).
+    incoming: incoming_mod.Incoming,
     waker: platform.sdl.Waker,
     requests: core.ring.SpscRing(Request, limits.ipc_requests_ring_capacity),
     thread: std.Thread,
@@ -201,9 +223,16 @@ pub const Server = struct {
 
     pub const StartError = core.BoundedArena.InitError || core.BoundedArena.Error || std.Thread.SpawnError;
 
+    /// Worker jobs read buffer text from here (`workers.Source.buffer`).
+    pub fn buffers(server: *Server) *incoming_mod.Incoming {
+        return &server.incoming;
+    }
+
     /// In place (the thread points at `server`: it must not move). Serves on `instance`'s
     /// listener, which must outlive the server.
-    pub fn start(server: *Server, instance: *const Instance, waker: platform.sdl.Waker) StartError!void {
+    pub fn start(server: *Server, io: std.Io, instance: *const Instance, waker: platform.sdl.Waker) StartError!void {
+        try server.incoming.init(io);
+        errdefer server.incoming.deinit();
         server.listener = &instance.listener;
         server.waker = waker;
         server.requests.init();
@@ -229,9 +258,10 @@ pub const Server = struct {
             fd.* = -1;
             client.arena.deinit();
         }
+        server.incoming.deinit();
     }
 
-    /// UI thread: the next OPEN or FOCUS a client sent, in arrival order.
+    /// UI thread: the next request a client sent, in arrival order.
     pub fn popRequest(server: *Server) ?Request {
         return server.requests.pop();
     }
@@ -314,23 +344,50 @@ pub const Server = struct {
                 }
                 client.hello = true;
             },
-            .open => |open| server.forward(fd, .open, open.flags, open.path),
-            .focus => |path| server.forward(fd, .focus, .{}, path),
-            .buffer, .cursor, .close => reply(fd, "{t} is not supported by this mdr yet", .{std.meta.activeTag(frame)}),
+            .open => |open| server.forward(fd, .{ .kind = .open, .flags = open.flags, .path_len = undefined, .path_buffer = undefined }, open.path),
+            .focus => |path| server.forward(fd, .{ .kind = .focus, .path_len = undefined, .path_buffer = undefined }, path),
+            .buffer => |buffer| {
+                const ticket = server.incoming.put(slot, buffer.path, buffer.text) catch |err| {
+                    reply(fd, "cannot take the buffer of {s}: {t}", .{ buffer.path, err });
+                    return true;
+                };
+                server.forward(fd, .{ .kind = .buffer, .ticket = ticket, .path_len = undefined, .path_buffer = undefined }, buffer.path);
+            },
+            .cursor => |cursor| server.forward(fd, .{ .kind = .cursor, .line = cursor.line, .column = cursor.column, .path_len = undefined, .path_buffer = undefined }, cursor.path),
+            .close => |path| if (server.incoming.find(path)) |id| server.closeBuffer(fd, id),
             .@"error" => return false,
         }
         return true;
     }
 
-    fn forward(server: *Server, fd: i32, kind: @FieldType(Request, "kind"), flags: ipc_frame.OpenFlags, path: []const u8) void {
+    /// `fd` null: the client is gone, nobody to tell that the ring is full.
+    fn forward(server: *Server, fd: ?i32, request_without_path: Request, path: []const u8) void {
         assert(path.len <= limits.ipc_path_bytes_max); // ipc_frame checked it.
-        var request: Request = .{ .kind = kind, .flags = flags, .path_len = @intCast(path.len), .path_buffer = undefined };
+        var request = request_without_path;
+        request.path_len = @intCast(path.len);
         @memcpy(request.path_buffer[0..path.len], path);
-        if (!server.requests.push(request)) return reply(fd, "busy: try again", .{});
+        if (!server.requests.push(request)) {
+            if (fd) |open_fd| reply(open_fd, "busy: try again", .{}) else log.warn("request ring full: {t} of {s} lost", .{ request.kind, path });
+            return;
+        }
         server.pushed = true;
     }
 
+    /// Releases a buffer slot and tells the UI (the disk is the source again). A CLOSE lost to a
+    /// full ring is still safe: the UI's next job for the slot finds it released and reverts.
+    fn closeBuffer(server: *Server, fd: ?i32, id: incoming_mod.SlotId) void {
+        var request: Request = .{ .kind = .close, .path_len = undefined, .path_buffer = undefined };
+        const path = server.incoming.pathOf(id);
+        request.path_len = @intCast(path.len);
+        @memcpy(request.path_buffer[0..path.len], path);
+        server.incoming.release(id);
+        server.forward(fd, request, request.path());
+    }
+
     fn drop(server: *Server, slot: u32) void {
+        // nvim quit or crashed without CLOSE: its buffers go back to their files.
+        var next: incoming_mod.SlotId = 0;
+        while (server.incoming.nextOwnedBy(slot, next)) |id| : (next = id + 1) server.closeBuffer(null, id);
         socket.close(server.fds[slot]);
         server.fds[slot] = -1;
         const client = &server.clients[slot];
@@ -409,7 +466,7 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     defer first.instance.release();
     const server = try testing.allocator.create(Server);
     defer testing.allocator.destroy(server);
-    try server.start(&first.instance, try platform.sdl.registerWake());
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
     defer server.stop();
 
     // A second `mdr /x/doc.md`: its OPEN arrives at the UI with a wake.
@@ -426,15 +483,37 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     try testing.expectEqualStrings("protocol version 2 is not supported; this mdr speaks 1|", try talk(&paths, &.{
         .{ .hello = .{ .version = 2, .client = .nvim } },
     }, &replies));
-    // Task 5's frames are answered, and the connection stays usable for the FOCUS after them.
-    try testing.expectEqualStrings("buffer is not supported by this mdr yet|", try talk(&paths, &.{
+    // An nvim session: BUFFER puts its text in a slot, CURSOR and FOCUS pass through, CLOSE
+    // releases the slot. The second buffer is never closed: the disconnect releases it.
+    try testing.expectEqualStrings("", try talk(&paths, &.{
         .{ .hello = .{ .version = 1, .client = .nvim } },
         .{ .buffer = .{ .path = "/a", .changedtick = 1, .text = "x" } },
+        .{ .cursor = .{ .path = "/a", .line = 4, .column = 2 } },
+        .{ .buffer = .{ .path = "/b", .changedtick = 9, .text = "b" } },
+        .{ .close = "/a" },
+        .{ .close = "/never-streamed" },
         .{ .focus = "/a" },
     }, &replies));
-    while (try platform.sdl.waitEvent() != .wake) {}
-    try testing.expectEqualStrings("/a", server.popRequest().?.path());
-    try testing.expectEqual(null, server.popRequest());
+    var kinds: [8]Request.Kind = undefined;
+    var paths_seen: [8][8]u8 = undefined;
+    var count: usize = 0;
+    var buffer_ticket: ?incoming_mod.Ticket = null;
+    while (count < 6) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |got| : (count += 1) {
+            kinds[count] = got.kind;
+            @memcpy(paths_seen[count][0..got.path_len], got.path());
+            if (got.kind == .buffer and buffer_ticket == null) buffer_ticket = got.ticket;
+            if (got.kind == .cursor) try testing.expectEqual(@as(u32, 4), got.line);
+        }
+    }
+    try testing.expectEqualSlices(Request.Kind, &.{ .buffer, .cursor, .buffer, .close, .focus, .close }, kinds[0..6]);
+    try testing.expectEqualStrings("/b", paths_seen[5][0..2]);
+    try testing.expectEqual(@as(?incoming_mod.SlotId, null), server.incoming.find("/a"));
+    try testing.expectEqual(@as(?incoming_mod.SlotId, null), server.incoming.find("/b"));
+    var arena: core.BoundedArena = try .init(4096);
+    defer arena.deinit();
+    try testing.expectError(error.Released, server.incoming.take(buffer_ticket.?.slot, buffer_ticket.?.serial, &arena));
 
     // A malformed frame is answered and closes the connection.
     const fd = try socket.connect(paths.socketPath());

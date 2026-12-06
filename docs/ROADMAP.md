@@ -3,8 +3,13 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M3 task 5 (Neovim plugin + the server side of BUFFER/CURSOR/CLOSE: per-doc incoming slot, buffer wins
-until CLOSE, cursor sync; read DESIGN §8 and ADR-041 first). Task 4 is done (ADR-041): `mdr file.md` hands off to the
+**Next up:** M3 task 6 (per-stage tracing + the edit-to-photon benchmark on the 200 KB fixture, and a bench row for
+the 30 ms open-in-running-instance budget; read DESIGN §8, ADR-041 and ADR-042 first). Task 5 is done (ADR-042): nvim
+streams BUFFER/CURSOR through `editors/nvim` (`require("mdr").setup{}`; `auto` follows BufEnter), the text goes through
+per-path incoming slots (`app/incoming.zig`), the buffer wins until CLOSE or a disconnect, `:w` costs no parse (hash
+match), and cursor sync is `app/cursor_sync.zig`. `zig build nvim-test` checks the plugin headless; a live check drives
+a headless `nvim --listen` (socket path ≤ 107 bytes: use `$XDG_RUNTIME_DIR`, not the scratchpad) with `--remote-send`.
+Task 4 is done (ADR-041): `mdr file.md` hands off to the
 running instance (an `flock` on `mdr.lock` decides who serves; OPEN replaces the shown document until M4), `mdr --daemon`
 waits warm with a hidden window, `app/ipc_frame.zig` is the fuzzed v1 frame parser, `app/ipc.zig` the claim + server
 thread. Test a hand-off live with `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000` exported (the Bash env
@@ -417,9 +422,9 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
 - [x] Single-instance IPC server, CLI hand-off, `--daemon`, wire protocol v1. Fuzz the frame parser. ADR-041: an `flock`
       decides the instance; until M4 an OPEN replaces the shown document; BUFFER/CURSOR/CLOSE answer "not yet" (task 5);
       the daemon's first OPEN is shown in 6 ms (small file) / 21 ms (59 KB README).
-- [ ] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn) and the server side of BUFFER,
-      CURSOR and CLOSE (per-doc incoming slot, buffer-wins source of truth, DESIGN §8; ADR-041 leaves them answered
-      "not supported yet").
+- [x] Neovim plugin `editors/nvim/` (BUFFER streaming, CURSOR sync, daemon auto-spawn) and the server side of BUFFER,
+      CURSOR and CLOSE (per-doc incoming slot, buffer-wins source of truth, DESIGN §8). ADR-042; `zig build nvim-test`
+      runs the plugin headless against the real server; live: `:w` with both `backupcopy` settings isn't reparsed.
 - [ ] Per-stage tracing + edit-to-photon benchmark, and a bench row for the 30 ms open-in-running-instance budget
       (today: the `… shown N ms after its OPEN` log line, ADR-041).
 - [ ] Glyph rasterisation off the critical path (DESIGN §7 "Glyph upload", open): a first scroll through CJK text

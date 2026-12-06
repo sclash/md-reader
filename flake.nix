@@ -68,6 +68,7 @@
           hyperfine
           gdb
           valgrind
+          neovim # `zig build nvim-test`: the editors/nvim plugin, headless (ADR-042)
         ];
         # Libraries we link (pkg-config's setup hook puts their .pc files on PKG_CONFIG_PATH).
         buildInputs = with pkgs; [

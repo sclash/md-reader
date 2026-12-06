@@ -103,6 +103,16 @@ pub fn build(b: *std.Build) void {
     golden_run.has_side_effects = true;
     b.step("golden", "Render fixtures headless and diff against goldens").dependOn(&golden_run.step);
 
+    // zig build nvim-test: the Neovim plugin against the real IPC server (dev-only, needs nvim).
+    const nvim_test_tool = addTool(b, "nvim-test", "tools/nvim_plugin_test.zig", .Debug, &.{
+        .{ .name = "app", .module = mods.app },
+        .{ .name = "platform", .module = mods.platform },
+    });
+    const nvim_test_run = b.addRunArtifact(nvim_test_tool);
+    nvim_test_run.setCwd(b.path("."));
+    nvim_test_run.has_side_effects = true;
+    b.step("nvim-test", "Run the Neovim plugin headless against the IPC server (dev-only, needs nvim)").dependOn(&nvim_test_run.step);
+
     // zig build gh-compare [-- --scale S --theme T --rows A-B names…]: dev-only side-by-side
     // review (DESIGN §16): our renders vs Chromium screenshots of tools/gh-reference.sh's page.
     const gh_compare_tool = addTool(b, "gh-compare", "tools/gh_compare.zig", .ReleaseSafe, &.{
