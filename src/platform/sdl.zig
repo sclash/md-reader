@@ -198,7 +198,10 @@ pub const WindowScale = struct { window: Window, scale: f32 };
 /// Wayland). `char` is what the key types with the current modifiers on the current layout
 /// (`':'` for Shift+`;` on US, Shift+`.` on Italian), for M2's command line. M1's temporary
 /// scroll keys read `keycode`; M4's vim machine replaces both with text input.
-pub const KeyPress = struct { window: Window, keycode: u32, char: u32, shift: bool, repeat: bool };
+/// `keycode` is SDL's unshifted key; `char` is what the key types under the current layout with
+/// Shift and AltGr applied (Ctrl and Super are not: Ctrl+d types 'd'). `super` is the compositor's
+/// modifier (Hyprland binds it), so the control plane ignores keys pressed with it.
+pub const KeyPress = struct { window: Window, keycode: u32, char: u32, shift: bool, ctrl: bool = false, super: bool = false, repeat: bool };
 
 /// The `KeyPress.keycode`s the control plane names (SDL's `SDLK_*`), so no SDL value is
 /// hard-coded past this module. Letters and digits are their own unshifted ASCII codes.
@@ -207,6 +210,7 @@ pub const keycode = struct {
     pub const keypad_enter: u32 = c.SDLK_KP_ENTER;
     pub const escape: u32 = c.SDLK_ESCAPE;
     pub const backspace: u32 = c.SDLK_BACKSPACE;
+    pub const tab: u32 = c.SDLK_TAB;
 };
 
 /// The events mdr reacts to, as plain Zig values. Anything that needs a follow-up query
@@ -286,6 +290,8 @@ fn translate(raw: *const c.SDL_Event) Event {
                 .keycode = raw.key.key,
                 .char = c.SDL_GetKeyFromScancode(raw.key.scancode, raw.key.mod, false),
                 .shift = raw.key.mod & c.SDL_KMOD_SHIFT != 0,
+                .ctrl = raw.key.mod & c.SDL_KMOD_CTRL != 0,
+                .super = raw.key.mod & c.SDL_KMOD_GUI != 0,
                 .repeat = raw.key.repeat,
             } };
         },

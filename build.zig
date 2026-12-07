@@ -352,7 +352,7 @@ fn createModules(
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{.{ .name = "style", .module = style }},
+        .imports = &.{ .{ .name = "style", .module = style }, .{ .name = "limits", .module = limits } },
     });
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/app.zig"),

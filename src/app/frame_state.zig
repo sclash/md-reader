@@ -36,13 +36,9 @@ pub const FrameState = struct {
     /// The largest scroll: the document's height minus the viewport's, never negative. The app
     /// sets it after each layout (`setScrollMax`).
     scroll_max_64: i32 = 0,
-    /// `g` was pressed and waits for a second `g`.
-    pending_g: bool = false,
-    /// The leader (`<Space>`, DESIGN §17) was pressed and waits for its second key.
-    pending_leader: bool = false,
-    /// The blind command line, open between `:` and Enter/Esc (M2's temporary input for
-    /// `:set bg=`; M4's vim machine and on-screen command line replace it).
-    command_line: ?CommandLine = null,
+    /// The vim machine (DESIGN §9): modes, counts, pending prefixes and the `:`/`/` line. One per
+    /// window, as Vim keeps one per window.
+    vim: vim.machine.Machine = .{},
     /// The window title must show the command line again (the app sets it, then clears this).
     title_dirty: bool = false,
     /// The last command that failed to parse (the app logs it, then clears this).
@@ -126,70 +122,54 @@ pub const FrameState = struct {
         state.dirty = true;
     }
 
-    fn applyKey(state: *FrameState, key: sdl.KeyPress) void {
-        if (state.command_line != null) return state.applyCommandKey(key);
-        const pending_g = state.pending_g;
-        const pending_leader = state.pending_leader;
-        state.pending_g = false;
-        state.pending_leader = false;
-        const line_64: i32 = 64 * @as(i32, @intFromFloat(@round(scroll_line_css_px * state.scale)));
-        if (key.char == ':') {
-            state.command_line = .{};
-            state.title_dirty = true;
-            return;
-        }
-        if (pending_leader) {
-            if (key.keycode == 't') state.setMode(nextMode(state.mode));
-            return; // An unbound leader sequence does nothing, as in Vim.
-        }
-        switch (key.keycode) {
-            ' ' => state.pending_leader = true,
-            'j' => state.scrollTo(state.scroll_64 +| line_64),
-            'k' => state.scrollTo(state.scroll_64 -| line_64),
-            // `G` arrives as 'g' + shift: SDL key codes are unshifted (measured, M2).
-            'g' => if (key.shift) {
-                state.scrollTo(state.scroll_max_64);
-            } else if (pending_g) {
-                state.scrollTo(0);
-            } else {
-                state.pending_g = true;
+    fn applyKey(state: *FrameState, key_press: sdl.KeyPress) void {
+        const command = state.vim.feed(keyOf(key_press)) orelse return;
+        state.run(command);
+    }
+
+    /// Executes one machine command. The viewport, theme and command-line commands run here;
+    /// the rest get their executors in later M4 tasks (ROADMAP), and until then a mode with
+    /// nothing on screen to show for it (caret, hint) is left at once.
+    fn run(state: *FrameState, command: vim.machine.Command) void {
+        const line_64 = state.lineHeight64();
+        // No window is taller than the largest render; `@min` narrows to u15 here, so widen first.
+        const height_64 = @as(i32, @min(state.size.height_px, limits.render_png_height_px_max)) * 64;
+        const page_64 = @max(height_64 - 2 * line_64, line_64); // Vim: a screen minus two lines.
+        switch (command) {
+            .scroll_lines => |lines| state.scrollTo(state.scroll_64 +| lines *| line_64),
+            .scroll_half_pages => |halves| state.scrollTo(state.scroll_64 +| halves *| @divTrunc(height_64, 2)),
+            .scroll_pages => |pages| state.scrollTo(state.scroll_64 +| pages *| page_64),
+            .top => state.scrollTo(0),
+            .bottom => state.scrollTo(state.scroll_max_64),
+            .percent => |percent| state.scrollTo(@intCast(@divTrunc(@as(i64, state.scroll_max_64) * percent, 100))),
+            .theme_cycle => state.setMode(nextMode(state.mode)),
+            .command_line_open, .command_line_update, .command_line_cancel, .search_open, .search_update, .search_cancel, .search_commit => state.title_dirty = true,
+            .line_full => state.command_error = error.CommandLineFull,
+            .ex_error => |err| {
+                state.title_dirty = true;
+                state.command_error = err;
             },
-            else => {},
+            .ex => |ex| {
+                state.title_dirty = true;
+                switch (ex) {
+                    .none => {},
+                    .set => |option| switch (option) {
+                        .bg => |mode| state.setMode(mode),
+                        .remote_images, .wrap, .zoom => state.command_error = error.NotYetImplemented,
+                    },
+                    .reload => state.reload_requested = true,
+                    .edit, .tab_new, .window_new, .buffer, .buffer_next, .buffer_previous, .list_buffers, .quit, .quit_all => state.command_error = error.NotYetImplemented,
+                }
+            },
+            .caret_enter, .hint_open => state.vim.enter(.normal),
+            else => {}, // M4 tasks 2–7.
         }
     }
 
-    /// While the command line is open every key edits it: printable ASCII appends, Backspace
-    /// deletes (and closes an empty line, as Vim does), Esc cancels, Enter runs it.
-    fn applyCommandKey(state: *FrameState, key: sdl.KeyPress) void {
-        const line = &state.command_line.?; // The caller checked that it is open.
-        state.title_dirty = true;
-        switch (key.keycode) {
-            key_escape => state.command_line = null,
-            key_backspace => if (line.len == 0) {
-                state.command_line = null;
-            } else {
-                line.len -= 1;
-            },
-            key_return, key_keypad_enter => {
-                const result = vim.command.parse(line.text());
-                state.command_line = null;
-                const command = result catch |err| {
-                    state.command_error = err;
-                    return;
-                };
-                switch (command) {
-                    .none => {},
-                    .set_bg => |mode| state.setMode(mode),
-                    .reload => state.reload_requested = true,
-                }
-            },
-            else => switch (key.char) {
-                ' '...'~' => line.append(@intCast(key.char)) catch {
-                    state.command_error = error.CommandLineFull;
-                },
-                else => state.title_dirty = false, // Shift, arrows, non-ASCII: nothing changed.
-            },
-        }
+    /// `j`/`k` move one body line, in physical 1/64 px.
+    fn lineHeight64(state: *const FrameState) i32 {
+        assert(state.scale > 0);
+        return 64 * @as(i32, @intFromFloat(@round(scroll_line_css_px * state.scale)));
     }
 
     /// Clamps to [0, scroll_max_64]; a frame only when the scroll actually moved.
@@ -210,32 +190,32 @@ fn nextMode(mode: theme.Mode) theme.Mode {
     };
 }
 
-/// Keys the command line reads by `keycode` (named by `platform.sdl`); typed characters come from
-/// `KeyPress.char`.
-const key_return = sdl.keycode.enter;
-const key_escape = sdl.keycode.escape;
-const key_backspace = sdl.keycode.backspace;
-const key_keypad_enter = sdl.keycode.keypad_enter;
-
-pub const CommandError = vim.command.ParseError || error{CommandLineFull};
-
-/// The text typed after `:`, in a fixed buffer (`limits.command_line_bytes_max`).
-pub const CommandLine = struct {
-    bytes: [limits.command_line_bytes_max]u8 = undefined,
-    len: u32 = 0,
-
-    pub fn text(line: *const CommandLine) []const u8 {
-        assert(line.len <= line.bytes.len);
-        return line.bytes[0..line.len];
-    }
-
-    fn append(line: *CommandLine, byte: u8) error{CommandLineFull}!void {
-        assert(byte >= ' ' and byte <= '~');
-        if (line.len == line.bytes.len) return error.CommandLineFull;
-        line.bytes[line.len] = byte;
-        line.len += 1;
-    }
+pub const CommandError = vim.cmdline.ParseError || error{
+    /// A key didn't fit in `limits.command_line_bytes_max` and was dropped.
+    CommandLineFull,
+    /// A command the parser knows whose executor arrives in a later M4 task.
+    NotYetImplemented,
 };
+
+/// An SDL key press as the vim machine sees it: the typed character (layout-correct), the keys
+/// it matches by name, and Ctrl. A key typed with Super (the compositor's modifier) or one that
+/// types nothing (Shift alone, F-keys, arrows) becomes a bare key, which the machine ignores.
+pub fn keyOf(key_press: sdl.KeyPress) vim.machine.Key {
+    if (key_press.super) return .{};
+    const named: vim.machine.Key.Named = switch (key_press.keycode) {
+        sdl.keycode.escape => .escape,
+        sdl.keycode.enter, sdl.keycode.keypad_enter => .enter,
+        sdl.keycode.backspace => .backspace,
+        sdl.keycode.tab => .tab,
+        else => .none,
+    };
+    if (named != .none) return .{ .named = named, .ctrl = key_press.ctrl };
+    // SDL marks keys without a character with bit 30 (SDLK_SCANCODE_MASK): past any codepoint.
+    const typed = key_press.char >= ' ' and key_press.char != 0x7f and key_press.char <= 0x10ffff and
+        !(key_press.char >= 0xd800 and key_press.char <= 0xdfff);
+    if (!typed) return .{};
+    return .{ .char = @intCast(key_press.char), .ctrl = key_press.ctrl };
+}
 
 /// The desktop's theme as a scheme, or null when it doesn't report one.
 pub fn schemeOf(system_theme: sdl.SystemTheme) ?theme.Scheme {
@@ -384,17 +364,17 @@ test ":set bg=dark Enter switches the theme; the keys typed don't scroll" {
     var state = stateTest();
     state.setScrollMax(1000);
     typeLine(&state, ":set bg=dark");
-    try testing.expectEqualStrings("set bg=dark", state.command_line.?.text());
+    try testing.expectEqualStrings("set bg=dark", state.vim.lineText());
     try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // `k`, `g` were text, not motions.
     try testing.expect(state.title_dirty);
     try testing.expectEqual(theme.Scheme.light, state.scheme); // Nothing runs before Enter.
-    press(&state, key_return, false);
-    try testing.expectEqual(@as(?CommandLine, null), state.command_line);
+    press(&state, sdl.keycode.enter, false);
+    try testing.expect(state.vim.linePrompt() == null);
     try testing.expectEqual(theme.Mode.dark, state.mode);
     try testing.expectEqual(theme.Scheme.dark, state.scheme);
     try testing.expect(state.wantsFrame());
     typeLine(&state, ":set bg=system");
-    press(&state, key_keypad_enter, false);
+    press(&state, sdl.keycode.keypad_enter, false);
     try testing.expectEqual(theme.Scheme.light, state.scheme);
 }
 
@@ -402,7 +382,7 @@ test ":e Enter asks for a reload and draws nothing yet; a wake is noted and draw
     var state = stateTest();
     state.dirty = false;
     typeLine(&state, ":e");
-    press(&state, key_return, false);
+    press(&state, sdl.keycode.enter, false);
     try testing.expect(state.reload_requested);
     try testing.expect(!state.wantsFrame()); // The new IR, when it arrives, is what redraws.
     state.apply(.wake);
@@ -413,16 +393,16 @@ test ":e Enter asks for a reload and draws nothing yet; a wake is noted and draw
 test "Esc cancels the command line; Backspace edits it and closes it when empty" {
     var state = stateTest();
     typeLine(&state, ":set bg=dark");
-    press(&state, key_escape, false);
-    try testing.expectEqual(@as(?CommandLine, null), state.command_line);
+    press(&state, sdl.keycode.escape, false);
+    try testing.expect(state.vim.linePrompt() == null);
     try testing.expectEqual(theme.Scheme.light, state.scheme);
     typeLine(&state, ":set bg=darkk");
-    press(&state, key_backspace, false);
-    try testing.expectEqualStrings("set bg=dark", state.command_line.?.text());
-    for (0.."set bg=dark".len) |_| press(&state, key_backspace, false);
-    try testing.expectEqualStrings("", state.command_line.?.text());
-    press(&state, key_backspace, false);
-    try testing.expectEqual(@as(?CommandLine, null), state.command_line);
+    press(&state, sdl.keycode.backspace, false);
+    try testing.expectEqualStrings("set bg=dark", state.vim.lineText());
+    for (0.."set bg=dark".len) |_| press(&state, sdl.keycode.backspace, false);
+    try testing.expectEqualStrings("", state.vim.lineText());
+    press(&state, sdl.keycode.backspace, false);
+    try testing.expect(state.vim.linePrompt() == null);
     press(&state, 'j', false); // A motion again.
     try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // scroll_max is 0 here; no crash, no frame.
 }
@@ -430,7 +410,7 @@ test "Esc cancels the command line; Backspace edits it and closes it when empty"
 test "a bad command or a full line is reported, never applied" {
     var state = stateTest();
     typeLine(&state, ":set bg=sepia");
-    press(&state, key_return, false);
+    press(&state, sdl.keycode.enter, false);
     try testing.expectEqual(@as(?CommandError, error.InvalidValue), state.command_error);
     try testing.expectEqual(theme.Mode.system, state.mode);
     try testing.expect(!state.wantsFrame());
@@ -438,19 +418,19 @@ test "a bad command or a full line is reported, never applied" {
     typeChar(&state, ':');
     for (0..limits.command_line_bytes_max + 5) |_| typeChar(&state, 'x');
     try testing.expectEqual(@as(?CommandError, error.CommandLineFull), state.command_error);
-    try testing.expectEqual(limits.command_line_bytes_max, state.command_line.?.len);
+    try testing.expectEqual(limits.command_line_bytes_max, state.vim.lineText().len);
 }
 
 test "`:` opens the command line by the character typed, not the key: Shift+; on US, Shift+. on Italian" {
     var state = stateTest();
     state.apply(.{ .key_press = .{ .window = window_test, .keycode = ';', .char = ':', .shift = true, .repeat = false } });
-    try testing.expect(state.command_line != null);
-    state.command_line = null;
+    try testing.expect(state.vim.linePrompt() != null);
+    state.vim.enter(.normal);
     state.apply(.{ .key_press = .{ .window = window_test, .keycode = '.', .char = ':', .shift = true, .repeat = false } });
-    try testing.expect(state.command_line != null);
-    state.command_line = null;
+    try testing.expect(state.vim.linePrompt() != null);
+    state.vim.enter(.normal);
     state.apply(.{ .key_press = .{ .window = window_test, .keycode = ';', .char = ';', .shift = false, .repeat = false } });
-    try testing.expectEqual(@as(?CommandLine, null), state.command_line);
+    try testing.expect(state.vim.linePrompt() == null);
 }
 
 test "<Space>t cycles system → dark → light → system; another key cancels the leader" {
@@ -471,7 +451,7 @@ test "<Space>t cycles system → dark → light → system; another key cancels 
     press(&state, ' ', false);
     press(&state, 'j', false); // Not bound after the leader: neither a theme change nor a scroll.
     try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
-    try testing.expect(!state.pending_leader);
+    try testing.expect(state.vim.pending == .none);
     press(&state, 't', false); // A bare `t` is not the toggle.
     try testing.expectEqual(theme.Mode.system, state.mode);
 }
@@ -482,7 +462,7 @@ test "a modifier key alone leaves the command line and the title alone" {
     state.title_dirty = false;
     state.apply(.{ .key_press = .{ .window = window_test, .keycode = 0x4000_00e1, .char = 0x4000_00e1, .shift = true, .repeat = false } }); // SDLK_LSHIFT
     try testing.expect(!state.title_dirty);
-    try testing.expect(state.command_line != null);
+    try testing.expect(state.vim.linePrompt() != null);
 }
 
 test schemeOf {
@@ -531,7 +511,7 @@ test "another key between the two g's cancels gg" {
     press(&state, 'x', false);
     press(&state, 'g', false);
     try testing.expectEqual(@as(i32, 50 * 64), state.scroll_64);
-    try testing.expect(state.pending_g);
+    try testing.expect(state.vim.pending == .g);
 }
 
 test "a shorter document pulls the scroll back; a document shorter than the window can't scroll" {
@@ -544,4 +524,71 @@ test "a shorter document pulls the scroll back; a document shorter than the wind
     try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
     press(&state, 'j', false);
     try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
+}
+
+test "keyOf: the typed character, named keys, Ctrl; Super and keys that type nothing are bare" {
+    const base: sdl.KeyPress = .{ .window = window_test, .keycode = 'g', .char = 'G', .shift = true, .repeat = false };
+    try testing.expectEqual(vim.machine.Key{ .char = 'G' }, keyOf(base));
+    var ctrl = base;
+    ctrl.keycode = 'd';
+    ctrl.char = 'd';
+    ctrl.ctrl = true;
+    try testing.expectEqual(vim.machine.Key{ .char = 'd', .ctrl = true }, keyOf(ctrl));
+    var super = base;
+    super.super = true;
+    try testing.expectEqual(vim.machine.Key{}, keyOf(super)); // Hyprland's bindings never reach vim.
+    var shift_alone = base;
+    shift_alone.keycode = 0x4000_00e1; // SDLK_LSHIFT
+    shift_alone.char = 0x4000_00e1;
+    try testing.expectEqual(vim.machine.Key{}, keyOf(shift_alone));
+    var escape = base;
+    escape.keycode = sdl.keycode.escape;
+    escape.char = sdl.keycode.escape;
+    try testing.expectEqual(vim.machine.Key{ .named = .escape }, keyOf(escape));
+    var keypad_enter = base;
+    keypad_enter.keycode = sdl.keycode.keypad_enter;
+    try testing.expectEqual(vim.machine.Key{ .named = .enter }, keyOf(keypad_enter));
+}
+
+fn pressCtrl(state: *FrameState, char: u8) void {
+    state.apply(.{ .key_press = .{ .window = window_test, .keycode = char, .char = char, .shift = false, .ctrl = true, .repeat = false } });
+}
+
+test "C-d C-u half pages, C-f C-b pages (a screen minus two lines), {n}% percent" {
+    var state = stateTest(); // 1100 px tall at 1×: half = 550 px, page = 1100 − 2 × 24 = 1052 px.
+    state.setScrollMax(5000);
+    pressCtrl(&state, 'd');
+    try testing.expectEqual(@as(i32, 550 * 64), state.scroll_64);
+    pressCtrl(&state, 'f');
+    try testing.expectEqual(@as(i32, (550 + 1052) * 64), state.scroll_64);
+    pressCtrl(&state, 'b');
+    pressCtrl(&state, 'u');
+    try testing.expectEqual(@as(i32, 0), state.scroll_64);
+    for ("50%") |char| typeChar(&state, char);
+    try testing.expectEqual(@as(i32, 2500 * 64), state.scroll_64);
+    for ("3j") |char| typeChar(&state, char);
+    try testing.expectEqual(@as(i32, (2500 + 3 * 24) * 64), state.scroll_64);
+}
+
+test "a mode with nothing on screen yet (caret, hint) is left at once: `v` or `f` never traps the keys" {
+    var state = stateTest();
+    state.setScrollMax(1000);
+    typeChar(&state, 'v');
+    typeChar(&state, 'f');
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+    typeChar(&state, 'j');
+    try testing.expectEqual(@as(i32, 24 * 64), state.scroll_64);
+}
+
+test "`/` echoes in the title like `:`; a known command without an executor yet is reported" {
+    var state = stateTest();
+    typeLine(&state, "/abc");
+    try testing.expectEqual(@as(?u8, '/'), state.vim.linePrompt());
+    try testing.expectEqualStrings("abc", state.vim.lineText());
+    try testing.expect(state.title_dirty);
+    press(&state, sdl.keycode.escape, false);
+    try testing.expect(state.vim.linePrompt() == null);
+    typeLine(&state, ":tabnew");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
 }

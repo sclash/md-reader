@@ -16,10 +16,17 @@ pub const tabs_per_window_max: u32 = 64;
 pub const doc_bytes_max: u64 = 32 * MiB;
 
 // Input.
-/// Bytes typed after `:`. The longest M2 command is `set background=system` (21 B); M4's `:e
-/// {path}` gets tab completion, so long paths aren't typed in full. A key past the limit is
-/// dropped and logged; the window title still shows what was kept.
-pub const command_line_bytes_max: u32 = 64;
+/// Bytes typed after `:` (or `/`, `?`). M4's `:e {path}` takes a path relative to the document's
+/// directory, and 256 B holds a deep relative path with room to spare (tab completion means
+/// long ones aren't typed in full). A key past the limit is dropped with a message.
+pub const command_line_bytes_max: u32 = 256;
+/// The largest vim count (`99999j`). Digits past it saturate: Vim itself takes counts up to
+/// 2^31, but no motion in a reader moves further than the document, so a larger count changes
+/// nothing except overflow risk downstream.
+pub const vim_count_max: u32 = 99_999;
+/// `:set zoom=` and `C-+`/`C--` stay within this range (a factor on the display scale).
+pub const zoom_min: f32 = 0.5;
+pub const zoom_max: f32 = 3;
 
 // Live update.
 /// Connections the IPC server holds at once (DESIGN §8). One more is told "too many clients"

@@ -8,13 +8,13 @@ const limits = @import("limits");
 const core = @import("core");
 const platform = @import("platform");
 const style = @import("style");
+const vim = @import("vim");
 const render = @import("render");
 /// Public for `zig build bench` (frame CPU), which drives a view without a window.
 pub const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const schemeOf = @import("frame_state.zig").schemeOf;
-const CommandLine = @import("frame_state.zig").CommandLine;
 const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
 const Scheduler = @import("scheduler.zig").Scheduler;
@@ -873,7 +873,7 @@ fn runWindow(
         if (mapped and !awaiting_open and state.wantsFrame()) {
             const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.scale);
-            if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, state.command_line, session.titleNotes());
+            if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
             const viewport: document_view.Viewport = .{
                 .size = state.size,
@@ -934,7 +934,7 @@ fn runWindow(
         state.woken = false;
         if (state.command_error) |err| log.warn("command line: {t}", .{err});
         state.command_error = null;
-        if (state.title_dirty) showTitle(window, state.command_line, session.titleNotes());
+        if (state.title_dirty) showTitle(window, &state.vim, session.titleNotes());
         state.title_dirty = false;
         if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
@@ -970,9 +970,9 @@ test fileIsBack {
 
 const TitleNotes = struct { gone: bool, layout_failed: bool };
 
-/// M2's blind command line is echoed in the window title ("mdr — :set bg=dar"), and M3's
+/// The open `:` or `/` line is echoed in the window title ("mdr — :set bg=dar"), and M3's
 /// "deleted" state shown there, until M4 draws a status line.
-fn showTitle(window: sdl.Window, command_line: ?CommandLine, notes: TitleNotes) void {
+fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: TitleNotes) void {
     var title: [limits.command_line_bytes_max + 48]u8 = undefined;
     const note = if (notes.gone and notes.layout_failed)
         " (deleted, layout failed)"
@@ -982,8 +982,8 @@ fn showTitle(window: sdl.Window, command_line: ?CommandLine, notes: TitleNotes) 
         " (layout failed)"
     else
         "";
-    const shown = if (command_line) |line|
-        std.mem.printSentinel(&title, "{s}{s} — :{s}", .{ title_default, note, line.text() }, 0) catch unreachable // Sized for the longest line.
+    const shown = if (machine.linePrompt()) |prompt|
+        std.mem.printSentinel(&title, "{s}{s} — {c}{s}", .{ title_default, note, prompt, machine.lineText() }, 0) catch unreachable // Sized for the longest line.
     else
         std.mem.printSentinel(&title, "{s}{s}", .{ title_default, note }, 0) catch unreachable;
     window.setTitle(shown);

@@ -243,6 +243,9 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** Hashes: `std.hash.XxHash3`, `std.hash.Wyhash`.
 
 ## Language changes that bite
+- **[measured]** `@min`/`@max` with a comptime-known operand **narrow the result type** to fit it:
+  `@min(x_u32, 16_384)` is a `u15`, so `@min(...) * 64` overflows (a Debug panic). Widen first:
+  `@as(i32, @min(x, bound)) * 64` (M4 task 1, `frame_state.zig`).
 - **[compiled]** **`**` (array repetition) is gone**: `"d" ** 100` is a parse error ("binary operator '*' has whitespace
   on one side"). Use `@as([100]u8, @splat('d'))`, `var a: [2]i32 = @splat(-1);` (M3 task 4).
 - **[compiled]** `std.bit_set.IntegerBitSet(n)` has `.empty` (not `initEmpty()`), `.set(i)`, `.isSet(i)`,

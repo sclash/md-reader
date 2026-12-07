@@ -1,0 +1,847 @@
+//! The vim key state machine (DESIGN §9): one `Key` in, at most one `Command` out. Pure: no
+//! I/O, no SDL, no allocator, fixed-size state. The control plane (`src/app/`) feeds it keys,
+//! executes what it returns, and tells it when a hint resolves (`enter`).
+//!
+//! The grammar is prefix-free: no complete command is also the start of a longer one (`g` is
+//! only a prefix, `gg` only a command). So the machine never waits on a timer to find out what
+//! a key meant (Vim's `timeoutlen`), and idle stays at 0 % CPU. A pending prefix waits for the
+//! next key; Esc or any unbound key cancels it.
+const std = @import("std");
+const limits = @import("limits");
+const cmdline = @import("cmdline.zig");
+
+const assert = std.debug.assert;
+
+/// A key press as the machine sees it. The platform layer fills it from the SDL event.
+pub const Key = struct {
+    /// What the key types under the current layout, Shift applied ('G', '{', ':', 'é'); 0 for
+    /// keys that type nothing. Matching the typed character (not the physical key) keeps
+    /// `{ } % $ ^` right on every layout.
+    char: u21 = 0,
+    named: Named = .none,
+    ctrl: bool = false,
+
+    pub const Named = enum { none, escape, enter, backspace, tab };
+
+    /// Shift, Ctrl, Alt alone: no character and no name. Ignored, so the Shift typed between
+    /// `g` and `T` doesn't cancel the pending `g`.
+    fn isBareModifier(key: Key) bool {
+        return key.char == 0 and key.named == .none;
+    }
+};
+
+pub const Mode = enum {
+    /// Keys move the viewport.
+    normal,
+    /// A caret over rendered text (`v` from normal); the viewport follows it.
+    caret,
+    visual_char,
+    visual_line,
+    /// Labels on visible actionables; typed characters narrow them (the app matches them).
+    hint,
+    /// A diagram took the keys: `hjkl` pan, `+`/`-` zoom, `0` reset.
+    pan,
+    /// A wide table or code block took the keys: `h`/`l` scroll it, `0`/`$` to its ends.
+    hscroll,
+    /// Typing after `:`.
+    command_line,
+    /// Typing after `/` or `?`.
+    search,
+};
+
+pub const Motion = enum {
+    left,
+    down,
+    up,
+    right,
+    word_next,
+    word_previous,
+    word_end,
+    big_word_next,
+    big_word_previous,
+    big_word_end,
+    line_start,
+    line_first_char,
+    line_end,
+    document_start,
+    document_end,
+    block_previous,
+    block_next,
+};
+
+pub const Direction = enum { forward, backward };
+pub const HintAction = enum { activate, new_tab, yank };
+pub const VisualKind = enum { char, line };
+pub const CaretView = enum { center, top, bottom };
+
+/// What the app should do. Signed amounts are `count × direction` (positive: down, forward,
+/// next); `count` fields are ≥ 1 (a missing count is 1).
+pub const Command = union(enum) {
+    // Normal mode: the viewport.
+    scroll_lines: i32,
+    scroll_half_pages: i32,
+    scroll_pages: i32,
+    top,
+    bottom,
+    /// `{n}%`, 1…100.
+    percent: u32,
+    blocks: i32,
+    headings: i32,
+    /// `n` (+count) / `N` (−count), relative to the last search's direction.
+    search_next: i32,
+    hint_open: HintAction,
+    caret_enter,
+    /// `gt`: the next tab.
+    tab_next,
+    /// `{n}gt`: tab n (1-based).
+    tab_goto: u32,
+    /// `{n}gT`: n tabs back.
+    tab_previous: u32,
+    outline,
+    jump_back: u32,
+    jump_forward: u32,
+    mark_set: u8,
+    mark_jump: u8,
+    details_toggle,
+    zoom_in,
+    zoom_out,
+    zoom_reset,
+    reload,
+    close_view,
+    /// Esc in normal mode with nothing pending: clear search highlights.
+    clear_highlights,
+    /// `<leader>t`: system → dark → light → system (DESIGN §17).
+    theme_cycle,
+
+    // Caret and visual modes.
+    caret_move: struct { motion: Motion, count: u32 },
+    caret_view: CaretView,
+    caret_leave,
+    visual_enter: VisualKind,
+    visual_leave,
+    visual_swap_ends,
+    /// `y`: the selection's rendered text. `Y`: the Markdown source behind it (DESIGN §17).
+    yank_text,
+    yank_source,
+
+    // Hint, pan and h-scroll modes.
+    hint_key: u21,
+    hint_backspace,
+    hint_cancel,
+    pan: struct { dx: i32, dy: i32 },
+    pan_zoom: i32,
+    pan_reset,
+    pan_leave,
+    hscroll: i32,
+    hscroll_start,
+    hscroll_end,
+    hscroll_leave,
+
+    // The command line and search (the text is `Machine.lineText()`).
+    command_line_open,
+    command_line_update,
+    command_line_complete,
+    command_line_cancel,
+    /// Enter on the command line. A path inside is a slice of the line: use it before the next key.
+    ex: cmdline.Command,
+    ex_error: cmdline.ParseError,
+    search_open: Direction,
+    search_update,
+    search_commit,
+    search_cancel,
+    /// A typed character didn't fit in `limits.command_line_bytes_max`; it was dropped.
+    line_full,
+};
+
+/// The first key of a two-key sequence, waiting for the second.
+const Pending = enum { none, g, z, bracket_open, bracket_close, mark_set, mark_jump, y, leader };
+
+pub const Machine = struct {
+    mode: Mode = .normal,
+    /// The count typed so far; 0 = none.
+    count: u32 = 0,
+    pending: Pending = .none,
+    line_bytes: [limits.command_line_bytes_max]u8 = undefined,
+    line_len: u32 = 0,
+    /// What opened the line: ':', '/' or '?'.
+    line_prompt: u8 = ':',
+
+    pub fn feed(machine: *Machine, key: Key) ?Command {
+        if (key.isBareModifier()) return null;
+        const command = switch (machine.mode) {
+            .normal => machine.feedNormal(key),
+            .caret, .visual_char, .visual_line => machine.feedCaret(key),
+            .hint => machine.feedHint(key),
+            .pan => machine.feedPan(key),
+            .hscroll => machine.feedHscroll(key),
+            .command_line, .search => machine.feedLine(key),
+        };
+        assert(machine.count <= limits.vim_count_max);
+        assert(machine.pending == .none or machine.mode == .normal or machine.isCaretLike());
+        return command;
+    }
+
+    /// The text after `:` or `/`. Kept after Enter (until the next `:` or `/`), so a path in
+    /// an `.ex` command stays valid while the app executes it.
+    pub fn lineText(machine: *const Machine) []const u8 {
+        assert(machine.line_len <= machine.line_bytes.len);
+        return machine.line_bytes[0..machine.line_len];
+    }
+
+    /// The prompt to draw before `lineText()` while a line is open (':', '/', '?'), else null.
+    pub fn linePrompt(machine: *const Machine) ?u8 {
+        return switch (machine.mode) {
+            .command_line, .search => machine.line_prompt,
+            else => null,
+        };
+    }
+
+    /// Transitions the app decides: a hint matched (→ normal, pan or hscroll), or a mode ends
+    /// because its target went away (→ normal).
+    pub fn enter(machine: *Machine, mode: Mode) void {
+        assert(switch (mode) {
+            .normal => true,
+            .pan, .hscroll => machine.mode == .hint,
+            .caret, .visual_char, .visual_line, .hint, .command_line, .search => false,
+        });
+        machine.mode = mode;
+        machine.count = 0;
+        machine.pending = .none;
+    }
+
+    fn isCaretLike(machine: *const Machine) bool {
+        return switch (machine.mode) {
+            .caret, .visual_char, .visual_line => true,
+            else => false,
+        };
+    }
+
+    /// A digit extends the count; returns true if the key was consumed as one. `0` with no count
+    /// so far is not a digit (it is the `0` motion in caret mode, unbound in normal mode).
+    fn takeDigit(machine: *Machine, key: Key) bool {
+        if (key.ctrl or key.named != .none or machine.pending != .none) return false;
+        switch (key.char) {
+            '1'...'9' => {},
+            '0' => if (machine.count == 0) return false,
+            else => return false,
+        }
+        machine.count = accumulateCount(machine.count, @intCast(key.char - '0'));
+        return true;
+    }
+
+    fn feedNormal(machine: *Machine, key: Key) ?Command {
+        if (machine.takeDigit(key)) return null;
+        const count = machine.count;
+        const pending = machine.pending;
+        machine.count = 0;
+        machine.pending = .none;
+        if (key.named == .escape) return if (pending == .none and count == 0) .clear_highlights else null;
+        if (pending != .none) {
+            const command = normalSecond(pending, count, key) orelse return null;
+            // `yf` is the one sequence that changes mode.
+            return if (command == .hint_open) machine.openHint(command.hint_open) else command;
+        }
+        const n: i32 = @intCast(@max(count, 1));
+        if (key.ctrl) return normalCtrl(key.char, n);
+        if (key.named != .none) return null;
+        const prefix: Pending = switch (key.char) {
+            'g' => .g,
+            'z' => .z,
+            '[' => .bracket_open,
+            ']' => .bracket_close,
+            'm' => .mark_set,
+            '\'' => .mark_jump,
+            'y' => .y,
+            ' ' => .leader,
+            else => .none,
+        };
+        if (prefix != .none) {
+            machine.pending = prefix;
+            machine.count = count; // `3gt`: the count belongs to the whole sequence.
+            return null;
+        }
+        return switch (key.char) {
+            'j' => .{ .scroll_lines = n },
+            'k' => .{ .scroll_lines = -n },
+            'G' => .bottom,
+            '%' => if (count == 0) null else .{ .percent = @min(count, 100) },
+            '{' => .{ .blocks = -n },
+            '}' => .{ .blocks = n },
+            'n' => .{ .search_next = n },
+            'N' => .{ .search_next = -n },
+            'f' => machine.openHint(.activate),
+            'F' => machine.openHint(.new_tab),
+            'v' => machine.switchTo(.caret, .caret_enter),
+            'r' => .reload,
+            'q' => .close_view,
+            ':' => machine.openLine(':', .command_line_open),
+            '/' => machine.openLine('/', .{ .search_open = .forward }),
+            '?' => machine.openLine('?', .{ .search_open = .backward }),
+            else => null,
+        };
+    }
+
+    fn normalCtrl(char: u21, n: i32) ?Command {
+        return switch (char) {
+            'e' => .{ .scroll_lines = n },
+            'y' => .{ .scroll_lines = -n },
+            'd' => .{ .scroll_half_pages = n },
+            'u' => .{ .scroll_half_pages = -n },
+            'f' => .{ .scroll_pages = n },
+            'b' => .{ .scroll_pages = -n },
+            'o' => .{ .jump_back = @intCast(n) },
+            'i' => .{ .jump_forward = @intCast(n) },
+            // `C-=` is `C-+` without Shift on US-like layouts.
+            '+', '=' => .zoom_in,
+            '-' => .zoom_out,
+            '0' => .zoom_reset,
+            else => null,
+        };
+    }
+
+    /// The second key of a normal-mode sequence. Anything unbound cancels it (returns null).
+    fn normalSecond(pending: Pending, count: u32, key: Key) ?Command {
+        assert(pending != .none);
+        if (key.ctrl or key.named != .none) return null;
+        const n: i32 = @intCast(@max(count, 1));
+        const char = key.char;
+        return switch (pending) {
+            .none => unreachable, // Asserted above.
+            .g => switch (char) {
+                'g' => .top,
+                't' => if (count == 0) .tab_next else .{ .tab_goto = count },
+                'T' => .{ .tab_previous = @intCast(n) },
+                'O' => .outline,
+                else => null,
+            },
+            .z => if (char == 'a') .details_toggle else null,
+            .bracket_open => if (char == '[') .{ .headings = -n } else null,
+            .bracket_close => if (char == ']') .{ .headings = n } else null,
+            .mark_set => if (isMarkName(char)) .{ .mark_set = @intCast(char) } else null,
+            .mark_jump => if (isMarkName(char)) .{ .mark_jump = @intCast(char) } else null,
+            .y => if (char == 'f') .{ .hint_open = .yank } else null,
+            .leader => if (char == 't') .theme_cycle else null,
+        };
+    }
+
+    fn feedCaret(machine: *Machine, key: Key) ?Command {
+        if (machine.takeDigit(key)) return null;
+        const count = machine.count;
+        const pending = machine.pending;
+        machine.count = 0;
+        machine.pending = .none;
+        if (key.named == .escape) {
+            if (pending != .none or count != 0) return null; // Esc first cancels what's typed.
+            return switch (machine.mode) {
+                .caret => machine.switchTo(.normal, .caret_leave),
+                .visual_char, .visual_line => machine.switchTo(.caret, .visual_leave),
+                else => unreachable, // feed() routes only caret-like modes here.
+            };
+        }
+        if (key.ctrl or key.named != .none) return null;
+        const n = @max(count, 1);
+        if (pending != .none) return caretSecond(pending, key.char, n);
+        if (motionOf(key.char)) |motion| return .{ .caret_move = .{ .motion = motion, .count = n } };
+        return switch (key.char) {
+            'g', 'z' => {
+                machine.pending = if (key.char == 'g') .g else .z;
+                machine.count = count;
+                return null;
+            },
+            'v' => machine.visualKey(.visual_char),
+            'V' => machine.visualKey(.visual_line),
+            'o' => if (machine.mode == .caret) null else .visual_swap_ends,
+            'y' => if (machine.mode == .caret) null else machine.switchTo(.caret, .yank_text),
+            'Y' => if (machine.mode == .caret) null else machine.switchTo(.caret, .yank_source),
+            else => null,
+        };
+    }
+
+    fn caretSecond(pending: Pending, char: u21, n: u32) ?Command {
+        return switch (pending) {
+            .g => if (char == 'g') .{ .caret_move = .{ .motion = .document_start, .count = n } } else null,
+            .z => switch (char) {
+                'z' => .{ .caret_view = .center },
+                't' => .{ .caret_view = .top },
+                'b' => .{ .caret_view = .bottom },
+                else => null,
+            },
+            else => unreachable, // Caret mode sets only `g` and `z`.
+        };
+    }
+
+    /// `v`/`V`: from caret, start that visual kind; in the same kind, leave it (as Vim does);
+    /// in the other kind, switch.
+    fn visualKey(machine: *Machine, target: Mode) Command {
+        assert(target == .visual_char or target == .visual_line);
+        if (machine.mode == target) return machine.switchTo(.caret, .visual_leave);
+        const kind: VisualKind = if (target == .visual_char) .char else .line;
+        return machine.switchTo(target, .{ .visual_enter = kind });
+    }
+
+    fn feedHint(machine: *Machine, key: Key) ?Command {
+        if (key.named == .escape) return machine.switchTo(.normal, .hint_cancel);
+        if (key.named == .backspace) return .hint_backspace;
+        if (key.ctrl or key.named != .none) return null;
+        return .{ .hint_key = key.char };
+    }
+
+    fn feedPan(machine: *Machine, key: Key) ?Command {
+        if (key.named == .escape) return machine.switchTo(.normal, .pan_leave);
+        if (key.ctrl or key.named != .none) return null;
+        return switch (key.char) {
+            'h' => .{ .pan = .{ .dx = -1, .dy = 0 } },
+            'j' => .{ .pan = .{ .dx = 0, .dy = 1 } },
+            'k' => .{ .pan = .{ .dx = 0, .dy = -1 } },
+            'l' => .{ .pan = .{ .dx = 1, .dy = 0 } },
+            '+', '=' => .{ .pan_zoom = 1 },
+            '-' => .{ .pan_zoom = -1 },
+            '0' => .pan_reset,
+            else => null,
+        };
+    }
+
+    fn feedHscroll(machine: *Machine, key: Key) ?Command {
+        if (key.named == .escape) return machine.switchTo(.normal, .hscroll_leave);
+        if (key.ctrl or key.named != .none) return null;
+        return switch (key.char) {
+            'h' => .{ .hscroll = -1 },
+            'l' => .{ .hscroll = 1 },
+            '0' => .hscroll_start,
+            '$' => .hscroll_end,
+            else => null,
+        };
+    }
+
+    fn feedLine(machine: *Machine, key: Key) ?Command {
+        const search = machine.mode == .search;
+        const update: Command = if (search) .search_update else .command_line_update;
+        switch (key.named) {
+            .escape => return machine.switchTo(.normal, if (search) .search_cancel else .command_line_cancel),
+            // Vim closes an empty line on Backspace.
+            .backspace => return if (machine.line_len == 0)
+                machine.switchTo(.normal, if (search) .search_cancel else .command_line_cancel)
+            else blk: {
+                machine.line_len = previousCodepointStart(machine.lineText());
+                break :blk update;
+            },
+            .enter => {
+                if (search) return machine.switchTo(.normal, .search_commit);
+                const parsed = cmdline.parse(machine.lineText());
+                return machine.switchTo(.normal, if (parsed) |ex| .{ .ex = ex } else |err| .{ .ex_error = err });
+            },
+            .tab => return if (search) null else .command_line_complete,
+            .none => {},
+        }
+        if (key.ctrl) return switch (key.char) {
+            'u' => blk: {
+                machine.line_len = 0;
+                break :blk update;
+            },
+            'w' => blk: {
+                machine.line_len = previousWordStart(machine.lineText());
+                break :blk update;
+            },
+            else => null,
+        };
+        if (key.char < ' ' or key.char == 0x7f) return null;
+        var encoded: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(key.char, &encoded) catch return null; // A lone surrogate types nothing.
+        if (machine.line_len + len > machine.line_bytes.len) return .line_full;
+        @memcpy(machine.line_bytes[machine.line_len..][0..len], encoded[0..len]);
+        machine.line_len += len;
+        return update;
+    }
+
+    fn openHint(machine: *Machine, action: HintAction) Command {
+        return machine.switchTo(.hint, .{ .hint_open = action });
+    }
+
+    fn openLine(machine: *Machine, prompt: u8, command: Command) Command {
+        assert(prompt == ':' or prompt == '/' or prompt == '?');
+        machine.line_len = 0;
+        machine.line_prompt = prompt;
+        return machine.switchTo(if (prompt == ':') .command_line else .search, command);
+    }
+
+    fn switchTo(machine: *Machine, mode: Mode, command: Command) Command {
+        machine.mode = mode;
+        machine.count = 0;
+        machine.pending = .none;
+        return command;
+    }
+};
+
+/// Appends one decimal digit to a count, saturating at `limits.vim_count_max`.
+fn accumulateCount(count: u32, digit: u4) u32 {
+    assert(digit <= 9);
+    assert(count <= limits.vim_count_max);
+    const extended = @as(u64, count) * 10 + digit;
+    return @intCast(@min(extended, limits.vim_count_max));
+}
+
+fn motionOf(char: u21) ?Motion {
+    return switch (char) {
+        'h' => .left,
+        'j' => .down,
+        'k' => .up,
+        'l' => .right,
+        'w' => .word_next,
+        'b' => .word_previous,
+        'e' => .word_end,
+        'W' => .big_word_next,
+        'B' => .big_word_previous,
+        'E' => .big_word_end,
+        '0' => .line_start,
+        '^' => .line_first_char,
+        '$' => .line_end,
+        'G' => .document_end,
+        '{' => .block_previous,
+        '}' => .block_next,
+        else => null,
+    };
+}
+
+fn isMarkName(char: u21) bool {
+    return char >= 'a' and char <= 'z';
+}
+
+/// Where the last codepoint of a valid UTF-8 string starts.
+fn previousCodepointStart(text: []const u8) u32 {
+    assert(text.len > 0);
+    var start = text.len - 1;
+    while (start > 0 and text[start] & 0xc0 == 0x80) start -= 1;
+    return @intCast(start);
+}
+
+/// Vim's `C-w` on the command line: drop trailing spaces, then the word before them.
+fn previousWordStart(text: []const u8) u32 {
+    var end = text.len;
+    while (end > 0 and text[end - 1] == ' ') end -= 1;
+    while (end > 0 and text[end - 1] != ' ') end -= 1;
+    return @intCast(end);
+}
+
+const testing = std.testing;
+
+/// Vim notation → keys: plain characters, `<Esc>` `<CR>` `<BS>` `<Tab>` `<Space>`, `<C-x>`.
+fn keysOf(notation: []const u8, out: []Key) []const Key {
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < notation.len) : (count += 1) {
+        if (notation[at] == '<') {
+            const close = std.mem.indexOfScalarPos(u8, notation, at, '>').?;
+            const name = notation[at + 1 .. close];
+            at = close + 1;
+            out[count] = if (std.mem.startsWith(u8, name, "C-"))
+                .{ .char = name[2], .ctrl = true }
+            else if (std.mem.eql(u8, name, "Space"))
+                .{ .char = ' ' }
+            else if (std.mem.eql(u8, name, "Shift"))
+                .{} // A bare modifier press.
+            else
+                .{ .named = namedOf(name) };
+            continue;
+        }
+        const len = std.unicode.utf8ByteSequenceLength(notation[at]) catch unreachable;
+        out[count] = .{ .char = std.unicode.utf8Decode(notation[at..][0..len]) catch unreachable };
+        at += len;
+    }
+    return out[0..count];
+}
+
+fn namedOf(name: []const u8) Key.Named {
+    const names = [_]struct { []const u8, Key.Named }{ .{ "Esc", .escape }, .{ "CR", .enter }, .{ "BS", .backspace }, .{ "Tab", .tab } };
+    for (names) |entry| {
+        if (std.mem.eql(u8, name, entry[0])) return entry[1];
+    }
+    unreachable; // A typo in a test row.
+}
+
+const Row = struct {
+    from: Mode = .normal,
+    keys: []const u8,
+    /// The commands the keys produce, in order (keys that produce none add nothing).
+    expected: []const Command,
+    to: ?Mode = null, // null: same as `from`
+};
+
+fn runRow(row: Row) !void {
+    var machine: Machine = .{ .mode = row.from };
+    var key_buffer: [64]Key = undefined;
+    var produced: [16]Command = undefined;
+    var produced_len: usize = 0;
+    for (keysOf(row.keys, &key_buffer)) |key| {
+        if (machine.feed(key)) |command| {
+            produced[produced_len] = command;
+            produced_len += 1;
+        }
+    }
+    errdefer std.debug.print("row {t} \"{s}\"\n", .{ row.from, row.keys });
+    try testing.expectEqualDeep(row.expected, produced[0..produced_len]);
+    try testing.expectEqual(row.to orelse row.from, machine.mode);
+}
+
+test "normal mode: the viewport keys of DESIGN §9" {
+    const rows = [_]Row{
+        .{ .keys = "j", .expected = &.{.{ .scroll_lines = 1 }} },
+        .{ .keys = "5k", .expected = &.{.{ .scroll_lines = -5 }} },
+        .{ .keys = "<C-e><C-y>", .expected = &.{ .{ .scroll_lines = 1 }, .{ .scroll_lines = -1 } } },
+        .{ .keys = "2<C-d><C-u>", .expected = &.{ .{ .scroll_half_pages = 2 }, .{ .scroll_half_pages = -1 } } },
+        .{ .keys = "<C-f><C-b>", .expected = &.{ .{ .scroll_pages = 1 }, .{ .scroll_pages = -1 } } },
+        .{ .keys = "ggG", .expected = &.{ .top, .bottom } },
+        .{ .keys = "50%", .expected = &.{.{ .percent = 50 }} },
+        .{ .keys = "250%", .expected = &.{.{ .percent = 100 }} },
+        .{ .keys = "%", .expected = &.{} }, // Vim's bracket match: nothing to match in a reader.
+        .{ .keys = "{3}", .expected = &.{ .{ .blocks = -1 }, .{ .blocks = 3 } } },
+        .{ .keys = "[[2]]", .expected = &.{ .{ .headings = -1 }, .{ .headings = 2 } } },
+        .{ .keys = "nN", .expected = &.{ .{ .search_next = 1 }, .{ .search_next = -1 } } },
+        .{ .keys = "gt3gt2gT", .expected = &.{ .tab_next, .{ .tab_goto = 3 }, .{ .tab_previous = 2 } } },
+        .{ .keys = "g<Shift>T", .expected = &.{.{ .tab_previous = 1 }} }, // Shift between the keys.
+        .{ .keys = "gO", .expected = &.{.outline} },
+        .{ .keys = "<C-o>2<C-i>", .expected = &.{ .{ .jump_back = 1 }, .{ .jump_forward = 2 } } },
+        .{ .keys = "ma'a", .expected = &.{ .{ .mark_set = 'a' }, .{ .mark_jump = 'a' } } },
+        .{ .keys = "mA'1", .expected = &.{} }, // Only a–z name a mark.
+        .{ .keys = "za", .expected = &.{.details_toggle} },
+        .{ .keys = "<C-+><C-=><C-->", .expected = &.{ .zoom_in, .zoom_in, .zoom_out } },
+        .{ .keys = "<C-0>", .expected = &.{.zoom_reset} }, // Ctrl turns `0` into a key, not a count.
+        .{ .keys = "rq", .expected = &.{ .reload, .close_view } },
+        .{ .keys = "<Esc>", .expected = &.{.clear_highlights} },
+        .{ .keys = "<Space>t", .expected = &.{.theme_cycle} },
+        .{ .keys = "<Space>x<Space>t", .expected = &.{.theme_cycle} }, // An unbound leader key cancels.
+        .{ .keys = "<Space><Space>t", .expected = &.{} }, // The cancelling key is swallowed, as in Vim.
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test "a pending prefix or a count is cancelled, never half-run" {
+    const rows = [_]Row{
+        .{ .keys = "g<Esc>j", .expected = &.{.{ .scroll_lines = 1 }} }, // Esc cancels without clearing highlights.
+        .{ .keys = "3<Esc>j", .expected = &.{.{ .scroll_lines = 1 }} },
+        .{ .keys = "gxj", .expected = &.{.{ .scroll_lines = 1 }} }, // `x` is unbound: `g` dropped, `j` runs alone.
+        .{ .keys = "g3gg", .expected = &.{.top} }, // The digit cancels the `g`, then `3gg` = `gg`.
+        .{ .keys = "3xj", .expected = &.{.{ .scroll_lines = 1 }} }, // An unbound key drops the count too.
+        .{ .keys = "0j", .expected = &.{.{ .scroll_lines = 1 }} }, // A leading `0` is no count.
+        .{ .keys = "10j", .expected = &.{.{ .scroll_lines = 10 }} },
+        .{ .keys = "9999999j", .expected = &.{.{ .scroll_lines = limits.vim_count_max }} }, // Saturates.
+        .{ .keys = "g<C-d>j", .expected = &.{.{ .scroll_lines = 1 }} },
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test "caret and visual modes" {
+    const rows = [_]Row{
+        .{ .keys = "v", .expected = &.{.caret_enter}, .to = .caret },
+        .{ .from = .caret, .keys = "3w0$", .expected = &.{
+            .{ .caret_move = .{ .motion = .word_next, .count = 3 } },
+            .{ .caret_move = .{ .motion = .line_start, .count = 1 } },
+            .{ .caret_move = .{ .motion = .line_end, .count = 1 } },
+        } },
+        .{ .from = .caret, .keys = "10l", .expected = &.{.{ .caret_move = .{ .motion = .right, .count = 10 } }} },
+        .{ .from = .caret, .keys = "ggG", .expected = &.{
+            .{ .caret_move = .{ .motion = .document_start, .count = 1 } },
+            .{ .caret_move = .{ .motion = .document_end, .count = 1 } },
+        } },
+        .{ .from = .caret, .keys = "zzztzb", .expected = &.{ .{ .caret_view = .center }, .{ .caret_view = .top }, .{ .caret_view = .bottom } } },
+        .{ .from = .caret, .keys = "oyY", .expected = &.{} }, // Need a selection.
+        .{ .from = .caret, .keys = "<Esc>", .expected = &.{.caret_leave}, .to = .normal },
+        .{ .from = .caret, .keys = "v", .expected = &.{.{ .visual_enter = .char }}, .to = .visual_char },
+        .{ .from = .caret, .keys = "V", .expected = &.{.{ .visual_enter = .line }}, .to = .visual_line },
+        .{ .from = .visual_char, .keys = "V", .expected = &.{.{ .visual_enter = .line }}, .to = .visual_line },
+        .{ .from = .visual_char, .keys = "v", .expected = &.{.visual_leave}, .to = .caret },
+        .{ .from = .visual_line, .keys = "<Esc>", .expected = &.{.visual_leave}, .to = .caret },
+        .{ .from = .visual_char, .keys = "2<Esc>", .expected = &.{}, .to = .visual_char }, // Esc cancels the count first.
+        .{ .from = .visual_char, .keys = "o", .expected = &.{.visual_swap_ends} },
+        .{ .from = .visual_char, .keys = "y", .expected = &.{.yank_text}, .to = .caret },
+        .{ .from = .visual_line, .keys = "Y", .expected = &.{.yank_source}, .to = .caret },
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test "hints, pan and h-scroll" {
+    const rows = [_]Row{
+        .{ .keys = "f", .expected = &.{.{ .hint_open = .activate }}, .to = .hint },
+        .{ .keys = "F", .expected = &.{.{ .hint_open = .new_tab }}, .to = .hint },
+        .{ .keys = "yf", .expected = &.{.{ .hint_open = .yank }}, .to = .hint },
+        .{ .keys = "3f", .expected = &.{.{ .hint_open = .activate }}, .to = .hint }, // The count is dropped.
+        .{ .from = .hint, .keys = "fj<BS>", .expected = &.{ .{ .hint_key = 'f' }, .{ .hint_key = 'j' }, .hint_backspace } },
+        .{ .from = .hint, .keys = "<Esc>", .expected = &.{.hint_cancel}, .to = .normal },
+        .{ .from = .pan, .keys = "hjkl+-0", .expected = &.{
+            .{ .pan = .{ .dx = -1, .dy = 0 } }, .{ .pan = .{ .dx = 0, .dy = 1 } },
+            .{ .pan = .{ .dx = 0, .dy = -1 } }, .{ .pan = .{ .dx = 1, .dy = 0 } },
+            .{ .pan_zoom = 1 },                  .{ .pan_zoom = -1 },
+            .pan_reset,
+        } },
+        .{ .from = .pan, .keys = "<Esc>", .expected = &.{.pan_leave}, .to = .normal },
+        .{ .from = .hscroll, .keys = "hl0$", .expected = &.{ .{ .hscroll = -1 }, .{ .hscroll = 1 }, .hscroll_start, .hscroll_end } },
+        .{ .from = .hscroll, .keys = "<Esc>", .expected = &.{.hscroll_leave}, .to = .normal },
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test "the command line runs through cmdline.parse" {
+    const rows = [_]Row{
+        .{ .keys = ":", .expected = &.{.command_line_open}, .to = .command_line },
+        .{ .keys = ":q<CR>", .expected = &.{ .command_line_open, .command_line_update, .{ .ex = .quit } } },
+        .{ .keys = ":e a.md<CR>", .expected = &.{ .command_line_open, .command_line_update, .command_line_update, .command_line_update, .command_line_update, .command_line_update, .command_line_update, .{ .ex = .{ .edit = "a.md" } } } },
+        .{ .keys = ":zz<CR>", .expected = &.{ .command_line_open, .command_line_update, .command_line_update, .{ .ex_error = error.UnknownCommand } } },
+        .{ .keys = ":<BS>", .expected = &.{ .command_line_open, .command_line_cancel } }, // Backspace on an empty line closes it.
+        .{ .keys = ":x<Esc>", .expected = &.{ .command_line_open, .command_line_update, .command_line_cancel } },
+        .{ .keys = ":e<Tab>", .expected = &.{ .command_line_open, .command_line_update, .command_line_complete }, .to = .command_line },
+        .{ .keys = "/ab<CR>", .expected = &.{ .{ .search_open = .forward }, .search_update, .search_update, .search_commit } },
+        .{ .keys = "?a<Esc>", .expected = &.{ .{ .search_open = .backward }, .search_update, .search_cancel } },
+        .{ .keys = "3:", .expected = &.{.command_line_open}, .to = .command_line },
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test "line editing: UTF-8, C-u, C-w, the byte limit" {
+    var machine: Machine = .{};
+    var key_buffer: [64]Key = undefined;
+    for (keysOf("/café x", &key_buffer)) |key| _ = machine.feed(key);
+    try testing.expectEqualStrings("café x", machine.lineText());
+    for (keysOf("<BS><BS>", &key_buffer)) |key| _ = machine.feed(key);
+    try testing.expectEqualStrings("café", machine.lineText());
+    _ = machine.feed(.{ .named = .backspace }); // `é` is two bytes and goes as one.
+    try testing.expectEqualStrings("caf", machine.lineText());
+    for (keysOf(" foo  <C-w>", &key_buffer)) |key| _ = machine.feed(key);
+    try testing.expectEqualStrings("caf ", machine.lineText());
+    _ = machine.feed(.{ .char = 'u', .ctrl = true });
+    try testing.expectEqualStrings("", machine.lineText());
+    try testing.expectEqual(Mode.search, machine.mode);
+    for (0..limits.command_line_bytes_max) |_| try testing.expectEqual(Command.search_update, machine.feed(.{ .char = 'a' }).?);
+    try testing.expectEqual(Command.line_full, machine.feed(.{ .char = 'a' }).?);
+    try testing.expectEqual(Command.line_full, machine.feed(.{ .char = 'é' }).?);
+    try testing.expectEqual(limits.command_line_bytes_max, machine.lineText().len);
+}
+
+test "accumulateCount saturates and treats digits in order" {
+    try testing.expectEqual(@as(u32, 7), accumulateCount(0, 7));
+    try testing.expectEqual(@as(u32, 120), accumulateCount(12, 0));
+    try testing.expectEqual(limits.vim_count_max, accumulateCount(limits.vim_count_max, 9));
+    try testing.expectEqual(limits.vim_count_max, accumulateCount(limits.vim_count_max / 10 + 1, 0));
+}
+
+/// Every key the sweeps try: printable ASCII, a non-ASCII letter, Ctrl+each of those, the
+/// named keys, and a bare modifier.
+fn sweepKeys() [2 * 96 + 6]Key {
+    var keys: [2 * 96 + 6]Key = undefined;
+    var at: usize = 0;
+    for ([_]bool{ false, true }) |ctrl| {
+        for (' '..'~' + 1) |char| {
+            keys[at] = .{ .char = @intCast(char), .ctrl = ctrl };
+            at += 1;
+        }
+        keys[at] = .{ .char = 'é', .ctrl = ctrl };
+        at += 1;
+    }
+    for ([_]Key.Named{ .escape, .enter, .backspace, .tab }) |named| {
+        keys[at] = .{ .named = named };
+        at += 1;
+    }
+    keys[at] = .{};
+    keys[at + 1] = .{ .char = 'x' };
+    return keys;
+}
+
+/// Every reachable (mode, pending, count) start state, in a form the sweeps can loop over.
+fn sweepStarts() [64]Machine {
+    var starts: [64]Machine = undefined;
+    var len: usize = 0;
+    for (std.enums.values(Mode)) |mode| {
+        const caret_like = switch (mode) {
+            .normal, .caret, .visual_char, .visual_line => true,
+            else => false,
+        };
+        for (std.enums.values(Pending)) |pending| {
+            const reachable = pending == .none or mode == .normal or
+                (caret_like and (pending == .g or pending == .z));
+            if (!reachable) continue;
+            for ([_]u32{ 0, 3 }) |count| {
+                if (count != 0 and !caret_like) continue;
+                starts[len] = .{ .mode = mode, .pending = pending, .count = count };
+                len += 1;
+            }
+        }
+    }
+    @memset(starts[len..], .{ .mode = .normal });
+    return starts;
+}
+
+test "exhaustive: every key from every state keeps the invariants" {
+    const keys = sweepKeys();
+    for (sweepStarts()) |start| {
+        for (keys) |key| {
+            var machine = start;
+            const command = machine.feed(key);
+            errdefer std.debug.print("{t}/{t}/{d} + {any} → {any}\n", .{ start.mode, start.pending, start.count, key, command });
+            // A bare modifier changes nothing at all.
+            if (key.isBareModifier()) try testing.expectEqualDeep(start, machine);
+            // A command always consumes the pending prefix and the count.
+            if (command != null) {
+                try testing.expectEqual(Pending.none, machine.pending);
+                try testing.expectEqual(@as(u32, 0), machine.count);
+            }
+            // A key that produced nothing left at most a prefix or a count behind, and only in
+            // the modes that have them.
+            if (machine.pending != .none) try testing.expect(start.mode == .normal or machine.isCaretLike());
+            // Esc never leaves a prefix or a count, from anywhere.
+            if (key.named == .escape) {
+                try testing.expectEqual(Pending.none, machine.pending);
+                try testing.expectEqual(@as(u32, 0), machine.count);
+            }
+        }
+    }
+}
+
+test "exhaustive: two Escs reach normal mode from every state but hint-entered ones" {
+    for (sweepStarts()) |start| {
+        var machine = start;
+        _ = machine.feed(.{ .named = .escape });
+        _ = machine.feed(.{ .named = .escape });
+        _ = machine.feed(.{ .named = .escape }); // visual → caret → normal, plus a cancelled count.
+        try testing.expectEqual(Mode.normal, machine.mode);
+    }
+}
+
+test "exhaustive: the grammar is prefix-free (no key is both a command and a prefix)" {
+    // From a clean state, each key either produces a command, leaves a prefix, or does nothing:
+    // never a command *and* a later different meaning. Two-key sequences then always resolve.
+    const keys = sweepKeys();
+    for ([_]Mode{ .normal, .caret, .visual_char, .visual_line }) |mode| {
+        for (keys) |first| {
+            var machine: Machine = .{ .mode = mode };
+            const command = machine.feed(first);
+            if (machine.pending == .none) continue;
+            try testing.expect(command == null);
+            for (keys) |second| {
+                if (second.isBareModifier()) continue; // Keeps the prefix by design.
+                var after = machine;
+                _ = after.feed(second);
+                // The second key always resolves the prefix: no third key is ever needed.
+                try testing.expectEqual(Pending.none, after.pending);
+            }
+        }
+    }
+}
+
+test "random key streams never break an invariant" {
+    var prng: std.Random.DefaultPrng = .init(0x76696d);
+    const random = prng.random();
+    const keys = sweepKeys();
+    var machine: Machine = .{};
+    for (0..200_000) |_| {
+        const key = keys[random.uintLessThan(usize, keys.len)];
+        _ = machine.feed(key);
+        // The app drives hint resolution; emulate it now and then.
+        if (machine.mode == .hint and random.uintLessThan(u8, 8) == 0) {
+            machine.enter(switch (random.uintLessThan(u8, 3)) {
+                0 => .normal,
+                1 => .pan,
+                else => .hscroll,
+            });
+        }
+        try testing.expect(machine.lineText().len <= limits.command_line_bytes_max);
+        _ = std.unicode.utf8CountCodepoints(machine.lineText()) catch return error.TestUnexpectedResult;
+    }
+}
