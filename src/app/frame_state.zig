@@ -10,6 +10,8 @@ const limits = @import("limits");
 const platform = @import("platform");
 const style = @import("style");
 const vim = @import("vim");
+const navigate = @import("navigate.zig");
+const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
 
 const sdl = platform.sdl;
 const theme = style.theme;
@@ -36,6 +38,14 @@ pub const FrameState = struct {
     /// The largest scroll: the document's height minus the viewport's, never negative. The app
     /// sets it after each layout (`setScrollMax`).
     scroll_max_64: i32 = 0,
+    /// `C-+`/`C--`/`C-0`, `:set zoom=`: a factor on the display scale (`layoutScale`).
+    zoom: f32 = 1,
+    /// The page keys' animation (DESIGN §17); `scroll_64` follows it on each `tick`.
+    smooth: SmoothScroll = .{},
+    /// 0 turns smooth scrolling off (DESIGN §17: configurable).
+    smooth_scroll_ns: u64 = 120 * std.time.ns_per_ms,
+    /// `{ } [[ ]]` wait for the app, which resolves them against the shown layout (`navigate`).
+    navigate_request: ?navigate.Request = null,
     /// The vim machine (DESIGN §9): modes, counts, pending prefixes and the `:`/`/` line. One per
     /// window, as Vim keeps one per window.
     vim: vim.machine.Machine = .{},
@@ -54,7 +64,36 @@ pub const FrameState = struct {
 
     /// A frame is drawn only when something changed, and never into an empty (minimised) window.
     pub fn wantsFrame(state: FrameState) bool {
-        return state.dirty and !state.quit and !state.size.isEmpty();
+        return (state.dirty or state.smooth.active) and !state.quit and !state.size.isEmpty();
+    }
+
+    /// The scale the document is laid out and drawn at: the display's, zoomed, within what the
+    /// layout takes (`limits.display_scale_*`).
+    pub fn layoutScale(state: *const FrameState) f32 {
+        assert(state.zoom >= limits.zoom_min and state.zoom <= limits.zoom_max);
+        return std.math.clamp(state.scale * state.zoom, limits.display_scale_min, limits.display_scale_max);
+    }
+
+    /// Advances the smooth scroll to `now_ns` (the frame loop calls it before drawing).
+    pub fn tick(state: *FrameState, now_ns: u64) void {
+        if (!state.smooth.active) return;
+        const at_64 = state.smooth.position(now_ns, state.smooth_scroll_ns);
+        state.scroll_64 = std.math.clamp(at_64, 0, state.scroll_max_64);
+        state.dirty = true;
+    }
+
+    /// The app moved `scroll_64` itself (scroll anchoring across an edit, nvim's cursor): an
+    /// animation in flight moves with it, so it doesn't pull the view back.
+    pub fn scrollShifted(state: *FrameState, delta_64: i32) void {
+        if (delta_64 == 0 or !state.smooth.active) return;
+        state.smooth.from_64 +|= delta_64;
+        state.smooth.to_64 = std.math.clamp(state.smooth.to_64 +| delta_64, 0, state.scroll_max_64);
+    }
+
+    /// Where the app resolved a `navigate_request`: an instant jump, as `{ }` aren't page keys.
+    pub fn navigateTo(state: *FrameState, scroll_64: i32) void {
+        state.navigate_request = null;
+        state.jumpTo(scroll_64);
     }
 
     /// Folds one event into the state. Sets `dirty` only when the next frame would look different,
@@ -101,7 +140,8 @@ pub const FrameState = struct {
     /// After a layout: a shorter document (or a taller window) may pull the scroll back.
     pub fn setScrollMax(state: *FrameState, scroll_max_px: i32) void {
         state.scroll_max_64 = @max(scroll_max_px, 0) * 64;
-        state.scrollTo(state.scroll_64);
+        if (state.smooth.active) state.smooth.to_64 = @min(state.smooth.to_64, state.scroll_max_64);
+        state.scroll_64 = std.math.clamp(state.scroll_64, 0, state.scroll_max_64);
         assert(state.scroll_64 >= 0 and state.scroll_64 <= state.scroll_max_64);
     }
 
@@ -136,12 +176,19 @@ pub const FrameState = struct {
         const height_64 = @as(i32, @min(state.size.height_px, limits.render_png_height_px_max)) * 64;
         const page_64 = @max(height_64 - 2 * line_64, line_64); // Vim: a screen minus two lines.
         switch (command) {
-            .scroll_lines => |lines| state.scrollTo(state.scroll_64 +| lines *| line_64),
-            .scroll_half_pages => |halves| state.scrollTo(state.scroll_64 +| halves *| @divTrunc(height_64, 2)),
-            .scroll_pages => |pages| state.scrollTo(state.scroll_64 +| pages *| page_64),
-            .top => state.scrollTo(0),
-            .bottom => state.scrollTo(state.scroll_max_64),
-            .percent => |percent| state.scrollTo(@intCast(@divTrunc(@as(i64, state.scroll_max_64) * percent, 100))),
+            .scroll_lines => |lines| state.scrollBy(lines *| line_64),
+            .scroll_half_pages => |halves| state.smoothBy(halves *| @divTrunc(height_64, 2)),
+            .scroll_pages => |pages| state.smoothBy(pages *| page_64),
+            .top => state.smoothTo(0),
+            .bottom => state.smoothTo(state.scroll_max_64),
+            .blocks => |count| state.navigate_request = .{ .stops = .blocks, .count = count },
+            .headings => |count| state.navigate_request = .{ .stops = .headings, .count = count },
+            .reload => state.reload_requested = true,
+            .zoom_in => state.setZoom(zoomStep(state.zoom, .in)),
+            .zoom_out => state.setZoom(zoomStep(state.zoom, .out)),
+            .zoom_reset => state.setZoom(1),
+            .clear_highlights => {}, // Search highlights arrive in M4 task 2b.
+            .percent => |percent| state.jumpTo(@intCast(@divTrunc(@as(i64, state.scroll_max_64) * percent, 100))),
             .theme_cycle => state.setMode(nextMode(state.mode)),
             .command_line_open, .command_line_update, .command_line_cancel, .search_open, .search_update, .search_cancel, .search_commit => state.title_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
@@ -155,7 +202,8 @@ pub const FrameState = struct {
                     .none => {},
                     .set => |option| switch (option) {
                         .bg => |mode| state.setMode(mode),
-                        .remote_images, .wrap, .zoom => state.command_error = error.NotYetImplemented,
+                        .zoom => |zoom| state.setZoom(zoom),
+                        .remote_images, .wrap => state.command_error = error.NotYetImplemented,
                     },
                     .reload => state.reload_requested = true,
                     .edit, .tab_new, .window_new, .buffer, .buffer_next, .buffer_previous, .list_buffers, .quit, .quit_all => state.command_error = error.NotYetImplemented,
@@ -168,18 +216,83 @@ pub const FrameState = struct {
 
     /// `j`/`k` move one body line, in physical 1/64 px.
     fn lineHeight64(state: *const FrameState) i32 {
-        assert(state.scale > 0);
-        return 64 * @as(i32, @intFromFloat(@round(scroll_line_css_px * state.scale)));
+        return 64 * @as(i32, @intFromFloat(@round(scroll_line_css_px * state.layoutScale())));
+    }
+
+    /// An instant move by `delta_64`, after any animation lands (no distance is lost).
+    fn scrollBy(state: *FrameState, delta_64: i32) void {
+        const from_64 = if (state.smooth.active) state.smooth.finish() else state.scroll_64;
+        state.scrollTo(from_64 +| delta_64);
+    }
+
+    /// An instant move to `scroll_64`, cancelling any animation.
+    fn jumpTo(state: *FrameState, scroll_64: i32) void {
+        if (state.smooth.active) _ = state.smooth.finish();
+        state.scrollTo(scroll_64);
+    }
+
+    /// A page key: animated from where the view is, towards the previous target plus `delta_64`.
+    fn smoothBy(state: *FrameState, delta_64: i32) void {
+        const base_64 = if (state.smooth.active) state.smooth.to_64 else state.scroll_64;
+        state.smoothTo(base_64 +| delta_64);
+    }
+
+    fn smoothTo(state: *FrameState, scroll_64: i32) void {
+        const target_64 = std.math.clamp(scroll_64, 0, state.scroll_max_64);
+        if (state.smooth_scroll_ns == 0) {
+            if (state.smooth.active) _ = state.smooth.finish();
+            return state.scrollTo(target_64);
+        }
+        state.smooth.retarget(state.scroll_64, target_64);
+    }
+
+    /// Zooms around the viewport's top: the scroll keeps its fraction of the document (the next
+    /// layout's `setScrollMax` clamps it). A frame only when the zoom changes.
+    fn setZoom(state: *FrameState, zoom: f32) void {
+        assert(zoom >= limits.zoom_min and zoom <= limits.zoom_max);
+        if (zoom == state.zoom) return;
+        const ratio = zoom / state.zoom;
+        if (state.smooth.active) _ = state.smooth.finish();
+        state.scroll_64 = @intFromFloat(@round(@as(f32, @floatFromInt(state.scroll_64)) * ratio));
+        state.zoom = zoom;
+        state.dirty = true;
     }
 
     /// Clamps to [0, scroll_max_64]; a frame only when the scroll actually moved.
     fn scrollTo(state: *FrameState, scroll_64: i32) void {
+        assert(!state.smooth.active);
         const clamped = std.math.clamp(scroll_64, 0, state.scroll_max_64);
         if (clamped == state.scroll_64) return;
         state.scroll_64 = clamped;
         state.dirty = true;
     }
 };
+
+/// Chrome's zoom levels (DESIGN §17, the user's choice): fine steps near 100 %.
+const zoom_levels = [_]f32{ 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3 };
+
+comptime {
+    assert(zoom_levels[0] == limits.zoom_min and zoom_levels[zoom_levels.len - 1] == limits.zoom_max);
+}
+
+/// The next level in that direction; a zoom between levels (`:set zoom=1.3`) goes to the nearest
+/// one past it, and the ends stay put.
+fn zoomStep(zoom: f32, direction: enum { in, out }) f32 {
+    const epsilon = 0.001;
+    switch (direction) {
+        .in => for (zoom_levels) |level| {
+            if (level > zoom + epsilon) return level;
+        },
+        .out => {
+            var index = zoom_levels.len;
+            while (index > 0) {
+                index -= 1;
+                if (zoom_levels[index] < zoom - epsilon) return zoom_levels[index];
+            }
+        },
+    }
+    return zoom;
+}
 
 /// `<leader>t` cycles system → dark → light → system (DESIGN §17).
 fn nextMode(mode: theme.Mode) theme.Mode {
@@ -484,6 +597,7 @@ fn typeChar(state: *FrameState, char: u8) void {
 test "j k gg G scroll within [0, scroll_max_64], and a scroll that changes nothing costs no frame" {
     var state = stateTest();
     state.scale = 1.25;
+    state.smooth_scroll_ns = 0; // The positions alone (smooth scrolling has its own tests).
     state.setScrollMax(100);
     press(&state, 'j', false);
     try testing.expectEqual(@as(i32, 30 * 64), state.scroll_64); // 24 css px at 1.25×
@@ -556,6 +670,7 @@ fn pressCtrl(state: *FrameState, char: u8) void {
 
 test "C-d C-u half pages, C-f C-b pages (a screen minus two lines), {n}% percent" {
     var state = stateTest(); // 1100 px tall at 1×: half = 550 px, page = 1100 − 2 × 24 = 1052 px.
+    state.smooth_scroll_ns = 0; // Instant: the distances alone.
     state.setScrollMax(5000);
     pressCtrl(&state, 'd');
     try testing.expectEqual(@as(i32, 550 * 64), state.scroll_64);
@@ -568,6 +683,83 @@ test "C-d C-u half pages, C-f C-b pages (a screen minus two lines), {n}% percent
     try testing.expectEqual(@as(i32, 2500 * 64), state.scroll_64);
     for ("3j") |char| typeChar(&state, char);
     try testing.expectEqual(@as(i32, (2500 + 3 * 24) * 64), state.scroll_64);
+}
+
+test "smooth: page keys animate over 120 ms, targets add up, j lands the animation first" {
+    var state = stateTest();
+    state.setScrollMax(5000);
+    state.dirty = false;
+    pressCtrl(&state, 'd');
+    try testing.expectEqual(@as(i32, 0), state.scroll_64); // Nothing moves until the frame loop ticks.
+    try testing.expect(state.wantsFrame());
+    state.tick(1_000_000_000);
+    state.tick(1_000_000_000 + 60 * std.time.ns_per_ms);
+    const mid = state.scroll_64;
+    try testing.expect(mid > 0 and mid < 550 * 64);
+    pressCtrl(&state, 'd'); // Retarget: 2 × 550 from the start, starting where the view is.
+    state.tick(2_000_000_000);
+    try testing.expectEqual(mid, state.scroll_64);
+    state.tick(2_000_000_000 + 120 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i32, 1100 * 64), state.scroll_64);
+    try testing.expect(!state.smooth.active);
+    pressCtrl(&state, 'd');
+    typeChar(&state, 'j'); // Lands on 1650 px, then one line.
+    try testing.expectEqual(@as(i32, (1650 + 24) * 64), state.scroll_64);
+    try testing.expect(!state.smooth.active);
+    typeChar(&state, 'G');
+    state.setScrollMax(3000); // A shorter document mid-animation: the target follows.
+    state.tick(3_000_000_000);
+    state.tick(3_000_000_000 + 200 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(i32, 3000 * 64), state.scroll_64);
+}
+
+test "smooth: a scroll the app makes mid-animation (anchoring) moves the animation with it" {
+    var state = stateTest();
+    state.setScrollMax(5000);
+    typeChar(&state, 'G');
+    state.tick(0);
+    state.scroll_64 += 100 * 64;
+    state.scrollShifted(100 * 64);
+    try testing.expectEqual(@as(i32, 100 * 64), state.smooth.from_64);
+    try testing.expectEqual(@as(i32, 5000 * 64), state.smooth.to_64); // Clamped.
+}
+
+test "zoom: Chrome's levels, the ends hold, C-0 resets; the layout scale and line height follow" {
+    var state = stateTest();
+    state.scale = 1.25;
+    state.setScrollMax(10_000);
+    state.scroll_64 = 1000 * 64;
+    pressCtrl(&state, '+');
+    try testing.expectEqual(@as(f32, 1.1), state.zoom);
+    try testing.expectEqual(@as(i32, 1100 * 64), state.scroll_64); // Keeps its place in the document.
+    try testing.expectApproxEqAbs(@as(f32, 1.375), state.layoutScale(), 1e-6);
+    for (0..20) |_| pressCtrl(&state, '+');
+    try testing.expectEqual(@as(f32, 3), state.zoom);
+    try testing.expectEqual(@as(f32, 3.75), state.layoutScale());
+    state.scale = 2;
+    try testing.expectEqual(limits.display_scale_max, state.layoutScale()); // 6× clamps to what layout takes.
+    state.scale = 1.25;
+    pressCtrl(&state, '0');
+    try testing.expectEqual(@as(f32, 1), state.zoom);
+    for (0..20) |_| pressCtrl(&state, '-');
+    try testing.expectEqual(@as(f32, 0.5), state.zoom);
+    try testing.expectEqual(@as(f32, 1.1), zoomStep(1.05, .in));
+    try testing.expectEqual(@as(f32, 1.25), zoomStep(1.3, .out));
+    typeLine(&state, ":set zoom=1.75");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(f32, 1.75), state.zoom);
+}
+
+test "{ } [[ ]] become a request the app resolves on the shown layout" {
+    var state = stateTest();
+    for ("2}") |char| typeChar(&state, char);
+    try testing.expectEqual(@as(?navigate.Request, .{ .stops = .blocks, .count = 2 }), state.navigate_request);
+    state.setScrollMax(100);
+    state.navigateTo(40 * 64);
+    try testing.expectEqual(@as(?navigate.Request, null), state.navigate_request);
+    try testing.expectEqual(@as(i32, 40 * 64), state.scroll_64);
+    for ("[[") |char| typeChar(&state, char);
+    try testing.expectEqual(@as(?navigate.Request, .{ .stops = .headings, .count = -1 }), state.navigate_request);
 }
 
 test "a mode with nothing on screen yet (caret, hint) is left at once: `v` or `f` never traps the keys" {

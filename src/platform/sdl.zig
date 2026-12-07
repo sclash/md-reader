@@ -152,6 +152,17 @@ pub const Window = struct {
     pub fn displayScale(window: Window) f32 {
         return displayScaleOf(handleOf(window));
     }
+
+    /// One refresh of the display the window is on, in ns (an animation paces its frames by it:
+    /// a mailbox swapchain doesn't wait for vsync). 60 Hz when SDL doesn't know.
+    pub fn refreshPeriodNs(window: Window) u64 {
+        const fallback_ns: u64 = std.time.ns_per_s / 60;
+        const display = c.SDL_GetDisplayForWindow(handleOf(window));
+        if (display == 0) return fallback_ns;
+        const mode: *const c.SDL_DisplayMode = c.SDL_GetCurrentDisplayMode(display) orelse return fallback_ns;
+        if (!(mode.refresh_rate >= 24 and mode.refresh_rate <= 1000)) return fallback_ns;
+        return @intFromFloat(@as(f64, std.time.ns_per_s) / mode.refresh_rate);
+    }
 };
 
 /// The live SDL window behind an ID. Asserts the window still exists: callers only hold IDs of
@@ -269,6 +280,14 @@ pub fn waitEvent() error{EventWait}!Event {
         logError("SDL_WaitEvent");
         return error.EventWait;
     }
+    return translate(&raw);
+}
+
+/// Blocks until an event arrives or `timeout_ms` passes (null: the time passed). An animation
+/// waits this way between its frames, so keys still arrive at once.
+pub fn waitEventTimeout(timeout_ms: u31) ?Event {
+    var raw: c.SDL_Event = undefined;
+    if (!c.SDL_WaitEventTimeout(&raw, timeout_ms)) return null;
     return translate(&raw);
 }
 

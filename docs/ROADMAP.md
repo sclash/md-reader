@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M4, task 2: full normal mode (§9) on the machine's commands (`FrameState.run` in `app/frame_state.zig`), incremental smart-case search with highlights. Task 1 is done (ADR-050): `vim/machine.zig` parses all of §9, `vim/cmdline.zig` all of the command line. Live keys on Hyprland: `hyprctl eval` + `hl.dsp.send_shortcut` (Shift+`=` types `+`: send `equal` bare for `=`). M3 is closed (review fixes, ADR-049; follow-ups (c)–(g) in the M3 review item). Reading `zig build test` output: `failed command: …/app` above a test's stderr is only the header of a
+**Next up:** M4, task 2b: incremental smart-case search with highlights. Layout discards each block's assembled text (`inline.assemble` writes scratch); search (and task 4's `y`) needs it kept per `Text`, measure the cost first. Tasks 1 (ADR-050) and 2a (ADR-051) are done: `vim/machine.zig` parses all of §9, `FrameState.run` executes the viewport commands; `app/navigate.zig`, `app/smooth_scroll.zig`. Live keys on Hyprland: `hyprctl eval` + `hl.dsp.send_shortcut` (Shift+`=` types `+`: send `equal` bare for `=`). M3 is closed (review fixes, ADR-049; follow-ups (c)–(g) in the M3 review item). Reading `zig build test` output: `failed command: …/app` above a test's stderr is only the header of a
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -485,7 +485,8 @@ while nvim streams (`fileIsBack`). The windowed cold start remains over by a few
 ## M4: Vim and multiple documents
 - [x] `src/vim/machine.zig` (pure) + table-driven tests. `cmdline.zig` parser (ADR-050). `FrameState` runs the
       viewport, theme and `:set bg`/`:e` commands through it; the rest report `NotYetImplemented` until their task.
-- [ ] Full normal mode (§9), incremental smart-case search with highlights.
+- [x] 2a: full normal mode (§9): smooth page keys, `{ } [[ ]]`, zoom, `r` (ADR-051).
+- [ ] 2b: incremental smart-case search with highlights (`/ ? n N`, wrap-around, Esc clears).
 - [ ] Hint mode (links, anchors, footnotes, code copy, `<details>`, wide tables/code).
 - [ ] Caret mode, charwise/linewise visual, yank (per DESIGN §17), clipboard + primary selection.
 - [ ] Doc/View/Tab/Window model. `gt gT :e :tabnew :win :b :bn :bp :ls :q :qa`. Tab bar, status line.

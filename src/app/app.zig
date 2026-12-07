@@ -22,6 +22,7 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 pub const workers_mod = @import("workers.zig");
 const Workers = workers_mod.Workers;
 const cursor_sync = @import("cursor_sync.zig");
+const navigate = @import("navigate.zig");
 /// Public for `zig build bench` (a paced scroll with prefetch).
 pub const prefetch_mod = @import("prefetch.zig");
 const Prefetch = prefetch_mod.Prefetch;
@@ -514,6 +515,15 @@ const Session = struct {
     /// The document changed (`:e`, the watcher, an OPEN, a BUFFER, a CLOSE): parse it again on a
     /// worker, or fold the request into the pending one if a parse is running (`launch` picks the
     /// source when the job starts). The daemon's empty document has no file to read.
+    /// Where `{ } [[ ]]` put the viewport's top, on the layout on screen (null: nothing laid out).
+    fn navigateTarget(session: *const Session, request: navigate.Request, scroll_64: i32, scroll_max_64: i32) ?i32 {
+        const view = &session.view;
+        if (view.laid_width_px == 0) return null;
+        const generation = view.shownConst();
+        const document = &generation.document;
+        return navigate.target(request, document.laid[0..document.laid_count], generation.doc.blocks.items(.kind), view.page.padding_64, scroll_64, scroll_max_64);
+    }
+
     fn requestReload(session: *Session) void {
         assert(session.workers_running);
         if (session.path_len == 0) return;
@@ -864,20 +874,22 @@ fn runWindow(
     var awaiting_open = false;
     // The last presented frame left glyphs for the next one (`Shortfall.glyphs_deferred`).
     var catching_up = false;
+    const refresh_period_ms: u31 = @intCast(@max(window.refreshPeriodNs() / std.time.ns_per_ms, 1));
     while (true) {
         if (awaiting_open) {
             // Keep the shown (empty) layout at the window's size, so the file is laid out once.
-            _ = try session.layout(state.size.width_px, state.scale);
+            _ = try session.layout(state.size.width_px, state.layoutScale());
             if (session.openSettled()) awaiting_open = false;
         }
         if (mapped and !awaiting_open and state.wantsFrame()) {
+            state.tick(core.trace.nowNs(session.io));
             const notes = session.titleNotes();
-            const height_px = try session.layout(state.size.width_px, state.scale);
+            const height_px = try session.layout(state.size.width_px, state.layoutScale());
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
             const viewport: document_view.Viewport = .{
                 .size = state.size,
-                .scale = state.scale,
+                .scale = state.layoutScale(),
                 .scheme = state.scheme,
                 .scroll_64 = state.scroll_64,
                 .raster_cap = .{
@@ -914,13 +926,24 @@ fn runWindow(
         // While catching up on deferred glyphs, only take what is queued (each such frame
         // rasterises ≥ 1 glyph, so this ends); idle, block (0 % CPU).
         const before = state;
-        if (catching_up) catching_up = false else state.apply(try sdl.waitEvent());
+        if (catching_up) {
+            catching_up = false;
+        } else if (state.smooth.active and mapped) {
+            // Animating: the next frame one refresh from now (a mailbox swapchain doesn't wait for
+            // vsync), or sooner if a key arrives.
+            if (sdl.waitEventTimeout(refresh_period_ms)) |event| state.apply(event);
+        } else state.apply(try sdl.waitEvent());
         while (sdl.pollEvent()) |event| state.apply(event);
         if (state.quit) return;
+        if (state.navigate_request) |request| {
+            if (session.navigateTarget(request, state.scroll_64, state.scroll_max_64)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
+        }
         if (state.reload_requested) session.requestReload();
         state.reload_requested = false;
         if (state.woken) {
+            const scroll_before_64 = state.scroll_64;
             const woke = session.onWake(&state.scroll_64, state.size.height_px);
+            state.scrollShifted(state.scroll_64 - scroll_before_64);
             if (woke.redraw) state.dirty = true;
             if (woke.title) state.title_dirty = true;
             if (woke.show and !mapped) {
@@ -1114,6 +1137,8 @@ const Phases = struct {
 };
 
 test {
+    _ = navigate;
+    _ = @import("smooth_scroll.zig");
     _ = @import("frame_state.zig");
     _ = @import("scroll_anchor.zig");
     _ = @import("scheduler.zig");
