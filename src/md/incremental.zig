@@ -63,12 +63,9 @@ pub const Outcome = union(enum) {
     full: Fallback,
 };
 
-/// Extensions of the window, each by one top-level block on each side that needs it.
-const rounds_max = 8;
-/// Below this, garbage in the strings arena never asks for a full parse.
-const strings_slack_bytes = 64 * 1024;
-/// The definitions' prelude is parsed with every window: past this, a full parse costs less.
-const prelude_bytes_max = 64 * 1024;
+const rounds_max = limits.reparse_rounds_max;
+const strings_slack_bytes = limits.reparse_strings_slack_bytes;
+const prelude_bytes_max = limits.reparse_prelude_bytes_max;
 
 /// Builds the IR of `source` from `old` (the previous version's IR, only read) and a parse of the
 /// edited blocks. On `.spliced` the IR is in `ir_arena` and `strings` (both empty on entry); on
@@ -180,7 +177,9 @@ const Window = struct {
         const old = window.old.source;
         var safe = true;
         if (window.start > 0) {
-            const crlf_split = old[window.start - 1] == '\r' and window.source[window.start] == '\n';
+            // The new text can end exactly at the cut (its last block deleted after a lone `\r`).
+            const crlf_split = old[window.start - 1] == '\r' and window.start < window.source.len and
+                window.source[window.start] == '\n';
             const before_absorbs = window.first > 0 and window.absorbs(window.first - 1);
             const start_unknown = window.unknown(window.first) or (window.first > 0 and window.unknown(window.first - 1));
             if (!blankBefore(old, window.start) or crlf_split or before_absorbs or start_unknown) {
@@ -492,7 +491,7 @@ fn splice(old: *const ir.Doc, part: *const ir.Doc, window: *const Window, prelud
     for (doc.footnote_defs.items(.block)[from.footnote_defs..]) |*block| block.* +%= by.block;
     try spliceList(u8, gpa, &doc.table_aligns, old.table_aligns.items, from.table_aligns, to.table_aligns, part.table_aligns.items);
     try spliceLines(&doc, old, part, s);
-    doc.blocks.items(.src_end)[0] = documentEnd(doc.source, doc.line_starts.items);
+    doc.blocks.items(.src_end)[0] = documentEnd(old, part, s, doc.line_starts.items);
     try spliceTops(&doc, old, part, window, into, by);
     // The definitions are the old ones (the window has none: `]:` means a full parse), and so
     // are their strings (the old arena was copied whole).
@@ -622,9 +621,21 @@ fn spliceLines(doc: *ir.Doc, old: *const ir.Doc, part: *const ir.Doc, s: Shift) 
     assert(doc.line_starts.items.len > 0 and doc.line_starts.items[0] == 0);
 }
 
-/// The document's end as cmark's `finalize` sets it: the end of its last line's content (a
-/// trailing blank line counts as the last line).
-fn documentEnd(source: []const u8, line_starts: []const u32) u32 {
+/// The document's end as cmark's `finalize` sets it: the end of its last line as cmark left it.
+/// That isn't a rule over the text alone: a last line holding an ATX heading is trimmed in place
+/// (`chop_trailing_hashtags`), unless it is blank after its containers' markers (M3 review). So
+/// it is taken from a parse that saw the last line: the old one when the window ends before it
+/// (the line is unchanged), the window's own otherwise. A window with no text ends the text at a
+/// cut, which follows a blank line: no heading there, only the line break to leave out.
+fn documentEnd(old: *const ir.Doc, part: *const ir.Doc, s: Shift, line_starts: []const u32) u32 {
+    const window = s.window;
+    if (window.end < old.source.len) return s.after(old.blocks.items(.src_end)[0]);
+    if (window.newText().len > 0) {
+        const end = s.inWindow(part.blocks.items(.src_end)[0]);
+        assert(end <= window.source.len);
+        return end;
+    }
+    const source = window.source;
     if (source.len == 0) return 0;
     const base = line_starts[line_starts.len - 1];
     var end = source.len;

@@ -28,7 +28,7 @@ theme switching (`:set bg=`), the spec structure tests and the side-by-side pixe
 M3 in progress: workers + coalescing scheduler, inotify watcher, layout memo + scroll anchoring, and the single-instance
 IPC server with `--daemon`, the Neovim plugin with buffer streaming and cursor sync, and per-version tracing with the
 live benchmarks (ADR-038–043), incremental reparse and the enforced edit-to-photon row (ADR-044–045), the per-frame raster deadline (ADR-046) and
-raster jobs on the workers with prefetch (ADR-047–048) are done; the M3 review is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+raster jobs on the workers with prefetch (ADR-047–048) are done; M3 is closed (review, ADR-049). M4 is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |

@@ -47,16 +47,36 @@ pub fn restore(anchor: Anchor, document: *const layout.Document, doc: *const md.
     return laid.top_64 + @min(anchor.offset_64, laid.height_64);
 }
 
-/// The last laid block whose source starts at or before `src_start` (the first one if none does):
-/// top-level blocks are in source order, so a binary search finds it.
+/// The last laid block whose source starts at or before `src_start` (the first one if none does).
+/// The regular top-level blocks are in source order, so a binary search finds it; the footnotes
+/// section, laid last, starts at its earliest definition wherever that is (M3 review), so it is
+/// the answer only when `src_start` falls inside one of its definitions.
 pub fn lastStartingBy(document: *const layout.Document, doc: *const md.ir.Doc, src_start: u32) u32 {
     assert(document.laid_count > 0);
     const starts = doc.blocks.items(.src_start);
+    const last = document.laid[document.laid_count - 1].block;
+    const has_footnotes = doc.blocks.items(.kind)[last] == .footnotes;
+    if (has_footnotes and inFootnote(doc, src_start)) return document.laid_count - 1;
     var low: u32 = 0;
-    var high: u32 = document.laid_count;
+    var high: u32 = document.laid_count - @intFromBool(has_footnotes);
     while (low < high) {
         const middle = low + (high - low) / 2;
         if (starts[document.laid[middle].block] <= src_start) low = middle + 1 else high = middle;
     }
-    return if (low == 0) 0 else low - 1;
+    const index = if (low == 0) 0 else low - 1;
+    assert(index < document.laid_count);
+    return index;
+}
+
+/// Whether `src_start` lies in a footnote definition's source (≤ `limits` definitions), from the
+/// start of its first line: the definition's own range starts after its `[^label]: ` marker.
+fn inFootnote(doc: *const md.ir.Doc, src_start: u32) bool {
+    const blocks = doc.blocks.slice();
+    for (doc.footnote_defs.items(.block)) |block| {
+        const start = blocks.items(.src_start)[block];
+        assert(start <= doc.source.len);
+        const line_start: u32 = if (std.mem.lastIndexOfScalar(u8, doc.source[0..start], '\n')) |newline| @intCast(newline + 1) else 0;
+        if (line_start <= src_start and src_start < blocks.items(.src_end)[block]) return true;
+    }
+    return false;
 }

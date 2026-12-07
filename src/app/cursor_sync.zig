@@ -120,6 +120,30 @@ test "keepVisible: a block in view stays put; one above or below moves the view 
     try std.testing.expectEqual(@as(i32, 45 + 39 * 40 + 24 - 400), try scrollFor(&system, source, 999, 0, 400));
 }
 
+test "keepVisible: footnotes, laid last but starting early, don't capture the last paragraph (M3 review)" {
+    var system: document_view.TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    // A definition on lines 3–4, then "Paragraph i.\n\n" × 40 from line 5: paragraph 39 is line 83.
+    var buffer: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try out.writeAll("Intro[^1].\n\n[^1]: The note.\n\n");
+    for (0..40) |i| try out.print("Paragraph {d}.\n\n", .{i});
+    const source = out.buffered();
+    var view: document_view.DocumentView = undefined;
+    try view.initFromSource(std.testing.io, source);
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    const shown = view.shownConst();
+    const laid_count = shown.document.laid_count;
+    try std.testing.expectEqual(@as(u32, 42), laid_count); // intro, 40 paragraphs, footnotes
+    const offset_last = lineStart(shown.source, 83);
+    try std.testing.expectEqual(laid_count - 2, scroll_anchor.lastStartingBy(&shown.document, &shown.doc, offset_last));
+    // The definition's own line is in the footnotes section; the intro is the first block.
+    try std.testing.expectEqual(laid_count - 1, scroll_anchor.lastStartingBy(&shown.document, &shown.doc, lineStart(shown.source, 3)));
+    try std.testing.expectEqual(@as(u32, 0), scroll_anchor.lastStartingBy(&shown.document, &shown.doc, lineStart(shown.source, 2)));
+}
+
 test "keepVisible: inside a block taller than the view, the cursor line's band is kept in view" {
     var system: document_view.TextSystem = undefined;
     try system.init();

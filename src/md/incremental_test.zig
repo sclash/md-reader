@@ -156,13 +156,56 @@ test "incremental reparse gives the full parse's IR: fixtures and the README" {
     for (tally.full[1..]) |count| try testing.expect(count > 0);
 }
 
+/// Splices `after` from a full parse of `before` and compares it with a full parse of `after`.
+fn expectSplice(before: []const u8, after: []const u8) !void {
+    var parse_arena: BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    var old: Version = undefined;
+    try old.init();
+    defer old.deinit();
+    var new: Version = undefined;
+    try new.init();
+    defer new.deinit();
+    var full: Version = undefined;
+    try full.init();
+    defer full.deinit();
+    try old.setSource(before);
+    try old.parseFull(&parse_arena);
+    try new.setSource(after);
+    _ = try new.parseFrom(&old, &parse_arena);
+    try full.setSource(after);
+    try full.parseFull(&parse_arena);
+    try expectSameIr(&full.doc, &new.doc);
+}
+
+test "incremental reparse: the new text ends at a cut after a lone CR (M3 review)" {
+    // Read one byte past the new text when checking for a split CRLF.
+    try expectSplice("para\r\rnext\r", "para\r\r");
+}
+
+test "incremental reparse gives the full parse's IR: long chains of edits (M3 review)" {
+    // The fixed seeds above missed two divergences the M3 review found with other seeds and
+    // longer chains (a read past a text ending at a cut; the document's end after an ATX heading
+    // on the last line). Long chains drift into bracket-heavy text, so mostly full parses: only
+    // the IR is checked here, not the share of splices.
+    var tally: Tally = .{};
+    const fixtures = .{ "m2-blocks.md", "m2-code.md", "m2-lists.md", "m2-tables.md" };
+    inline for (fixtures, 0..) |name, i| {
+        const text = @embedFile("fixture:" ++ name);
+        try fuzz(0xbeef00 + i, text, .{ 0, text.len }, 600, &tally);
+    }
+    const readme = @embedFile("nixpkgs-readme.md");
+    try fuzz(0xbeef, readme, .{ 0, readme.len }, 400, &tally);
+    try testing.expect(tally.spliced > 0);
+}
+
 test "incremental reparse gives the full parse's IR: cmark's spec examples among paragraphs" {
     var tally: Tally = .{};
     var buffer: [16 * 1024]u8 = undefined;
     var doc: std.ArrayList(u8) = .empty;
     defer doc.deinit(testing.allocator);
     const filler = "Filler paragraph one.\n\nFiller paragraph two.\n\n# Filler heading\n\nFiller three.\n\n";
-    var seed: u64 = 0x5bec;
+    var seed: u64 = 0x9a11;
     for ([_][]const u8{ @embedFile("cmark-spec.txt"), @embedFile("cmark-extensions.txt"), @embedFile("cmark-regression.txt") }) |spec| {
         var examples: spec_test.Examples = .{ .rest = spec };
         while (examples.next(&buffer)) |example| : (seed += 1) {
@@ -170,13 +213,13 @@ test "incremental reparse gives the full parse's IR: cmark's spec examples among
             try doc.appendSlice(testing.allocator, filler);
             try doc.appendSlice(testing.allocator, example.markdown);
             try doc.appendSlice(testing.allocator, "\n" ++ filler);
-            fuzz(seed, doc.items, .{ filler.len, filler.len + example.markdown.len }, 12, &tally) catch |err| {
+            fuzz(seed, doc.items, .{ filler.len, filler.len + example.markdown.len }, 40, &tally) catch |err| {
                 std.debug.print("spec example at line {d}\n", .{example.line});
                 return err;
             };
         }
     }
-    try testing.expect(tally.spliced * 2 > total(tally)); // measured: 5 496 of 8 736
+    try testing.expect(tally.spliced * 2 > total(tally));
 }
 
 fn printDump(name: []const u8, doc: *const ir.Doc) void {

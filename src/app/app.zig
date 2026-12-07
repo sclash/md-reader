@@ -149,13 +149,24 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         const gpu = try createGpu(io, &narrowing, &worker);
         defer gpu.destroy();
         phases.mark("gpu device");
+        // The swapchain and pipelines need only the device and the window: built while the
+        // startup job still runs, they leave the critical path (M3 review: the main thread waited
+        // 6–14 ms for the job, then spent 15–35 ms here).
+        // (Building the pipelines on another thread during the claim was measured too: the two
+        // serialise inside SDL/the driver, so the claim grew by what the pipelines saved.)
+        const swapchain = try gpu.claimWindow(window);
+        defer gpu.releaseWindow(swapchain);
+        phases.mark("swapchain");
+        var renderer = try gpu.createWindowRenderer(swapchain);
+        defer renderer.destroy();
+        phases.mark("pipeline");
         worker.join();
         phases.mark("worker wait");
         try startup.result;
         startup.notePhases(&phases);
         // After the first frame's work: the workers serve reloads, the watcher saves, IPC opens.
         try session.startLive(io, options.instance);
-        try runWindow(gpu, window, &session, narrowing, &phases, options);
+        try runWindow(gpu, window, swapchain, &renderer, &session, narrowing, &phases, options);
     }
 }
 
@@ -220,8 +231,13 @@ const Session = struct {
     server: ipc.Server = undefined,
     server_running: bool = false,
     /// The file was deleted or renamed away: the last render stays, and the title says so
-    /// (M4's status line will). Cleared when a reload succeeds.
+    /// (M4's status line will). Cleared when a file job launched after the delete reads it.
     gone: bool = false,
+    /// The epoch launched last when `gone` was set: that job may have read the file before the
+    /// delete, so its success doesn't say the file is back.
+    gone_epoch: u32 = 0,
+    /// The epoch of the job launched last.
+    launched_epoch: u32 = 0,
     /// Where the document's text comes from (DESIGN §8 "Source of truth"): its file, or the
     /// buffer an nvim client streams for it, which wins until CLOSE.
     buffer: ?StreamedBuffer = null,
@@ -489,6 +505,7 @@ const Session = struct {
             .reload, .reload_all => session.requestReload(),
             .gone => if (!session.gone) {
                 session.gone = true;
+                session.gone_epoch = session.launched_epoch;
                 log.warn("{s} was deleted or moved away: showing its last render", .{session.docPath()});
             },
         }
@@ -509,6 +526,7 @@ const Session = struct {
         assert(session.scheduler.inFlight(doc_id));
         assert(session.path_len > 0);
         session.job_serial = session.open_serial;
+        session.launched_epoch = epoch;
         // A newer buffer wins over the disk (and folds a disk event pending with it: the buffer
         // is the source while nvim streams it). Otherwise the file, unless it holds the buffer's
         // text (`:w`).
@@ -574,7 +592,9 @@ const Session = struct {
                 } else |err| {
                     log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(), err });
                 }
-                if (session.gone) log.info("{s} is back", .{session.docPath()});
+            }
+            if (session.gone and fileIsBack(.{ .from_file = session.job_buffer == null, .read = result.err == null and !stale, .epoch = result.epoch, .gone_epoch = session.gone_epoch })) {
+                log.info("{s} is back", .{session.docPath()});
                 session.gone = false;
             }
             if (completion.launch) |epoch| session.launch(epoch);
@@ -809,17 +829,13 @@ fn createGpu(io: std.Io, narrowing: *platform.vulkan_drivers.Narrowing, worker: 
 fn runWindow(
     gpu: Gpu,
     window: sdl.Window,
+    swapchain: platform.gpu.Swapchain,
+    renderer: *platform.gpu.QuadRenderer,
     session: *Session,
     narrowing: platform.vulkan_drivers.Narrowing,
     phases: *Phases,
     options: Options,
 ) Error!void {
-    const swapchain = try gpu.claimWindow(window);
-    defer gpu.releaseWindow(swapchain);
-    phases.mark("swapchain");
-    var renderer = try gpu.createWindowRenderer(swapchain);
-    defer renderer.destroy();
-    phases.mark("pipeline");
 
     const system_scheme = schemeOf(sdl.systemTheme());
     var state: FrameState = .{
@@ -874,7 +890,7 @@ fn runWindow(
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
             var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
             if (session.shown_stamp) |*stamp| stamp.built_ns = core.trace.nowNs(session.io);
-            const result = try gpu.presentFrame(swapchain, &renderer, frame, if (session.shown_stamp != null) &present else null);
+            const result = try gpu.presentFrame(swapchain, renderer, frame, if (session.shown_stamp != null) &present else null);
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
             if (result == .presented) {
@@ -930,6 +946,28 @@ fn runWindow(
 }
 
 /// The document's states the title shows (`showTitle`).
+/// One finished job, as `fileIsBack` sees it.
+const JobRead = struct { from_file: bool, read: bool, epoch: u32, gone_epoch: u32 };
+
+/// Whether a finished job shows that a file reported gone is back. Only reading the file does: a
+/// streamed buffer's version says nothing about the disk, while a read that found the buffer's
+/// text (`same_as_buffer`, not shown) does. The job launched last before the delete may have read
+/// the file before it went.
+fn fileIsBack(job: JobRead) bool {
+    return job.from_file and job.read and job.epoch != job.gone_epoch;
+}
+
+test fileIsBack {
+    // nvim streams, the file is rm'd: the next keystroke's version doesn't bring it back.
+    try std.testing.expect(!fileIsBack(.{ .from_file = false, .read = true, .epoch = 8, .gone_epoch = 7 }));
+    // `:w` recreates it with the buffer's text: the read (skipped as `same_as_buffer`) does.
+    try std.testing.expect(fileIsBack(.{ .from_file = true, .read = true, .epoch = 8, .gone_epoch = 7 }));
+    // A save's reload in flight when the file went: read before the delete.
+    try std.testing.expect(!fileIsBack(.{ .from_file = true, .read = true, .epoch = 7, .gone_epoch = 7 }));
+    // Still missing on disk.
+    try std.testing.expect(!fileIsBack(.{ .from_file = true, .read = false, .epoch = 8, .gone_epoch = 7 }));
+}
+
 const TitleNotes = struct { gone: bool, layout_failed: bool };
 
 /// M2's blind command line is echoed in the window title ("mdr — :set bg=dar"), and M3's

@@ -146,7 +146,7 @@ fn handOff(fd: i32, open: ?Open) ClaimError!void {
         try socket.send(fd, frame);
     }
     socket.shutdownWrite(fd);
-    var received: [4096]u8 = undefined;
+    var received: [limits.ipc_hand_off_reply_bytes]u8 = undefined;
     var filled: usize = 0;
     var refused = false;
     while (true) {
@@ -410,7 +410,7 @@ pub const Server = struct {
 
 /// Best effort: a client that can't take a short `ERROR` is about to be dropped anyway.
 fn reply(fd: i32, comptime format: []const u8, args: anytype) void {
-    var message: [256]u8 = undefined;
+    var message: [limits.ipc_error_text_bytes]u8 = undefined;
     const text = std.fmt.bufPrint(&message, format, args) catch message[0..];
     var out: [message.len + ipc_frame.header_bytes + 1]u8 = undefined;
     const frame = ipc_frame.encode(&out, .{ .@"error" = text }) catch unreachable; // Sized for it.
@@ -433,10 +433,18 @@ test "Paths: the runtime dir when it is absolute, else /tmp with the uid" {
 
 /// A test client: connects, sends `frames`, closes its side, returns the ERROR messages joined.
 fn talk(paths: *const Paths, frames: []const ipc_frame.Frame, replies: []u8) ![]const u8 {
+    var bytes: [4096]u8 = undefined;
+    var filled: usize = 0;
+    for (frames) |frame| filled += (try ipc_frame.encode(bytes[filled..], frame)).len;
+    return talkRaw(paths, &.{bytes[0..filled]}, replies);
+}
+
+/// Sends each of `sends` with its own `send`, closes the writing side, and returns the `ERROR`
+/// texts the server answered, each followed by `|`.
+fn talkRaw(paths: *const Paths, sends: []const []const u8, replies: []u8) ![]const u8 {
     const fd = try socket.connect(paths.socketPath());
     defer socket.close(fd);
-    var out: [512]u8 = undefined;
-    for (frames) |frame| try socket.send(fd, try ipc_frame.encode(&out, frame));
+    for (sends) |bytes| try socket.send(fd, bytes);
     socket.shutdownWrite(fd);
     var raw: [1024]u8 = undefined;
     var filled: usize = 0;
@@ -532,4 +540,70 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     var raw: [128]u8 = undefined;
     const got = try socket.receive(fd, &raw);
     try testing.expectEqualStrings("bad frame: UnknownType", (try ipc_frame.parse(raw[0..got.bytes])).?.frame.@"error");
+}
+
+test "Server: frames split across receives, garbage after HELLO, an oversized BUFFER, a full ring (M3 review)" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &dir_buffer);
+    var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const paths = try Paths.init(try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path }));
+    var first = try claim(io, paths, null);
+    try testing.expect(first == .instance);
+    defer first.instance.release();
+    const server = try testing.allocator.create(Server);
+    defer testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    defer server.stop();
+    var replies: [4096]u8 = undefined;
+
+    // A frame cut in two sends (and a third mid-header) arrives whole.
+    var bytes: [256]u8 = undefined;
+    const hello_bytes = (try ipc_frame.encode(&bytes, .{ .hello = .{ .version = 1, .client = .nvim } })).len;
+    var filled: usize = hello_bytes;
+    filled += (try ipc_frame.encode(bytes[filled..], .{ .cursor = .{ .path = "/split", .line = 7, .column = 3 } })).len;
+    // HELLO and 2 bytes of the CURSOR's header; most of it; its last 5 bytes.
+    try testing.expectEqualStrings("", try talkRaw(&paths, &.{ bytes[0 .. hello_bytes + 2], bytes[hello_bytes + 2 .. filled - 5], bytes[filled - 5 .. filled] }, &replies));
+    while (try platform.sdl.waitEvent() != .wake) {}
+    const split = server.popRequest().?;
+    try testing.expectEqual(.cursor, split.kind);
+    try testing.expectEqual(@as(u32, 7), split.line);
+    try testing.expectEqualStrings("/split", split.path());
+    try testing.expectEqual(@as(?Request, null), server.popRequest());
+
+    // Garbage after HELLO is answered and ends the connection; nothing reaches the UI.
+    const hello = bytes[0..hello_bytes];
+    try testing.expectEqualStrings("bad frame: UnknownType|", try talkRaw(&paths, &.{ hello, "\x01\x00\x00\x00\x09" }, &replies));
+
+    // A BUFFER one byte over the document limit (within the frame limit) is refused; the
+    // connection stays, so the CURSOR after it passes.
+    const big: ipc_frame.Frame = .{ .buffer = .{ .path = "/big", .changedtick = 1, .text = "" } };
+    const big_text_bytes = limits.doc_bytes_max + 1;
+    const big_frame = try testing.allocator.alloc(u8, ipc_frame.encodedBytes(big) + big_text_bytes + ipc_frame.encodedBytes(.{ .cursor = .{ .path = "/big", .line = 1, .column = 0 } }) + 9);
+    defer testing.allocator.free(big_frame);
+    const text = try testing.allocator.alloc(u8, big_text_bytes);
+    defer testing.allocator.free(text);
+    @memset(text, 'x');
+    var at: usize = 0;
+    at += (try ipc_frame.encode(big_frame[at..], .{ .hello = .{ .version = 1, .client = .nvim } })).len;
+    at += (try ipc_frame.encode(big_frame[at..], .{ .buffer = .{ .path = "/big", .changedtick = 1, .text = text } })).len;
+    at += (try ipc_frame.encode(big_frame[at..], .{ .cursor = .{ .path = "/big", .line = 1, .column = 0 } })).len;
+    try testing.expectEqualStrings("cannot take the buffer of /big: BufferTooLarge|", try talkRaw(&paths, &.{big_frame[0..at]}, &replies));
+    while (try platform.sdl.waitEvent() != .wake) {}
+    try testing.expectEqual(.cursor, server.popRequest().?.kind);
+    try testing.expectEqual(@as(?incoming_mod.SlotId, null), server.incoming.find("/big"));
+
+    // The UI not keeping up: past the ring's capacity, each request is answered "busy".
+    const extra = 3; // HELLO + 2 CURSORs past the ring: 2 answers.
+    var many: [limits.ipc_requests_ring_capacity + extra]ipc_frame.Frame = undefined;
+    many[0] = .{ .hello = .{ .version = 1, .client = .nvim } };
+    for (many[1..]) |*frame| frame.* = .{ .cursor = .{ .path = "/a", .line = 1, .column = 0 } };
+    try testing.expectEqualStrings("busy: try again|busy: try again|", try talk(&paths, &many, &replies));
+    var popped: u32 = 0;
+    while (server.popRequest()) |_| popped += 1;
+    try testing.expectEqual(limits.ipc_requests_ring_capacity, popped);
 }

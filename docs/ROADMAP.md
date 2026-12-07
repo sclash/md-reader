@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** the M3 review against the exit criteria (a fresh reviewer, strongest model, AGENTS.md "Sessions"), then fix its findings before ticking M3. All M3 tasks are done. 7b-2 is done (ADR-048): `app/prefetch.zig` decides, `DocumentView.prefetch` walks half a screen ahead, prefetch jobs ride their own lower-priority ring and are inserted as unused (`Atlas.insertUnused`); `zig build bench` has "read at 60 Hz" rows. Open, for the user to decide (not yet asked): at 2× a 4 MiB mask page holds ≈ 1.7 screens of distinct CJK, so a fast read through such text still leaves ≈ 8 % of frames a few glyphs short; a 4096² R8 page (16 MiB reserved, committed on touch) would lift it. 7b-1 is done (ADR-047): the misses a frame's deadline refuses become raster jobs (`text/glyph_jobs.zig`, `Workers.sendMisses`/`acceptRasters`), pending glyphs are left to the workers, inserts keep the frame before's glyphs (`Atlas.insertKeeping`); `zig build bench` has a "jump with N workers" row (also timing a parse submitted meanwhile). A prefetch pass can reuse the frame's machinery: a draw pass over the band with a budget that admits nothing and queues every miss. 7a is done (ADR-046): a window frame stops rasterising 2 ms after it starts (`RasterBudget`, `Shortfall.glyphs_deferred`), the loop draws again at once while glyphs are deferred, then blocks; `zig build bench` has CJK document rows (scroll + "jump to an unseen screen"). For 7b: prefetched glyphs must not evict the shown frame's (the atlas only protects the current epoch), and a 4K 2× screen of distinct CJK (≈ 5 000 × 1 KiB) can exceed the 4 MiB mask page. 6b-2 is done (ADR-045): the edit row is **enforced** without the GPU time queued behind other clients (p50 3.34 / p99 8.13 ms offscreen, 2.42 / 5.24 window; raw 21 / 14 ms p99 printed beside it). On this iGPU, Ghostty redrawing while Claude Code streams takes ≈ 30 % of the GPU, and our ≈ 0.3 ms frame waits behind it: `MDR_TRACE=1` reads our own engine time from `/proc/self/fdinfo` (`gpu_busy=` in the trace line). A generation keeps its layout arena across versions (`layout.Document.reinit`): the memo layout's 1.6 ms was ≈ 890 page faults into a fresh arena (now 0.68 ms). Open: the windowed cold start is over budget on unchanged startup code (median 110 ms, min 72, max 153; spawn → `--first-frame-and-exit`, so a Wayland surface and the compositor's configure are in it; offscreen 63 ms). Reading `zig build test` output: `failed command: …/app` above a test's stderr is only the header of a
+**Next up:** M4, task 1: `src/vim/machine.zig` (pure) + table-driven tests, and the `cmdline.zig` parser. M3 is closed (review fixes, ADR-049; follow-ups (c)–(g) in the M3 review item). Reading `zig build test` output: `failed command: …/app` above a test's stderr is only the header of a
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -455,10 +455,32 @@ paragraph + table-cell oracle) found 0 crashes and 0 wrong spans.
       (both sides on a new layout), every quarter screen, low-priority jobs leaving 16 free for frames, inserted as
       unused glyphs (measured: as used, they filled the page); `app/prefetch.zig` (Claude's, a test per rule).
       A 60 Hz read through distinct 4K CJK: 2 of 116 frames short at 1× (the opening screen), 20 of 261 at 2×.
+- [x] M3 review (fresh reviewer, Opus high, `78ebc7a..HEAD`): edit-to-photon met and enforced; threading, scheduler
+      and the IPC parser held. Fixed, each with a regression test: *a crash* in `Window.settle` (a text ending at a
+      cut after a lone CR read one byte past it); *"deleted"* cleared by any shown version, even a streamed buffer's,
+      and never by a `:w` read skipped as `same_as_buffer` (now only a file read launched after the delete clears it,
+      `fileIsBack`); *cursor sync / scroll anchoring* binary-searched the laid blocks, whose last (the footnotes
+      section) starts at its earliest definition (the last paragraph resolved to the footnotes); *the spliced
+      document's end* differed from cmark's after an ATX heading on the last line (taken now from the parse that saw
+      that line); capacities moved into `limits.zig`; a server test of split frames, garbage after HELLO, a BUFFER
+      over the limit and a full ring ("busy"). The differential fuzz gained long chains (other seeds, 400–600 edits:
+      the fixed seeds had missed both reparse bugs). Windowed cold start: ADR-049 (median 127 → 102–108 ms, budget
+      kept). The plugin recovers from "busy" (`on_busy`: the current buffer's text and cursor resent once,
+      4 throttle periods later; checked headless against a server that refuses the first BUFFER: resent after 64 ms).
+      Follow-ups (not blocking): (c) the enforced edit row needs DRM fdinfo; without it the raw p99 (≈ 20 ms here)
+      is enforced; (d) the plugin joins lines with `\n`, so with `fileformat=dos`/`bomb` every `:w` parses again;
+      (e) `runWindow` ≈ 115 lines; (f) the `strings` fallback is never exercised by a test; (g) cold start: the
+      Vulkan device (≥ 30 ms), pipelines (≈ 12 ms) and dynamic loading (≈ 11 ms) are what's left (ADR-049).
 
 **Exit:** p50 ≤ 8 ms / p99 ≤ 16 ms edit-to-photon on the 200 KB fixture · nvim `:w` works with the default
 `backupcopy` and with `backupcopy=yes` · typing in nvim updates the render without saving · cursor sync keeps the
 edited block visible · deleting the file shows the "deleted" state.
+
+**M3 closed (2026-12-07).** Exit criteria met: edit-to-photon p50 3.37 / p99 8.19 ms offscreen, 2.37 / 5.05 window
+(enforced; ADR-045's exclusions); nvim `:w` with the default `backupcopy` (nvim-test) and `backupcopy=yes` (inotify
+checked by the reviewer: `CLOSE_WRITE` only); typing streams without saving (bench edit row + nvim-test); cursor sync
+keeps the edited block in view (unit tests, the footnotes case fixed); a deleted file shows "(deleted)", now also
+while nvim streams (`fileIsBack`). The windowed cold start remains over by a few ms under load (ADR-049).
 
 ## M4: Vim and multiple documents
 - [ ] `src/vim/machine.zig` (pure) + table-driven tests. `cmdline.zig` parser.

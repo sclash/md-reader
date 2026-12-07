@@ -38,6 +38,10 @@ pub const ipc_requests_ring_capacity: u32 = 64;
 pub const ipc_client_retain_bytes: u64 = 256 * KiB;
 /// How long the CLI waits for a starting instance to listen, or for a reply after its frames.
 pub const ipc_hand_off_timeout_ms: u32 = 2000;
+/// The CLI's buffer for the instance's reply to a hand-off (`ERROR` texts are short).
+pub const ipc_hand_off_reply_bytes: u32 = 4096;
+/// An `ERROR` frame's text from the server; a longer message is cut.
+pub const ipc_error_text_bytes: u32 = 256;
 /// Ring capacities must be powers of two (index = position & mask).
 pub const job_ring_capacity: u32 = 256;
 pub const result_ring_capacity: u32 = 256;
@@ -56,6 +60,13 @@ pub const watcher_read_bytes: u32 = 4096;
 /// user types faults no pages (a 200 KB document expands ≈ 17.6× ≈ 3.5 MiB). Above it the pages
 /// go back to the OS: one pathological parse doesn't pin 2 GiB.
 pub const parse_arena_retain_bytes: u64 = 64 * MiB;
+/// Incremental reparse (ADR-044): extensions of the window, each by one top-level block on each
+/// side that needs it, before a full parse is cheaper.
+pub const reparse_rounds_max: u32 = 8;
+/// Below this, garbage in a generation's strings arena never asks for a full parse.
+pub const reparse_strings_slack_bytes: u64 = 64 * KiB;
+/// The definitions' prelude is parsed with every window: past this, a full parse costs less.
+pub const reparse_prelude_bytes_max: u64 = 64 * KiB;
 
 // Text.
 /// Side of each square glyph atlas: R8 (masks) and RGBA8 (colour emoji). No growth, LRU eviction.

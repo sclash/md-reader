@@ -47,6 +47,7 @@ local state = {
   -- bufnr → { path, sent_tick, buffer_timer, cursor_timer, last_buffer_ns, last_cursor_ns }
   attached = {},
   received = "", -- partial frames from mdr (ERROR messages)
+  busy_timer = nil, -- the retry after a "busy" refusal (`on_busy`), while one is pending
 }
 
 -- Frames ----------------------------------------------------------------------------------------
@@ -120,6 +121,8 @@ local function disconnect()
   state.received = ""
 end
 
+local on_busy -- defined with the streaming functions it calls (below)
+
 local function on_read(err, data)
   if err or not data then
     vim.schedule(disconnect)
@@ -137,7 +140,11 @@ local function on_read(err, data)
     state.received = state.received:sub(5 + length)
     if type == TYPE.error then
       vim.schedule(function()
-        vim.notify("mdr: " .. payload, vim.log.levels.WARN)
+        if payload:find("^busy") then
+          on_busy() -- transient: recovered, not shown
+        else
+          vim.notify("mdr: " .. payload, vim.log.levels.WARN)
+        end
       end)
     end
   end
@@ -265,6 +272,33 @@ local function throttled(entry, key, fn)
       entry[timer_key] = nil
       entry[last_key] = uv.hrtime()
       fn()
+    end)
+  end)
+end
+
+-- mdr's request ring was full ("busy: try again", ADR-041): the request just sent was dropped.
+-- An ERROR doesn't say which one. A lost CURSOR is harmless (the next motion sends another), but
+-- a lost BUFFER leaves its text in mdr's slot with nothing asking to show it, so the render
+-- stays stale until the next keystroke. Called on the main loop.
+-- Recovery: one retry, a few throttle periods later (the ring is full because the UI is behind, so
+-- resending at once would likely be refused again), of the current buffer's text and cursor. The
+-- buffer is marked dirty, so `send_cursor` resends the newest text first. Refusals meanwhile fold
+-- into the pending retry; a retry refused again schedules one more, each after the UI had time to
+-- drain the ring, and stops once nothing is refused.
+on_busy = function()
+  local buf = vim.api.nvim_get_current_buf()
+  local entry = state.attached[buf]
+  if not entry or state.busy_timer then
+    return
+  end
+  entry.buffer_dirty = entry.buffer_dirty or entry.sent_tick >= 0 -- a streamed buffer resends its text
+  local timer = uv.new_timer()
+  state.busy_timer = timer
+  timer:start(4 * config.throttle_ms, 0, function()
+    timer:close()
+    vim.schedule(function()
+      state.busy_timer = nil
+      send_cursor(buf)
     end)
   end)
 end
