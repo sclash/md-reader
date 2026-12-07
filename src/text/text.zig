@@ -19,6 +19,8 @@ pub const line_breaks = @import("line_breaks.zig");
 pub const lines = @import("lines.zig");
 pub const shapes = @import("shapes.zig");
 pub const octicons = @import("octicons.zig");
+/// Unicode simple case folding (generated: `tools/gen_case_fold.zig`), for smart-case search.
+pub const case_fold = @import("case_fold.zig");
 
 test {
     _ = fallback;

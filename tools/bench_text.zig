@@ -123,11 +123,33 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         back.memo_hits,                                                     back.laid_count,
         @as(f64, @floatFromInt(whole_ns)) / @as(f64, @floatFromInt(relayout_ns)),
     }));
+    // M4 task 2b (ADR-052): `layout.search.findAll` over the shown layout's kept text, as each `/`
+    // keystroke runs it. Dense ("e"), a word, exact case (a byte search) and a miss (a full scan).
+    const shown = &view.shown().document;
+    const matches = try arena.alloc(layout.search.Match, limits.search_matches_max);
+    for ([_][]const u8{ "e", "nixpkgs", "NixOS", "zzzq" }) |pattern| {
+        const search: Search = .{ .document = shown, .pattern = .init(pattern), .out = matches };
+        const search_ns = try median(io, &search);
+        const found = try search.run();
+        try row(out, try note(arena, "search \"{s}\" (all matches)", .{pattern}), ms(search_ns), "ms", try note(arena, "{d:.2} ns/byte of {d} kept bytes, {d} matches{s}", .{
+            perByte(search_ns, shown.counts.chars), shown.counts.chars, found.count, if (search.pattern.ignore_case) ", case folded" else ", exact",
+        }));
+    }
     var spaces: Spaces = try .init(arena, &system);
     const spaces_ns = try median(io, &spaces);
     try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
     try out.flush();
 }
+
+const Search = struct {
+    document: *const layout.Document,
+    pattern: layout.search.Pattern,
+    out: []layout.search.Match,
+
+    fn run(search: *const Search) !layout.search.Found {
+        return layout.search.findAll(search.document, &search.pattern, search.out);
+    }
+};
 
 /// Pathological input that a collapsing document can't produce (M2's `pre` blocks can): a
 /// paragraph of one letter, 64 000 spaces and one letter, at a narrow width. Every space is a

@@ -14,6 +14,7 @@ const std = @import("std");
 const core = @import("core");
 const limits = @import("limits");
 const render = @import("render");
+const layout = @import("layout");
 const platform = @import("platform");
 const app = @import("app");
 
@@ -57,6 +58,21 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         defer scene.deinit();
         try firstFrame(io, out, gpu, offscreen, &renderer, &scene, "document");
         if (try scroll(io, out, gpu, offscreen, &renderer, &scene, "document") == .over_budget) outcome = .over_budget;
+        // M4 task 2b: `/e` on the README, its 4 805 matches all highlighted (a rect per match on
+        // screen, its glyphs recoloured: a binary search per glyph in texts with matches).
+        if (scale == 1) {
+            const matches = try arena.alloc(layout.search.Match, limits.search_matches_max);
+            const pattern: layout.search.Pattern = .init("e");
+            const found = layout.search.findAll(&scene.view.shownConst().document, &pattern, matches);
+            scene.highlights = .{
+                .matches = matches[0..found.count],
+                .current = matches[found.count / 2],
+                .match = .{ .r = 0xff, .g = 0xff, .b = 0 },
+                .current_fill = .{ .r = 0xff, .g = 0x96, .b = 0x32 },
+            };
+            if (try scroll(io, out, gpu, offscreen, &renderer, &scene, "\"e\" highlighted") == .over_budget) outcome = .over_budget;
+            scene.highlights = .{};
+        }
     }
     // A code block 2 000 characters wide: its lines run far past the clip, which must cull them
     // sideways (before, every glyph was pushed and scissored: p99 9.5 ms, M2 review).
@@ -132,10 +148,11 @@ const Scene = struct {
     list: render.DrawList,
     scale: f32,
     scroll_max_px: i32,
+    /// Search matches painted on every frame (M4 task 2b); none by default.
+    highlights: render.block_draw.Highlights = .{},
 
     fn init(scene: *Scene, io: std.Io, source: []const u8, scale: f32) !void {
-        scene.counting = .init(std.heap.page_allocator);
-        scene.scale = scale;
+        scene.* = .{ .counting = .init(std.heap.page_allocator), .scale = scale, .system = undefined, .view = undefined, .list = undefined, .scroll_max_px = 0 };
         try scene.system.init();
         errdefer scene.system.deinit();
         try scene.view.initFromSource(io, source);
@@ -170,6 +187,7 @@ const Scene = struct {
             .scheme = .light,
             .scroll_64 = scroll_px * 64,
             .raster_cap = if (capped) .{ .io = io, .deadline_ns = core.trace.nowNs(io) + limits.frame_raster_ns_max, .workers = workers != null } else null,
+            .highlights = scene.highlights,
         }, &shortfall);
         // A 4K screen of the README or of 4 000 ideographs fits; a ReleaseFast assert wouldn't check it.
         if (shortfall.any()) @panic("bench: the frame didn't fit the atlas or the draw list");

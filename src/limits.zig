@@ -24,6 +24,10 @@ pub const command_line_bytes_max: u32 = 256;
 /// 2^31, but no motion in a reader moves further than the document, so a larger count changes
 /// nothing except overflow risk downstream.
 pub const vim_count_max: u32 = 99_999;
+/// Search matches kept per view (`layout/search.zig`), 12 B each: 768 KiB, touched only as far
+/// as a search fills it. "e" in the 49 KB README is ≈ 4 500 matches, in 200 KB ≈ 18 000. Past it
+/// the title says "65536+ matches" and the matches after it aren't highlighted or reached by `n`.
+pub const search_matches_max: u32 = 65_536;
 /// `:set zoom=` and `C-+`/`C--` stay within this range (a factor on the display scale).
 pub const zoom_min: f32 = 0.5;
 pub const zoom_max: f32 = 3;

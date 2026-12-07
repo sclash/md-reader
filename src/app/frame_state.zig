@@ -46,6 +46,10 @@ pub const FrameState = struct {
     smooth_scroll_ns: u64 = 120 * std.time.ns_per_ms,
     /// `{ } [[ ]]` wait for the app, which resolves them against the shown layout (`navigate`).
     navigate_request: ?navigate.Request = null,
+    /// `/ ? n N`: the last pattern and the highlights' state (DESIGN §9, ADR-052).
+    search: Search = .{},
+    /// A search step waiting for the app, which resolves it against the shown layout (`search`).
+    search_request: ?SearchRequest = null,
     /// The vim machine (DESIGN §9): modes, counts, pending prefixes and the `:`/`/` line. One per
     /// window, as Vim keeps one per window.
     vim: vim.machine.Machine = .{},
@@ -58,6 +62,49 @@ pub const FrameState = struct {
     /// A worker (or, from M3 tasks 2 and 4, the watcher or IPC) has something for the UI: the app
     /// drains its queues, then clears this. Draining may set `dirty`; the wake alone doesn't.
     woken: bool = false,
+
+    /// Vim's last search pattern and direction, and what the highlights show.
+    pub const Search = struct {
+        /// The last pattern entered with `/` or `?` (`n`, `N` and the highlights use it).
+        last: [limits.command_line_bytes_max]u8 = undefined,
+        last_len: u32 = 0,
+        /// The last `/` or `?`: `n` goes that way, `N` the other.
+        direction: vim.machine.Direction = .forward,
+        /// The line being typed: its direction, and the scroll it opened at (matches are looked
+        /// for from there, and Esc goes back to it).
+        typing_direction: vim.machine.Direction = .forward,
+        origin_64: i32 = 0,
+        /// Highlights are shown: Esc in normal mode hides them until the next search or `n`.
+        highlight: bool = false,
+
+        pub fn lastPattern(search: *const Search) []const u8 {
+            return search.last[0..search.last_len];
+        }
+    };
+
+    pub const SearchRequest = union(enum) {
+        /// The `/` line changed: show the first match of what is typed, from `origin_64`.
+        typed,
+        /// Enter: the typed pattern is the last one; its first match from `origin_64` is current.
+        commit,
+        /// Esc on the line: back to `origin_64`, the last pattern's highlights again.
+        cancel,
+        /// `n` (> 0) / `N` (< 0) with a count, relative to `Search.direction`.
+        next: i32,
+    };
+
+    /// The pattern the highlights show: the one being typed, else the last one while shown.
+    pub fn searchPattern(state: *const FrameState) []const u8 {
+        if (state.vim.mode == .search) return state.vim.lineText();
+        return if (state.search.highlight) state.search.lastPattern() else "";
+    }
+
+    /// Where the app resolved a `search_request`: an instant jump, as Vim's search moves at once.
+    pub fn searchTo(state: *FrameState, scroll_64: i32) void {
+        state.search_request = null;
+        state.jumpTo(scroll_64);
+        state.dirty = true; // The highlights or the current match changed, even if the view didn't.
+    }
 
     /// `j`/`k` move one body line: GitHub's 16 px text at line-height 1.5.
     pub const scroll_line_css_px = 24;
@@ -187,10 +234,41 @@ pub const FrameState = struct {
             .zoom_in => state.setZoom(zoomStep(state.zoom, .in)),
             .zoom_out => state.setZoom(zoomStep(state.zoom, .out)),
             .zoom_reset => state.setZoom(1),
-            .clear_highlights => {}, // Search highlights arrive in M4 task 2b.
+            .clear_highlights => if (state.search.highlight) {
+                state.search.highlight = false;
+                state.dirty = true;
+                state.title_dirty = true;
+            },
+            .search_open => |direction| {
+                state.search.typing_direction = direction;
+                // An animation lands on its target first: Esc comes back to where the view settles.
+                if (state.smooth.active) state.scrollTo(state.smooth.finish());
+                state.search.origin_64 = state.scroll_64;
+                state.title_dirty = true;
+            },
+            .search_update => {
+                state.search_request = .typed;
+                state.title_dirty = true;
+            },
+            .search_commit => state.commitSearch(),
+            .search_cancel => {
+                state.jumpTo(state.search.origin_64);
+                state.search_request = .cancel;
+                state.dirty = true;
+                state.title_dirty = true;
+            },
+            .search_next => |steps| {
+                state.title_dirty = true;
+                if (state.search.last_len == 0) {
+                    state.command_error = error.NoPreviousPattern;
+                    return;
+                }
+                state.search.highlight = true;
+                state.search_request = .{ .next = steps };
+            },
             .percent => |percent| state.jumpTo(@intCast(@divTrunc(@as(i64, state.scroll_max_64) * percent, 100))),
             .theme_cycle => state.setMode(nextMode(state.mode)),
-            .command_line_open, .command_line_update, .command_line_cancel, .search_open, .search_update, .search_cancel, .search_commit => state.title_dirty = true,
+            .command_line_open, .command_line_update, .command_line_cancel => state.title_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
             .ex_error => |err| {
                 state.title_dirty = true;
@@ -212,6 +290,26 @@ pub const FrameState = struct {
             .caret_enter, .hint_open => state.vim.enter(.normal),
             else => {}, // M4 tasks 2–7.
         }
+    }
+
+    /// Enter on the `/` line: the typed pattern becomes the last one (an empty line repeats the
+    /// last, as Vim's `/<CR>`), in the line's direction.
+    fn commitSearch(state: *FrameState) void {
+        state.title_dirty = true;
+        const typed = state.vim.lineText();
+        if (typed.len == 0) {
+            if (state.search.last_len == 0) {
+                state.command_error = error.NoPreviousPattern;
+                return;
+            }
+        } else {
+            assert(typed.len <= state.search.last.len);
+            @memcpy(state.search.last[0..typed.len], typed);
+            state.search.last_len = @intCast(typed.len);
+        }
+        state.search.direction = state.search.typing_direction;
+        state.search.highlight = true;
+        state.search_request = .commit;
     }
 
     /// `j`/`k` move one body line, in physical 1/64 px.
@@ -308,6 +406,8 @@ pub const CommandError = vim.cmdline.ParseError || error{
     CommandLineFull,
     /// A command the parser knows whose executor arrives in a later M4 task.
     NotYetImplemented,
+    /// `n`, `N` or an empty `/` line before any search (Vim's E35).
+    NoPreviousPattern,
 };
 
 /// An SDL key press as the vim machine sees it: the typed character (layout-correct), the keys
@@ -783,4 +883,82 @@ test "`/` echoes in the title like `:`; a known command without an executor yet 
     typeLine(&state, ":tabnew");
     press(&state, sdl.keycode.enter, false);
     try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
+}
+
+test "search: typing asks for incremental steps from where the line opened; Esc goes back there" {
+    var state = stateTest();
+    state.smooth_scroll_ns = 0;
+    state.setScrollMax(5000);
+    state.scrollTo(300 * 64);
+    typeLine(&state, "/ab");
+    try testing.expectEqual(@as(i32, 300 * 64), state.search.origin_64);
+    try testing.expectEqual(FrameState.SearchRequest.typed, state.search_request.?);
+    try testing.expectEqualStrings("ab", state.searchPattern()); // The typed text is highlighted.
+    state.searchTo(2000 * 64); // The app moved to the first match.
+    try testing.expect(state.search_request == null);
+    press(&state, sdl.keycode.escape, false);
+    try testing.expectEqual(@as(i32, 300 * 64), state.scroll_64);
+    try testing.expectEqual(FrameState.SearchRequest.cancel, state.search_request.?);
+    try testing.expectEqual(@as(u32, 0), state.search.last_len); // Nothing was entered.
+    try testing.expectEqualStrings("", state.searchPattern());
+}
+
+test "search: Enter makes the pattern the last one; n N follow its direction; an empty line repeats it" {
+    var state = stateTest();
+    typeLine(&state, "?Foo");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(FrameState.SearchRequest.commit, state.search_request.?);
+    try testing.expectEqualStrings("Foo", state.search.lastPattern());
+    try testing.expectEqual(vim.machine.Direction.backward, state.search.direction);
+    try testing.expectEqualStrings("Foo", state.searchPattern());
+    state.search_request = null;
+    typeLine(&state, "3n");
+    try testing.expectEqual(FrameState.SearchRequest{ .next = 3 }, state.search_request.?);
+    press(&state, 'n', true); // N
+    try testing.expectEqual(FrameState.SearchRequest{ .next = -1 }, state.search_request.?);
+    // `/` Enter: the last pattern again, now forward.
+    typeChar(&state, '/');
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqualStrings("Foo", state.search.lastPattern());
+    try testing.expectEqual(vim.machine.Direction.forward, state.search.direction);
+}
+
+test "search: Esc in normal mode hides the highlights until n; n before any search is E35" {
+    var state = stateTest();
+    typeChar(&state, 'n');
+    try testing.expectEqual(@as(?CommandError, error.NoPreviousPattern), state.command_error);
+    try testing.expect(state.search_request == null);
+    state.command_error = null;
+    typeChar(&state, '/');
+    press(&state, sdl.keycode.enter, false); // An empty line with no last pattern: E35 too.
+    try testing.expectEqual(@as(?CommandError, error.NoPreviousPattern), state.command_error);
+    typeLine(&state, "/x");
+    press(&state, sdl.keycode.enter, false);
+    state.dirty = false;
+    press(&state, sdl.keycode.escape, false);
+    try testing.expect(!state.search.highlight and state.dirty);
+    try testing.expectEqualStrings("", state.searchPattern());
+    state.dirty = false;
+    press(&state, sdl.keycode.escape, false); // Already hidden: no frame.
+    try testing.expect(!state.dirty);
+    typeChar(&state, 'n');
+    try testing.expect(state.search.highlight);
+    try testing.expectEqualStrings("x", state.searchPattern());
+}
+
+test "search: `/` typed mid-animation lands the animation on its target, which Esc returns to" {
+    var state = stateTest();
+    state.setScrollMax(5000);
+    pressCtrl(&state, 'd'); // Half a page, animated.
+    try testing.expect(state.smooth.active);
+    const target_64 = state.smooth.to_64;
+    state.tick(std.time.ns_per_s); // The first frame starts the animation's clock.
+    state.tick(std.time.ns_per_s + 10 * std.time.ns_per_ms); // Part of the way.
+    try testing.expect(state.scroll_64 < target_64);
+    typeChar(&state, '/');
+    try testing.expect(!state.smooth.active);
+    try testing.expectEqual(target_64, state.scroll_64);
+    try testing.expectEqual(target_64, state.search.origin_64);
+    press(&state, sdl.keycode.escape, false);
+    try testing.expectEqual(target_64, state.scroll_64);
 }

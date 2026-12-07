@@ -154,6 +154,10 @@ pub const Text = struct {
     marker: bool = false,
     /// The scroll container that clips it (`Document.clips`), or `no_clip`.
     clip: u32 = no_clip,
+    /// Its rendered text (`Document.chars`): the bytes its glyphs' `cluster`s index. Search reads
+    /// it, and from M4 task 4 so does yanking (DESIGN §6 "Text positions").
+    char_start: u32 = 0,
+    char_end: u32 = 0,
 
     pub const no_clip: u32 = ir.none;
 };
@@ -184,6 +188,7 @@ pub const Counts = struct {
     lines: u32 = 0,
     fragments: u32 = 0,
     clips: u32 = 0,
+    chars: u32 = 0,
     /// Rects `fragments.emit` pushed (code backgrounds, decorations).
     inline_rects: u32 = 0,
     /// Tables and code blocks wider than `limits.layout_height_px_max` (`too_wide_count`).
@@ -252,6 +257,8 @@ pub const Document = struct {
     lines: []lines.Line,
     fragments: []Fragment,
     clips: []Clip,
+    /// Every text's rendered bytes (`Text.char_start..char_end`), ≤ `Sizes.bytes`.
+    chars: []u8,
     laid: []Laid,
     /// Table scratch, one entry per column of the widest table (`Sizes.columns`; marks one more).
     column_mins: []i32,
@@ -344,6 +351,7 @@ pub const Document = struct {
             .lines = allocator.alloc(lines.Line, sizes.glyphsMax()) catch return error.ArenaCapacity,
             .fragments = allocator.alloc(Fragment, sizes.fragmentsMax()) catch return error.ArenaCapacity,
             .clips = allocator.alloc(Clip, sizes.clips) catch return error.ArenaCapacity,
+            .chars = allocator.alloc(u8, @intCast(sizes.bytes)) catch return error.ArenaCapacity,
             .inline_rects_max = @intCast(3 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
             .memo_slots = allocator.alloc(u32, std.math.ceilPowerOfTwoAssert(u32, 2 * sizes.blocks)) catch return error.ArenaCapacity,
@@ -492,7 +500,7 @@ pub const Document = struct {
         const start = document.counts;
         const end = start.plus(length);
         if (end.glyphs > document.glyphs.len or end.runs > document.runs.len or end.lines > document.lines.len or
-            end.fragments > document.fragments.len or end.rects > document.rects.len or end.inline_rects > document.inline_rects_max)
+            end.chars > document.chars.len or end.fragments > document.fragments.len or end.rects > document.rects.len or end.inline_rects > document.inline_rects_max)
             return error.TooManyGlyphs;
         // Exact bounds (one per block, per code block or table): the same subtree fits again.
         assert(end.boxes <= document.boxes.len and end.texts <= document.texts.len and end.clips <= document.clips.len);
@@ -509,6 +517,7 @@ pub const Document = struct {
         @memcpy(document.lines[start.lines..end.lines], previous.lines[old.from.lines..old.to.lines]);
         @memcpy(document.fragments[start.fragments..end.fragments], previous.fragments[old.from.fragments..old.to.fragments]);
         @memcpy(document.clips[start.clips..end.clips], previous.clips[old.from.clips..old.to.clips]);
+        @memcpy(document.chars[start.chars..end.chars], previous.chars[old.from.chars..old.to.chars]);
         // Wrapping adds: a slice may now start before or after where it was.
         const block_shift = block -% old.block;
         const text_shift = start.texts -% old.from.texts;
@@ -530,6 +539,8 @@ pub const Document = struct {
             t.line_end +%= start.lines -% old.from.lines;
             t.fragment_start +%= start.fragments -% old.from.fragments;
             t.fragment_end +%= start.fragments -% old.from.fragments;
+            t.char_start +%= start.chars -% old.from.chars;
+            t.char_end +%= start.chars -% old.from.chars;
             if (t.clip != Text.no_clip) t.clip +%= clip_shift;
         }
         document.counts = end;
@@ -553,6 +564,14 @@ pub const Document = struct {
             .lines = document.lines[t.line_start..t.line_end],
             .height_64 = t.height_64,
         };
+    }
+
+    /// The rendered text of text fragment `index`: what its glyphs' `cluster`s index.
+    pub fn textBytes(document: *const Document, index: u32) []const u8 {
+        assert(index < document.counts.texts);
+        const t = document.texts[index];
+        assert(t.char_start <= t.char_end and t.char_end <= document.counts.chars);
+        return document.chars[t.char_start..t.char_end];
     }
 
     /// The first laid top-level block whose bottom is below `y_64` (or `laid_count`): blocks are
@@ -789,7 +808,7 @@ const Context = struct {
         if (s.preformatted and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.counts.too_wide += 1;
         lines.alignLines(&document.lines_scratch, laid_out, width_64, s.text_align);
         const counts = &document.counts;
-        var t = try ctx.storeText(laid_out, x_64, y_64);
+        var t = try ctx.storeText(laid_out, assembled.text, x_64, y_64);
         try fragments.emit(ctx.fragmentContext(assembled, strut, s), laid_out, x_64, y_64, .{
             .rects = document.rects,
             .rect_count = &counts.rects,
@@ -805,11 +824,15 @@ const Context = struct {
 
     /// Copies a laid-out paragraph into the document's arrays, as a text at (x, y) with no
     /// fragments yet (the caller stores it in `texts`).
-    fn storeText(ctx: *Context, laid_out: lines.Paragraph, x_64: i32, y_64: i32) Document.LayoutError!Text {
+    /// `bytes` is the text `laid_out` was laid out from (its glyphs' `cluster`s index it).
+    fn storeText(ctx: *Context, laid_out: lines.Paragraph, bytes: []const u8, x_64: i32, y_64: i32) Document.LayoutError!Text {
         const document = ctx.document;
         const counts = &document.counts;
         if (counts.glyphs + laid_out.glyphs.len > document.glyphs.len) return error.TooManyGlyphs;
         assert(counts.runs + laid_out.runs.len <= document.runs.len and counts.lines + laid_out.lines.len <= document.lines.len);
+        // `Sizes.bytes` sums every text's bound (`inline_.bytesMax`, markers, alert titles).
+        assert(counts.chars + bytes.len <= document.chars.len);
+        assert(laid_out.lines.len == 0 or laid_out.lines[laid_out.lines.len - 1].byte_end <= bytes.len);
         const t: Text = .{
             .x_64 = x_64,
             .y_64 = y_64,
@@ -822,7 +845,11 @@ const Context = struct {
             .height_64 = laid_out.height_64,
             .fragment_start = counts.fragments,
             .fragment_end = counts.fragments,
+            .char_start = counts.chars,
+            .char_end = counts.chars + @as(u32, @intCast(bytes.len)),
         };
+        @memcpy(document.chars[t.char_start..t.char_end], bytes);
+        counts.chars = t.char_end;
         // Runs and lines index the paragraph's own glyphs and runs, so plain copies stay valid.
         @memcpy(document.glyphs[t.glyph_start..t.glyph_end], laid_out.glyphs);
         @memcpy(document.runs[t.run_start..t.run_end], laid_out.runs);
@@ -870,7 +897,7 @@ const Context = struct {
         counts.boxes += 1;
         _ = ctx.pushRect(.{ .x_64 = x_64, .y_64 = icon_top_64, .width_64 = icon_64, .height_64 = icon_64, .fill = paint, .shape = .icon(alertIcon(kind)) });
         const text_x_64 = x_64 + icon_64 + u.length(metrics.alert.icon_gap_px);
-        var t = try ctx.storeText(laid_out, text_x_64, top_64 + @divTrunc(row_64 - laid_out.height_64, 2));
+        var t = try ctx.storeText(laid_out, label, text_x_64, top_64 + @divTrunc(row_64 - laid_out.height_64, 2));
         assert(counts.fragments < document.fragments.len); // `Sizes.fragmentsMax` counts the alerts.
         document.fragments[counts.fragments] = .{ .kind = .svg, .element = 0, .x_64 = x_64, .y_64 = icon_top_64, .width_64 = icon_64, .height_64 = icon_64 };
         counts.fragments += 1;
@@ -1134,7 +1161,7 @@ const Context = struct {
         };
         assert(laid_out.lines.len == 1);
         const line = laid_out.lines[0];
-        var t = try ctx.storeText(laid_out, content_x_64 - (line.x_64 + line.width_64), marker_top_64);
+        var t = try ctx.storeText(laid_out, label, content_x_64 - (line.x_64 + line.width_64), marker_top_64);
         t.marker = true;
         ctx.document.pushText(t);
         return height_64;
@@ -1683,7 +1710,7 @@ const Sizes = struct {
         const scratch = longest * (1 + @sizeOf(lines.Span) + @sizeOf(inline_.Info) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
             paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
-        const per_block = @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
+        const per_block = @as(usize, @intCast(sizes.bytes)) + @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
             @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Counts)) + @sizeOf(Counts);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
             sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment);

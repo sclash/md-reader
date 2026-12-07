@@ -23,6 +23,9 @@ pub const workers_mod = @import("workers.zig");
 const Workers = workers_mod.Workers;
 const cursor_sync = @import("cursor_sync.zig");
 const navigate = @import("navigate.zig");
+const search_mod = @import("search.zig");
+/// The layout's search (`Session.layout` is a method: the module needs a name of its own here).
+const layout_search = @import("layout").search;
 /// Public for `zig build bench` (a paced scroll with prefetch).
 pub const prefetch_mod = @import("prefetch.zig");
 const Prefetch = prefetch_mod.Prefetch;
@@ -253,6 +256,9 @@ const Session = struct {
     pending_stamp: ?edit_trace.Stamp = null,
     /// The version swapped in and not presented yet: its stamp, finished by the frame showing it.
     shown_stamp: ?edit_trace.Stamp = null,
+    /// The shown layout's search matches (M4 task 2b, ADR-052), and what the title says of them.
+    search: search_mod.Results = undefined,
+    search_note: search_mod.Note = .none,
 
     const StreamedBuffer = struct {
         slot: incoming.SlotId,
@@ -303,6 +309,8 @@ const Session = struct {
             };
         };
         session.list = try render.DrawList.init(gpa);
+        errdefer session.list.deinit(gpa);
+        session.search.init() catch return error.OutOfMemory;
     }
 
     fn deinit(session: *Session) void {
@@ -311,6 +319,7 @@ const Session = struct {
         if (session.server_running) session.server.stop();
         if (session.workers_running) session.workers.stop();
         if (session.watcher_running) session.watcher.stop();
+        session.search.deinit();
         session.list.deinit(session.counting.allocator());
         session.view.deinit();
         session.text.deinit();
@@ -495,7 +504,7 @@ const Session = struct {
 
     /// What the title says about the document (until M4's status line).
     fn titleNotes(session: *const Session) TitleNotes {
-        return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null };
+        return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null, .search = session.search_note };
     }
 
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
@@ -522,6 +531,104 @@ const Session = struct {
         const generation = view.shownConst();
         const document = &generation.document;
         return navigate.target(request, document.laid[0..document.laid_count], generation.doc.blocks.items(.kind), view.page.padding_64, scroll_64, scroll_max_64);
+    }
+
+    /// Resolves a `/ ? n N` step against the layout on screen (`search.zig`): the current match,
+    /// the scroll that shows it, and the title's note.
+    fn resolveSearch(session: *Session, state: *FrameState, request: FrameState.SearchRequest) void {
+        const view = &session.view;
+        if (view.laid_width_px == 0) {
+            state.search_request = null;
+            return;
+        }
+        const document = &view.shownConst().document;
+        const results = &session.search;
+        results.refresh(document, state.searchPattern(), view.layout_serial);
+        const found = results.found();
+        const padding_64 = view.page.padding_64;
+        switch (request) {
+            .cancel => {
+                results.current = null;
+                session.search_note = .none;
+                state.search_request = null;
+                state.dirty = true;
+            },
+            .typed, .commit => {
+                const direction = state.search.typing_direction;
+                const origin_64 = state.search.origin_64;
+                if (found.len == 0) {
+                    results.current = null;
+                    const failed = request == .commit and results.pattern_len > 0;
+                    session.search_note = if (failed) .{ .not_found = .{ .prompt = promptOf(direction) } } else .none;
+                    return state.searchTo(origin_64);
+                }
+                const pick = search_mod.pickFrom(document, found, origin_64 - padding_64, direction);
+                session.showMatch(state, pick, origin_64, direction, direction);
+            },
+            .next => |steps| {
+                assert(steps != 0);
+                if (found.len == 0) {
+                    session.search_note = .{ .not_found = .{ .prompt = promptOf(state.search.direction) } };
+                    state.search_request = null;
+                    state.dirty = true;
+                    return;
+                }
+                // `n` goes the last search's way, `N` the other.
+                const direction: search_mod.Direction = if ((steps > 0) == (state.search.direction == .forward)) .forward else .backward;
+                const count: u32 = @abs(steps);
+                const count_matches: u32 = @intCast(found.len);
+                const on_screen = if (results.current) |current| blk: {
+                    const span = layout_search.matchSpan(document, found[current]);
+                    const height_64 = viewHeight64(state);
+                    break :blk search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scroll_64, height_64, state.scroll_max_64) == state.scroll_64;
+                } else false;
+                const pick: search_mod.Pick = if (on_screen) search_mod.step(count_matches, results.current.?, count, direction) else blk: {
+                    // From the viewport's top: its first match (`n`) or the last above it (`N`) is step one.
+                    const first = search_mod.pickFrom(document, found, state.scroll_64 - padding_64, direction);
+                    const rest = search_mod.step(count_matches, first.index, count - 1, direction);
+                    break :blk .{ .index = rest.index, .wrapped = first.wrapped or rest.wrapped };
+                };
+                session.showMatch(state, pick, state.scroll_64, state.search.direction, direction);
+            },
+        }
+    }
+
+    /// Makes match `pick` current and scrolls from `from_64` to show it (`search.reveal`). The
+    /// note's prompt is the search's direction; its wrap message the step's (`N` after `/` that
+    /// wraps says "search hit TOP", as Vim).
+    fn showMatch(session: *Session, state: *FrameState, pick: search_mod.Pick, from_64: i32, search_direction: search_mod.Direction, step_direction: search_mod.Direction) void {
+        const results = &session.search;
+        const found = results.found();
+        assert(pick.index < found.len);
+        results.current = pick.index;
+        const document = &session.view.shownConst().document;
+        const span = layout_search.matchSpan(document, found[pick.index]);
+        const padding_64 = session.view.page.padding_64;
+        session.search_note = .{ .found = .{
+            .index = pick.index,
+            .count = @intCast(found.len),
+            .complete = results.complete,
+            .wrapped = if (pick.wrapped) step_direction else null,
+            .prompt = promptOf(search_direction),
+        } };
+        state.searchTo(search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, from_64, viewHeight64(state), state.scroll_max_64));
+    }
+
+    /// The matches the next frame paints: the shown layout searched again if it changed since (a
+    /// live edit, a resize, a zoom). Called before `buildFrame`, which asserts nothing changes.
+    fn highlights(session: *Session, state: *const FrameState) render.block_draw.Highlights {
+        const pattern = state.searchPattern();
+        if (pattern.len == 0 or session.view.laid_width_px == 0) return .{};
+        const results = &session.search;
+        results.refresh(&session.view.shownConst().document, pattern, session.view.layout_serial);
+        const found = results.found();
+        return .{
+            .matches = found,
+            .current = if (results.current) |current| found[current] else null,
+            .match = drawColor(theme.find_match),
+            .current_fill = drawColor(theme.find_current),
+            .text = drawColor(theme.find_text),
+        };
     }
 
     fn requestReload(session: *Session) void {
@@ -885,7 +992,7 @@ fn runWindow(
             state.tick(core.trace.nowNs(session.io));
             const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.layoutScale());
-            if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes());
+            if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes(), session.search.pattern());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
             const viewport: document_view.Viewport = .{
                 .size = state.size,
@@ -897,6 +1004,7 @@ fn runWindow(
                     .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
                     .workers = session.workers_running,
                 },
+                .highlights = session.highlights(&state),
             };
             const frame = session.buildFrame(viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
@@ -938,6 +1046,12 @@ fn runWindow(
         if (state.navigate_request) |request| {
             if (session.navigateTarget(request, state.scroll_64, state.scroll_max_64)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
         }
+        if (state.search_request) |request| session.resolveSearch(&state, request);
+        // Esc in normal mode hid the highlights: the note about them goes too.
+        if (!state.search.highlight and state.vim.mode != .search and session.search_note != .none) {
+            session.search_note = .none;
+            state.title_dirty = true;
+        }
         if (state.reload_requested) session.requestReload();
         state.reload_requested = false;
         if (state.woken) {
@@ -957,7 +1071,7 @@ fn runWindow(
         state.woken = false;
         if (state.command_error) |err| log.warn("command line: {t}", .{err});
         state.command_error = null;
-        if (state.title_dirty) showTitle(window, &state.vim, session.titleNotes());
+        if (state.title_dirty) showTitle(window, &state.vim, session.titleNotes(), session.search.pattern());
         state.title_dirty = false;
         if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
@@ -966,6 +1080,19 @@ fn runWindow(
             });
         }
     }
+}
+
+fn promptOf(direction: search_mod.Direction) u8 {
+    return if (direction == .forward) '/' else '?';
+}
+
+/// The window's height in physical 1/64 px (no window is taller than the largest render).
+fn viewHeight64(state: *const FrameState) i32 {
+    return @as(i32, @min(state.size.height_px, limits.render_png_height_px_max)) * 64;
+}
+
+fn drawColor(color: theme.Rgba8) render.draw_list.Rgba8 {
+    return .{ .r = color.r, .g = color.g, .b = color.b, .a = color.a };
 }
 
 /// The document's states the title shows (`showTitle`).
@@ -991,12 +1118,13 @@ test fileIsBack {
     try std.testing.expect(!fileIsBack(.{ .from_file = true, .read = false, .epoch = 8, .gone_epoch = 7 }));
 }
 
-const TitleNotes = struct { gone: bool, layout_failed: bool };
+const TitleNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note };
 
 /// The open `:` or `/` line is echoed in the window title ("mdr — :set bg=dar"), and M3's
-/// "deleted" state shown there, until M4 draws a status line.
-fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: TitleNotes) void {
-    var title: [limits.command_line_bytes_max + 48]u8 = undefined;
+/// "deleted" state shown there, until M4 draws a status line. With no line open, the last search's
+/// note ("mdr — /foo [3/17]", `search.Note`); `pattern` is the one it is about.
+fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: TitleNotes, pattern: []const u8) void {
+    var title: [limits.command_line_bytes_max + search_mod.Note.bytes_max + 48]u8 = undefined;
     const note = if (notes.gone and notes.layout_failed)
         " (deleted, layout failed)"
     else if (notes.gone)
@@ -1005,8 +1133,14 @@ fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: Tit
         " (layout failed)"
     else
         "";
+    var search_buffer: [search_mod.Note.bytes_max]u8 = undefined;
+    var search_out: std.Io.Writer = .fixed(&search_buffer);
+    notes.search.write(pattern, &search_out) catch unreachable; // `Note.bytes_max` holds the longest (tested).
+    const searched = search_out.buffered();
     const shown = if (machine.linePrompt()) |prompt|
         std.mem.printSentinel(&title, "{s}{s} — {c}{s}", .{ title_default, note, prompt, machine.lineText() }, 0) catch unreachable // Sized for the longest line.
+    else if (searched.len > 0)
+        std.mem.printSentinel(&title, "{s}{s} — {s}", .{ title_default, note, searched }, 0) catch unreachable
     else
         std.mem.printSentinel(&title, "{s}{s}", .{ title_default, note }, 0) catch unreachable;
     window.setTitle(shown);
@@ -1138,6 +1272,7 @@ const Phases = struct {
 
 test {
     _ = navigate;
+    _ = search_mod;
     _ = @import("smooth_scroll.zig");
     _ = @import("frame_state.zig");
     _ = @import("scroll_anchor.zig");

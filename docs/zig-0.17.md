@@ -246,6 +246,11 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[measured]** `@min`/`@max` with a comptime-known operand **narrow the result type** to fit it:
   `@min(x_u32, 16_384)` is a `u15`, so `@min(...) * 64` overflows (a Debug panic). Widen first:
   `@as(i32, @min(x, bound)) * 64` (M4 task 1, `frame_state.zig`).
+- **[compiled]** A struct method shadows a file-level import of the same name inside the struct: in `app.zig`,
+  `layout.search` inside `Session` resolved to the method `Session.layout` ("does not support field access").
+  Give the module a second file-level name (`const layout_search = @import("layout").search;`).
+- **[compiled]** In a tuple of test cases, `Note.none` (a void member of a tagged union) is typed as the enum
+  tag, not the union: write `@as(Note, .none)`.
 - **[compiled]** **`**` (array repetition) is gone**: `"d" ** 100` is a parse error ("binary operator '*' has whitespace
   on one side"). Use `@as([100]u8, @splat('d'))`, `var a: [2]i32 = @splat(-1);` (M3 task 4).
 - **[compiled]** `std.bit_set.IntegerBitSet(n)` has `.empty` (not `initEmpty()`), `.set(i)`, `.isSet(i)`,

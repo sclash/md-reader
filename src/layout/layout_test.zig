@@ -174,6 +174,33 @@ test "m2-alerts: title rows (octicon, medium weight), rules and content match Ch
     try expectFixture("m2-alerts", null);
 }
 
+test "each text keeps its rendered bytes: collapsed, markers and alert titles included (search reads them)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("A *b*   c\nd `e`\n\n3. item\n\n> [!NOTE]\n> body\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    var all: std.ArrayList(u8) = .empty;
+    defer all.deinit(testing.allocator);
+    for (0..document.counts.texts) |index| {
+        const t = document.texts[index];
+        const bytes = document.textBytes(@intCast(index));
+        // Every glyph's cluster is inside its text's bytes.
+        for (document.glyphs[t.glyph_start..t.glyph_end]) |glyph| try testing.expect(glyph.cluster < bytes.len);
+        try all.appendSlice(testing.allocator, bytes);
+        try all.append(testing.allocator, '|');
+    }
+    // Whitespace collapsed, the soft break a space; the marker and the alert's title are texts too.
+    // A marker is stored after its item's first text (placed from that text's first line).
+    try testing.expectEqualStrings("A b c d e|item|3. |Note|body|", all.items);
+    try testing.expectEqual(document.counts.chars, @as(u32, @intCast(all.items.len - document.counts.texts)));
+}
+
 test "layout stops at the height limit and keeps the blocks before it" {
     var f: Fixture = undefined;
     try f.init();
@@ -320,6 +347,7 @@ fn expectSameLayout(expected: *const layout.Document, actual: *const layout.Docu
     try expectSameItems(expected.lines[0..c.lines], actual.lines[0..c.lines]);
     try expectSameItems(expected.fragments[0..c.fragments], actual.fragments[0..c.fragments]);
     try expectSameItems(expected.clips[0..c.clips], actual.clips[0..c.clips]);
+    try testing.expectEqualStrings(expected.chars[0..c.chars], actual.chars[0..c.chars]);
 }
 
 fn expectSameItems(expected: anytype, actual: @TypeOf(expected)) !void {

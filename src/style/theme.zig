@@ -113,6 +113,13 @@ fn hexa(comptime rgba: u32) Rgba8 {
     return .{ .r = @truncate(rgba >> 24), .g = @truncate(rgba >> 16), .b = @truncate(rgba >> 8), .a = @truncate(rgba) };
 }
 
+/// Chrome's find-in-page colours (DESIGN §17, the user's choice, M4 task 2b), the same in both
+/// themes: Blink's `LayoutTheme` inactive (yellow) and active (orange) text-search highlights, and
+/// the text drawn over either in black (`PlatformTextSearchColor`).
+pub const find_match = hex(0xffff00);
+pub const find_current = hex(0xff9632);
+pub const find_text = hex(0x000000);
+
 pub const light: Tokens = .{
     .bg_attention_muted = hex(0xfff8c5),
     .bg_default = hex(0xffffff),

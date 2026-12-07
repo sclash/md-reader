@@ -18,12 +18,20 @@
 //! atlas still draw. The caller reports the count (user's choice, M1: skip and report).
 const std = @import("std");
 const text = @import("text");
+const layout = @import("layout");
 const draw_list = @import("draw_list.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
 
 pub const Error = draw_list.DrawList.Error;
+
+/// Search matches in one paragraph (sorted by start): their glyphs draw in `color` (Chrome's
+/// find draws matched text black over the highlight, DESIGN §17).
+pub const Marked = struct {
+    matches: []const layout.search.Match = &.{},
+    color: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+};
 
 pub const Target = struct {
     list: *draw_list.DrawList,
@@ -45,8 +53,9 @@ pub const Target = struct {
 };
 
 /// Draws `paragraph` with its top-left at (`x_64`, `top_64`), in the target's physical 1/64 px.
-/// `colors` is indexed by run tag. Returns how many glyphs a full atlas page left out.
-pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_64: i32, colors: []const draw_list.Rgba8) Error!u32 {
+/// `colors` is indexed by run tag; `marked` glyphs draw in its colour instead. Returns how many
+/// glyphs a full atlas page left out.
+pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_64: i32, colors: []const draw_list.Rgba8, marked: Marked) Error!u32 {
     assert(target.epoch >= 1);
     assert(target.viewport_height_px >= 0);
     if (paragraph.lines.len == 0) return 0;
@@ -73,7 +82,9 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
             for (glyphs[visible.start..visible.end]) |placed| {
                 if (placed.id == lines.Glyph.hidden) continue;
                 if (placed.x_64 < lo_64 or placed.x_64 > hi_64) continue;
-                drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), color) catch |err| switch (err) {
+                // A binary search per glyph, only in a paragraph with matches on screen.
+                const marked_glyph = marked.matches.len > 0 and layout.search.covers(marked.matches, placed.cluster);
+                drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), if (marked_glyph) marked.color else color) catch |err| switch (err) {
                     error.AtlasFull => skipped += 1,
                     error.DrawListFull => return error.DrawListFull,
                 };

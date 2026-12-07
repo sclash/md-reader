@@ -10,6 +10,7 @@ pub const marker = @import("marker.zig");
 pub const Document = document.Document;
 pub const Page = @import("page.zig").Page;
 pub const dump = @import("dump.zig");
+pub const search = @import("search.zig");
 
 test {
     _ = units;
@@ -21,5 +22,6 @@ test {
     _ = @import("page.zig");
     _ = @import("table.zig");
     _ = dump;
+    _ = search;
     _ = @import("layout_test.zig");
 }

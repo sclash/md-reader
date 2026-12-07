@@ -8,7 +8,8 @@
 //! overlap or leave a gap. A circle bullet's ring is stroked centred on its snapped rect's edge
 //! (Skia's hairline), and a task checkbox is painted as Chrome's native theme paints it (M2 task
 //! 5c, `drawCheckbox`). A code block's text is drawn inside its clip (`snapClip`, a draw segment);
-//! an alert's octicon from the mask atlas (`drawIcon`).
+//! an alert's octicon from the mask atlas (`drawIcon`). Search matches (`Highlights`) are painted
+//! under their text, in the text's clip, and their glyphs recoloured (M4 task 2b).
 const std = @import("std");
 const text = @import("text");
 const layout = @import("layout");
@@ -21,6 +22,16 @@ const roundDiv64 = text_draw.roundDiv64;
 pub const Error = draw_list.DrawList.Error;
 
 const Snapped = struct { x0: i32, y0: i32, x1: i32, y1: i32 };
+
+/// Search matches to paint (DESIGN §9, §17: Chrome's find colours). `matches` are sorted by text,
+/// then start (`layout.search.findAll`); `current` is the one `n` reached, painted apart.
+pub const Highlights = struct {
+    matches: []const layout.search.Match = &.{},
+    current: ?layout.search.Match = null,
+    match: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+    current_fill: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+    text: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+};
 
 /// A disabled task checkbox as Chrome paints it (`ThemePainterDefault::ApplyZoomToRect`, then
 /// `NativeThemeBase::PaintCheckbox`): the border box, its origin and size each rounded, divided by
@@ -124,10 +135,29 @@ fn snapClip(clip: layout.document.Clip, origin_x_64: i32, top_64: i32) draw_list
     return .{ .x_px = x0, .y_px = y0, .width_px = x1 - x0, .height_px = y1 - y0 };
 }
 
+/// One paragraph's match highlights, with its top-left at (`x_64`, `top_64`): a rect per line a
+/// match touches, its edges rounded to pixels as Chrome snaps a marker's rect.
+fn drawMatches(target: text_draw.Target, paragraph: text.lines.Paragraph, matches: []const layout.search.Match, x_64: i32, top_64: i32, highlights: Highlights) Error!void {
+    for (matches) |match| {
+        assert(match.start < match.end);
+        const fill = if (highlights.current != null and std.meta.eql(highlights.current.?, match)) highlights.current_fill else highlights.match;
+        var segments: layout.search.Segments = .init(paragraph, match.start, match.end);
+        while (segments.next()) |segment| {
+            const y0 = roundDiv64(top_64 + segment.top_64);
+            const y1 = roundDiv64(top_64 + segment.bottom_64);
+            if (y1 <= 0 or y0 >= target.viewport_height_px) continue;
+            const x0 = roundDiv64(x_64 + segment.x0_64);
+            const x1 = roundDiv64(x_64 + segment.x1_64);
+            if (x1 <= x0 or y1 <= y0 or x1 < target.x_min_px or x0 > target.x_max_px) continue;
+            try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{});
+        }
+    }
+}
+
 /// Draws the blocks of `document` that meet the target, with the document's content box at
 /// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up).
 /// Returns how many glyphs a full atlas page left out.
-pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8) Error!u32 {
+pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights) Error!u32 {
     assert(target.epoch >= 1);
     // Glyphs (emoji, descenders) can spill a little past their block: a block is drawn if its box
     // is within a margin of the target, and the text pass culls line by line.
@@ -203,7 +233,10 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 text_target.x_min_px = clip.x_px;
                 text_target.x_max_px = clip.x_px + clip.width_px;
             }
-            skipped += try text_draw.drawParagraph(text_target, document.paragraph(@intCast(text_index)), origin_x_64 + t.x_64, top_64 + t.y_64, colors);
+            const paragraph = document.paragraph(@intCast(text_index));
+            const matches = layout.search.ofTexts(highlights.matches, @intCast(text_index), @intCast(text_index + 1));
+            try drawMatches(text_target, paragraph, matches, origin_x_64 + t.x_64, top_64 + t.y_64, highlights);
+            skipped += try text_draw.drawParagraph(text_target, paragraph, origin_x_64 + t.x_64, top_64 + t.y_64, colors, .{ .matches = matches, .color = highlights.text });
             if (clipped) try target.list.setClip(null);
         }
     }
