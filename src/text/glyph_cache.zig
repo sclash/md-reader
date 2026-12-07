@@ -60,6 +60,8 @@ pub const RasterBudget = struct {
     waiting: u32 = 0,
     /// A miss was refused: every later one is too (rule 3 below).
     cut: bool = false,
+    /// Look glyphs up without marking them used (a prefetch pass: it shows nothing).
+    peek: bool = false,
 
     pub const Cap = struct {
         io: std.Io,
@@ -70,6 +72,11 @@ pub const RasterBudget = struct {
     };
 
     pub const unlimited: RasterBudget = .{ .cap = null };
+
+    /// A prefetch pass (M3 task 7b-2): rasterises nothing here, queues every miss for the workers.
+    pub fn prefetching(io: std.Io) RasterBudget {
+        return .{ .cap = .{ .io = io, .deadline_ns = 0, .workers = true }, .cut = true, .peek = true };
+    }
 
     /// Whether the frame may rasterise one more miss now; counts the answer. The clock is read
     /// before rasterising, so a frame overshoots its deadline by at most one glyph (≈ 15 µs CJK,
@@ -160,7 +167,7 @@ pub const GlyphCache = struct {
             .bin = bin,
         };
         const target = cache.page(which);
-        if (target.get(key, epoch)) |placed| return .{ .page = which, .placed = placed };
+        if (lookUp(target, key, epoch, budget)) |placed| return .{ .page = which, .placed = placed };
         if (cache.pending.len > 0 and cache.pending.contains(key)) {
             budget.waiting += 1;
             return null;
@@ -191,6 +198,10 @@ pub const GlyphCache = struct {
     fn keepSince(epoch: u32) u32 {
         assert(epoch > 0);
         return @max(epoch - 1, 1);
+    }
+
+    fn lookUp(target: *atlas.Atlas, key: atlas.Key, epoch: u32, budget: *const RasterBudget) ?atlas.Placed {
+        return if (budget.peek) target.peek(key) else target.get(key, epoch);
     }
 
     /// A miss the budget refused goes to the workers if it allows them and there's room; otherwise
@@ -227,8 +238,10 @@ pub const GlyphCache = struct {
         undone: u32 = 0,
     };
 
-    /// Stores a finished job's glyphs as used in `epoch` (the frame last built), so they evict
-    /// nothing it uses (M3 task 7b). Every glyph of the batch stops being pending.
+    /// Stores a finished job's glyphs while `epoch` (the frame last built) is shown, evicting nothing
+    /// it uses: a frame's misses as used in `epoch` (M3 task 7b-1), prefetched ones as not used yet
+    /// (`Atlas.insertUnused`, 7b-2: the next frame may evict them). Every glyph of the batch stops
+    /// being pending.
     pub fn accept(cache: *GlyphCache, batch: *const glyph_jobs.Batch, epoch: u32) Accepted {
         assert(batch.len > 0 and batch.len <= limits.raster_batch_glyphs);
         var accepted: Accepted = .{};
@@ -242,7 +255,10 @@ pub const GlyphCache = struct {
                 .mask => .mask,
                 .rgba => .color,
             };
-            if (cache.page(which).insert(miss.key, batch.image(@intCast(i)), epoch)) |_| {
+            const target = cache.page(which);
+            const image = batch.image(@intCast(i));
+            const inserted = if (batch.prefetch) target.insertUnused(miss.key, image, epoch) else target.insert(miss.key, image, epoch);
+            if (inserted) |_| {
                 accepted.inserted += 1;
             } else |err| switch (err) {
                 error.AtlasFull => accepted.full += 1,
@@ -261,7 +277,7 @@ pub const GlyphCache = struct {
         comptime assert(shape_face >= limits.font_faces_max);
         const key: atlas.Key = .{ .glyph = request.keyGlyph(), .size_64 = request.size_64, .face = shape_face, .bin = 0 };
         const target = cache.page(.mask);
-        if (target.get(key, epoch)) |placed| return placed;
+        if (lookUp(target, key, epoch, budget)) |placed| return placed;
         if (!budget.admit()) return null;
         var buffer: shapes.OutlineBuffer = undefined;
         const side = request.bitmapSide();
@@ -418,7 +434,7 @@ test "GlyphCache: with workers, refused misses are queued once, sent, accepted, 
     try testing.expectEqual(face, queued[0].source.face);
 
     // The owner sends 37–39 in one job; 40 had no room and is forgotten.
-    batch.reset();
+    batch.reset(false);
     for (queued[0..3]) |miss| batch.add(miss);
     cache.endQueue(3);
     try testing.expectEqual(@as(u32, 3), cache.pending.len);

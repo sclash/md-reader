@@ -471,5 +471,8 @@ const sdl: Translator = .init(translate_c, .{
 - **[compiled]** `std.mem.replaceOwned(comptime T, allocator, input, needle, replacement) Allocator.Error![]T`
   (std/mem.zig:4276). `std.Io.Writer.Allocating` has `clearRetainingCapacity()`; `.written()` is the bytes so far.
 
+- **[compiled]** `std.Io.Duration.fromNanoseconds(x: i96) Duration` (std/Io.zig:1093; also `fromMicroseconds(i64)`),
+  for `io.sleep(.fromNanoseconds(ns), .awake)` until a deadline (`tools/bench_frame.zig`, the 60 Hz rows).
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

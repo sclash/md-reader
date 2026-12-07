@@ -305,6 +305,9 @@ pub const DocumentView = struct {
     failed_scale: f32 = 0,
     /// Frame number, the atlas epoch: ≥ 1 once a frame was built.
     epoch: u32 = 0,
+    /// Bumped by every layout shown (a new version, width or scale): what was prefetched for the
+    /// one before may not be what this one needs (M3 task 7b-2).
+    layout_serial: u32 = 0,
     dirty_atlas: [2][dirty_rects_max]text.atlas.Rect = undefined,
     dirty_gpu: [2][dirty_rects_max]gpu.Rect = undefined,
 
@@ -375,6 +378,7 @@ pub const DocumentView = struct {
         noteLimits(&next.doc, &next.document, view.laid_width_px);
         log.debug("new version: {d} of {d} top-level blocks reused", .{ next.document.memo_hits, next.document.laid_count });
         view.front ^= 1;
+        view.noteLayout();
         view.layout_error = null;
         view.failed_width_px = 0;
         const y_64 = (if (anchor) |a| scroll_anchor.restore(a, &next.document, &next.doc) else null) orelse return 0;
@@ -423,6 +427,7 @@ pub const DocumentView = struct {
         view.page = page;
         view.laid_width_px = width_px;
         view.laid_scale = scale;
+        view.noteLayout();
     }
 
     /// The height of the page (the laid-out blocks and the wrapper's padding), in physical px.
@@ -460,12 +465,48 @@ pub const DocumentView = struct {
     /// Draws at the layout's scale: after a failed layout at a new one, the last good layout keeps
     /// its own (glyph sizes and pixel snapping come from it).
     fn drawVisible(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, shortfall: *Shortfall) void {
+        view.epoch += 1;
+        view.drawAt(system, list, viewport, .{ .cap = viewport.raster_cap }, shortfall);
+    }
+
+    pub const Band = enum { above, below };
+
+    fn noteLayout(view: *DocumentView) void {
+        view.layout_serial +%= 1;
+        if (view.layout_serial == 0) view.layout_serial = 1; // 0: "none" for the prefetch policy.
+    }
+
+    /// Queues for the workers the glyphs of the half screen above or below `viewport` that are neither
+    /// cached nor pending (M3 task 7b-2): a draw pass at the shown frame's epoch (so its cached
+    /// glyphs count as shown, and the bitmaps that come back evict nothing shown), whose budget
+    /// rasterises nothing. Returns how many it queued; the caller sends them. `list` is reset.
+    pub fn prefetch(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, band: Band) u32 {
+        assert(view.epoch > 0 and viewport.raster_cap != null); // After a window frame.
+        const before = system.glyphs.queuedMisses().len;
+        // Half a screen deep (measured, ADR-048): the shown screen and the band fit a page of
+        // distinct CJK at 2× (≈ 1.7 screens), and half a screen ahead is ≈ 7 quarter-screen
+        // prefetches of lead, where the workers need ≈ 10 ms.
+        var shifted = viewport;
+        shifted.size.height_px = @max(viewport.size.height_px / 2, 1);
+        const height_64: i32 = @intCast(@as(u64, viewport.size.height_px) * 64);
+        const band_64: i32 = @intCast(@as(u64, shifted.size.height_px) * 64);
+        shifted.scroll_64 = switch (band) {
+            .above => viewport.scroll_64 -| band_64,
+            .below => viewport.scroll_64 +| height_64,
+        };
+        var shortfall: Shortfall = .{};
+        view.drawAt(system, list, shifted, .prefetching(viewport.raster_cap.?.io), &shortfall);
+        list.reset();
+        assert(shortfall.glyphs_skipped == 0); // Nothing is inserted.
+        return @intCast(system.glyphs.queuedMisses().len - before);
+    }
+
+    fn drawAt(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, budget_start: text.glyph_cache.RasterBudget, shortfall: *Shortfall) void {
         assert(view.laid_scale != 0); // ensureLayout first.
         const scale = view.laid_scale;
-        view.epoch += 1;
         list.reset();
         shortfall.* = .{};
-        var budget: text.glyph_cache.RasterBudget = .{ .cap = viewport.raster_cap };
+        var budget = budget_start;
         defer {
             shortfall.glyphs_deferred = budget.deferred;
             shortfall.glyphs_waiting = budget.waiting;

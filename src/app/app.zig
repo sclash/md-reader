@@ -22,6 +22,9 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 pub const workers_mod = @import("workers.zig");
 const Workers = workers_mod.Workers;
 const cursor_sync = @import("cursor_sync.zig");
+/// Public for `zig build bench` (a paced scroll with prefetch).
+pub const prefetch_mod = @import("prefetch.zig");
+const Prefetch = prefetch_mod.Prefetch;
 pub const edit_trace = @import("edit_trace.zig");
 const watcher_mod = @import("watcher.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
@@ -205,6 +208,7 @@ const Session = struct {
     list: render.DrawList,
     /// What the last `buildFrame` could not draw (already logged).
     shortfall: document_view.Shortfall = .{},
+    prefetch: Prefetch = .{},
     scheduler: Scheduler = .{},
     /// Started by `startLive` in window mode; headless renders parse once, at startup.
     workers: Workers = undefined,
@@ -367,10 +371,11 @@ const Session = struct {
         if (session.watcher_running) session.watcher.drain(session);
         wake.redraw = session.drainResults(scroll_64);
         if (session.workers_running) {
-            // Glyphs back from the workers (M3 task 7b), kept as used by the frame shown. Ones that
-            // came back undone or found the page full are met again by the next frame.
+            // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn
+            // again (ones that came back undone or found the page full are met again by it); a
+            // complete frame doesn't change when prefetched glyphs arrive.
             const accepted = session.workers.acceptRasters(&session.text.glyphs, session.view.epoch);
-            if (accepted.inserted + accepted.full + accepted.undone > 0) wake.redraw = true;
+            if (accepted.inserted + accepted.full + accepted.undone > 0 and session.shortfall.glyphs_waiting > 0) wake.redraw = true;
         }
         if (wake.redraw or wake.cursor) session.followCursor(scroll_64, view_height_px);
         wake.redraw = wake.redraw or scroll_64.* != scroll_before;
@@ -612,9 +617,32 @@ const Session = struct {
         if (queued == 0) return;
         assert(session.workers_running); // Only a budget allowing workers queues.
         var sent: u32 = 0;
-        if (shortfall.glyphs_skipped == 0) sent = session.workers.sendMisses(glyphs) else glyphs.endQueue(0);
+        if (shortfall.glyphs_skipped == 0) sent = session.workers.sendMisses(glyphs, .frame) else glyphs.endQueue(0);
         shortfall.glyphs_waiting -= queued - sent;
         shortfall.glyphs_deferred += queued - sent;
+    }
+
+    /// After a presented frame: the glyphs of the screens around it go to the workers when the
+    /// policy says so (`prefetch.zig`, M3 task 7b-2). The frame's draw list was submitted, so the
+    /// passes may reuse it. Allocates nothing, like a frame.
+    fn prefetchAround(session: *Session, viewport: document_view.Viewport) void {
+        if (!session.workers_running) return;
+        const shortfall = session.shortfall;
+        const frame: Prefetch.Frame = .{
+            .scroll_64 = viewport.scroll_64,
+            .view_height_64 = @intCast(@as(u64, viewport.size.height_px) * 64),
+            .layout_serial = session.view.layout_serial,
+            .incomplete = shortfall.glyphs_deferred + shortfall.glyphs_waiting + shortfall.glyphs_skipped > 0,
+        };
+        const order = session.prefetch.wanted(frame) orelse return;
+        session.prefetch.ran(frame);
+        const allocations = session.counting.count;
+        for (order) |band| {
+            const queued = session.view.prefetch(&session.text, &session.list, viewport, band);
+            const sent = session.workers.sendMisses(&session.text.glyphs, .prefetch);
+            if (queued > 0) log.debug("prefetch {t}: {d} glyphs, {d} sent", .{ band, queued, sent });
+        }
+        assert(session.counting.count == allocations);
     }
 
     /// Builds the frame and checks the AGENTS.md rule: no allocation while building it. The
@@ -831,7 +859,7 @@ fn runWindow(
             const height_px = try session.layout(state.size.width_px, state.scale);
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, state.command_line, session.titleNotes());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
-            const frame = session.buildFrame(.{
+            const viewport: document_view.Viewport = .{
                 .size = state.size,
                 .scale = state.scale,
                 .scheme = state.scheme,
@@ -841,7 +869,8 @@ fn runWindow(
                     .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
                     .workers = session.workers_running,
                 },
-            });
+            };
+            const frame = session.buildFrame(viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
             var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
             if (session.shown_stamp) |*stamp| stamp.built_ns = core.trace.nowNs(session.io);
@@ -854,6 +883,7 @@ fn runWindow(
                 // Glyphs left to the workers redraw on their wake instead (M3 task 7b).
                 catching_up = session.shortfall.glyphs_deferred > 0 and session.shortfall.glyphs_skipped == 0;
                 state.dirty = catching_up;
+                session.prefetchAround(viewport);
                 session.notePresented();
                 session.finishStamp(&present, options.trace);
             }
@@ -1050,6 +1080,7 @@ test {
     _ = @import("scroll_anchor.zig");
     _ = @import("scheduler.zig");
     _ = @import("workers.zig");
+    _ = @import("prefetch.zig");
     _ = @import("ipc_frame.zig");
     _ = @import("ipc.zig");
     _ = @import("incoming.zig");

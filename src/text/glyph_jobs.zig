@@ -66,6 +66,8 @@ pub const Result = struct {
 
 pub const Batch = struct {
     len: u32,
+    /// Prefetched glyphs (M3 task 7b-2): nothing shown needs them yet.
+    prefetch: bool,
     misses: [limits.raster_batch_glyphs]Miss,
     results: [limits.raster_batch_glyphs]Result,
     /// Slab bytes the results use, packed from 0.
@@ -73,8 +75,9 @@ pub const Batch = struct {
     slab: [limits.raster_batch_bytes]u8,
 
     /// UI thread, before handing it over: empties it.
-    pub fn reset(batch: *Batch) void {
+    pub fn reset(batch: *Batch, prefetch: bool) void {
         batch.len = 0;
+        batch.prefetch = prefetch;
         batch.slab_used = 0;
     }
 
@@ -301,7 +304,7 @@ test "Rasterizer: a batch's bitmaps match the UI thread's, an unopenable face co
     const id = fonts.FontSet.primaryId(.body, .regular);
     const bytes = faces.font(id).bytes();
     const source: Source = .{ .face = id, .bytes = bytes.ptr, .bytes_len = @intCast(bytes.len), .index = set.face(id).index, .format = .mask };
-    batch.reset();
+    batch.reset(false);
     for (36..40) |glyph| batch.add(.{ .key = .{ .glyph = @intCast(glyph), .size_64 = 16 * 64, .face = @intCast(id), .bin = 1 }, .source = source });
     // Bytes that aren't a font: the worker gives the glyph back.
     batch.add(.{ .key = .{ .glyph = 36, .size_64 = 16 * 64, .face = 9, .bin = 0 }, .source = .{ .face = 9, .bytes = "not a font".ptr, .bytes_len = 10, .index = 0, .format = .mask } });

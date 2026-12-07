@@ -82,6 +82,12 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         try with_workers.init(io, try cjkSource(arena, cjk_document_glyphs, cjk_paragraph_glyphs), scale);
         defer with_workers.deinit();
         try jumpWithWorkers(io, out, gpu, offscreen, &renderer, &with_workers, "CJK document");
+        for ([_]bool{ false, true }) |prefetching| {
+            var paced: Scene = undefined;
+            try paced.init(io, try cjkSource(arena, cjk_document_glyphs, cjk_paragraph_glyphs), scale);
+            defer paced.deinit();
+            try scrollPaced(io, out, gpu, offscreen, &renderer, &paced, "CJK document", prefetching);
+        }
         if (try scroll(io, out, gpu, offscreen, &renderer, &document, "CJK document") == .over_budget) outcome = .over_budget;
     }
     return outcome;
@@ -170,7 +176,7 @@ const Scene = struct {
         assert(capped or shortfall.glyphs_deferred == 0);
         if (workers) |w| {
             const queued: u32 = @intCast(scene.system.glyphs.queuedMisses().len);
-            const sent = w.sendMisses(&scene.system.glyphs);
+            const sent = w.sendMisses(&scene.system.glyphs, .frame);
             shortfall.glyphs_waiting -= queued - sent;
             shortfall.glyphs_deferred += queued - sent;
         }
@@ -257,6 +263,78 @@ fn jumpWithWorkers(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platfor
         nsToMs(done_ns - start_ns),  nsToMs(frame_ns_max), nsToMs(parse.wait_ns),  nsToMs(parse.parse_ns),
         nsToMs(parse_idle.wait_ns),  nsToMs(parse_idle.parse_ns),
     });
+}
+
+/// A first read through the document at a reader's pace, as the window draws it: one frame per
+/// 16.7 ms (60 Hz), one screen per 30 frames, the workers taking each frame's misses and (with
+/// `prefetching`) the screens around it, as `Session.prefetchAround` does (M3 task 7b-2). Reports
+/// the frames that left glyphs out (deferred or waiting): without prefetch every new screen edge
+/// is drawn a frame or more late; with it, ideally none. Reported, no budget.
+fn scrollPaced(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8, prefetching: bool) !void {
+    const workers = try std.heap.page_allocator.create(Workers);
+    defer std.heap.page_allocator.destroy(workers);
+    try workers.start(io, try platform.sdl.registerWake());
+    defer workers.stop();
+    const period_ns: u64 = 16_666_667;
+    const frames_per_screen = 30;
+    const step_px = @divFloor(@as(i32, @intCast(viewport_size.height_px)), frames_per_screen);
+    const frames: u32 = @intCast(@divFloor(scene.scroll_max_px, step_px) + 1);
+    var incomplete: u32 = 0;
+    var frame_ns_max: u64 = 0;
+    var passes: u32 = 0;
+    var pass_ns: [64]u64 = undefined;
+    var prefetch: app.prefetch_mod.Prefetch = .{};
+    var next_ns = core.trace.nowNs(io);
+    for (0..frames) |i| {
+        while (platform.sdl.pollEvent()) |_| {}
+        _ = workers.acceptRasters(&scene.system.glyphs, @max(scene.view.epoch, 1));
+        const scroll_px: i32 = @min(@as(i32, @intCast(i)) * step_px, scene.scroll_max_px);
+        const start_ns = core.trace.nowNs(io);
+        const frame, const shortfall = scene.buildWith(io, scroll_px, true, workers);
+        try gpu.drawOffscreen(offscreen, renderer, frame);
+        frame_ns_max = @max(frame_ns_max, core.trace.nowNs(io) - start_ns);
+        try gpu.waitIdle();
+        incomplete += @intFromBool(shortfall.glyphs_deferred + shortfall.glyphs_waiting > 0);
+        if (prefetching) {
+            const viewport: document_view.Viewport = .{
+                .size = viewport_size,
+                .scale = scene.scale,
+                .scheme = .light,
+                .scroll_64 = scroll_px * 64,
+                .raster_cap = .{ .io = io, .deadline_ns = 0, .workers = true },
+            };
+            const at: app.prefetch_mod.Prefetch.Frame = .{
+                .scroll_64 = viewport.scroll_64,
+                .view_height_64 = @intCast(viewport_size.height_px * 64),
+                .layout_serial = scene.view.layout_serial,
+                .incomplete = shortfall.glyphs_deferred + shortfall.glyphs_waiting > 0,
+            };
+            if (prefetch.wanted(at)) |order| {
+                prefetch.ran(at);
+                const pass_start_ns = core.trace.nowNs(io);
+                for (order) |band| {
+                    _ = scene.view.prefetch(&scene.system, &scene.list, viewport, band);
+                    _ = workers.sendMisses(&scene.system.glyphs, .prefetch);
+                }
+                if (passes < pass_ns.len) pass_ns[passes] = core.trace.nowNs(io) - pass_start_ns;
+                passes += 1;
+            }
+        }
+        next_ns += period_ns;
+        const now_ns = core.trace.nowNs(io);
+        if (now_ns < next_ns) try io.sleep(.fromNanoseconds(next_ns - now_ns), .awake);
+    }
+    const recorded = pass_ns[0..@min(passes, pass_ns.len)];
+    std.mem.sort(u64, recorded, {}, std.sort.asc(u64));
+    try out.print("  {s} {d}×, read at 60 Hz (1 screen / {d} frames) with {d} workers{s}: {d} of {d} frames left glyphs out; " ++
+        "frame CPU max {d:.2} ms; {d} glyphs evicted on the way", .{
+        label,                  scene.scale, frames_per_screen, workers.count, if (prefetching) " + prefetch" else "", incomplete, frames,
+        nsToMs(frame_ns_max),   scene.system.glyphs.page(.mask).stats.glyphs_evicted,
+    });
+    if (recorded.len > 0) {
+        try out.print("; {d} prefetches (2 passes each) p50 {d:.2} ms, max {d:.2} ms", .{ passes, nsToMs(recorded[recorded.len / 2]), nsToMs(recorded[recorded.len - 1]) });
+    }
+    try out.print("\n", .{});
 }
 
 /// A parse job of the README, stamped when submitted.

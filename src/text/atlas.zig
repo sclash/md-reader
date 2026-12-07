@@ -234,6 +234,12 @@ pub const Atlas = struct {
         return placedOf(entry);
     }
 
+    /// The glyph for `key`, or null, without marking it used (a prefetch pass, M3 task 7b-2).
+    pub fn peek(atlas: *const Atlas, key: Key) ?Placed {
+        const slot_index = atlas.find(key) orelse return null;
+        return placedOf(&atlas.entries[atlas.table[slot_index].entry - 1]);
+    }
+
     /// Stores `image` for `key` (which must not be present), evicting the least recently used
     /// shelves if needed. Never evicts a glyph used in `epoch`.
     pub fn insert(atlas: *Atlas, key: Key, image: Image, epoch: u32) InsertError!Placed {
@@ -246,6 +252,20 @@ pub const Atlas = struct {
     pub fn insertKeeping(atlas: *Atlas, key: Key, image: Image, epoch: u32, keep_since: u32) InsertError!Placed {
         assert(keep_since > 0 and keep_since <= epoch);
         atlas.advance(epoch);
+        return atlas.place(key, image, epoch, keep_since);
+    }
+
+    /// Stores a glyph nobody has used yet (prefetched, M3 task 7b-2) while `epoch` is shown: it
+    /// evicts nothing used in `epoch`, and counts as used one epoch earlier, so the next frame may
+    /// evict it (oldest shelves first) instead of finding the page full of glyphs it doesn't show.
+    /// A shelf shared with newer glyphs keeps its newer use.
+    pub fn insertUnused(atlas: *Atlas, key: Key, image: Image, epoch: u32) InsertError!Placed {
+        atlas.advance(epoch);
+        return atlas.place(key, image, @max(epoch - 1, 1), epoch);
+    }
+
+    fn place(atlas: *Atlas, key: Key, image: Image, stamp: u32, keep_since: u32) InsertError!Placed {
+        assert(stamp > 0 and stamp <= atlas.epoch and keep_since <= atlas.epoch);
         if (std.debug.runtime_safety) assert(atlas.find(key) == null);
         assert(image.pixels.len == @as(usize, image.width) * image.height * atlas.bytes_per_pixel);
         // An image without ink (a space) is stored as 0×0: indexed, but no room and no pixels.
@@ -272,7 +292,7 @@ pub const Atlas = struct {
         };
         band.first = entry_index;
         band.x_used += width;
-        band.stamp = epoch;
+        band.stamp = @max(band.stamp, stamp);
         if (inked) atlas.writePixels(entry, image.pixels);
         atlas.insertSlot(key, entry_index);
         atlas.stats.inserts += 1;
@@ -697,6 +717,30 @@ test "Atlas: insertKeeping keeps the glyphs of the epochs from keep_since on" {
     _ = try atlas.insertKeeping(b, testImage(&buffer, b, 63, 15), 3, 2);
     try testing.expectError(error.AtlasFull, atlas.insertKeeping(c, testImage(&buffer, c, 63, 15), 3, 2));
     for (keys[2..]) |key| try testing.expect(atlas.get(key, 3) != null);
+    try atlas.check();
+}
+
+test "Atlas: a prefetched glyph evicts nothing shown, and the next frame may evict it" {
+    var atlas: Atlas = try .init(.{ .side_px = 64, .bytes_per_pixel = 1, .entries_max = 64 });
+    defer atlas.deinit();
+    var buffer: [64 * 64]u8 = undefined;
+    // Shelves 0–1 shown in epoch 5 (the frame before kept too), shelves 2–3 prefetched while it is shown.
+    var keys: [4]Key = undefined;
+    for (&keys, 0..) |*key, i| key.* = .{ .glyph = @intCast(i), .size_64 = 64, .face = 0, .bin = 0 };
+    for (keys[0..2]) |key| _ = try atlas.insert(key, testImage(&buffer, key, 63, 15), 5);
+    for (keys[2..]) |key| _ = try atlas.insertUnused(key, testImage(&buffer, key, 63, 15), 5);
+    // More prefetch evicts older prefetched glyphs (unused too), never a shown one.
+    const more: Key = .{ .glyph = 10, .size_64 = 64, .face = 0, .bin = 0 };
+    _ = try atlas.insertUnused(more, testImage(&buffer, more, 63, 15), 5);
+    for (keys[0..2]) |key| try testing.expect(atlas.peek(key) != null);
+    try testing.expect(atlas.peek(keys[2]) == null); // The oldest unused shelf (y order breaks the tie).
+    // A peek (a prefetch pass meeting a cached glyph) doesn't make it shown.
+    try testing.expect(atlas.peek(keys[3]) != null);
+    // Frame 6 keeps epoch 5: it evicts a prefetched shelf, not a shown one.
+    const seen: Key = .{ .glyph = 11, .size_64 = 64, .face = 0, .bin = 0 };
+    _ = try atlas.insertKeeping(seen, testImage(&buffer, seen, 63, 15), 6, 5);
+    for (keys[0..2]) |key| try testing.expect(atlas.get(key, 6) != null);
+    try testing.expect(atlas.peek(keys[3]) == null or atlas.peek(more) == null);
     try atlas.check();
 }
 

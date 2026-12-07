@@ -80,6 +80,9 @@ pub const raster_batches: u32 = 64;
 pub const raster_batch_bytes: u32 = raster_batch_glyphs * 2 * 1024;
 /// Glyphs queued for or rasterising on the workers.
 pub const raster_in_flight_max: u32 = raster_batch_glyphs * raster_batches;
+/// Raster jobs a prefetch leaves free for the frames' own misses (M3 task 7b-2): 16 × 32 = 512
+/// glyphs, ≈ 4 lines of new CJK at 4K 1×, which a frame met while prefetch runs can always send.
+pub const raster_batches_frame_reserve: u32 = 16;
 /// Glyphs one atlas indexes. A 16 px Latin glyph takes ≈ 11×18 px with its gutter, so a full R8
 /// atlas holds ≈ 21 k of them; 32 k leaves room for small glyphs (punctuation, sub/superscripts).
 pub const glyph_atlas_entries: u32 = 32_768;
@@ -186,6 +189,7 @@ comptime {
     // Every glyph of a job can take its largest common size (a 40 px colour emoji at 6.4 KiB
     // needs the room of 3 or 4 smaller ones; it's handed back undone if they took it).
     std.debug.assert(raster_batch_bytes >= raster_batch_glyphs * 1024);
+    std.debug.assert(raster_batches_frame_reserve < raster_batches);
     // inotify(7): a read buffer must hold one event with the longest name (NAME_MAX = 255).
     std.debug.assert(watcher_read_bytes >= 16 + 256);
     std.debug.assert(parse_arena_retain_bytes <= parse_arena_bytes);

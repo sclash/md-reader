@@ -7,7 +7,10 @@
 //! behind one: a worker looks at the parse ring before each glyph (a pop on an empty ring is a few
 //! ns beside a ≈ 15 µs glyph), so a parse waits at most one glyph's raster. A raster job is a
 //! `text.glyph_jobs.Batch` from a fixed pool of `limits.raster_batches`; its index travels on the
-//! rings, which hold the whole pool. Each worker has its own FreeType (`Rasterizer`).
+//! rings, which hold the whole pool. Each worker has its own FreeType (`Rasterizer`). Prefetch jobs
+//! (M3 task 7b-2) have a ring of their own, taken last: parse, then a frame's misses, then
+//! prefetch, so a frame's glyphs never wait behind a screen it may not show. A prefetch leaves
+//! `limits.raster_batches_frame_reserve` jobs free for the frames.
 //!
 //! Which job runs when is the scheduler's business (`scheduler.zig`); a worker only executes.
 //! A job owns its target generation from `submit` until the UI pops its result.
@@ -97,6 +100,7 @@ pub const Workers = struct {
     threads: [limits.workers_max]std.Thread,
     count: u32,
     raster_jobs: core.ring.MpmcRing(u8, limits.raster_batches),
+    prefetch_jobs: core.ring.MpmcRing(u8, limits.raster_batches),
     raster_done: core.ring.MpscRing(u8, limits.raster_batches),
     /// The batches' memory (≈ 4 MiB reserved, committed on touch).
     batch_arena: core.BoundedArena,
@@ -124,6 +128,7 @@ pub const Workers = struct {
             .threads = undefined,
             .count = 0,
             .raster_jobs = undefined,
+            .prefetch_jobs = undefined,
             .raster_done = undefined,
             .batch_arena = try .init(limits.raster_batches * @sizeOf(glyph_jobs.Batch)),
             .batches = undefined,
@@ -137,6 +142,7 @@ pub const Workers = struct {
         workers.jobs.init();
         workers.results.init();
         workers.raster_jobs.init();
+        workers.prefetch_jobs.init();
         workers.raster_done.init();
         errdefer workers.stop();
         while (workers.count < count) {
@@ -186,21 +192,36 @@ pub const Workers = struct {
         return workers.results.pop();
     }
 
+    pub const Sender = enum {
+        /// The misses of a frame drawn: taken before any prefetch, may use every free job.
+        frame,
+        /// A prefetch pass's: taken last, leaves `limits.raster_batches_frame_reserve` jobs free.
+        prefetch,
+    };
+
     /// UI thread: sends the misses `cache` queued (`GlyphCache.queuedMisses`) in raster jobs while
-    /// free batches last, nearest first (the frame's order); the rest are forgotten, and the next
-    /// frame meets them again. Returns how many were sent.
-    pub fn sendMisses(workers: *Workers, cache: *text.GlyphCache) u32 {
+    /// free batches last, in the order they were met; the rest are forgotten (the next frame or
+    /// prefetch meets them again). Returns how many were sent.
+    pub fn sendMisses(workers: *Workers, cache: *text.GlyphCache, sender: Sender) u32 {
         assert(workers.count > 0);
         const misses = cache.queuedMisses();
+        const reserve: u32 = switch (sender) {
+            .frame => 0,
+            .prefetch => limits.raster_batches_frame_reserve,
+        };
+        const ring = switch (sender) {
+            .frame => &workers.raster_jobs,
+            .prefetch => &workers.prefetch_jobs,
+        };
         var sent: u32 = 0;
         var jobs: u32 = 0;
-        while (sent < misses.len and workers.free_len > 0) {
+        while (sent < misses.len and workers.free_len > reserve) {
             workers.free_len -= 1;
             const index = workers.free[workers.free_len];
             const batch = &workers.batches[index];
-            batch.reset();
+            batch.reset(sender == .prefetch);
             while (sent < misses.len and !batch.full()) : (sent += 1) batch.add(misses[sent]);
-            const pushed = workers.raster_jobs.push(index); // The ring holds the whole pool.
+            const pushed = ring.push(index); // The ring holds the whole pool.
             assert(pushed);
             jobs += 1;
         }
@@ -237,7 +258,7 @@ pub const Workers = struct {
             while (true) {
                 if (workers.jobs.pop()) |job| {
                     workers.run(job, parse_arena);
-                } else if (workers.raster_jobs.pop()) |batch| {
+                } else if (workers.raster_jobs.pop() orelse workers.prefetch_jobs.pop()) |batch| {
                     workers.rasterBatch(index, batch, parse_arena);
                 } else break;
             }
@@ -428,7 +449,7 @@ test "raster jobs: a frame's queued misses come back rasterised and are hits aft
     var frame: text.glyph_cache.RasterBudget = .{ .cap = .{ .io = io, .deadline_ns = 0, .workers = true } };
     for (0..glyphs) |i| _ = try cache.get(&faces, .{ .face = face, .glyph = @intCast(3 + i), .size_64 = 20 * 64, .bin = 0 }, 1, &frame);
     try testing.expectEqual(@as(u32, glyphs - 1), frame.waiting); // The first was drawn here (rule 2).
-    try testing.expectEqual(@as(u32, glyphs - 1), workers.sendMisses(&cache));
+    try testing.expectEqual(@as(u32, glyphs - 1), workers.sendMisses(&cache, .frame));
     try testing.expectEqual(@as(u32, limits.raster_batches - 4), workers.free_len);
 
     var accepted: text.GlyphCache.Accepted = .{};
