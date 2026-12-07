@@ -15,6 +15,7 @@ const limits = @import("limits");
 const fonts = @import("fonts");
 const hb = @import("hb.zig");
 const ft = @import("ft.zig");
+const glyph_jobs = @import("glyph_jobs.zig");
 
 const assert = std.debug.assert;
 const log = std.log.scoped(.faces);
@@ -80,6 +81,22 @@ pub const FaceTable = struct {
     /// The FreeType face for `id`, opening the face on first use.
     pub fn raster(table: *FaceTable, id: fonts.FaceId) *ft.Face {
         return &table.open(id).raster;
+    }
+
+    /// Where a worker finds the face drawing `id` (M3 task 7b): its own, or `fallback_on_error`
+    /// when it failed to open. `id` was rasterised or shaped already (it's open or failed).
+    pub fn source(table: *const FaceTable, id: fonts.FaceId) glyph_jobs.Source {
+        assert(table.opened[id] != null or table.failed.isSet(id));
+        const drawn: fonts.FaceId = if (table.opened[id] != null) id else fallback_on_error;
+        const opened = &table.opened[drawn].?;
+        const bytes = opened.shaping.bytes();
+        return .{
+            .face = drawn,
+            .bytes = bytes.ptr,
+            .bytes_len = @intCast(bytes.len),
+            .index = table.set.face(drawn).index,
+            .format = opened.raster.format,
+        };
     }
 
     fn open(table: *FaceTable, id: fonts.FaceId) *Opened {

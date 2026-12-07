@@ -237,6 +237,14 @@ pub const Atlas = struct {
     /// Stores `image` for `key` (which must not be present), evicting the least recently used
     /// shelves if needed. Never evicts a glyph used in `epoch`.
     pub fn insert(atlas: *Atlas, key: Key, image: Image, epoch: u32) InsertError!Placed {
+        return atlas.insertKeeping(key, image, epoch, epoch);
+    }
+
+    /// `insert`, keeping every glyph used in `keep_since` or later (≤ `epoch`): the glyph cache
+    /// keeps the frame before too (M3 task 7b), so drawing a screen in several frames never evicts
+    /// what the earlier ones drew of it, and either completes or ends in `AtlasFull`.
+    pub fn insertKeeping(atlas: *Atlas, key: Key, image: Image, epoch: u32, keep_since: u32) InsertError!Placed {
+        assert(keep_since > 0 and keep_since <= epoch);
         atlas.advance(epoch);
         if (std.debug.runtime_safety) assert(atlas.find(key) == null);
         assert(image.pixels.len == @as(usize, image.width) * image.height * atlas.bytes_per_pixel);
@@ -246,8 +254,8 @@ pub const Atlas = struct {
         const height: u16 = if (inked) image.height + gutter else 0;
         assert(width <= atlas.side_px and classHeight(height) <= atlas.side_px);
 
-        if (atlas.entries_len == atlas.entries.len) try atlas.evictForEntry(epoch);
-        const band_id = try atlas.shelfFor(width, classHeight(height), epoch);
+        if (atlas.entries_len == atlas.entries.len) try atlas.evictForEntry(keep_since);
+        const band_id = try atlas.shelfFor(width, classHeight(height), keep_since);
         const band = &atlas.bands[band_id];
         const entry_index = atlas.newEntry();
         const entry = &atlas.entries[entry_index];
@@ -305,7 +313,7 @@ pub const Atlas = struct {
     }
 
     /// A shelf of height `class` with `width` free columns, making one if needed.
-    fn shelfFor(atlas: *Atlas, width: u16, class: u16, epoch: u32) InsertError!u16 {
+    fn shelfFor(atlas: *Atlas, width: u16, class: u16, keep_since: u32) InsertError!u16 {
         for (atlas.order[0..atlas.order_len]) |id| {
             const band = atlas.bands[id];
             if (band.kind == .shelf and band.height == class and band.x_used + width <= atlas.side_px) return id;
@@ -314,7 +322,7 @@ pub const Atlas = struct {
             const band = atlas.bands[id];
             if (band.kind == .free and band.height >= class) return atlas.cut(@intCast(position), class);
         }
-        const run = pickRun(atlas.bands, atlas.order[0..atlas.order_len], class, epoch) orelse {
+        const run = pickRun(atlas.bands, atlas.order[0..atlas.order_len], class, keep_since) orelse {
             atlas.stats.full += 1;
             return error.AtlasFull;
         };
@@ -322,11 +330,11 @@ pub const Atlas = struct {
     }
 
     /// Makes room for one more entry: evicts the least recently used shelf that has glyphs.
-    fn evictForEntry(atlas: *Atlas, epoch: u32) InsertError!void {
+    fn evictForEntry(atlas: *Atlas, keep_since: u32) InsertError!void {
         var oldest: ?u16 = null;
         for (atlas.order[0..atlas.order_len]) |id| {
             const band = atlas.bands[id];
-            if (band.kind != .shelf or band.first == no_entry or band.stamp >= epoch) continue;
+            if (band.kind != .shelf or band.first == no_entry or band.stamp >= keep_since) continue;
             if (oldest == null or band.stamp < atlas.bands[oldest.?].stamp) oldest = id;
         }
         const id = oldest orelse {
@@ -543,12 +551,13 @@ pub const Atlas = struct {
 pub const Run = struct { start: u16, end: u16 };
 
 /// Which bands to evict to free `height` contiguous rows. Candidates are runs of adjacent bands
-/// (in y order) that are at least `height` tall and contain no shelf used in `epoch`. Picks the
+/// (in y order) that are at least `height` tall and contain no shelf used in `keep_since` or
+/// later. Picks the
 /// run whose newest use is oldest (pure LRU over runs; a free band counts as never used); on a tie
 /// the shortest run, so fewer glyphs are lost. Null when every run hits a shelf in use.
 /// Cost: O(bands × bands per run) ≈ 512 × 5 for 16 px text, at worst 512 × 144 for the tallest
 /// class; only on a miss with a full page.
-fn pickRun(bands: []const Atlas.Band, order: []const u16, height: u16, epoch: u32) ?Run {
+fn pickRun(bands: []const Atlas.Band, order: []const u16, height: u16, keep_since: u32) ?Run {
     var best: ?Run = null;
     var best_newest: u32 = 0;
     var best_height: u32 = 0;
@@ -557,7 +566,7 @@ fn pickRun(bands: []const Atlas.Band, order: []const u16, height: u16, epoch: u3
         var newest: u32 = 0;
         for (order[start..], start..) |id, end| {
             const band = bands[id];
-            if (band.kind == .shelf and band.stamp >= epoch) break; // In use this frame.
+            if (band.kind == .shelf and band.stamp >= keep_since) break; // Kept (in use).
             run_height += band.height;
             newest = @max(newest, band.stamp);
             if (run_height < height) continue;
@@ -667,6 +676,27 @@ test "Atlas: evicts the least recently used shelf, never one used this epoch" {
     try testing.expectEqual(@as(?Placed, null), atlas.get(keys[0], 6));
     try testing.expectEqual(@as(?Placed, null), atlas.get(fresh, 6));
     try testing.expectEqual(@as(u64, 1), atlas.stats.full);
+    try atlas.check();
+}
+
+test "Atlas: insertKeeping keeps the glyphs of the epochs from keep_since on" {
+    var atlas: Atlas = try .init(.{ .side_px = 64, .bytes_per_pixel = 1, .entries_max = 64 });
+    defer atlas.deinit();
+    var buffer: [64 * 64]u8 = undefined;
+    // Four 16 px shelves fill the page: shelves 0–1 used in epoch 1, shelves 2–3 in epoch 2.
+    var keys: [4]Key = undefined;
+    for (&keys, 0..) |*key, i| {
+        key.* = .{ .glyph = @intCast(i), .size_64 = 64, .face = 0, .bin = 0 };
+        _ = try atlas.insert(key.*, testImage(&buffer, key.*, 63, 15), @intCast(1 + i / 2));
+    }
+    // Epoch 3 keeping epoch 2: only the shelves of epoch 1 may go.
+    const a: Key = .{ .glyph = 10, .size_64 = 64, .face = 0, .bin = 0 };
+    const b: Key = .{ .glyph = 11, .size_64 = 64, .face = 0, .bin = 0 };
+    const c: Key = .{ .glyph = 12, .size_64 = 64, .face = 0, .bin = 0 };
+    _ = try atlas.insertKeeping(a, testImage(&buffer, a, 63, 15), 3, 2);
+    _ = try atlas.insertKeeping(b, testImage(&buffer, b, 63, 15), 3, 2);
+    try testing.expectError(error.AtlasFull, atlas.insertKeeping(c, testImage(&buffer, c, 63, 15), 3, 2));
+    for (keys[2..]) |key| try testing.expect(atlas.get(key, 3) != null);
     try atlas.check();
 }
 

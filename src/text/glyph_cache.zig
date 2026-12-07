@@ -6,10 +6,14 @@
 //! once and cached as an empty glyph, so it draws nothing and isn't retried every frame. The only
 //! error left for the caller is `error.AtlasFull` (the frame needs more than a page holds; DESIGN §5).
 //! A miss is rasterised only if the caller's `RasterBudget` admits it; otherwise `get` returns null
-//! and the glyph is left for a later frame (M3 task 7a, DESIGN §7 "Glyph upload").
-//! Memory: the pages (4 MiB R8 + 16 MiB RGBA of address space, committed on touch) and a 1 MiB
-//! raster buffer, all reserved at init.
-//! Threads: one owner, the thread that builds frames (FreeType faces aren't thread-safe).
+//! and the glyph is left for a later frame (M3 task 7a, DESIGN §7 "Glyph upload"), or queued for
+//! the workers when the budget says they take them (M3 task 7b): the owner sends the queue
+//! (`queuedMisses`, `endQueue`) and hands finished jobs back (`accept`). A queued glyph stays
+//! *pending* until then, and a frame meeting it leaves it to the workers.
+//! Memory: the pages (4 MiB R8 + 16 MiB RGBA of address space, committed on touch), a 1 MiB
+//! raster buffer, the pending set (64 KiB) and the queue (96 KiB), all reserved at init.
+//! Threads: one owner, the thread that builds frames (FreeType faces aren't thread-safe). Workers
+//! only see `glyph_jobs.Batch`es.
 const std = @import("std");
 const limits = @import("limits");
 const core = @import("core");
@@ -17,6 +21,7 @@ const fonts = @import("fonts");
 const ft = @import("ft.zig");
 const atlas = @import("atlas.zig");
 const shapes = @import("shapes.zig");
+const glyph_jobs = @import("glyph_jobs.zig");
 const FaceTable = @import("faces.zig").FaceTable;
 
 const assert = std.debug.assert;
@@ -49,13 +54,19 @@ pub const RasterBudget = struct {
     cap: ?Cap,
     /// Misses rasterised so far in this frame.
     rasterised: u32 = 0,
-    /// Misses left for a later frame.
+    /// Misses left for a later frame on this thread.
     deferred: u32 = 0,
+    /// Misses left to the workers: queued by this frame, or met while pending (M3 task 7b).
+    waiting: u32 = 0,
+    /// A miss was refused: every later one is too (rule 3 below).
+    cut: bool = false,
 
     pub const Cap = struct {
         io: std.Io,
         /// Monotonic clock (`core.trace.nowNs`): no miss starts rasterising at or after it.
         deadline_ns: u64,
+        /// Workers take the misses the deadline refuses (queued, up to the pending set's room).
+        workers: bool = false,
     };
 
     pub const unlimited: RasterBudget = .{ .cap = null };
@@ -71,13 +82,18 @@ pub const RasterBudget = struct {
         //    (time only moves forward, and the frame stays one cut: glyphs before it, none after).
         // 4. Otherwise, while the clock is before the deadline.
         const cap = budget.cap orelse return budget.count(true);
-        if (budget.deferred > 0) return budget.count(false);
+        if (budget.cut) return budget.count(false);
         if (budget.rasterised == 0) return budget.count(true);
         return budget.count(core.trace.nowNs(cap.io) < cap.deadline_ns);
     }
 
     fn count(budget: *RasterBudget, admitted: bool) bool {
-        if (admitted) budget.rasterised += 1 else budget.deferred += 1;
+        if (admitted) {
+            budget.rasterised += 1;
+        } else {
+            budget.cut = true;
+            budget.deferred += 1;
+        }
         return admitted;
     }
 };
@@ -86,17 +102,33 @@ pub const GlyphCache = struct {
     pages: [2]atlas.Atlas,
     arena: core.BoundedArena,
     scratch: []u8,
+    /// Glyphs queued or on the workers: not in the atlas yet, not to be rasterised here.
+    pending: glyph_jobs.KeySet,
+    /// Misses queued since the owner last sent them (each is pending too).
+    queued: []glyph_jobs.Miss,
+    queued_len: u32 = 0,
+
+    const arena_bytes = ft.scratch_bytes + glyph_jobs.KeySet.slots_len * @sizeOf(u64) +
+        limits.raster_in_flight_max * @sizeOf(glyph_jobs.Miss);
 
     pub fn init() core.BoundedArena.InitError!GlyphCache {
         var mask: atlas.Atlas = try .init(.{ .bytes_per_pixel = 1 });
         errdefer mask.deinit();
         var color: atlas.Atlas = try .init(.{ .bytes_per_pixel = 4 });
         errdefer color.deinit();
-        var arena: core.BoundedArena = try .init(ft.scratch_bytes);
+        var arena: core.BoundedArena = try .init(arena_bytes);
         errdefer arena.deinit();
-        // Can't fail: the arena is exactly this size and page-aligned.
+        // Can't fail: the arena holds exactly these three, the first at its page-aligned start.
         const scratch = arena.alloc(ft.scratch_bytes, .fromByteUnits(64)) catch unreachable;
-        return .{ .pages = .{ mask, color }, .arena = arena, .scratch = scratch };
+        const slots = arena.allocSlice(u64, glyph_jobs.KeySet.slots_len) catch unreachable;
+        const queued = arena.allocSlice(glyph_jobs.Miss, limits.raster_in_flight_max) catch unreachable;
+        return .{
+            .pages = .{ mask, color },
+            .arena = arena,
+            .scratch = scratch,
+            .pending = .init(slots),
+            .queued = queued,
+        };
     }
 
     pub fn deinit(cache: *GlyphCache) void {
@@ -129,7 +161,14 @@ pub const GlyphCache = struct {
         };
         const target = cache.page(which);
         if (target.get(key, epoch)) |placed| return .{ .page = which, .placed = placed };
-        if (!budget.admit()) return null;
+        if (cache.pending.len > 0 and cache.pending.contains(key)) {
+            budget.waiting += 1;
+            return null;
+        }
+        if (!budget.admit()) {
+            cache.queue(faces, request.face, key, budget);
+            return null;
+        }
 
         const image: atlas.Image = if (face.rasterize(request.glyph, request.size_64, bin, cache.scratch)) |bitmap| .{
             .width = bitmap.width,
@@ -141,7 +180,75 @@ pub const GlyphCache = struct {
             log.warn("face {d} glyph {d} at {d}/64 px: {t}; drawn as nothing", .{ request.face, request.glyph, request.size_64, err });
             break :blk .{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = &.{} };
         };
-        return .{ .page = which, .placed = try target.insert(key, image, epoch) };
+        return .{ .page = which, .placed = try target.insertKeeping(key, image, epoch, keepSince(epoch)) };
+    }
+
+    /// A frame's inserts evict nothing the frame before used either (M3 task 7b): while a screen
+    /// is drawn over several frames (deadline, workers), what is drawn of it stays, so each frame
+    /// adds glyphs until the screen is complete or the page is full of it (`AtlasFull`, which
+    /// ends the catching up). Without it, a screen needing more than a page evicts its own glyphs
+    /// in turn and is redrawn forever.
+    fn keepSince(epoch: u32) u32 {
+        assert(epoch > 0);
+        return @max(epoch - 1, 1);
+    }
+
+    /// A miss the budget refused goes to the workers if it allows them and there's room; otherwise
+    /// it stays deferred to the next frame here.
+    fn queue(cache: *GlyphCache, faces: *FaceTable, face: fonts.FaceId, key: atlas.Key, budget: *RasterBudget) void {
+        assert(budget.deferred > 0 and !cache.pending.contains(key));
+        const cap = budget.cap orelse unreachable; // Only a capped budget refuses.
+        if (!cap.workers or cache.pending.len == glyph_jobs.KeySet.capacity) return;
+        assert(cache.queued_len < cache.queued.len); // Queued glyphs are pending, and as many.
+        cache.queued[cache.queued_len] = .{ .key = key, .source = faces.source(face) };
+        cache.queued_len += 1;
+        cache.pending.put(key);
+        budget.deferred -= 1;
+        budget.waiting += 1;
+    }
+
+    /// The misses queued since the last `endQueue`, in the order the frame met them.
+    pub fn queuedMisses(cache: *const GlyphCache) []const glyph_jobs.Miss {
+        return cache.queued[0..cache.queued_len];
+    }
+
+    /// The owner sent the first `sent` queued misses; the rest are forgotten (no longer pending:
+    /// the next frame meets them again).
+    pub fn endQueue(cache: *GlyphCache, sent: u32) void {
+        assert(sent <= cache.queued_len);
+        for (cache.queued[sent..cache.queued_len]) |miss| cache.pending.remove(miss.key);
+        cache.queued_len = 0;
+    }
+
+    pub const Accepted = struct {
+        inserted: u32 = 0,
+        /// Not stored: the page is full of glyphs used in `epoch` (the next frame meets them again).
+        full: u32 = 0,
+        undone: u32 = 0,
+    };
+
+    /// Stores a finished job's glyphs as used in `epoch` (the frame last built), so they evict
+    /// nothing it uses (M3 task 7b). Every glyph of the batch stops being pending.
+    pub fn accept(cache: *GlyphCache, batch: *const glyph_jobs.Batch, epoch: u32) Accepted {
+        assert(batch.len > 0 and batch.len <= limits.raster_batch_glyphs);
+        var accepted: Accepted = .{};
+        for (batch.misses[0..batch.len], batch.results[0..batch.len], 0..) |miss, result, i| {
+            cache.pending.remove(miss.key);
+            if (result.status == .undone) {
+                accepted.undone += 1;
+                continue;
+            }
+            const which: Page = switch (miss.source.format) {
+                .mask => .mask,
+                .rgba => .color,
+            };
+            if (cache.page(which).insert(miss.key, batch.image(@intCast(i)), epoch)) |_| {
+                accepted.inserted += 1;
+            } else |err| switch (err) {
+                error.AtlasFull => accepted.full += 1,
+            }
+        }
+        return accepted;
     }
 
     /// The atlas key's face for vector shapes (`shapes.zig`): above every font's id.
@@ -168,7 +275,7 @@ pub const GlyphCache = struct {
             log.warn("shape {t} at {d}/64 px: {t}; drawn as nothing", .{ request.shape, request.size_64, err });
             break :blk .{ .width = 0, .height = 0, .left = 0, .top = 0, .pixels = &.{} };
         };
-        return try target.insert(key, image, epoch);
+        return try target.insertKeeping(key, image, epoch, keepSince(epoch));
     }
 };
 
@@ -273,4 +380,83 @@ test "GlyphCache: a deferred miss isn't cached, a hit never asks the budget" {
     var next: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0 } };
     try testing.expect((try cache.get(&faces, b, 2, &next)) != null);
     try testing.expectEqual(@as(u64, 2), cache.page(.mask).stats.inserts);
+}
+
+test "GlyphCache: with workers, refused misses are queued once, sent, accepted, then hit" {
+    var set: fonts.FontSet = undefined;
+    try set.init();
+    defer set.deinit();
+    var faces: FaceTable = undefined;
+    try faces.init(&set);
+    defer faces.deinit();
+    var cache: GlyphCache = try .init();
+    defer cache.deinit();
+    const rasterizer = try testing.allocator.create(glyph_jobs.Rasterizer);
+    defer testing.allocator.destroy(rasterizer);
+    try rasterizer.init();
+    defer rasterizer.deinit();
+    const batch = try testing.allocator.create(glyph_jobs.Batch);
+    defer testing.allocator.destroy(batch);
+
+    const face = fonts.FontSet.primaryId(.body, .regular);
+    const request = struct {
+        fn of(glyph: u32) Request {
+            return .{ .face = fonts.FontSet.primaryId(.body, .regular), .glyph = glyph, .size_64 = 16 * 64, .bin = 2 };
+        }
+    }.of;
+    // Frame 1, past its deadline: glyph 36 is rasterised here (rule 2), 37–40 are queued; meeting
+    // 38 again (a repeated letter) leaves it to the workers without queueing it twice.
+    var frame: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0, .workers = true } };
+    try testing.expect((try cache.get(&faces, request(36), 1, &frame)) != null);
+    for (37..41) |glyph| try testing.expect((try cache.get(&faces, request(@intCast(glyph)), 1, &frame)) == null);
+    try testing.expect((try cache.get(&faces, request(38), 1, &frame)) == null);
+    try testing.expectEqual(@as(u32, 0), frame.deferred);
+    try testing.expectEqual(@as(u32, 5), frame.waiting);
+    const queued = cache.queuedMisses();
+    try testing.expectEqual(@as(usize, 4), queued.len);
+    try testing.expectEqual(@as(u16, 40), queued[3].key.glyph);
+    try testing.expectEqual(face, queued[0].source.face);
+
+    // The owner sends 37–39 in one job; 40 had no room and is forgotten.
+    batch.reset();
+    for (queued[0..3]) |miss| batch.add(miss);
+    cache.endQueue(3);
+    try testing.expectEqual(@as(u32, 3), cache.pending.len);
+    for (0..batch.len) |i| rasterizer.rasterize(batch, @intCast(i));
+
+    // Frame 2, before the job is back: 37–39 wait, 40 is a miss again (queued anew).
+    var waiting: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0, .workers = true } };
+    for (37..41) |glyph| try testing.expect((try cache.get(&faces, request(@intCast(glyph)), 2, &waiting)) == null or glyph == 40);
+    try testing.expectEqual(@as(u32, 3), waiting.waiting);
+    cache.endQueue(0);
+
+    const accepted = cache.accept(batch, 2);
+    try testing.expectEqual(@as(u32, 3), accepted.inserted);
+    try testing.expectEqual(@as(u32, 0), cache.pending.len);
+    var warm: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0, .workers = true } };
+    for (37..40) |glyph| try testing.expect((try cache.get(&faces, request(@intCast(glyph)), 3, &warm)) != null);
+    try testing.expectEqual(@as(u32, 0), warm.rasterised + warm.deferred + warm.waiting);
+    try cache.page(.mask).check();
+}
+
+test "GlyphCache: without workers, or with the pending set full, a refused miss stays deferred" {
+    var set: fonts.FontSet = undefined;
+    try set.init();
+    defer set.deinit();
+    var faces: FaceTable = undefined;
+    try faces.init(&set);
+    defer faces.deinit();
+    var cache: GlyphCache = try .init();
+    defer cache.deinit();
+    const face = fonts.FontSet.primaryId(.body, .regular);
+    var alone: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0 } };
+    for (36..40) |glyph| _ = try cache.get(&faces, .{ .face = face, .glyph = @intCast(glyph), .size_64 = 16 * 64, .bin = 0 }, 1, &alone);
+    try testing.expectEqual(@as(u32, 3), alone.deferred);
+    try testing.expectEqual(@as(usize, 0), cache.queuedMisses().len);
+    // Fill the pending set with keys of another size.
+    for (0..glyph_jobs.KeySet.capacity) |i| cache.pending.put(.{ .glyph = @intCast(i), .size_64 = 99 * 64, .face = 0, .bin = 0 });
+    var full: RasterBudget = .{ .cap = .{ .io = testing.io, .deadline_ns = 0, .workers = true } };
+    for (40..44) |glyph| _ = try cache.get(&faces, .{ .face = face, .glyph = @intCast(glyph), .size_64 = 16 * 64, .bin = 0 }, 2, &full);
+    try testing.expectEqual(@as(u32, 3), full.deferred);
+    try testing.expectEqual(@as(u32, 0), full.waiting);
 }

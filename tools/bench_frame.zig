@@ -78,6 +78,10 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         try document.init(io, try cjkSource(arena, cjk_document_glyphs, cjk_paragraph_glyphs), scale);
         defer document.deinit();
         try jump(io, out, gpu, offscreen, &renderer, &document, "CJK document");
+        var with_workers: Scene = undefined;
+        try with_workers.init(io, try cjkSource(arena, cjk_document_glyphs, cjk_paragraph_glyphs), scale);
+        defer with_workers.deinit();
+        try jumpWithWorkers(io, out, gpu, offscreen, &renderer, &with_workers, "CJK document");
         if (try scroll(io, out, gpu, offscreen, &renderer, &document, "CJK document") == .over_budget) outcome = .over_budget;
     }
     return outcome;
@@ -112,6 +116,8 @@ fn cjkSource(arena: std.mem.Allocator, count: usize, paragraph: usize) ![]const 
     return source.items;
 }
 
+const Workers = app.workers_mod.Workers;
+
 /// One document at one scale: fresh caches, laid out at the viewport's width.
 const Scene = struct {
     counting: core.CountingAllocator,
@@ -144,18 +150,31 @@ const Scene = struct {
     /// One frame at `scroll_px`; `capped`: with the app's rasterisation deadline (M3 task 7a).
     /// Returns the frame and how many glyphs the deadline left for later frames.
     fn build(scene: *Scene, io: std.Io, scroll_px: i32, capped: bool) struct { platform.gpu.Frame, u32 } {
+        const frame, const shortfall = scene.buildWith(io, scroll_px, capped, null);
+        return .{ frame, shortfall.glyphs_deferred };
+    }
+
+    /// `build`, with `workers` taking the misses the deadline leaves (M3 task 7b), sent as the
+    /// app's `Session.sendMisses` does.
+    fn buildWith(scene: *Scene, io: std.Io, scroll_px: i32, capped: bool, workers: ?*Workers) struct { platform.gpu.Frame, document_view.Shortfall } {
         var shortfall: document_view.Shortfall = .{};
         const frame = scene.view.buildFrame(&scene.system, &scene.list, .{
             .size = viewport_size,
             .scale = scene.scale,
             .scheme = .light,
             .scroll_64 = scroll_px * 64,
-            .raster_cap = if (capped) .{ .io = io, .deadline_ns = core.trace.nowNs(io) + limits.frame_raster_ns_max } else null,
+            .raster_cap = if (capped) .{ .io = io, .deadline_ns = core.trace.nowNs(io) + limits.frame_raster_ns_max, .workers = workers != null } else null,
         }, &shortfall);
         // A 4K screen of the README or of 4 000 ideographs fits; a ReleaseFast assert wouldn't check it.
         if (shortfall.any()) @panic("bench: the frame didn't fit the atlas or the draw list");
         assert(capped or shortfall.glyphs_deferred == 0);
-        return .{ frame, shortfall.glyphs_deferred };
+        if (workers) |w| {
+            const queued: u32 = @intCast(scene.system.glyphs.queuedMisses().len);
+            const sent = w.sendMisses(&scene.system.glyphs);
+            shortfall.glyphs_waiting -= queued - sent;
+            shortfall.glyphs_deferred += queued - sent;
+        }
+        return .{ frame, shortfall };
     }
 
     /// Glyphs rasterised so far (a deferred miss isn't one).
@@ -187,6 +206,83 @@ fn firstFrame(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu
         frame.instances.len,                       nsToMs(submitted_ns - built_ns),
         upload_bytes / 1024,                       nsToMs(done_ns - submitted_ns),
     });
+}
+
+/// `jump`, with the misses past each frame's deadline rasterised on the workers (M3 task 7b), as
+/// the window draws it: capped frames back to back while the deadline left glyphs here, then one
+/// frame per wake (a raster job back). Also times a parse of the README submitted right after the
+/// first frame sent its jobs, against the same parse on idle workers: workers look at the parse
+/// ring before every glyph (the user's choice), so it should wait one glyph at most.
+fn jumpWithWorkers(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8) !void {
+    const workers = try std.heap.page_allocator.create(Workers);
+    defer std.heap.page_allocator.destroy(workers);
+    try workers.start(io, try platform.sdl.registerWake());
+    defer workers.stop();
+    var generation: document_view.Generation = undefined;
+    try generation.init();
+    defer generation.deinit();
+    const parse_idle = parseOnWorkers(io, workers, &generation, 1);
+    var parse_submitted = false;
+    var parse_loaded: ?ParseTimes = null;
+    const frames_max = 1000;
+    const start_ns = core.trace.nowNs(io);
+    var frame_ns_max: u64 = 0;
+    var frames: u32 = 0;
+    var raster_jobs: u32 = 0;
+    while (frames < frames_max) {
+        const frame_start_ns = core.trace.nowNs(io);
+        const frame, const shortfall = scene.buildWith(io, 0, true, workers);
+        try gpu.drawOffscreen(offscreen, renderer, frame);
+        frame_ns_max = @max(frame_ns_max, core.trace.nowNs(io) - frame_start_ns);
+        try gpu.waitIdle();
+        frames += 1;
+        if (!parse_submitted) {
+            parse_submitted = true;
+            workers.submit(parseJob(io, &generation, 2));
+        }
+        if (shortfall.glyphs_deferred == 0 and shortfall.glyphs_waiting == 0) break;
+        // Catching up, the app drains the queued wakes between frames; otherwise it blocks for one.
+        if (shortfall.glyphs_deferred == 0) _ = try platform.sdl.waitEvent();
+        while (platform.sdl.pollEvent()) |_| {}
+        if (workers.popResult()) |result| parse_loaded = .of(result);
+        const accepted = workers.acceptRasters(&scene.system.glyphs, scene.view.epoch);
+        if (accepted.inserted + accepted.full + accepted.undone > 0) raster_jobs += 1;
+    }
+    assert(frames < frames_max);
+    const done_ns = core.trace.nowNs(io);
+    const parse = parse_loaded orelse parseOnWorkers(io, workers, &generation, 0);
+    try out.print("  {s} {d}×, jump with {d} workers: {d} glyphs in {d} frames ({d} after raster jobs came back), complete after {d:.1} ms; " ++
+        "frame CPU max {d:.2} ms; a README parse meanwhile waited {d:.3} ms for a worker, took {d:.2} ms (idle: {d:.3}, {d:.2})\n", .{
+        label,                       scene.scale,          workers.count,          scene.misses(),          frames, raster_jobs,
+        nsToMs(done_ns - start_ns),  nsToMs(frame_ns_max), nsToMs(parse.wait_ns),  nsToMs(parse.parse_ns),
+        nsToMs(parse_idle.wait_ns),  nsToMs(parse_idle.parse_ns),
+    });
+}
+
+/// A parse job of the README, stamped when submitted.
+fn parseJob(io: std.Io, generation: *document_view.Generation, epoch: u32) app.workers_mod.Job {
+    return .{ .doc = 0, .epoch = epoch, .target = generation, .source = .{ .file = .{ .path = "tests/bench/README.md" } }, .stamp = .{ .origin = .file, .received_ns = core.trace.nowNs(io) } };
+}
+
+/// From a parse result's stamp: submit → a worker takes it, and the read + parse.
+const ParseTimes = struct {
+    wait_ns: u64,
+    parse_ns: u64,
+
+    fn of(result: app.workers_mod.Result) ParseTimes {
+        if (result.err) |err| std.debug.panic("bench: the README didn't parse: {t}", .{err});
+        const stamp = result.stamp;
+        return .{ .wait_ns = stamp.started_ns - stamp.received_ns, .parse_ns = stamp.parsed_ns - stamp.started_ns };
+    }
+};
+
+/// Submits a parse (unless `epoch` is 0: one is in flight already) and waits for its result.
+fn parseOnWorkers(io: std.Io, workers: *Workers, generation: *document_view.Generation, epoch: u32) ParseTimes {
+    if (epoch > 0) workers.submit(parseJob(io, generation, epoch));
+    while (true) {
+        _ = platform.sdl.waitEvent() catch {};
+        if (workers.popResult()) |result| return .of(result);
+    }
 }
 
 /// A jump onto a screen never seen (`G`, a link, a file opened there), as the window draws it: capped

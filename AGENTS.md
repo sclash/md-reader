@@ -27,7 +27,8 @@ boxes (5b), lists (5c), code blocks, alerts and footnotes (5d: clipping by sciss
 theme switching (`:set bg=`), the spec structure tests and the side-by-side pixel review (`zig build gh-compare`) are done; M2 is closed (review, ADR-037).
 M3 in progress: workers + coalescing scheduler, inotify watcher, layout memo + scroll anchoring, and the single-instance
 IPC server with `--daemon`, the Neovim plugin with buffer streaming and cursor sync, and per-version tracing with the
-live benchmarks (ADR-038–043), incremental reparse and the enforced edit-to-photon row (ADR-044–045) are done. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+live benchmarks (ADR-038–043), incremental reparse and the enforced edit-to-photon row (ADR-044–045), the per-frame raster deadline (ADR-046) and
+raster jobs on the workers (ADR-047) are done. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |

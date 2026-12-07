@@ -18,7 +18,8 @@ const CommandLine = @import("frame_state.zig").CommandLine;
 const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const workers_mod = @import("workers.zig");
+/// Public for `zig build bench` (a jump onto an unseen screen with raster jobs on the workers).
+pub const workers_mod = @import("workers.zig");
 const Workers = workers_mod.Workers;
 const cursor_sync = @import("cursor_sync.zig");
 pub const edit_trace = @import("edit_trace.zig");
@@ -365,6 +366,12 @@ const Session = struct {
         }
         if (session.watcher_running) session.watcher.drain(session);
         wake.redraw = session.drainResults(scroll_64);
+        if (session.workers_running) {
+            // Glyphs back from the workers (M3 task 7b), kept as used by the frame shown. Ones that
+            // came back undone or found the page full are met again by the next frame.
+            const accepted = session.workers.acceptRasters(&session.text.glyphs, session.view.epoch);
+            if (accepted.inserted + accepted.full + accepted.undone > 0) wake.redraw = true;
+        }
         if (wake.redraw or wake.cursor) session.followCursor(scroll_64, view_height_px);
         wake.redraw = wake.redraw or scroll_64.* != scroll_before;
         wake.title = !std.meta.eql(notes, session.titleNotes());
@@ -596,6 +603,20 @@ const Session = struct {
         if (print) std.debug.print("{f}\n", .{stamp});
     }
 
+    /// Sends the misses the frame left to the workers (M3 task 7b). What doesn't go (no free job,
+    /// or a page full of this frame's glyphs, where more would only come back full) stays deferred.
+    fn sendMisses(session: *Session, shortfall: *document_view.Shortfall) void {
+        const glyphs = &session.text.glyphs;
+        const queued: u32 = @intCast(glyphs.queuedMisses().len);
+        assert(queued <= shortfall.glyphs_waiting);
+        if (queued == 0) return;
+        assert(session.workers_running); // Only a budget allowing workers queues.
+        var sent: u32 = 0;
+        if (shortfall.glyphs_skipped == 0) sent = session.workers.sendMisses(glyphs) else glyphs.endQueue(0);
+        shortfall.glyphs_waiting -= queued - sent;
+        shortfall.glyphs_deferred += queued - sent;
+    }
+
     /// Builds the frame and checks the AGENTS.md rule: no allocation while building it. The
     /// counting allocator sees the app's allocators; the footprint, the arenas and faces that
     /// frame building can reach without one (`document_view.Footprint`).
@@ -604,6 +625,7 @@ const Session = struct {
         const footprint: document_view.Footprint = .of(&session.text, &session.view);
         var shortfall: document_view.Shortfall = .{};
         const frame = session.view.buildFrame(&session.text, &session.list, viewport, &shortfall);
+        session.sendMisses(&shortfall);
         assert(session.counting.count == allocations);
         assert(std.meta.eql(document_view.Footprint.of(&session.text, &session.view), footprint));
         if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
@@ -814,7 +836,11 @@ fn runWindow(
                 .scale = state.scale,
                 .scheme = state.scheme,
                 .scroll_64 = state.scroll_64,
-                .raster_cap = .{ .io = session.io, .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max },
+                .raster_cap = .{
+                    .io = session.io,
+                    .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
+                    .workers = session.workers_running,
+                },
             });
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
             var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
@@ -823,8 +849,10 @@ fn runWindow(
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
             if (result == .presented) {
-                // Glyphs the deadline left out: draw again without waiting for an event (M3 task 7a).
-                catching_up = session.shortfall.glyphs_deferred > 0;
+                // Glyphs the deadline left out: draw again without waiting for an event (M3 task 7a),
+                // unless the page is full of this screen's glyphs (more frames wouldn't add any).
+                // Glyphs left to the workers redraw on their wake instead (M3 task 7b).
+                catching_up = session.shortfall.glyphs_deferred > 0 and session.shortfall.glyphs_skipped == 0;
                 state.dirty = catching_up;
                 session.notePresented();
                 session.finishStamp(&present, options.trace);

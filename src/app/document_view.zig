@@ -103,6 +103,9 @@ pub const Shortfall = struct {
     /// Glyphs not rasterised yet, left out because the frame's deadline passed: not a limit met
     /// (so not in `any`), the caller draws another frame at once (M3 task 7a).
     glyphs_deferred: u32 = 0,
+    /// Glyphs left out for the workers (queued by this frame, or already on them): the caller
+    /// sends the queue and draws again when their jobs come back (M3 task 7b).
+    glyphs_waiting: u32 = 0,
     /// The draw list ran out of quads (`limits.draw_instances_max`) or of clip segments
     /// (`limits.draw_segments_max`): the rest of the frame is not drawn.
     instances_full: bool = false,
@@ -463,7 +466,10 @@ pub const DocumentView = struct {
         list.reset();
         shortfall.* = .{};
         var budget: text.glyph_cache.RasterBudget = .{ .cap = viewport.raster_cap };
-        defer shortfall.glyphs_deferred = budget.deferred;
+        defer {
+            shortfall.glyphs_deferred = budget.deferred;
+            shortfall.glyphs_waiting = budget.waiting;
+        }
         const target: render.text_draw.Target = .{
             .list = list,
             .glyphs = &system.glyphs,

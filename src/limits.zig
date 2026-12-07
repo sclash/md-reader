@@ -67,6 +67,19 @@ pub const atlas_dirty_rects_max: u32 = glyph_atlas_px / 4;
 /// the user's choice). The rest are drawn by the frames right after it; ≈ 2 ms leaves the frame's
 /// other work (build + submit, p99 ≈ 0.5–1 ms at 4K) within the 4 ms frame budget (AGENTS.md).
 pub const frame_raster_ns_max: u64 = 2 * std.time.ns_per_ms;
+/// Glyphs one raster job takes to a worker (M3 task 7b): ≈ 0.5 ms of 16 px CJK (≈ 15 µs each),
+/// so a screen's misses spread over every worker. A parse never waits for a whole job: workers
+/// look at the parse ring before every glyph.
+pub const raster_batch_glyphs: u32 = 32;
+/// Raster jobs in flight at once: a fixed pool, and the raster rings hold all of it. 64 × 32 =
+/// 2 048 glyphs, about one 1080p screen of distinct CJK ideographs.
+pub const raster_batches: u32 = 64;
+/// Bitmap bytes one raster job brings back: 2 KiB a glyph (a 32 px ideograph ≈ 1.1 KiB; a 40 px
+/// colour emoji, 6.4 KiB, fits beside smaller ones). A glyph that doesn't fit goes back undone
+/// and is met again by the next frame. 64 × 64 KiB = 4 MiB, reserved, committed on touch.
+pub const raster_batch_bytes: u32 = raster_batch_glyphs * 2 * 1024;
+/// Glyphs queued for or rasterising on the workers.
+pub const raster_in_flight_max: u32 = raster_batch_glyphs * raster_batches;
 /// Glyphs one atlas indexes. A 16 px Latin glyph takes ≈ 11×18 px with its gutter, so a full R8
 /// atlas holds ≈ 21 k of them; 32 k leaves room for small glyphs (punctuation, sub/superscripts).
 pub const glyph_atlas_entries: u32 = 32_768;
@@ -168,6 +181,11 @@ comptime {
     // result: neither ring can fill, so a full ring is an invariant violation, not a shed case.
     std.debug.assert(docs_max <= job_ring_capacity and docs_max <= result_ring_capacity);
     std.debug.assert(workers_max >= 1);
+    // Raster jobs are pool indices (u8) and their rings hold the whole pool, so a push never fails.
+    std.debug.assert(std.math.isPowerOfTwo(raster_batches) and raster_batches <= 256);
+    // Every glyph of a job can take its largest common size (a 40 px colour emoji at 6.4 KiB
+    // needs the room of 3 or 4 smaller ones; it's handed back undone if they took it).
+    std.debug.assert(raster_batch_bytes >= raster_batch_glyphs * 1024);
     // inotify(7): a read buffer must hold one event with the longest name (NAME_MAX = 255).
     std.debug.assert(watcher_read_bytes >= 16 + 256);
     std.debug.assert(parse_arena_retain_bytes <= parse_arena_bytes);

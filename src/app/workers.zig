@@ -1,6 +1,13 @@
-//! The worker threads (DESIGN §2): a fixed set, started once, that run parse jobs off the UI
-//! thread. UI → workers: one shared MPMC job ring plus a futex word (`posted`) the idle workers
-//! sleep on. Workers → UI: one MPSC result ring plus an SDL wake event (`sdl.Waker`).
+//! The worker threads (DESIGN §2): a fixed set, started once, that run parse jobs and glyph
+//! raster jobs off the UI thread. UI → workers: two shared MPMC rings (parse jobs, raster jobs)
+//! plus a futex word (`posted`) the idle workers sleep on. Workers → UI: two MPSC rings (parse
+//! results, finished raster jobs) plus an SDL wake event (`sdl.Waker`).
+//!
+//! Raster jobs (M3 task 7b, the user's choices): every worker takes them, and a parse never waits
+//! behind one: a worker looks at the parse ring before each glyph (a pop on an empty ring is a few
+//! ns beside a ≈ 15 µs glyph), so a parse waits at most one glyph's raster. A raster job is a
+//! `text.glyph_jobs.Batch` from a fixed pool of `limits.raster_batches`; its index travels on the
+//! rings, which hold the whole pool. Each worker has its own FreeType (`Rasterizer`).
 //!
 //! Which job runs when is the scheduler's business (`scheduler.zig`); a worker only executes.
 //! A job owns its target generation from `submit` until the UI pops its result.
@@ -16,6 +23,8 @@ const document_view = @import("document_view.zig");
 const scheduler = @import("scheduler.zig");
 const incoming_mod = @import("incoming.zig");
 const edit_trace = @import("edit_trace.zig");
+const text = @import("text");
+const glyph_jobs = text.glyph_jobs;
 
 const Generation = document_view.Generation;
 const assert = std.debug.assert;
@@ -83,10 +92,20 @@ pub const Workers = struct {
     stopping: std.atomic.Value(bool),
     /// One per worker: cmark's tree for the parse that worker runs.
     parse_arenas: [limits.workers_max]core.BoundedArena,
+    /// One per worker: its FreeType for raster jobs.
+    rasterizers: [limits.workers_max]glyph_jobs.Rasterizer,
     threads: [limits.workers_max]std.Thread,
     count: u32,
+    raster_jobs: core.ring.MpmcRing(u8, limits.raster_batches),
+    raster_done: core.ring.MpscRing(u8, limits.raster_batches),
+    /// The batches' memory (≈ 4 MiB reserved, committed on touch).
+    batch_arena: core.BoundedArena,
+    batches: []glyph_jobs.Batch,
+    /// UI thread only: batches not on a ring or a worker.
+    free: [limits.raster_batches]u8,
+    free_len: u32,
 
-    pub const StartError = core.BoundedArena.InitError || std.Thread.SpawnError;
+    pub const StartError = core.BoundedArena.InitError || std.Thread.SpawnError || glyph_jobs.Rasterizer.InitError;
 
     /// Starts min(`limits.workers_max`, cores − 1) workers, at least 1, in place (the threads
     /// point at `workers`: it must not move). cmark's extensions must be registered already.
@@ -101,16 +120,34 @@ pub const Workers = struct {
             .posted = .init(0),
             .stopping = .init(false),
             .parse_arenas = undefined,
+            .rasterizers = undefined,
             .threads = undefined,
             .count = 0,
+            .raster_jobs = undefined,
+            .raster_done = undefined,
+            .batch_arena = try .init(limits.raster_batches * @sizeOf(glyph_jobs.Batch)),
+            .batches = undefined,
+            .free = undefined,
+            .free_len = limits.raster_batches,
         };
+        // Can't fail: the arena is exactly this size. (No errdefer: nothing fails before the
+        // `errdefer workers.stop()` below, which frees it.)
+        workers.batches = workers.batch_arena.allocSlice(glyph_jobs.Batch, limits.raster_batches) catch unreachable;
+        for (&workers.free, 0..) |*free, index| free.* = @intCast(index);
         workers.jobs.init();
         workers.results.init();
+        workers.raster_jobs.init();
+        workers.raster_done.init();
         errdefer workers.stop();
         while (workers.count < count) {
             const index = workers.count;
             workers.parse_arenas[index] = try .init(limits.parse_arena_bytes);
+            workers.rasterizers[index].init() catch |err| {
+                workers.parse_arenas[index].deinit();
+                return err;
+            };
             workers.threads[index] = std.Thread.spawn(.{}, loop, .{ workers, index }) catch |err| {
+                workers.rasterizers[index].deinit();
                 workers.parse_arenas[index].deinit();
                 return err;
             };
@@ -125,11 +162,13 @@ pub const Workers = struct {
         workers.stopping.store(true, .release);
         _ = workers.posted.fetchAdd(1, .release);
         workers.io.futexWake(u32, &workers.posted.raw, std.math.maxInt(u32));
-        for (workers.threads[0..workers.count], workers.parse_arenas[0..workers.count]) |thread, *arena| {
+        for (workers.threads[0..workers.count], workers.parse_arenas[0..workers.count], workers.rasterizers[0..workers.count]) |thread, *arena, *rasterizer| {
             thread.join();
             arena.deinit();
+            rasterizer.deinit();
         }
         workers.count = 0;
+        workers.batch_arena.deinit();
     }
 
     /// UI thread. The scheduler allows ≤ 1 job per document, so the ring has room (`limits.zig`).
@@ -147,16 +186,77 @@ pub const Workers = struct {
         return workers.results.pop();
     }
 
+    /// UI thread: sends the misses `cache` queued (`GlyphCache.queuedMisses`) in raster jobs while
+    /// free batches last, nearest first (the frame's order); the rest are forgotten, and the next
+    /// frame meets them again. Returns how many were sent.
+    pub fn sendMisses(workers: *Workers, cache: *text.GlyphCache) u32 {
+        assert(workers.count > 0);
+        const misses = cache.queuedMisses();
+        var sent: u32 = 0;
+        var jobs: u32 = 0;
+        while (sent < misses.len and workers.free_len > 0) {
+            workers.free_len -= 1;
+            const index = workers.free[workers.free_len];
+            const batch = &workers.batches[index];
+            batch.reset();
+            while (sent < misses.len and !batch.full()) : (sent += 1) batch.add(misses[sent]);
+            const pushed = workers.raster_jobs.push(index); // The ring holds the whole pool.
+            assert(pushed);
+            jobs += 1;
+        }
+        cache.endQueue(sent);
+        if (jobs > 0) {
+            _ = workers.posted.fetchAdd(1, .release); // After the pushes, as in `submit`.
+            workers.io.futexWake(u32, &workers.posted.raw, jobs);
+        }
+        return sent;
+    }
+
+    /// UI thread: stores the glyphs of every finished raster job in `cache`, as used in `epoch`
+    /// (the frame last built: nothing it shows is evicted), and frees the jobs.
+    pub fn acceptRasters(workers: *Workers, cache: *text.GlyphCache, epoch: u32) text.GlyphCache.Accepted {
+        var total: text.GlyphCache.Accepted = .{};
+        while (workers.raster_done.pop()) |index| {
+            const accepted = cache.accept(&workers.batches[index], epoch);
+            total.inserted += accepted.inserted;
+            total.full += accepted.full;
+            total.undone += accepted.undone;
+            assert(workers.free_len < limits.raster_batches);
+            workers.free[workers.free_len] = index;
+            workers.free_len += 1;
+        }
+        return total;
+    }
+
     fn loop(workers: *Workers, index: u32) void {
         const parse_arena = &workers.parse_arenas[index];
         while (true) {
-            // Read the word before looking at the ring: a submit after the look changes it, and
+            // Read the word before looking at the rings: a submit after the look changes it, and
             // the futex wait below then returns at once instead of sleeping through the job.
             const seen = workers.posted.load(.acquire);
-            while (workers.jobs.pop()) |job| workers.run(job, parse_arena);
+            while (true) {
+                if (workers.jobs.pop()) |job| {
+                    workers.run(job, parse_arena);
+                } else if (workers.raster_jobs.pop()) |batch| {
+                    workers.rasterBatch(index, batch, parse_arena);
+                } else break;
+            }
             if (workers.stopping.load(.acquire)) return;
             workers.io.futexWaitUncancelable(u32, &workers.posted.raw, seen);
         }
+    }
+
+    fn rasterBatch(workers: *Workers, index: u32, batch_index: u8, parse_arena: *core.BoundedArena) void {
+        const batch = &workers.batches[batch_index];
+        assert(batch.len > 0);
+        for (0..batch.len) |i| {
+            // A parse never waits behind a raster job (the user's choice): look before each glyph.
+            while (workers.jobs.pop()) |job| workers.run(job, parse_arena);
+            workers.rasterizers[index].rasterize(batch, @intCast(i));
+        }
+        const pushed = workers.raster_done.push(batch_index); // The ring holds the whole pool.
+        assert(pushed);
+        workers.waker.wake();
     }
 
     fn run(workers: *Workers, job: Job, parse_arena: *core.BoundedArena) void {
@@ -302,4 +402,45 @@ test "a buffer job parses its slot's newest text; a file equal to the buffer, or
     try testing.expectEqual(@as(?Result.Skip, .buffer_released), released.skipped);
     try testing.expectEqual(@as(?Generation.LoadError, null), released.err);
     try testing.expect(!generation.filled);
+}
+
+test "raster jobs: a frame's queued misses come back rasterised and are hits afterwards" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    const fonts = @import("fonts");
+    var set: fonts.FontSet = undefined;
+    try set.init();
+    defer set.deinit();
+    var faces: text.FaceTable = undefined;
+    try faces.init(&set);
+    defer faces.deinit();
+    var cache: text.GlyphCache = try .init();
+    defer cache.deinit();
+    const workers = try testing.allocator.create(Workers);
+    defer testing.allocator.destroy(workers);
+    try workers.start(io, try platform.sdl.registerWake());
+    defer workers.stop();
+
+    // More misses than one job holds, so they spread over several jobs (and workers).
+    const face = fonts.FontSet.primaryId(.body, .regular);
+    const glyphs = 3 * limits.raster_batch_glyphs + 5;
+    var frame: text.glyph_cache.RasterBudget = .{ .cap = .{ .io = io, .deadline_ns = 0, .workers = true } };
+    for (0..glyphs) |i| _ = try cache.get(&faces, .{ .face = face, .glyph = @intCast(3 + i), .size_64 = 20 * 64, .bin = 0 }, 1, &frame);
+    try testing.expectEqual(@as(u32, glyphs - 1), frame.waiting); // The first was drawn here (rule 2).
+    try testing.expectEqual(@as(u32, glyphs - 1), workers.sendMisses(&cache));
+    try testing.expectEqual(@as(u32, limits.raster_batches - 4), workers.free_len);
+
+    var accepted: text.GlyphCache.Accepted = .{};
+    while (accepted.inserted < glyphs - 1) {
+        _ = try platform.sdl.waitEvent();
+        const more = workers.acceptRasters(&cache, 1);
+        accepted.inserted += more.inserted;
+        try testing.expectEqual(@as(u32, 0), more.full + more.undone);
+    }
+    try testing.expectEqual(@as(u32, limits.raster_batches), workers.free_len);
+    try testing.expectEqual(@as(u32, 0), cache.pending.len);
+    var next: text.glyph_cache.RasterBudget = .{ .cap = .{ .io = io, .deadline_ns = 0, .workers = true } };
+    for (0..glyphs) |i| try testing.expect((try cache.get(&faces, .{ .face = face, .glyph = @intCast(3 + i), .size_64 = 20 * 64, .bin = 0 }, 2, &next)) != null);
+    try testing.expectEqual(@as(u32, 0), next.rasterised + next.deferred + next.waiting);
 }
