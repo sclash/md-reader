@@ -31,6 +31,7 @@ const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
 const fragments = @import("fragments.zig");
 const marker = @import("marker.zig");
+const hints = @import("hints.zig");
 const table = @import("table.zig");
 
 const assert = std.debug.assert;
@@ -175,6 +176,11 @@ pub const Laid = struct {
     height_64: i32,
     from: Counts,
     to: Counts,
+    /// The IR's link and run counts before this block (`ir.TopMark`) when it was laid out: its
+    /// fragments' keys hold IR link and run indices (`Fragment.key`), which a copy into a
+    /// document edited above it moves by the difference, as it moves `Box.block`.
+    links_base: u32 = 0,
+    runs_base: u32 = 0,
 };
 
 /// How much of each layout array is used: the document's running totals, and the marks a block's
@@ -290,6 +296,8 @@ pub const Document = struct {
     /// a table's columns are cut to fit it, a code line wraps at it. The view reports them (a
     /// limit is never silent; M2 review).
     too_wide_count: u32 = 0,
+    /// The hint labels' letters at this layout's scale (M4 task 3, `hints.zig`).
+    hint_letters: hints.Letters = .{},
 
     pub const InitError = core.BoundedArena.InitError || error{ArenaCapacity};
     pub const LayoutError = error{ ShapeFailed, TooManyGlyphs, DocumentTooTall };
@@ -409,6 +417,10 @@ pub const Document = struct {
             return error.TooManyGlyphs;
         }
         if (doc.blocks.len == 0) return;
+        document.hint_letters = hints.layoutLetters(pipeline, &document.lines_scratch, .init(scale), .forScale(scale)) catch |err| switch (err) {
+            error.ParagraphTooTall => return error.DocumentTooTall, // One 11 px line: never, at any scale.
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
         const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale) p else null) else null;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
@@ -432,12 +444,14 @@ pub const Document = struct {
             const mark = document.counts;
             const key = doc.blocks.items(.key)[child];
             const hit: ?u32 = if (reuse) |p| p.findLaid(key, document.laid_count) else null;
+            const top_mark = doc.tops.items[document.laid_count];
+            assert(top_mark.block == child);
             var laid: Laid = undefined;
             if (hit) |index| {
-                laid = try document.copyLaid(reuse.?, reuse.?.laid[index], child, doc.subtreeEnd(child));
+                laid = try document.copyLaid(reuse.?, reuse.?.laid[index], child, doc.subtreeEnd(child), top_mark);
             } else {
                 const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
-                laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts };
+                laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts, .links_base = top_mark.links, .runs_base = top_mark.runs };
             }
             if (top_64 + laid.height_64 > ctx.height_max_64) {
                 document.counts = mark;
@@ -495,7 +509,7 @@ pub const Document = struct {
     /// into the IR: `Box.block`) move by where its slices now start. Returns its `Laid`, at
     /// `top_64` 0. A copy needs what a fresh layout would (the same source bytes), but the glyph
     /// bounds are estimates, so they are checked like a fresh layout's.
-    fn copyLaid(document: *Document, previous: *const Document, old: Laid, block: u32, block_end: u32) LayoutError!Laid {
+    fn copyLaid(document: *Document, previous: *const Document, old: Laid, block: u32, block_end: u32, top_mark: ir.TopMark) LayoutError!Laid {
         const length = old.to.minus(old.from);
         const start = document.counts;
         const end = start.plus(length);
@@ -515,7 +529,8 @@ pub const Document = struct {
         @memcpy(document.glyphs[start.glyphs..end.glyphs], previous.glyphs[old.from.glyphs..old.to.glyphs]);
         @memcpy(document.runs[start.runs..end.runs], previous.runs[old.from.runs..old.to.runs]);
         @memcpy(document.lines[start.lines..end.lines], previous.lines[old.from.lines..old.to.lines]);
-        @memcpy(document.fragments[start.fragments..end.fragments], previous.fragments[old.from.fragments..old.to.fragments]);
+        const fragments_copied = document.fragments[start.fragments..end.fragments];
+        @memcpy(fragments_copied, previous.fragments[old.from.fragments..old.to.fragments]);
         @memcpy(document.clips[start.clips..end.clips], previous.clips[old.from.clips..old.to.clips]);
         @memcpy(document.chars[start.chars..end.chars], previous.chars[old.from.chars..old.to.chars]);
         // Wrapping adds: a slice may now start before or after where it was.
@@ -530,6 +545,7 @@ pub const Document = struct {
         for (rects) |*rect| {
             if (rect.clip != Text.no_clip) rect.clip +%= clip_shift;
         }
+        rebaseKeys(fragments_copied, top_mark.links -% old.links_base, top_mark.runs -% old.runs_base);
         for (texts) |*t| {
             t.glyph_start +%= start.glyphs -% old.from.glyphs;
             t.glyph_end +%= start.glyphs -% old.from.glyphs;
@@ -544,7 +560,20 @@ pub const Document = struct {
             if (t.clip != Text.no_clip) t.clip +%= clip_shift;
         }
         document.counts = end;
-        return .{ .block = block, .key = old.key, .top_64 = 0, .height_64 = old.height_64, .from = start, .to = end };
+        return .{ .block = block, .key = old.key, .top_64 = 0, .height_64 = old.height_64, .from = start, .to = end, .links_base = top_mark.links, .runs_base = top_mark.runs };
+    }
+
+    /// Moves copied fragments' keys by where the block's links and runs now start in the IR: a
+    /// link's key is its IR link, a footnote reference's its IR run; a back-link's is its number.
+    fn rebaseKeys(copied: []Fragment, link_shift: u32, run_shift: u32) void {
+        const footnote_bit = inline_.Info.footnote_key_bit;
+        for (copied) |*fragment| {
+            if (fragment.key == ir.none or fragment.key & inline_.Info.backlink_key_bit != 0) continue;
+            if (fragment.key & footnote_bit != 0) {
+                fragment.key = footnote_bit | ((fragment.key & ~footnote_bit) +% run_shift);
+                assert(fragment.key & inline_.Info.backlink_key_bit == 0);
+            } else fragment.key +%= link_shift;
+        }
     }
 
     /// Appends a text fragment; `Sizes.texts` bounds them (a miscount is a bug, never input).
@@ -1611,7 +1640,8 @@ const alert_title_bytes_max = 9;
 /// Every bound `init` reserves, from one pass over the IR.
 const Sizes = struct {
     blocks: u32,
-    /// Bytes of all leaf blocks' assembled text, and of the longest one (≥ 1).
+    /// Bytes of all leaf blocks' assembled text, and of the longest one (at least the hint
+    /// letters', which every layout shapes: `hints.layoutLetters`).
     bytes: u64,
     longest: u32,
     /// Bytes of the runs with inline boxes or decorations (`inline_.decoratedBytesMax`).
@@ -1628,7 +1658,7 @@ const Sizes = struct {
     texts: u32,
 
     fn of(doc: *const ir.Doc) Sizes {
-        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = 1, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)) };
+        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = hints.letters_text.len, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)) };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
             if (block.kind == .code) sizes.clips += 1;

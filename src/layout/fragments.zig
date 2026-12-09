@@ -32,6 +32,9 @@ pub const Fragment = struct {
     kind: Kind,
     /// The span the element starts in (its document order).
     element: u32,
+    /// `sup`, `a`: the link key its spans share (`inline_.Info.link`: an IR link, a footnote
+    /// reference or a back-link): what a hint on it activates (M4 task 3). Else `ir.none`.
+    key: u32 = ir.none,
     x_64: i32,
     y_64: i32,
     width_64: i32,
@@ -196,6 +199,7 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
     out.fragments[out.fragment_count.*] = .{
         .kind = kind,
         .element = elementStart(ctx, kind, first.span, starts),
+        .key = if (kind == .sup or kind == .link) info.link else ir.none,
         .x_64 = left_64,
         .y_64 = vertical.top_64,
         .width_64 = right_64 - left_64,

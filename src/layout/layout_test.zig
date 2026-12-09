@@ -431,3 +431,62 @@ test "a layout reusing the previous one's unchanged blocks equals a fresh layout
         }
     }
 }
+
+test "hints: the targets in view, in document order, and where their jumps land" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init(
+        \\# Intro
+        \\
+        \\See [docs](https://example.com) and [the end](#The-End) and a note[^n].
+        \\
+        \\```zig
+        \\const x = 1;
+        \\```
+        \\
+        \\## The End
+        \\
+        \\[^n]: A note.
+        \\
+    );
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    const hints = layout.hints;
+    var out: [limits.hint_targets_max]hints.Target = undefined;
+    const all = hints.collect(&document, &parsed.doc, .{ .top_64 = 0, .bottom_64 = document.height_64 }, &out);
+    try testing.expect(all.complete);
+    const found = out[0..all.count];
+    const kinds = [_]hints.Kind{ .link, .link, .footnote_ref, .code, .backlink };
+    try testing.expectEqual(kinds.len, found.len);
+    for (kinds, found) |kind, target| try testing.expectEqual(kind, target.kind);
+    try testing.expectEqualStrings("https://example.com", parsed.doc.linkHref(found[0].index));
+    try testing.expectEqualStrings("#The-End", parsed.doc.linkHref(found[1].index));
+    try testing.expect(found[0].y_64 == found[1].y_64 and found[0].x_64 < found[1].x_64);
+    try testing.expect(found[3].right);
+    try testing.expectEqual(@as(u32, 1), found[4].number);
+    // `#The-End` finds `the-end` ignoring case; the back-link goes to the reference's line.
+    const heading_top = hints.anchorTop(&document, &parsed.doc, "The-End").?;
+    try testing.expect(heading_top > found[3].y_64);
+    try testing.expectEqual(heading_top, hints.anchorTop(&document, &parsed.doc, "the-end").?);
+    try testing.expect(hints.anchorTop(&document, &parsed.doc, "nowhere") == null);
+    try testing.expectEqual(found[2].y_64, hints.referenceTop(&document, &parsed.doc, found[4].index, 1).?);
+    try testing.expect(hints.referenceTop(&document, &parsed.doc, found[4].index, 2) == null);
+    const footnote_block = parsed.doc.footnote_defs.items(.block)[found[4].index];
+    try testing.expect(hints.blockTop(&document, footnote_block).? > heading_top);
+    // A view of the first line alone holds the heading: no targets.
+    const top_only = hints.collect(&document, &parsed.doc, .{ .top_64 = 0, .bottom_64 = 10 * 64 }, &out);
+    try testing.expectEqual(@as(u32, 0), top_only.count);
+    // A full `out` keeps the first targets and says so.
+    const two = hints.collect(&document, &parsed.doc, .{ .top_64 = 0, .bottom_64 = document.height_64 }, out[0..2]);
+    try testing.expect(!two.complete and two.count == 2);
+    // The letters: shaped, bold, 11 px, every one with an advance.
+    const letters = &document.hint_letters;
+    try testing.expectEqual(@as(u32, 11 * 64), letters.size_64);
+    for (letters.advances_64) |advance_64| try testing.expect(advance_64 >= 2 * 64 and advance_64 < 12 * 64);
+    try testing.expect(letters.width64("fj") == letters.advances_64[0] + letters.advances_64[1]);
+}

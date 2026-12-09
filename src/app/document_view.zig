@@ -96,6 +96,8 @@ pub const Viewport = struct {
     raster_cap: ?text.glyph_cache.RasterBudget.Cap = null,
     /// Search matches to paint (M4 task 2b): slices of the app's `search.Results`.
     highlights: render.block_draw.Highlights = .{},
+    /// Hint labels to draw over the page (M4 task 3a): slices of the app's `hints.Hints`.
+    hints: render.hint_draw.Overlay = .{},
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
@@ -490,6 +492,7 @@ pub const DocumentView = struct {
         // prefetches of lead, where the workers need ≈ 10 ms.
         var shifted = viewport;
         shifted.highlights = .{}; // Glyphs only: nothing of this pass is drawn.
+        shifted.hints = .{};
         shifted.size.height_px = @max(viewport.size.height_px / 2, 1);
         const height_64: i32 = @intCast(@as(u64, viewport.size.height_px) * 64);
         const band_64: i32 = @intCast(@as(u64, shifted.size.height_px) * 64);
@@ -526,7 +529,14 @@ pub const DocumentView = struct {
         };
         const colors = paletteOf(viewport.scheme);
         const origin_y_64 = view.page.padding_64 - viewport.scroll_64;
-        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, &view.shown().document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights) catch blk: {
+        const document = &view.shown().document;
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights) catch blk: {
+            shortfall.segments_full = list.segments_dropped > 0;
+            shortfall.instances_full = !shortfall.segments_full;
+            break :blk 0;
+        };
+        // Over everything: the labels' glyphs come after the page's, in the same frame budget.
+        shortfall.glyphs_skipped += render.hint_draw.draw(target, viewport.hints, &document.hint_letters, scale, view.page.content_x_64, origin_y_64) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;

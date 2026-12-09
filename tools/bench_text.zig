@@ -10,6 +10,7 @@ const core = @import("core");
 const text = @import("text");
 const fonts = @import("fonts");
 const layout = @import("layout");
+const md = @import("md");
 const app = @import("app");
 const limits = @import("limits");
 
@@ -135,6 +136,24 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
             perByte(search_ns, shown.counts.chars), shown.counts.chars, found.count, if (search.pattern.ignore_case) ", case folded" else ", exact",
         }));
     }
+    // M4 task 3a: `layout.hints.collect` on the densest 4K screen (2160 px at 1×) of the README,
+    // as each `f` runs it (estimate: 10–30 µs).
+    const targets = try arena.alloc(layout.hints.Target, limits.hint_targets_max);
+    var densest: Hints = .{ .document = shown, .doc = &view.shown().doc, .view = .{ .top_64 = 0, .bottom_64 = 2160 * 64 }, .out = targets };
+    var densest_count: u32 = 0;
+    var top_64: i32 = 0;
+    while (top_64 < shown.height_64) : (top_64 += 540 * 64) {
+        const candidate: Hints = .{ .document = shown, .doc = densest.doc, .view = .{ .top_64 = top_64, .bottom_64 = top_64 + 2160 * 64 }, .out = targets };
+        const count = (try candidate.run()).count;
+        if (count > densest_count) {
+            densest = candidate;
+            densest_count = count;
+        }
+    }
+    const hints_ns = try median(io, &densest);
+    try row(out, "hint targets, densest 4K screen (1×)", ms(hints_ns), "ms", try note(arena, "{d} targets, {d:.0} ns each", .{
+        densest_count, @as(f64, @floatFromInt(hints_ns)) / @as(f64, @floatFromInt(@max(densest_count, 1))),
+    }));
     var spaces: Spaces = try .init(arena, &system);
     const spaces_ns = try median(io, &spaces);
     try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
@@ -148,6 +167,17 @@ const Search = struct {
 
     fn run(search: *const Search) !layout.search.Found {
         return layout.search.findAll(search.document, &search.pattern, search.out);
+    }
+};
+
+const Hints = struct {
+    document: *const layout.Document,
+    doc: *const md.ir.Doc,
+    view: layout.hints.View,
+    out: []layout.hints.Target,
+
+    fn run(hints: *const Hints) error{}!layout.hints.Collected {
+        return layout.hints.collect(hints.document, hints.doc, hints.view, hints.out);
     }
 };
 

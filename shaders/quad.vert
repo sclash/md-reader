@@ -35,7 +35,7 @@ void main() {
     // A rect's quad reaches 1 px past its edges, so the anti-aliased fringe of a fractional edge
     // (a circle bullet's ring, a checkbox at 1.25×) is drawn: the rasteriser only shades pixels
     // whose centre is inside the quad. Whole-pixel edges give the pad zero coverage.
-    float pad_px = in_kind == 0u ? 1.0 : 0.0;
+    float pad_px = (in_kind == 0u || in_kind == 3u) ? 1.0 : 0.0; // rects and gradients
     vec2 extent_px = in_rect_px.zw + 2.0 * pad_px;
     vec2 position_px = in_rect_px.xy - pad_px + corner * extent_px;
     // SDL_GPU's NDC has y up: the window's top edge is +1.

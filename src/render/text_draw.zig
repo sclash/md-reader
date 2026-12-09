@@ -84,7 +84,7 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
                 if (placed.x_64 < lo_64 or placed.x_64 > hi_64) continue;
                 // A binary search per glyph, only in a paragraph with matches on screen.
                 const marked_glyph = marked.matches.len > 0 and layout.search.covers(marked.matches, placed.cluster);
-                drawGlyph(target, run, placed, x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), if (marked_glyph) marked.color else color) catch |err| switch (err) {
+                drawGlyph(target, .{ .face = run.face, .size_64 = run.size_64, .fallback = run.fallback }, placed.id, x_64 + placed.x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), if (marked_glyph) marked.color else color) catch |err| switch (err) {
                     error.AtlasFull => skipped += 1,
                     error.DrawListFull => return error.DrawListFull,
                 };
@@ -118,17 +118,26 @@ fn visibleRange(glyphs: []const lines.Glyph, lo_64: i64, hi_64: i64) struct { st
     return .{ .start = start, .end = end };
 }
 
-fn drawGlyph(target: Target, run: lines.Run, placed: lines.Glyph, x_64: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {
+/// The face and size a glyph is drawn in (a run's; hint labels' letters).
+pub const Font = struct {
+    face: @FieldType(lines.Run, "face"),
+    size_64: u32,
+    fallback: bool,
+};
+
+/// Draws glyph `id` of `font` with its pen at `pen_x_64` (the target's 1/64 px, snapped to the
+/// target's bins here) on the baseline `baseline_px`.
+pub fn drawGlyph(target: Target, font: Font, id: u32, pen_x_64: i32, baseline_px: i32, color: draw_list.Rgba8) (text.Atlas.InsertError || Error)!void {
     // A fallback face isn't subpixel-positioned in Chrome, and Skia rounds such a glyph's origin to a
     // whole pixel (ADR-033).
-    const bin_64: i32 = if (target.subpixel and !run.fallback) 16 else 64;
-    const snapped_64 = @divFloor(x_64 + placed.x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
+    const bin_64: i32 = if (target.subpixel and !font.fallback) 16 else 64;
+    const snapped_64 = @divFloor(pen_x_64 + @divFloor(bin_64, 2), bin_64) * bin_64;
     const bin: text.ft.Bin = @intCast(@mod(snapped_64, 64) >> 4);
     assert(target.subpixel or bin == 0);
     const glyph = try target.glyphs.get(target.faces, .{
-        .face = run.face,
-        .glyph = placed.id,
-        .size_64 = run.size_64,
+        .face = font.face,
+        .glyph = id,
+        .size_64 = font.size_64,
         .bin = bin,
     }, target.epoch, target.raster) orelse return;
     const bitmap = glyph.placed;

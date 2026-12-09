@@ -3,9 +3,11 @@
 //! overrides of ADR-025. Pure data plane: no I/O, no policy.
 pub const theme = @import("theme.zig");
 pub const metrics = @import("metrics.zig");
+pub const hint = @import("hint.zig");
 
 test {
     _ = theme;
     _ = metrics;
+    _ = hint;
     _ = @import("pinned_css.zig");
 }

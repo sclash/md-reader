@@ -28,6 +28,14 @@ pub const vim_count_max: u32 = 99_999;
 /// as a search fills it. "e" in the 49 KB README is ≈ 4 500 matches, in 200 KB ≈ 18 000. Past it
 /// the title says "65536+ matches" and the matches after it aren't highlighted or reached by `n`.
 pub const search_matches_max: u32 = 65_536;
+/// Hint targets labelled at once (M4 task 3, `f`/`F`/`yf`): the visible links, footnote refs,
+/// back-links and code blocks. A 4K screen at 1× holds ≈ 90 body lines; a link-dense README
+/// (a table of contents) has ≈ 5 links per line, ≈ 450. Past it, the targets after the limit get
+/// no label and the title says so. 1 024 labels of the 17-letter alphabet are ≤ 3 keys long.
+pub const hint_targets_max: u32 = 1024;
+/// Bytes one yank puts on the clipboard (a code block, a link; task 4's selections): a
+/// document's size, so any code block fits. Reserved, touched only as far as a yank fills it.
+pub const clipboard_bytes_max: u32 = doc_bytes_max;
 /// `:set zoom=` and `C-+`/`C--` stay within this range (a factor on the display scale).
 pub const zoom_min: f32 = 0.5;
 pub const zoom_max: f32 = 3;

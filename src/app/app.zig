@@ -26,6 +26,8 @@ const navigate = @import("navigate.zig");
 const search_mod = @import("search.zig");
 /// The layout's search (`Session.layout` is a method: the module needs a name of its own here).
 const layout_search = @import("layout").search;
+const hints_mod = @import("hints.zig");
+const layout_hints = @import("layout").hints;
 /// Public for `zig build bench` (a paced scroll with prefetch).
 pub const prefetch_mod = @import("prefetch.zig");
 const Prefetch = prefetch_mod.Prefetch;
@@ -259,6 +261,15 @@ const Session = struct {
     /// The shown layout's search matches (M4 task 2b, ADR-052), and what the title says of them.
     search: search_mod.Results = undefined,
     search_note: search_mod.Note = .none,
+    /// Hint mode's targets and labels on the shown layout (M4 task 3a), and the title's note.
+    hints: hints_mod.Hints = .{},
+    hint_note: hints_mod.Note = .{},
+    /// `FrameState.keys_run` when `hint_note` was set: the next key clears it (Vim's messages).
+    hint_note_keys: u32 = 0,
+    /// Staging for the clipboard (SDL takes a NUL-terminated copy): `limits.clipboard_bytes_max`
+    /// + 1 reserved at startup, touched only as far as a yank fills it.
+    clipboard_arena: core.BoundedArena = undefined,
+    clipboard: []u8 = &.{},
 
     const StreamedBuffer = struct {
         slot: incoming.SlotId,
@@ -311,6 +322,10 @@ const Session = struct {
         session.list = try render.DrawList.init(gpa);
         errdefer session.list.deinit(gpa);
         session.search.init() catch return error.OutOfMemory;
+        errdefer session.search.deinit();
+        session.clipboard_arena = core.BoundedArena.init(limits.clipboard_bytes_max + 1 + 4096) catch return error.OutOfMemory;
+        errdefer session.clipboard_arena.deinit();
+        session.clipboard = session.clipboard_arena.allocSlice(u8, limits.clipboard_bytes_max + 1) catch return error.OutOfMemory;
     }
 
     fn deinit(session: *Session) void {
@@ -319,6 +334,7 @@ const Session = struct {
         if (session.server_running) session.server.stop();
         if (session.workers_running) session.workers.stop();
         if (session.watcher_running) session.watcher.stop();
+        session.clipboard_arena.deinit();
         session.search.deinit();
         session.list.deinit(session.counting.allocator());
         session.view.deinit();
@@ -504,7 +520,7 @@ const Session = struct {
 
     /// What the title says about the document (until M4's status line).
     fn titleNotes(session: *const Session) TitleNotes {
-        return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null, .search = session.search_note };
+        return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null, .search = session.search_note, .hint = session.hint_note };
     }
 
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
@@ -629,6 +645,137 @@ const Session = struct {
             .current_fill = drawColor(theme.find_current),
             .text = drawColor(theme.find_text),
         };
+    }
+
+    /// Runs hint mode's queued commands against the layout on screen (`hints.zig`), then closes
+    /// a hint mode whose layout was replaced (a live edit, a resize, a zoom) and clears a note
+    /// a later key made old.
+    fn resolveHints(session: *Session, state: *FrameState) void {
+        for (state.hintEvents()) |event| session.hintEvent(state, event);
+        state.hint_events_len = 0;
+        const hints = &session.hints;
+        if (hints.isOpen() and hints.layout_serial != session.view.layout_serial) {
+            hints.close();
+            if (state.vim.mode == .hint) state.vim.enter(.normal);
+            session.setHintNote(state, .{ .kind = .changed });
+        }
+        if (session.hint_note.kind != .none and !hints.isOpen() and state.keys_run != session.hint_note_keys) {
+            session.setHintNote(state, .{});
+        }
+    }
+
+    fn hintEvent(session: *Session, state: *FrameState, event: FrameState.HintEvent) void {
+        const hints = &session.hints;
+        state.dirty = true;
+        switch (event) {
+            .open => |action| {
+                const view = &session.view;
+                const count = if (view.laid_width_px == 0) 0 else blk: {
+                    const generation = view.shownConst();
+                    const top_64 = state.scroll_64 - view.page.padding_64;
+                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(state) };
+                    break :blk hints.open(action, &generation.document, &generation.doc, in_view, view.layout_serial);
+                };
+                if (count == 0) {
+                    state.vim.enter(.normal);
+                    return session.setHintNote(state, .{ .kind = .empty });
+                }
+                session.setHintNote(state, .{ .kind = .open, .action = action, .count = count, .complete = hints.complete });
+            },
+            // Closed by an earlier command of this batch (a match): the rest go nowhere.
+            .key => |char| if (hints.isOpen()) switch (hints.feed(char)) {
+                .narrowed => {},
+                .no_match => {
+                    state.vim.enter(.normal);
+                    session.setHintNote(state, .{});
+                },
+                .chosen => |index| {
+                    state.vim.enter(.normal);
+                    session.activateHint(state, hints.action, hints.targets[index]);
+                },
+            },
+            .backspace => if (hints.isOpen()) hints.backspace(),
+            .cancel => {
+                hints.close();
+                session.setHintNote(state, .{});
+            },
+        }
+    }
+
+    fn setHintNote(session: *Session, state: *FrameState, note: hints_mod.Note) void {
+        session.hint_note = note;
+        session.hint_note_keys = state.keys_run;
+        state.title_dirty = true;
+    }
+
+    /// Does what `action` on `target` means (`hints.decide`) on the layout on screen.
+    fn activateHint(session: *Session, state: *FrameState, action: hints_mod.Action, target: layout_hints.Target) void {
+        const generation = session.view.shownConst();
+        const doc = &generation.doc;
+        const document = &generation.document;
+        switch (hints_mod.decide(action, target, doc)) {
+            // `#` alone is the page's top, as in a browser.
+            .jump_anchor => |fragment| if (fragment.len == 0) {
+                session.hintJump(state, 0 - session.view.page.padding_64);
+            } else if (layout_hints.anchorTop(document, doc, fragment)) |top_64| {
+                session.hintJump(state, top_64);
+            } else session.setHintNote(state, .withText(.no_anchor, fragment)),
+            .jump_footnote => |footnote| session.hintJumpTo(state, layout_hints.blockTop(document, doc.footnote_defs.items(.block)[footnote])),
+            .jump_reference => |reference| session.hintJumpTo(state, layout_hints.referenceTop(document, doc, reference.footnote, reference.number)),
+            .copy_code => |text_index| {
+                const code = document.textBytes(text_index);
+                if (session.copyToClipboard(state, code)) {
+                    const line_count: u32 = @intCast(std.mem.countScalar(u8, code, '\n') + 1);
+                    session.setHintNote(state, .{ .kind = .copied_code, .count = line_count });
+                }
+            },
+            .copy => |href| if (session.copyToClipboard(state, href)) session.setHintNote(state, .withText(.copied, href)),
+            .copy_footnote_href => |f| {
+                var buffer: [limits.command_line_bytes_max * 4]u8 = undefined;
+                const href = hints_mod.footnoteHref(doc, f.footnote, f.back, f.number, &buffer) catch {
+                    return session.setHintNote(state, .{ .kind = .too_large, .count = @intCast(buffer.len) });
+                };
+                if (session.copyToClipboard(state, href)) session.setHintNote(state, .withText(.copied, href));
+            },
+            .not_yet => |what| session.setHintNote(state, .{ .kind = switch (what) {
+                .open_link => .not_yet_link,
+                .new_tab => .not_yet_tab,
+            } }),
+        }
+    }
+
+    /// A footnote or a reference: laid out unless the layout stopped short (a limit).
+    fn hintJumpTo(session: *Session, state: *FrameState, top_64: ?i32) void {
+        if (top_64) |top| session.hintJump(state, top) else session.setHintNote(state, .{ .kind = .not_laid_out });
+    }
+
+    /// Puts content y `top_64` at the viewport's top, as a browser scrolls to an anchor. The
+    /// jumplist (`C-o`) arrives with task 6.
+    fn hintJump(session: *Session, state: *FrameState, top_64: i32) void {
+        state.navigateTo(std.math.clamp(session.view.page.padding_64 + top_64, 0, state.scroll_max_64));
+    }
+
+    /// Copies `bytes` to the clipboard and the primary selection (DESIGN §17); false, with the
+    /// title saying why, if it didn't.
+    fn copyToClipboard(session: *Session, state: *FrameState, bytes: []const u8) bool {
+        if (bytes.len > limits.clipboard_bytes_max) {
+            session.setHintNote(state, .{ .kind = .too_large, .count = @intCast(bytes.len) });
+            return false;
+        }
+        @memcpy(session.clipboard[0..bytes.len], bytes);
+        session.clipboard[bytes.len] = 0;
+        sdl.setClipboard(session.clipboard[0..bytes.len :0]) catch {
+            session.setHintNote(state, .{ .kind = .clipboard_failed });
+            return false;
+        };
+        return true;
+    }
+
+    /// The labels the next frame draws (none once the layout they were made on is replaced).
+    fn hintOverlay(session: *const Session) render.hint_draw.Overlay {
+        const hints = &session.hints;
+        if (!hints.isOpen() or hints.layout_serial != session.view.layout_serial) return .{};
+        return .{ .targets = hints.found(), .labels = hints.labelsOf(), .typed = hints.typedKeys() };
     }
 
     fn requestReload(session: *Session) void {
@@ -1005,6 +1152,7 @@ fn runWindow(
                     .workers = session.workers_running,
                 },
                 .highlights = session.highlights(&state),
+                .hints = session.hintOverlay(),
             };
             const frame = session.buildFrame(viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
@@ -1047,6 +1195,7 @@ fn runWindow(
             if (session.navigateTarget(request, state.scroll_64, state.scroll_max_64)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
         }
         if (state.search_request) |request| session.resolveSearch(&state, request);
+        session.resolveHints(&state);
         // Esc in normal mode hid the highlights: the note about them goes too.
         if (!state.search.highlight and state.vim.mode != .search and session.search_note != .none) {
             session.search_note = .none;
@@ -1118,13 +1267,13 @@ test fileIsBack {
     try std.testing.expect(!fileIsBack(.{ .from_file = true, .read = false, .epoch = 8, .gone_epoch = 7 }));
 }
 
-const TitleNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note };
+const TitleNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note, hint: hints_mod.Note };
 
 /// The open `:` or `/` line is echoed in the window title ("mdr — :set bg=dar"), and M3's
 /// "deleted" state shown there, until M4 draws a status line. With no line open, the last search's
 /// note ("mdr — /foo [3/17]", `search.Note`); `pattern` is the one it is about.
 fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: TitleNotes, pattern: []const u8) void {
-    var title: [limits.command_line_bytes_max + search_mod.Note.bytes_max + 48]u8 = undefined;
+    var title: [limits.command_line_bytes_max + search_mod.Note.bytes_max + hints_mod.Note.bytes_max + 48]u8 = undefined;
     const note = if (notes.gone and notes.layout_failed)
         " (deleted, layout failed)"
     else if (notes.gone)
@@ -1136,7 +1285,11 @@ fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: Tit
     var search_buffer: [search_mod.Note.bytes_max]u8 = undefined;
     var search_out: std.Io.Writer = .fixed(&search_buffer);
     notes.search.write(pattern, &search_out) catch unreachable; // `Note.bytes_max` holds the longest (tested).
-    const searched = search_out.buffered();
+    var hint_buffer: [hints_mod.Note.bytes_max]u8 = undefined;
+    var hint_out: std.Io.Writer = .fixed(&hint_buffer);
+    notes.hint.write(&hint_out) catch unreachable; // `Note.bytes_max` holds the longest (tested).
+    // A hint's note is newer than the search's (it lasts until the next key).
+    const searched = if (hint_out.buffered().len > 0) hint_out.buffered() else search_out.buffered();
     const shown = if (machine.linePrompt()) |prompt|
         std.mem.printSentinel(&title, "{s}{s} — {c}{s}", .{ title_default, note, prompt, machine.lineText() }, 0) catch unreachable // Sized for the longest line.
     else if (searched.len > 0)

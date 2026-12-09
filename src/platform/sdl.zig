@@ -47,6 +47,20 @@ pub fn logError(comptime what: []const u8) void {
     log.err(what ++ ": {s}", .{std.mem.span(c.SDL_GetError())});
 }
 
+/// Puts `text` on the clipboard (Ctrl+V) and the primary selection (middle click), as DESIGN §17
+/// sends every yank to both. SDL copies the bytes; its Wayland backend offers them while a window
+/// of ours exists. A failure is logged and returned: the caller tells the user nothing was copied.
+pub fn setClipboard(text: [:0]const u8) error{Clipboard}!void {
+    if (!c.SDL_SetClipboardText(text.ptr)) {
+        logError("SDL_SetClipboardText");
+        return error.Clipboard;
+    }
+    if (!c.SDL_SetPrimarySelectionText(text.ptr)) {
+        logError("SDL_SetPrimarySelectionText");
+        return error.Clipboard;
+    }
+}
+
 /// Starts SDL's video (and event) subsystem. Call once, from the main thread, before anything else.
 pub fn init() error{SdlInit}!void {
     // The identifier becomes the Wayland app_id, which Hyprland window rules match on.

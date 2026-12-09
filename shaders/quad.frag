@@ -5,6 +5,8 @@
 const uint kind_rect = 0u;
 const uint kind_mask_glyph = 1u;
 const uint kind_color_glyph = 2u;
+const uint kind_gradient = 3u;
+const uint kind_shadow = 4u;
 
 layout(location = 0) in vec2 in_local_px;
 layout(location = 1) in vec2 in_texel;
@@ -42,6 +44,37 @@ vec4 rect() {
     return mix(in_border_color, in_color, inner) * outer;
 }
 
+// A rounded box filled top to bottom from in_color to in_border_color (a hint label).
+vec4 gradient() {
+    vec2 size = in_size_shape_px.xy;
+    vec2 p = in_local_px - 0.5 * size;
+    float radius = min(in_size_shape_px.z, 0.5 * min(size.x, size.y));
+    float outer = clamp(0.5 - roundedRectDistance(p, 0.5 * size, radius), 0.0, 1.0);
+    float t = clamp(in_local_px.y / size.y, 0.0, 1.0);
+    return mix(in_color, in_border_color, t) * outer;
+}
+
+// erf, to 4e-4 (Winitzki's approximation): a Gaussian blur of a straight edge.
+float erfApprox(float x) {
+    const float a = 0.147;
+    float x2 = x * x;
+    return sign(x) * sqrt(1.0 - exp(-x2 * (1.2732395 + a * x2) / (1.0 + a * x2)));
+}
+
+// CSS box-shadow: the quad is the shape grown by the blur radius (in_size_shape_px.w); sigma is
+// half the blur radius. The rounded rectangle's distance stands in for the 2-D convolution
+// (exact along straight edges, close at the corners).
+vec4 shadow() {
+    vec2 size = in_size_shape_px.xy;
+    float blur = in_size_shape_px.w;
+    vec2 half_shape = max(0.5 * size - blur, vec2(0.0));
+    vec2 p = in_local_px - 0.5 * size;
+    float radius = min(in_size_shape_px.z, min(half_shape.x, half_shape.y));
+    float distance_px = roundedRectDistance(p, half_shape, radius);
+    float sigma = max(0.5 * blur, 0.001);
+    return in_color * (0.5 - 0.5 * erfApprox(distance_px / (sigma * 1.4142136)));
+}
+
 void main() {
     uint kind = in_kind;
     // Glyphs are drawn at 1:1 on whole pixels, so the interpolated texel coordinate is a texel
@@ -53,6 +86,10 @@ void main() {
         // The page stores premultiplied encoded values, as Chrome averages them: exactly what
         // the blend wants. The quad's alpha fades the glyph.
         out_color = texelFetch(color_atlas, texel, 0) * in_color.a;
+    } else if (kind == kind_gradient) {
+        out_color = gradient();
+    } else if (kind == kind_shadow) {
+        out_color = shadow();
     } else {
         out_color = rect();
     }

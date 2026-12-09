@@ -11,6 +11,7 @@ pub const Document = document.Document;
 pub const Page = @import("page.zig").Page;
 pub const dump = @import("dump.zig");
 pub const search = @import("search.zig");
+pub const hints = @import("hints.zig");
 
 test {
     _ = units;
@@ -23,5 +24,6 @@ test {
     _ = @import("table.zig");
     _ = dump;
     _ = search;
+    _ = hints;
     _ = @import("layout_test.zig");
 }

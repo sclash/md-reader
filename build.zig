@@ -321,6 +321,13 @@ fn createModules(
             layout.addAnonymousImport(boxes_name, .{ .root_source_file = b.path(b.fmt("tests/reference/{s}", .{boxes_name})) });
         }
     }
+    const vim = b.createModule(.{
+        .root_source_file = b.path("src/vim/vim.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{ .{ .name = "style", .module = style }, .{ .name = "limits", .module = limits } },
+    });
     const render = b.createModule(.{
         .root_source_file = b.path("src/render/render.zig"),
         .target = target,
@@ -330,6 +337,8 @@ fn createModules(
             .{ .name = "limits", .module = limits },
             .{ .name = "text", .module = text },
             .{ .name = "layout", .module = layout },
+            .{ .name = "style", .module = style },
+            .{ .name = "vim", .module = vim },
         },
     });
     const platform = b.createModule(.{
@@ -347,13 +356,6 @@ fn createModules(
     });
     // SPIR-V embedded with `@embedFile("<name>")`: each anonymous import's root is a generated .spv.
     for (shaders.names, shaders.spirv) |name, spirv| platform.addAnonymousImport(name, .{ .root_source_file = spirv });
-    const vim = b.createModule(.{
-        .root_source_file = b.path("src/vim/vim.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .imports = &.{ .{ .name = "style", .module = style }, .{ .name = "limits", .module = limits } },
-    });
     const app = b.createModule(.{
         .root_source_file = b.path("src/app/app.zig"),
         .target = target,

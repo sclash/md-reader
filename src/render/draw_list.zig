@@ -24,6 +24,12 @@ pub const Kind = enum(u32) {
     rect = 0,
     mask_glyph = 1,
     color_glyph = 2,
+    /// A rounded box filled top to bottom from `color` to `border_color` (no border): a hint
+    /// label's background (CSS `linear-gradient(to bottom, …)`).
+    gradient = 3,
+    /// A blurred rounded box (CSS `box-shadow`): the quad is the shape grown by `border_px`, the
+    /// blur radius, on every side; the Gaussian's sigma is half of it, as CSS defines blur.
+    shadow = 4,
 };
 
 /// An sRGB-encoded colour with straight alpha (same bytes as `style.theme.Rgba8`).

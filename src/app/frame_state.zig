@@ -53,6 +53,14 @@ pub const FrameState = struct {
     /// The vim machine (DESIGN §9): modes, counts, pending prefixes and the `:`/`/` line. One per
     /// window, as Vim keeps one per window.
     vim: vim.machine.Machine = .{},
+    /// Hint mode's commands in the order typed (`f` then its keys may arrive in one batch of
+    /// events): the app owns the targets and resolves them against the shown layout
+    /// (`app/hints.zig`), then empties this. A key past the queue is dropped and reported.
+    hint_events: [hint_events_max]HintEvent = undefined,
+    hint_events_len: u8 = 0,
+    /// Key commands run so far: a note in the title (a hint's result) lasts until the next one,
+    /// as Vim's messages do.
+    keys_run: u32 = 0,
     /// The window title must show the command line again (the app sets it, then clears this).
     title_dirty: bool = false,
     /// The last command that failed to parse (the app logs it, then clears this).
@@ -81,6 +89,28 @@ pub const FrameState = struct {
             return search.last[0..search.last_len];
         }
     };
+
+    pub const HintEvent = union(enum) {
+        open: vim.machine.HintAction,
+        key: u21,
+        backspace,
+        cancel,
+    };
+    /// A label is ≤ 3 keys (`vim.hint_labels.label_bytes_max`): `f`, 3 keys and a spare.
+    pub const hint_events_max = 8;
+
+    pub fn hintEvents(state: *const FrameState) []const HintEvent {
+        return state.hint_events[0..state.hint_events_len];
+    }
+
+    fn pushHint(state: *FrameState, event: HintEvent) void {
+        if (state.hint_events_len == hint_events_max) {
+            state.command_error = error.HintKeysDropped;
+            return;
+        }
+        state.hint_events[state.hint_events_len] = event;
+        state.hint_events_len += 1;
+    }
 
     pub const SearchRequest = union(enum) {
         /// The `/` line changed: show the first match of what is typed, from `origin_64`.
@@ -211,6 +241,7 @@ pub const FrameState = struct {
 
     fn applyKey(state: *FrameState, key_press: sdl.KeyPress) void {
         const command = state.vim.feed(keyOf(key_press)) orelse return;
+        state.keys_run +%= 1;
         state.run(command);
     }
 
@@ -287,7 +318,11 @@ pub const FrameState = struct {
                     .edit, .tab_new, .window_new, .buffer, .buffer_next, .buffer_previous, .list_buffers, .quit, .quit_all => state.command_error = error.NotYetImplemented,
                 }
             },
-            .caret_enter, .hint_open => state.vim.enter(.normal),
+            .hint_open => |action| state.pushHint(.{ .open = action }),
+            .hint_key => |char| state.pushHint(.{ .key = char }),
+            .hint_backspace => state.pushHint(.backspace),
+            .hint_cancel => state.pushHint(.cancel),
+            .caret_enter => state.vim.enter(.normal),
             else => {}, // M4 tasks 2–7.
         }
     }
@@ -408,6 +443,8 @@ pub const CommandError = vim.cmdline.ParseError || error{
     NotYetImplemented,
     /// `n`, `N` or an empty `/` line before any search (Vim's E35).
     NoPreviousPattern,
+    /// More hint keys arrived in one batch than `FrameState.hint_events_max`.
+    HintKeysDropped,
 };
 
 /// An SDL key press as the vim machine sees it: the typed character (layout-correct), the keys
@@ -862,14 +899,30 @@ test "{ } [[ ]] become a request the app resolves on the shown layout" {
     try testing.expectEqual(@as(?navigate.Request, .{ .stops = .headings, .count = -1 }), state.navigate_request);
 }
 
-test "a mode with nothing on screen yet (caret, hint) is left at once: `v` or `f` never traps the keys" {
+test "caret mode, with nothing on screen yet, is left at once: `v` never traps the keys" {
     var state = stateTest();
     state.setScrollMax(1000);
     typeChar(&state, 'v');
-    typeChar(&state, 'f');
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
     typeChar(&state, 'j');
     try testing.expectEqual(@as(i32, 24 * 64), state.scroll_64);
+}
+
+test "hint mode queues its commands in order for the app; a full queue drops and reports" {
+    var state = stateTest();
+    typeChar(&state, 'f');
+    typeChar(&state, 'j');
+    typeChar(&state, 'k');
+    press(&state, sdl.keycode.backspace, false);
+    press(&state, sdl.keycode.escape, false);
+    const expected = [_]FrameState.HintEvent{ .{ .open = .activate }, .{ .key = 'j' }, .{ .key = 'k' }, .backspace, .cancel };
+    try testing.expectEqualSlices(FrameState.HintEvent, &expected, state.hintEvents());
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+    try testing.expectEqual(@as(u32, 5), state.keys_run);
+    typeChar(&state, 'f');
+    for (0..4) |_| typeChar(&state, 'a');
+    try testing.expectEqual(@as(?CommandError, error.HintKeysDropped), state.command_error);
+    try testing.expectEqual(@as(u8, FrameState.hint_events_max), state.hint_events_len);
 }
 
 test "`/` echoes in the title like `:`; a known command without an executor yet is reported" {
