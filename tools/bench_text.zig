@@ -124,6 +124,18 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
         back.memo_hits,                                                     back.laid_count,
         @as(f64, @floatFromInt(whole_ns)) / @as(f64, @floatFromInt(relayout_ns)),
     }));
+    // M4 task 5d-1 (ADR-060): the same edit in a second layout lane, as a second window at 1.25×
+    // (1125 px) lays it out. A version shown in both windows costs the two rows' sum.
+    view.selectLane(1);
+    _ = try view.ensureLayout(&system, 1125, 1.25);
+    try view.back().sizeLane(1);
+    var relayout_lane: RelayoutLane = .{ .system = &system, .view = view, .lane = 1 };
+    const relayout_lane_ns = try median(io, &relayout_lane);
+    const back_lane = view.back().laneDocument(1);
+    try row(out, "re-layout, the same edit in a 2nd lane (memo, 1.25×)", ms(relayout_lane_ns), "ms", try note(arena, "{d} of {d} blocks copied; both windows' layouts: {d:.2} ms", .{
+        back_lane.memo_hits, back_lane.laid_count, ms(relayout_ns + relayout_lane_ns),
+    }));
+    view.selectLane(0); // The rows below read lane 0's layout.
     // M4 task 2b (ADR-052): `layout.search.findAll` over the shown layout's kept text, as each `/`
     // keystroke runs it. Dense ("e"), a word, exact case (a byte search) and a miss (a full scan).
     const shown = &view.shown().document;
@@ -405,6 +417,20 @@ const Relayout = struct {
         const back = stage.view.back();
         try back.document.layoutReusing(&back.doc, stage.system.pipeline(), shown.width_64, 1, shown);
         return @intCast(back.document.height_64);
+    }
+};
+
+/// `Relayout` in another layout lane (ADR-060), at that lane's width and scale.
+const RelayoutLane = struct {
+    system: *TextSystem,
+    view: *DocumentView,
+    lane: app.document_view.Lane,
+
+    fn run(stage: *RelayoutLane) !u64 {
+        const shown = stage.view.shownConst().laneDocument(stage.lane);
+        const back = stage.view.back();
+        try back.laneMut(stage.lane).layoutReusing(&back.doc, stage.system.pipeline(), shown.width_64, shown.scale, shown);
+        return @intCast(back.laneDocument(stage.lane).height_64);
     }
 };
 

@@ -12,6 +12,9 @@ const MiB: u64 = 1024 * KiB;
 pub const docs_max: u32 = 64;
 pub const windows_max: u32 = 16;
 pub const tabs_per_window_max: u32 = 64;
+/// Layouts one document keeps at once (ADR-060): a lane per window that shows it, each at that
+/// window's width and scale. A lane reserves its layout arena when first laid out, not before.
+pub const layout_lanes_max: u32 = windows_max;
 /// Larger files are refused with a message.
 pub const doc_bytes_max: u64 = 32 * MiB;
 

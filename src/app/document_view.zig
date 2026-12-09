@@ -16,6 +16,15 @@ const platform = @import("platform");
 const scroll_anchor = @import("scroll_anchor.zig");
 
 const gpu = platform.gpu;
+
+/// A layout lane (ADR-060): the control plane gives each window one, so a document shown at two
+/// widths keeps both layouts and a live edit memo-relays out each.
+pub const Lane = u8;
+pub const lanes_max = limits.layout_lanes_max;
+const LaneSet = std.StaticBitSet(lanes_max);
+comptime {
+    assert(lanes_max <= std.math.maxInt(Lane) + 1);
+}
 const assert = std.debug.assert;
 const log = std.log.scoped(.view);
 const edit_trace = @import("edit_trace.zig");
@@ -181,10 +190,19 @@ pub const Generation = struct {
     source: []const u8 = &.{},
     /// Valid while `filled`. Point at the arenas above: the generation must not move.
     doc: md.ir.Doc = undefined,
-    /// Laid out while `filled`; kept across versions once made (`document_made`), its arena's
-    /// touched pages included (`layout.Document.reinit`, ADR-045).
+    /// The layout of lane `lane` (ADR-060: one per window showing the document, each at its width
+    /// and scale). The other lanes' wait in `parked`, whose entry for `lane` is stale: the ≈ 150
+    /// readers of `document` see the shown lane without knowing about lanes, as `FrameState.view`
+    /// holds the active tab's view (ADR-059). Only the front generation is ever reordered
+    /// (`selectLane`); the back one is reached by lane id (`laneDocument`, `laneMut`), so a worker
+    /// filling it never races a swap.
     document: layout.Document = undefined,
-    document_made: bool = false,
+    parked: [lanes_max]layout.Document = undefined,
+    lane: Lane = 0,
+    /// Lanes whose arena exists (kept across versions with its touched pages, ADR-045) and lanes
+    /// whose arrays are carved for this generation's IR (`sizeLane`; `clear` forgets them).
+    made: LaneSet = .empty,
+    sized: LaneSet = .empty,
     filled: bool = false,
 
     pub const InitError = core.BoundedArena.InitError;
@@ -203,7 +221,8 @@ pub const Generation = struct {
 
     pub fn deinit(generation: *Generation) void {
         generation.clear();
-        if (generation.document_made) generation.document.deinit();
+        var made = generation.made.iterator(.{});
+        while (made.next()) |lane| generation.laneMut(@intCast(lane)).deinit();
         generation.strings.deinit();
         generation.ir_arena.deinit();
         generation.source_arena.deinit();
@@ -288,15 +307,47 @@ pub const Generation = struct {
         return .full;
     }
 
-    /// Sizes the layout arrays for the new `doc`, reusing the generation's layout arena.
+    /// Sizes the layout arrays of the lane in `document` for the new `doc` (a worker's parse; the
+    /// other lanes are sized when they're laid out, `sizeLane`).
     fn makeDocument(generation: *Generation) layout.Document.InitError!void {
-        if (generation.document_made) {
-            generation.document_made = false; // Until `reinit` succeeds: on error it holds nothing.
-            try generation.document.reinit(&generation.doc);
+        try generation.sizeLane(generation.lane);
+    }
+
+    /// Carves lane `lane`'s layout arrays for this generation's IR, reusing its arena (reserved on
+    /// the lane's first use: address space only, ADR-060). Nothing if they're carved already.
+    pub fn sizeLane(generation: *Generation, lane: Lane) layout.Document.InitError!void {
+        assert(lane < lanes_max);
+        if (generation.sized.isSet(lane)) return;
+        const document = generation.laneMut(lane);
+        if (generation.made.isSet(lane)) {
+            generation.made.unset(lane); // Until `reinit` succeeds: on error it holds nothing.
+            try document.reinit(&generation.doc);
         } else {
-            generation.document = try .init(&generation.doc);
+            document.* = try .init(&generation.doc);
         }
-        generation.document_made = true;
+        generation.made.set(lane);
+        generation.sized.set(lane);
+    }
+
+    /// Lane `lane`'s layout, wherever it is kept (read-only: the back generation is never reordered).
+    pub fn laneDocument(generation: *const Generation, lane: Lane) *const layout.Document {
+        assert(lane < lanes_max);
+        return if (lane == generation.lane) &generation.document else &generation.parked[lane];
+    }
+
+    pub fn laneMut(generation: *Generation, lane: Lane) *layout.Document {
+        assert(lane < lanes_max);
+        return if (lane == generation.lane) &generation.document else &generation.parked[lane];
+    }
+
+    /// Puts lane `lane`'s layout in `document` (the front generation only: `DocumentView.selectLane`).
+    /// A swap of two structs of slices: nothing they point at moves.
+    fn selectLane(generation: *Generation, lane: Lane) void {
+        assert(lane < lanes_max);
+        if (lane == generation.lane) return;
+        generation.parked[generation.lane] = generation.document;
+        generation.document = generation.parked[lane];
+        generation.lane = lane;
     }
 
     /// Empties the generation, keeping the arenas' touched pages for the next load.
@@ -307,8 +358,9 @@ pub const Generation = struct {
     /// `used`: the arenas keep their touched pages for the next version; `none`: they give them
     /// back (a slot that takes another document, ADR-058).
     fn clearRetaining(generation: *Generation, retain: enum { used, none }) void {
-        if (generation.filled) generation.doc.deinit(); // The layout arena stays (`makeDocument`).
+        if (generation.filled) generation.doc.deinit(); // The layout arenas stay (`sizeLane`).
         generation.filled = false;
+        generation.sized = .empty;
         generation.source = &.{};
         const arenas = [_]*core.BoundedArena{ &generation.strings, &generation.ir_arena, &generation.source_arena };
         for (arenas) |arena| arena.reset(if (retain == .used) arena.usedBytes() else 0);
@@ -360,9 +412,29 @@ pub const DocumentView = struct {
     failed_width_px: u32 = 0,
     failed_scale: f32 = 0,
     /// A new one for every layout shown (a new version, width or scale; `TextSystem.nextLayoutSerial`,
-    /// unique across documents): what was made on the one before (prefetch, hints, the caret) may
-    /// not fit this one. 0: never laid out.
+    /// unique across documents and lanes): what was made on the one before (prefetch, hints, the
+    /// caret) may not fit this one. 0: never laid out.
     layout_serial: u32 = 0,
+    /// The lane the fields above describe (ADR-060); the front generation holds its layout in
+    /// `document`. Invariant: `shownConst().lane == lane`.
+    lane: Lane = 0,
+    /// Every other lane's fields above (the entry for `lane` is stale). A lane with
+    /// `laid_width_px == 0` has no layout: a new version doesn't lay it out.
+    lanes: [lanes_max]LaneState = @splat(.{}),
+
+    /// The fields of one lane's layout (the ones above `lane`).
+    pub const LaneState = struct {
+        laid_width_px: u32 = 0,
+        laid_scale: f32 = 0,
+        page: layout.Page = undefined,
+        layout_error: ?LayoutError = null,
+        failed_width_px: u32 = 0,
+        failed_scale: f32 = 0,
+        layout_serial: u32 = 0,
+    };
+
+    /// A view's scroll in its lane's layout (`showNextAll`).
+    pub const LaneScroll = struct { lane: Lane, scroll_64: i32 };
 
     pub const InitError = Generation.InitError;
 
@@ -395,8 +467,63 @@ pub const DocumentView = struct {
     /// its target is the back generation.
     pub fn reset(view: *DocumentView) void {
         for (&view.generations) |*generation| generation.clearRetaining(.none);
-        view.* = .{ .generations = view.generations };
+        view.* = .{ .generations = view.generations, .front = view.front, .lane = view.lane };
         assert(!view.shown().filled and view.laid_width_px == 0);
+        assert(view.shownConst().lane == view.lane);
+    }
+
+    /// Makes `lane` the one `ensureLayout`, `buildFrame` and the layout fields are about (a window
+    /// about to draw; ADR-060). Two struct copies, no layout.
+    pub fn selectLane(view: *DocumentView, lane: Lane) void {
+        assert(lane < lanes_max);
+        assert(view.shownConst().lane == view.lane);
+        if (lane == view.lane) return;
+        view.lanes[view.lane] = view.laneState();
+        view.loadLane(lane);
+        view.shown().selectLane(lane);
+    }
+
+    /// Forgets lane `lane`'s layout (no window shows the document there any more): a new version no
+    /// longer lays it out. Its arena and touched pages stay for the lane's next use.
+    pub fn releaseLane(view: *DocumentView, lane: Lane) void {
+        assert(lane < lanes_max);
+        if (lane != view.lane) {
+            view.lanes[lane] = .{};
+            return;
+        }
+        view.lanes[lane] = .{};
+        view.loadLane(lane);
+        assert(view.laid_width_px == 0);
+    }
+
+    /// The layout fields of lane `lane` (the view's own come from the fields).
+    pub fn laneStateOf(view: *const DocumentView, lane: Lane) LaneState {
+        assert(lane < lanes_max);
+        return if (lane == view.lane) view.laneState() else view.lanes[lane];
+    }
+
+    fn laneState(view: *const DocumentView) LaneState {
+        return .{
+            .laid_width_px = view.laid_width_px,
+            .laid_scale = view.laid_scale,
+            .page = view.page,
+            .layout_error = view.layout_error,
+            .failed_width_px = view.failed_width_px,
+            .failed_scale = view.failed_scale,
+            .layout_serial = view.layout_serial,
+        };
+    }
+
+    fn loadLane(view: *DocumentView, lane: Lane) void {
+        const state = view.lanes[lane];
+        view.laid_width_px = state.laid_width_px;
+        view.laid_scale = state.laid_scale;
+        view.page = state.page;
+        view.layout_error = state.layout_error;
+        view.failed_width_px = state.failed_width_px;
+        view.failed_scale = state.failed_scale;
+        view.layout_serial = state.layout_serial;
+        view.lane = lane;
     }
 
     pub fn shown(view: *DocumentView) *Generation {
@@ -412,7 +539,8 @@ pub const DocumentView = struct {
         return &view.generations[view.front ^ 1];
     }
 
-    pub const LayoutError = error{ ShapeFailed, TooManyGlyphs };
+    /// `layout.Document.InitError`: a lane's first layout reserves its arena (ADR-060).
+    pub const LayoutError = error{ ShapeFailed, TooManyGlyphs } || layout.Document.InitError;
 
     /// Shows the back generation, which a job just filled. Once the shown one has a layout, the new
     /// one is laid out first, at the same width and scale, copying every top-level block whose memo
@@ -421,50 +549,86 @@ pub const DocumentView = struct {
     /// caller clamps it to the new page). If that layout fails, nothing changes: the last good render stays, and
     /// `layout_error` says why. Either way the back generation is the next job's target.
     pub fn showNext(view: *DocumentView, system: *TextSystem, scroll_64: i32) LayoutError!i32 {
-        var scrolls = [1]i32{scroll_64};
+        var scrolls = [1]LaneScroll{.{ .lane = view.lane, .scroll_64 = scroll_64 }};
         try view.showNextAll(system, &scrolls);
-        return scrolls[0];
+        return scrolls[0].scroll_64;
     }
 
-    /// `showNext` for every view of the document at once (M4 task 5c: its tabs and the place a
-    /// hidden one keeps): each scroll in `scrolls_64` follows the block it was on. On an error
-    /// they're unchanged.
-    pub fn showNextAll(view: *DocumentView, system: *TextSystem, scrolls_64: []i32) LayoutError!void {
+    /// `showNext` for every view of the document at once (its tabs in every window and the place a
+    /// hidden one keeps, M4 task 5c): every lane with a layout gets the new version's, memo-copied
+    /// from its own (ADR-060), and each scroll in `scrolls` follows the block it was on in its
+    /// lane. A scroll in a lane without a layout is left as it is. On an error nothing changes.
+    pub fn showNextAll(view: *DocumentView, system: *TextSystem, scrolls: []LaneScroll) LayoutError!void {
+        assert(scrolls.len >= 1 and scrolls.len <= scroll_views_max);
+        assert(view.shownConst().lane == view.lane);
+        view.lanes[view.lane] = view.laneState();
+        defer view.loadLane(view.lane);
+        var laid: LaneSet = .empty;
+        for (view.lanes, 0..) |state, lane| if (state.laid_width_px > 0) laid.set(lane);
         // A new document's first version replaces nothing (ADR-058): it is never laid out yet.
-        assert(view.back().filled and (view.shown().filled or view.laid_width_px == 0));
-        assert(scrolls_64.len >= 1 and scrolls_64.len <= scroll_views_max);
-        if (view.laid_width_px == 0) { // Never laid out: the next frame lays the new IR out.
-            view.front ^= 1;
+        assert(view.back().filled and (view.shown().filled or laid.count() == 0));
+        if (laid.count() == 0) { // Never laid out: the next frame lays the new IR out.
+            view.swapGenerations();
             return;
         }
         const current = view.shown();
         const next = view.back();
-        const page = view.page;
         var anchors: [scroll_views_max]?scroll_anchor.Anchor = undefined;
-        for (scrolls_64, anchors[0..scrolls_64.len]) |scroll_64, *anchor| {
-            anchor.* = scroll_anchor.capture(&current.document, &current.doc, scroll_64 - page.padding_64, scroll_64 == 0);
+        for (scrolls, anchors[0..scrolls.len]) |scroll, *anchor| {
+            anchor.* = if (!laid.isSet(scroll.lane)) null else scroll_anchor.capture(
+                current.laneDocument(scroll.lane),
+                &current.doc,
+                scroll.scroll_64 - view.lanes[scroll.lane].page.padding_64,
+                scroll.scroll_64 == 0,
+            );
         }
-        next.document.layoutReusing(&next.doc, system.pipeline(), page.content_width_64, view.laid_scale, &current.document) catch |err| switch (err) {
-            error.DocumentTooTall => {},
-            error.ShapeFailed, error.TooManyGlyphs => |other| {
-                view.layout_error = other;
-                return other;
-            },
-        };
-        noteLimits(&next.doc, &next.document, view.laid_width_px);
-        log.debug("new version: {d} of {d} top-level blocks reused", .{ next.document.memo_hits, next.document.laid_count });
-        view.front ^= 1;
-        view.layout_serial = system.nextLayoutSerial();
-        view.layout_error = null;
-        view.failed_width_px = 0;
-        for (scrolls_64, anchors[0..scrolls_64.len]) |*scroll_64, anchor| {
-            const restored = if (anchor) |a| scroll_anchor.restore(a, &next.document, &next.doc) else null;
-            scroll_64.* = if (restored) |y_64| @max(y_64 + page.padding_64, 0) else 0;
+        var lanes = laid.iterator(.{});
+        while (lanes.next()) |index| {
+            const lane: Lane = @intCast(index);
+            const state = &view.lanes[lane];
+            layoutLane(system, next, current, lane, state.*) catch |err| {
+                state.layout_error = err;
+                return err;
+            };
+        }
+        view.swapGenerations();
+        lanes = laid.iterator(.{});
+        while (lanes.next()) |index| {
+            const state = &view.lanes[index];
+            state.layout_serial = system.nextLayoutSerial();
+            state.layout_error = null;
+            state.failed_width_px = 0;
+        }
+        for (scrolls, anchors[0..scrolls.len]) |*scroll, anchor| {
+            if (!laid.isSet(scroll.lane)) continue;
+            const document = next.laneDocument(scroll.lane);
+            const restored = if (anchor) |a| scroll_anchor.restore(a, document, &next.doc) else null;
+            scroll.scroll_64 = if (restored) |y_64| @max(y_64 + view.lanes[scroll.lane].page.padding_64, 0) else 0;
         }
     }
 
-    /// The most views one document can have: a tab each in a window, and its place.
-    pub const scroll_views_max = limits.tabs_per_window_max + 1;
+    /// Lane `lane` of `next` laid out at `state`'s width and scale, copying the blocks of `current`'s
+    /// layout in that lane whose memo key didn't change.
+    fn layoutLane(system: *TextSystem, next: *Generation, current: *const Generation, lane: Lane, state: LaneState) LayoutError!void {
+        assert(state.laid_width_px > 0 and current.sized.isSet(lane));
+        try next.sizeLane(lane);
+        const document = next.laneMut(lane);
+        document.layoutReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, current.laneDocument(lane)) catch |err| switch (err) {
+            error.DocumentTooTall => {},
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        noteLimits(&next.doc, document, state.laid_width_px);
+        log.debug("new version, lane {d}: {d} of {d} top-level blocks reused", .{ lane, document.memo_hits, document.laid_count });
+    }
+
+    /// The back generation becomes the shown one, with the view's lane in its `document`.
+    fn swapGenerations(view: *DocumentView) void {
+        view.front ^= 1;
+        view.shown().selectLane(view.lane);
+    }
+
+    /// The most views one document can have: a tab each in every window, and its place.
+    pub const scroll_views_max = limits.windows_max * limits.tabs_per_window_max + 1;
 
     /// Lays the document out again if the window width or the scale changed. Returns the height of
     /// the page (the laid-out blocks and the wrapper's padding), in physical px. A document taller
@@ -478,6 +642,9 @@ pub const DocumentView = struct {
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
         assert(view.shown().filled);
+        assert(view.shownConst().lane == view.lane);
+        // A lane with a layout has its arrays carved for the shown version (`showNextAll`).
+        assert(view.laid_width_px == 0 or view.shownConst().sized.isSet(view.lane));
         const same = width_px == view.laid_width_px and scale == view.laid_scale;
         const failed = width_px == view.failed_width_px and scale == view.failed_scale;
         if (!same and !failed) {
@@ -499,6 +666,7 @@ pub const DocumentView = struct {
     /// Lays the shown generation out at `width_px` and `scale`; on success they are the laid ones.
     fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!void {
         const generation = view.shown();
+        try generation.sizeLane(view.lane); // A lane's first layout, or its first of this version.
         const page: layout.Page = .init(width_px, scale);
         generation.document.layout(&generation.doc, system.pipeline(), page.content_width_64, scale) catch |err| switch (err) {
             error.DocumentTooTall => {},
@@ -758,11 +926,116 @@ test "every view of a document follows its own block (tabs, M4 task 5c): one at 
     // As `showNext` would move each alone: the top stays, paragraph 20 and the end move by one
     // paragraph (40 px).
     const inside_px = 45 + 20 * 40 + 5;
-    var scrolls_64 = [_]i32{ 0, inside_px * 64, (page_px - 100) * 64 };
-    try view.showNextAll(&system, &scrolls_64);
-    try std.testing.expectEqual(@as(i32, 0), scrolls_64[0]);
-    try std.testing.expectEqual(@as(i32, (inside_px + 40) * 64), scrolls_64[1]);
-    try std.testing.expectEqual(@as(i32, (page_px - 100 + 40) * 64), scrolls_64[2]);
+    var scrolls = [_]DocumentView.LaneScroll{
+        .{ .lane = 0, .scroll_64 = 0 },
+        .{ .lane = 0, .scroll_64 = inside_px * 64 },
+        .{ .lane = 0, .scroll_64 = (page_px - 100) * 64 },
+    };
+    try view.showNextAll(&system, &scrolls);
+    try std.testing.expectEqual(@as(i32, 0), scrolls[0].scroll_64);
+    try std.testing.expectEqual(@as(i32, (inside_px + 40) * 64), scrolls[1].scroll_64);
+    try std.testing.expectEqual(@as(i32, (page_px - 100 + 40) * 64), scrolls[2].scroll_64);
+}
+
+test "each lane keeps its own layout (ADR-060): going back to a lane lays nothing out" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{}).write(&buffer));
+    defer view.deinit();
+    const narrow_px = try view.ensureLayout(&system, 900, 1);
+    const narrow_serial = view.layout_serial;
+    view.selectLane(1);
+    try std.testing.expectEqual(@as(u32, 0), view.laid_width_px); // Lane 1 has no layout yet.
+    const wide_px = try view.ensureLayout(&system, 1125, 1.25);
+    const wide_serial = view.layout_serial;
+    try std.testing.expect(wide_serial != narrow_serial and wide_px != narrow_px);
+    try std.testing.expectEqual(@as(u32, 900), view.laneStateOf(0).laid_width_px);
+    // Back to lane 0: its layout, serial and page are as they were, and nothing is laid out again.
+    view.selectLane(0);
+    try std.testing.expectEqual(narrow_px, try view.ensureLayout(&system, 900, 1));
+    try std.testing.expectEqual(narrow_serial, view.layout_serial);
+    try std.testing.expectEqual(@as(f32, 1), view.shown().document.scale);
+    view.selectLane(1);
+    try std.testing.expectEqual(wide_px, try view.ensureLayout(&system, 1125, 1.25));
+    try std.testing.expectEqual(wide_serial, view.layout_serial);
+    try std.testing.expectEqual(@as(f32, 1.25), view.shown().document.scale);
+}
+
+/// Where paragraph `index` starts in lane `lane` of the shown layout, scrolled `into_px` into it.
+fn paragraphScroll(view: *const DocumentView, lane: Lane, index: u32, into_px: i32) i32 {
+    const document = view.shownConst().laneDocument(lane);
+    return document.laid[index].top_64 + view.laneStateOf(lane).page.padding_64 + into_px * 64;
+}
+
+test "a new version lays out every lane, memo-copied from its own, and each scroll follows its block there" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{}).write(&buffer));
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    view.selectLane(1);
+    _ = try view.ensureLayout(&system, 1125, 1.25);
+    view.selectLane(0);
+    const serials = [2]u32{ view.laneStateOf(0).layout_serial, view.laneStateOf(1).layout_serial };
+    var scrolls = [_]DocumentView.LaneScroll{
+        .{ .lane = 0, .scroll_64 = paragraphScroll(&view, 0, 20, 5) },
+        .{ .lane = 1, .scroll_64 = paragraphScroll(&view, 1, 20, 7) },
+        .{ .lane = 2, .scroll_64 = 777 }, // A lane without a layout: left alone.
+    };
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    try view.back().loadBytes(std.testing.io, (Paragraphs{ .insert = "New.\n\n", .insert_at = 3 }).write(&buffer), &parse_arena);
+    try view.showNextAll(&system, &scrolls);
+    // Paragraph 20 is block 21 now, in both lanes, each at its own width and scale.
+    try std.testing.expectEqual(paragraphScroll(&view, 0, 21, 5), scrolls[0].scroll_64);
+    try std.testing.expectEqual(paragraphScroll(&view, 1, 21, 7), scrolls[1].scroll_64);
+    try std.testing.expectEqual(@as(i32, 777), scrolls[2].scroll_64);
+    for ([_]Lane{ 0, 1 }, serials) |lane, serial_before| {
+        try std.testing.expectEqual(@as(u32, 40), view.shownConst().laneDocument(lane).memo_hits);
+        try std.testing.expect(view.laneStateOf(lane).layout_serial > serial_before);
+    }
+    try std.testing.expect(view.laneStateOf(0).layout_serial != view.laneStateOf(1).layout_serial);
+    // The view's lane is still 0, its layout in `document`.
+    try std.testing.expectEqual(@as(Lane, 0), view.lane);
+    try std.testing.expectEqual(@as(u32, 900), view.laid_width_px);
+    try std.testing.expectEqual(@as(f32, 1), view.shown().document.scale);
+    try std.testing.expectEqual(@as(u32, 0), view.laneStateOf(2).laid_width_px);
+}
+
+test "a released lane isn't laid out by a new version, and is laid out again when a window uses it" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{}).write(&buffer));
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    view.selectLane(3);
+    _ = try view.ensureLayout(&system, 600, 1);
+    view.selectLane(0);
+    view.releaseLane(3);
+    try std.testing.expectEqual(@as(u32, 0), view.laneStateOf(3).laid_width_px);
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    const after: Paragraphs = .{ .append = " More", .append_to = 5 };
+    try view.back().loadBytes(std.testing.io, after.write(&buffer), &parse_arena);
+    _ = try view.showNext(&system, 0);
+    try std.testing.expect(!view.shownConst().sized.isSet(3)); // Not laid out with the new version.
+    // Used again: carved for this version and laid out in full, as a fresh document would be.
+    view.selectLane(3);
+    const height_px = try view.ensureLayout(&system, 600, 1);
+    var fresh: DocumentView = undefined;
+    try fresh.initFromSource(std.testing.io, after.write(&buffer));
+    defer fresh.deinit();
+    try std.testing.expectEqual(try fresh.ensureLayout(&system, 600, 1), height_px);
+    try std.testing.expectEqual(@as(u32, 0), view.shown().document.memo_hits);
 }
 
 test "a view at the very top stays there when text is inserted above the first block" {

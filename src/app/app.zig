@@ -1157,39 +1157,45 @@ const Session = struct {
     const Follows = struct {
         scrolls: [DocumentView.scroll_views_max]*i32 = undefined,
         hscrolls: [DocumentView.scroll_views_max]*hscroll_mod.HScroll = undefined,
+        /// The layout lane each scroll is in (ADR-060: its window's).
+        lanes: [DocumentView.scroll_views_max]document_view.Lane = undefined,
         len: u32 = 0,
 
-        fn add(follows: *Follows, scroll_64: *i32, hscroll: *hscroll_mod.HScroll) void {
+        fn add(follows: *Follows, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, lane: document_view.Lane) void {
             assert(follows.len < follows.scrolls.len); // A tab each and the place.
             follows.scrolls[follows.len] = scroll_64;
             follows.hscrolls[follows.len] = hscroll;
+            follows.lanes[follows.len] = lane;
             follows.len += 1;
         }
     };
 
-    fn carryHScroll(view: *DocumentView, hscroll: *hscroll_mod.HScroll, new_file: bool) void {
-        if (new_file or view.laid_width_px == 0) {
+    /// The offsets follow their containers from the old layout of `lane` to its new one (ADR-060).
+    fn carryHScroll(view: *DocumentView, hscroll: *hscroll_mod.HScroll, new_file: bool, lane: document_view.Lane) void {
+        const laid = view.laneStateOf(lane);
+        if (new_file or laid.laid_width_px == 0) {
             hscroll.reset();
         } else if (hscroll.len > 0) {
             const old = view.back();
             const new = view.shownConst();
-            const carried = hscroll.carry(&old.document, &old.doc, &new.document, &new.doc);
+            const carried = hscroll.carry(old.laneDocument(lane), &old.doc, new.laneDocument(lane), &new.doc);
             if (carried.dropped > 0) log.debug("h-scroll: {d} scrolled blocks had no place in the new version", .{carried.dropped});
         }
-        if (view.laid_width_px > 0) hscroll.synced(view.layout_serial, view.laid_scale);
+        if (laid.laid_width_px > 0) hscroll.synced(laid.layout_serial, laid.laid_scale);
     }
 
     /// After `showNext` swapped a new version in, as `carryHScroll`: the caret follows its text.
-    fn carryCaret(view: *DocumentView, caret: *caret_mod.Caret, new_file: bool) void {
+    fn carryCaret(view: *DocumentView, caret: *caret_mod.Caret, new_file: bool, lane: document_view.Lane) void {
         if (caret.pos == null) return;
-        if (new_file or view.laid_width_px == 0) {
+        const laid = view.laneStateOf(lane);
+        if (new_file or laid.laid_width_px == 0) {
             caret.leave();
             caret.lost = true;
             return;
         }
         const old = view.back();
         const new = view.shownConst();
-        if (!caret.carry(&old.document, &old.doc, &new.document, &new.doc, view.layout_serial)) log.debug("caret: no text left in the new version", .{});
+        if (!caret.carry(old.laneDocument(lane), &old.doc, new.laneDocument(lane), &new.doc, laid.layout_serial)) log.debug("caret: no text left in the new version", .{});
     }
 
     /// Before a frame: a caret placed on another layout of this version (a resize, a zoom) keeps
@@ -1448,21 +1454,26 @@ const Session = struct {
                 // Every view of the document follows what it showed: the active tab's, the
                 // parked tabs' and the place it keeps for going back to it (ADR-058).
                 const on_screen = id == state.view.doc;
+                // One window until M4 task 5d-2: every view is in lane 0.
+                const lane: document_view.Lane = 0;
                 var follows: Follows = .{};
-                follows.add(&target.place.scroll_64, &target.place.hscroll);
-                if (on_screen) follows.add(&state.view.scroll_64, &state.view.hscroll);
+                follows.add(&target.place.scroll_64, &target.place.hscroll, lane);
+                if (on_screen) follows.add(&state.view.scroll_64, &state.view.hscroll, lane);
                 for (state.tabs.parked()) |parked| for (parked) |*tab| {
-                    if (tab.doc == id) follows.add(&tab.scroll_64, &tab.hscroll);
+                    if (tab.doc == id) follows.add(&tab.scroll_64, &tab.hscroll, lane);
                 };
-                var scrolls_64: [DocumentView.scroll_views_max]i32 = undefined;
-                for (follows.scrolls[0..follows.len], scrolls_64[0..follows.len]) |from, *to| to.* = if (first) 0 else from.*;
-                if (view.showNextAll(&session.text, scrolls_64[0..follows.len])) |_| {
-                    for (follows.scrolls[0..follows.len], follows.hscrolls[0..follows.len], scrolls_64[0..follows.len]) |scroll_64, hscroll, scroll| {
-                        scroll_64.* = scroll;
-                        carryHScroll(view, hscroll, first);
+                // 16 KiB on the stack at most (1025 views × 16 B): a live edit, not a frame.
+                var scrolls: [DocumentView.scroll_views_max]DocumentView.LaneScroll = undefined;
+                for (follows.scrolls[0..follows.len], follows.lanes[0..follows.len], scrolls[0..follows.len]) |from, from_lane, *to| {
+                    to.* = .{ .lane = from_lane, .scroll_64 = if (first) 0 else from.* };
+                }
+                if (view.showNextAll(&session.text, scrolls[0..follows.len])) |_| {
+                    for (follows.scrolls[0..follows.len], follows.hscrolls[0..follows.len], scrolls[0..follows.len]) |scroll_64, hscroll, scroll| {
+                        scroll_64.* = scroll.scroll_64;
+                        carryHScroll(view, hscroll, first, scroll.lane);
                     }
                     if (on_screen) {
-                        carryCaret(view, &state.view.caret, first);
+                        carryCaret(view, &state.view.caret, first, lane);
                         swapped = true;
                         result.stamp.swapped_ns = core.trace.nowNs(session.io);
                         target.shown_stamp = result.stamp;
