@@ -208,6 +208,9 @@ pub const Buffers = struct {
 pub const Place = struct {
     scroll_64: i32 = 0,
     hscroll: hscroll_mod.HScroll = .{},
+    /// The layout lane `scroll_64` was measured in (the window that left it, ADR-060): shown in
+    /// another window, it converts through a scroll anchor while that lane keeps its layout.
+    lane: document_view.Lane = 0,
 };
 
 /// The text an nvim client streams for a document (DESIGN §8 "Source of truth").
@@ -285,7 +288,7 @@ pub const Message = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { no_buffer, no_match, many_matches, no_buffers, cannot_open, table_full, evicted, tabs_full };
+    pub const Kind = enum { no_buffer, no_match, many_matches, no_buffers, cannot_open, table_full, evicted, tabs_full, windows_full, cannot_open_window };
     pub const text_bytes_max = 160;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 64;
@@ -327,6 +330,8 @@ pub const Message = struct {
             .evicted => try out.print("unloaded buffer {d} \"{s}\" to make room ({d} documents open)", .{ message.number, message.text(), limits.docs_max }),
             // Vim has no limit on tab pages; mdr's is a window's `limits.tabs_per_window_max`.
             .tabs_full => try out.print("{d} tabs are open in this window: close one first", .{limits.tabs_per_window_max}),
+            .windows_full => try out.print("{d} windows are open: close one first", .{limits.windows_max}),
+            .cannot_open_window => try out.writeAll("cannot open a new window (see the log)"),
         }
     }
 };

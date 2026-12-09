@@ -74,6 +74,9 @@ pub fn init() error{SdlInit}!void {
     // The identifier becomes the Wayland app_id, which Hyprland window rules match on.
     // Failing to set metadata only loses that name, so it's logged and not fatal.
     if (!c.SDL_SetAppMetadata("mdr", "0.0.0", "mdr")) logError("SDL_SetAppMetadata");
+    // Closing the last window is the app's policy (DESIGN §17 `last_window`: the daemon hides it),
+    // so `.quit` means only a signal. Failing to set it would quit on that close: logged.
+    if (!c.SDL_SetHint(c.SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0")) logError("SDL_SetHint");
     if (!c.SDL_Init(c.SDL_INIT_VIDEO)) {
         logError("SDL_Init");
         return error.SdlInit;
@@ -249,12 +252,14 @@ pub const keycode = struct {
 /// The events mdr reacts to, as plain Zig values. Anything that needs a follow-up query
 /// (scale, theme) is resolved here, so the control plane can fold events with a pure function.
 pub const Event = union(enum) {
-    /// SIGINT/SIGTERM, or the last window was closed (SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE).
+    /// SIGINT/SIGTERM (`init` turns SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE off: closing windows is policy).
     quit,
     /// The user or compositor asks to close one window. Whether that ends the app is policy.
     window_close_requested: Window,
     /// The window's contents were lost or it was just mapped: it must be drawn again.
     window_exposed: Window,
+    /// The window gained keyboard focus (an OPEN goes to the last focused window, §17).
+    window_focus_gained: Window,
     /// The drawable size in physical pixels changed (resize, or a scale change).
     window_pixel_size: WindowSize,
     /// The content scale changed (moved to another monitor, or the scale setting changed).
@@ -338,6 +343,7 @@ fn translate(raw: *const c.SDL_Event) Event {
         },
         c.SDL_EVENT_WINDOW_CLOSE_REQUESTED,
         c.SDL_EVENT_WINDOW_EXPOSED,
+        c.SDL_EVENT_WINDOW_FOCUS_GAINED,
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED,
         c.SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED,
         => {},
@@ -351,6 +357,7 @@ fn translate(raw: *const c.SDL_Event) Event {
     return switch (raw.type) {
         c.SDL_EVENT_WINDOW_CLOSE_REQUESTED => .{ .window_close_requested = window },
         c.SDL_EVENT_WINDOW_EXPOSED => .{ .window_exposed = window },
+        c.SDL_EVENT_WINDOW_FOCUS_GAINED => .{ .window_focus_gained = window },
         c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED => .{ .window_pixel_size = .{
             .window = window,
             .size = .{ .width_px = clampToU32(raw.window.data1), .height_px = clampToU32(raw.window.data2) },
@@ -359,7 +366,7 @@ fn translate(raw: *const c.SDL_Event) Event {
             .window = window,
             .scale = displayScaleOf(handle),
         } },
-        else => unreachable, // The first switch only lets the four window events through.
+        else => unreachable, // The first switch only lets the five window events through.
     };
 }
 
@@ -390,6 +397,8 @@ test "translate: window events name live windows, and a destroyed window's event
     try std.testing.expectEqual(Event{ .window_exposed = window }, translate(&raw));
     raw.type = c.SDL_EVENT_WINDOW_CLOSE_REQUESTED;
     try std.testing.expectEqual(Event{ .window_close_requested = window }, translate(&raw));
+    raw.type = c.SDL_EVENT_WINDOW_FOCUS_GAINED;
+    try std.testing.expectEqual(Event{ .window_focus_gained = window }, translate(&raw));
     raw.type = c.SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
     raw.window.data1 = 1250;
     raw.window.data2 = -1; // Clamped, never wrapped.

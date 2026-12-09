@@ -1,6 +1,6 @@
 //! Control plane: documents, views, tabs, windows, the command executor and the scheduler
-//! (DESIGN §2). M1: one window drawing the document as plain-text paragraphs, with temporary
-//! `j k gg G` scrolling, blocking in `SDL_WaitEvent` between frames; or one headless frame of the
+//! (DESIGN §2): up to `limits.windows_max` OS windows, each with its tabs and views, drawn by one
+//! loop that blocks in `SDL_WaitEvent` between frames (`runWindow`); or one headless frame of the
 //! whole document written as a PNG.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -47,6 +47,7 @@ const layout_hints = @import("layout").hints;
 /// Public for `zig build bench` (a paced scroll with prefetch).
 pub const prefetch_mod = @import("prefetch.zig");
 const Prefetch = prefetch_mod.Prefetch;
+const windows_mod = @import("windows.zig");
 pub const edit_trace = @import("edit_trace.zig");
 const watcher_mod = @import("watcher.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
@@ -152,7 +153,9 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         // The daemon's window stays unmapped until the first OPEN, with everything else warm.
         const visibility: sdl.Window.Visibility = if (options.path == null) .hidden else .shown;
         const window = try sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height, visibility);
-        defer window.destroy();
+        // `runWindow` takes the window and its swapchain (it closes every window it has).
+        var window_handed = false;
+        defer if (!window_handed) window.destroy();
         phases.mark("window");
         // Text setup, reading, layout and the first screen's glyphs run on a worker while this
         // thread creates the GPU device (user's choice, M1 task 5; DESIGN §7 "Startup").
@@ -179,7 +182,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         // (Building the pipelines on another thread during the claim was measured too: the two
         // serialise inside SDL/the driver, so the claim grew by what the pipelines saved.)
         const swapchain = try gpu.claimWindow(window);
-        defer gpu.releaseWindow(swapchain);
+        defer if (!window_handed) gpu.releaseWindow(swapchain);
         phases.mark("swapchain");
         var renderer = try gpu.createWindowRenderer(swapchain);
         defer renderer.destroy();
@@ -190,6 +193,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         startup.notePhases(&phases);
         // After the first frame's work: the workers serve reloads, the watcher saves, IPC opens.
         try session.startLive(io, options.instance);
+        window_handed = true;
         try runWindow(gpu, window, swapchain, &renderer, &session, narrowing, &phases, options);
     }
 }
@@ -228,46 +232,31 @@ const Table = struct {
     docs: [limits.docs_max]Doc,
 };
 
-/// Everything the window and its documents need, created at startup (one window until M4 task 5d).
-const Session = struct {
-    counting: *core.CountingAllocator,
-    io: std.Io,
-    text: TextSystem,
-    /// The document table. Slot 0 holds the startup document (the daemon's empty one has no
-    /// number and no path: `docs.Buffers` sees a free slot, kept off `claim` while it's shown).
-    table: *Table,
-    list: render.DrawList,
-    /// What the last `buildFrame` could not draw (already logged).
-    shortfall: document_view.Shortfall = .{},
-    prefetch: Prefetch = .{},
-    scheduler: Scheduler = .{},
-    /// Started by `startLive` in window mode; headless renders parse once, at startup.
-    workers: Workers = undefined,
-    workers_running: bool = false,
-    /// Started by `startLive` too. Without it (no inotify) saves aren't seen, but `:e` works.
-    watcher: watcher_mod.Watcher = undefined,
-    watcher_running: bool = false,
-    /// Started by `startLive` when this process is the single instance.
-    server: ipc.Server = undefined,
-    server_running: bool = false,
-    /// The document shown before the current one (Vim's alternate buffer, `#` in `:ls`).
+/// One OS window (M4 task 5d-2): its SDL window and swapchain, the `FrameState` its keys drive, and
+/// what it draws besides the page (search matches, hints, the status line, `:ls`, the tab bar).
+/// Every slot's buffers are reserved at startup (`Session.init`); `Session.openWindow` sets the rest.
+const Window = struct {
+    /// Its slot in `Session.slots`, which is its layout lane (ADR-060).
+    lane: document_view.Lane,
+    swapchain: platform.gpu.Swapchain = undefined,
+    state: FrameState = undefined,
+    /// The document this window showed before the current one (Vim's alternate buffer is per
+    /// window: `#` in `:ls`).
     alternate: ?DocId = null,
     /// Opened (an OPEN, `:e`) but not loaded yet: the view keeps the document it shows until this
     /// one's first version is in, then switches to it (`showDoc`).
     pending_show: ?DocId = null,
-    /// The shown layout's search matches (M4 task 2b, ADR-052), and what the title says of them.
+    /// The shown layout's search matches (M4 task 2b, ADR-052), and what the status line says of
+    /// them. The pattern is the process's (`Session.shared_search`), the matches this lane's.
     search: search_mod.Results = undefined,
     search_note: search_mod.Note = .none,
-    /// Hint mode's targets and labels on the shown layout (M4 task 3a), and the title's note.
+    /// Hint mode's targets and labels on the shown layout (M4 task 3a), and the status line's note.
     hints: hints_mod.Hints = .{},
     hint_note: hints_mod.Note = .{},
     /// `FrameState.keys_run` when `hint_note` was set: the next key clears it (Vim's messages).
     hint_note_keys: u32 = 0,
-    /// Staging for the clipboard (SDL takes a NUL-terminated copy): `limits.clipboard_bytes_max`
-    /// + 1 reserved at startup, touched only as far as a yank fills it.
-    clipboard_arena: core.BoundedArena = undefined,
-    clipboard: []u8 = &.{},
-    /// The visual selection last put on the primary selection (`publishPrimary`); null: none.
+    /// The visual selection this window last put on the primary selection (`publishPrimary`).
+    /// Per window, so two windows in visual mode don't take it from each other on every event.
     primary_published: ?Published = null,
     /// The last command that failed, shown on the status line until the next key (Vim's messages).
     command_note: ?status_mod.CommandError = null,
@@ -281,13 +270,184 @@ const Session = struct {
     /// `:ls`'s rows (Vim's message rows, ADR-058), shown over the page until the next key.
     listing: status_mod.Listing = undefined,
     listing_open: bool = false,
+    listing_keys: u32 = 0,
     /// The tab bar (M4 task 5c): its labels shaped for the window, with two or more tabs.
     tab_bar: tab_bar_mod.Bar = undefined,
-    listing_keys: u32 = 0,
+    /// What its last `buildFrame` could not draw (already logged).
+    shortfall: document_view.Shortfall = .{},
+    prefetch: Prefetch = .{},
+    /// Mapped: the daemon's first window is created hidden and shown by the first OPEN.
+    mapped: bool = false,
+    /// Mapped for an OPEN whose file isn't laid out yet: it maps at once (the compositor's
+    /// configure round trip overlaps the parse) but draws nothing until the file is ready (no
+    /// empty frame, ≈ 5 ms the first present waits for; no flash of an empty window).
+    awaiting_open: bool = false,
+    /// Its last presented frame left glyphs for the next one (`Shortfall.glyphs_deferred`).
+    catching_up: bool = false,
+    /// What its title names (`Session.titleKey`).
+    titled: TitleKey = .{ .doc = 0, .number = 0 },
+    /// One refresh of its display: an animation's frames are paced by it.
+    refresh_period_ms: u31 = 16,
+    /// What the last `.wake` asks of this window (`Session.onWake`).
+    wake: Session.Wake = .{},
+
+    /// The window's view is about to show something else (another document, another tab): hints,
+    /// caret, visual and h-scroll mode end (they belong to the layout left), an animation lands.
+    fn leaveView(win: *Window) void {
+        win.hints.close();
+        switch (win.state.vim.mode) {
+            .hint, .caret, .visual_char, .visual_line, .hscroll => win.state.vim.enter(.normal),
+            else => {},
+        }
+        const view = &win.state.view;
+        if (view.smooth.active) view.scroll_64 = view.smooth.finish();
+        view.caret.leave();
+        view.hscroll.focused = null;
+    }
+
+
+    fn setBufferNote(win: *Window, message: docs.Message) void {
+        win.buffer_note = message;
+        win.buffer_note_keys = win.state.keys_run;
+        win.state.status_dirty = true;
+    }
+
+    /// A failed command is shown until the next key (as a hint's note).
+    fn noteCommand(win: *Window) void {
+        if (win.state.command_error) |err| {
+            log.warn("command line: {t}", .{err});
+            win.command_note = err;
+            win.command_note_keys = win.state.keys_run;
+            win.state.status_dirty = true;
+        } else if (win.command_note != null and win.state.keys_run != win.command_note_keys) {
+            win.command_note = null;
+            win.state.status_dirty = true;
+        }
+        if (win.buffer_note != null and win.state.keys_run != win.buffer_note_keys) {
+            win.buffer_note = null;
+            win.state.status_dirty = true;
+        }
+        // Any key dismisses `:ls`'s rows, and runs as well (Vim's hit-enter prompt).
+        if (win.listing_open and win.state.keys_run != win.listing_keys) {
+            win.listing_open = false;
+            win.state.status_dirty = true;
+        }
+        win.state.command_error = null;
+    }
+
+
+    fn setHintNote(win: *Window, note: hints_mod.Note) void {
+        win.hint_note = note;
+        win.hint_note_keys = win.state.keys_run;
+        win.state.status_dirty = true;
+    }
+
+    /// Ends caret (or visual) mode the app's way, with a note in the title.
+    fn leaveCaretMode(win: *Window, kind: hints_mod.Note.Kind) void {
+        switch (win.state.vim.mode) {
+            .caret, .visual_char, .visual_line => win.state.vim.enter(.normal),
+            else => {},
+        }
+        win.state.dirty = true;
+        win.setHintNote(.{ .kind = kind });
+    }
+
+    /// Reserves the parts with buffers (startup, every slot).
+    fn reserve(win: *Window, lane: document_view.Lane, gpa: std.mem.Allocator) Error!void {
+        win.* = .{ .lane = lane };
+        try win.status_line.init(gpa);
+        errdefer win.status_line.deinit(gpa);
+        try win.listing.init(gpa);
+        errdefer win.listing.deinit(gpa);
+        try win.tab_bar.init(gpa);
+        errdefer win.tab_bar.deinit(gpa);
+        win.search.init() catch return error.OutOfMemory;
+    }
+
+    fn release(win: *Window, gpa: std.mem.Allocator) void {
+        win.search.deinit();
+        win.tab_bar.deinit(gpa);
+        win.listing.deinit(gpa);
+        win.status_line.deinit(gpa);
+        win.* = undefined;
+    }
+
+    /// A slot taken by a new window: everything but the reserved parts starts over. Their shaped
+    /// rows are keyed by what they say, and the matches by layout serial (unique across lanes),
+    /// so nothing of the window that had the slot before shows.
+    fn start(win: *Window, swapchain: platform.gpu.Swapchain, state: FrameState) void {
+        const kept = .{ .search = win.search, .status_line = win.status_line, .listing = win.listing, .tab_bar = win.tab_bar };
+        win.* = .{ .lane = win.lane, .swapchain = swapchain, .state = state, .search = kept.search, .status_line = kept.status_line, .listing = kept.listing, .tab_bar = kept.tab_bar };
+        win.search.current = null;
+    }
+};
+
+const TitleKey = struct { doc: DocId, number: u32 };
+
+/// The fields of Vim's last search a window shares (§17 `search_scope`): not what it is typing.
+fn copySearch(to: *FrameState.Search, from: *const FrameState.Search) void {
+    @memcpy(to.last[0..from.last_len], from.last[0..from.last_len]);
+    to.last_len = from.last_len;
+    to.direction = from.direction;
+    to.highlight = from.highlight;
+}
+
+fn sameSearch(a: *const FrameState.Search, b: *const FrameState.Search) bool {
+    return a.direction == b.direction and a.highlight == b.highlight and std.mem.eql(u8, a.lastPattern(), b.lastPattern());
+}
+
+/// `:win [path]` from window `origin` (`Session.requestWindow`): the path resolved, or empty.
+const WindowRequest = struct {
+    origin: document_view.Lane,
+    path_buffer: [limits.ipc_path_bytes_max]u8 = undefined,
+    path_len: u32 = 0,
+
+    fn path(request: *const WindowRequest) []const u8 {
+        return request.path_buffer[0..request.path_len];
+    }
+};
+
+/// Everything the windows and their documents need, created at startup.
+const Session = struct {
+    counting: *core.CountingAllocator,
+    io: std.Io,
+    text: TextSystem,
+    /// The document table. Slot 0 holds the startup document (the daemon's empty one has no
+    /// number and no path: `docs.Buffers` sees a free slot, kept off `claim` while it's shown).
+    table: *Table,
+    list: render.DrawList,
+    scheduler: Scheduler = .{},
+    /// Started by `startLive` in window mode; headless renders parse once, at startup.
+    workers: Workers = undefined,
+    workers_running: bool = false,
+    /// Started by `startLive` too. Without it (no inotify) saves aren't seen, but `:e` works.
+    watcher: watcher_mod.Watcher = undefined,
+    watcher_running: bool = false,
+    /// Started by `startLive` when this process is the single instance.
+    server: ipc.Server = undefined,
+    server_running: bool = false,
+    /// Every window's slot (M4 task 5d-2), reserved at startup; `slots` says which are open. A
+    /// slot's index is its window's layout lane. Headless renders draw through slot 0's parts.
+    windows: *[limits.windows_max]Window,
+    slots: windows_mod.Table = .{},
+    /// The process's last search (§17 `search_scope`, Vim's last-search register and
+    /// `hlsearch`): a window that changes it hands it to the others (`shareSearchAndMode`).
+    shared_search: FrameState.Search = .{},
+    /// The process's theme mode (§17 `theme_scope`), handed over the same way, and the desktop's
+    /// last reported scheme (every window resolves the mode against it).
+    mode: theme.Mode = .system,
+    system_scheme: ?theme.Scheme = null,
+    /// Staging for the clipboard (SDL takes a NUL-terminated copy): `limits.clipboard_bytes_max`
+    /// + 1 reserved at startup, touched only as far as a yank fills it.
+    clipboard_arena: core.BoundedArena = undefined,
+    clipboard: []u8 = &.{},
+    /// A `:win` for the loop to open (it holds the GPU), and a `:qa`.
+    window_request: ?WindowRequest = null,
+    quit_requested: bool = false,
 
     /// `path` null: the daemon's empty document. Either goes in slot 0.
     fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8) Error!void {
-        session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined };
+        session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined, .windows = undefined };
         if (path) |given| if (given.len > limits.ipc_path_bytes_max) {
             log.err("the path {s} is {d} bytes; the limit is {d}", .{ given, given.len, limits.ipc_path_bytes_max });
             return error.DocumentOpen;
@@ -330,14 +490,16 @@ const Session = struct {
         };
         session.list = try render.DrawList.init(gpa);
         errdefer session.list.deinit(gpa);
-        try session.status_line.init(gpa);
-        errdefer session.status_line.deinit(gpa);
-        try session.listing.init(gpa);
-        errdefer session.listing.deinit(gpa);
-        try session.tab_bar.init(gpa);
-        errdefer session.tab_bar.deinit(gpa);
-        session.search.init() catch return error.OutOfMemory;
-        errdefer session.search.deinit();
+        // Startup allocation: every window's parts (≈ 131 KiB a slot, the search matches' arena
+        // reserved as address space), none when a window opens.
+        session.windows = gpa.create([limits.windows_max]Window) catch return error.OutOfMemory;
+        errdefer gpa.destroy(session.windows);
+        var windows_reserved: usize = 0;
+        errdefer for (session.windows[0..windows_reserved]) |*win| win.release(gpa);
+        for (session.windows, 0..) |*win, lane| {
+            try win.reserve(@intCast(lane), gpa);
+            windows_reserved += 1;
+        }
         session.clipboard_arena = core.BoundedArena.init(limits.clipboard_bytes_max + 1 + 4096) catch return error.OutOfMemory;
         errdefer session.clipboard_arena.deinit();
         session.clipboard = session.clipboard_arena.allocSlice(u8, limits.clipboard_bytes_max + 1) catch return error.OutOfMemory;
@@ -351,10 +513,8 @@ const Session = struct {
         if (session.watcher_running) session.watcher.stop();
         const gpa = session.counting.allocator();
         session.clipboard_arena.deinit();
-        session.search.deinit();
-        session.tab_bar.deinit(gpa);
-        session.listing.deinit(gpa);
-        session.status_line.deinit(gpa);
+        for (session.windows) |*win| win.release(gpa);
+        gpa.destroy(session.windows);
         session.list.deinit(gpa);
         for (&session.table.docs) |*doc| doc.deinit();
         gpa.destroy(session.table);
@@ -370,8 +530,16 @@ const Session = struct {
         return &session.table.docs[id].content;
     }
 
+    /// The document window `win` shows, with that window's layout lane selected (ADR-060): every
+    /// read of its layout fields goes through here (or follows a `selectLane` of its own).
+    fn viewIn(session: *Session, win: *const Window) *DocumentView {
+        const view = session.content(win.state.view.doc);
+        view.selectLane(win.lane);
+        return view;
+    }
+
     /// What the window title names: a slot's buffer number changes when it takes another file.
-    fn titleKey(session: *const Session, id: DocId) struct { doc: DocId, number: u32 } {
+    fn titleKey(session: *const Session, id: DocId) TitleKey {
         const buffers = &session.table.buffers;
         return .{ .doc = id, .number = if (buffers.isUsed(id)) buffers.number(id) else 0 };
     }
@@ -424,64 +592,87 @@ const Session = struct {
         };
     }
 
-    /// What a `.wake` asks of the window.
+    /// What a `.wake` asks of a window (`Window.wake`).
     const Wake = struct {
         redraw: bool = false,
         /// What the status line says of the document changed (`statusNotes`).
         status: bool = false,
-        /// An OPEN arrived: map the window if it is hidden (the daemon's).
+        /// An OPEN arrived for it: map it if it is hidden (the daemon's).
         show: bool = false,
         /// An OPEN or FOCUS asked for focus.
         raise: bool = false,
-        /// A CURSOR arrived for the shown document.
+        /// A CURSOR arrived for the document it shows.
         cursor: bool = false,
     };
 
+    /// What `onWake` compares before and after, per window.
+    const Before = struct { notes: StatusNotes, gone: u64, doc: DocId, scroll_64: i32 };
+
     /// After a `.wake`: IPC requests and the watcher's events first (they may request reloads),
-    /// then the workers' results. A new version shown moves the view (scroll anchoring, then
-    /// cursor sync); a document opened and now loaded replaces the shown one (`showDoc`).
-    fn onWake(session: *Session, state: *FrameState) Wake {
-        const view = &state.view;
-        const notes = session.statusNotes(view.doc);
-        const gone_before = session.tabsGone(state);
-        const shown_before = view.doc;
-        const scroll_before = view.scroll_64;
-        var wake: Wake = .{};
+    /// then the workers' results. A new version shown moves the views (scroll anchoring, then
+    /// cursor sync); a document opened and now loaded replaces the one its window shows
+    /// (`showDoc`). Each open window's `wake` says what that asks of it.
+    fn onWake(session: *Session) void {
+        var before: [limits.windows_max]Before = undefined;
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            win.wake = .{};
+            const view = &win.state.view;
+            before[lane] = .{ .notes = session.statusNotes(win, view.doc), .gone = session.tabsGone(win), .doc = view.doc, .scroll_64 = view.scroll_64 };
+        }
         if (session.server_running) {
-            while (session.server.popRequest()) |request| session.onRequest(state, &request, &wake);
+            while (session.server.popRequest()) |request| session.onRequest(&request);
         }
         if (session.watcher_running) session.watcher.drain(session);
-        wake.redraw = session.drainResults(state);
-        if (session.workers_running) {
-            // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn
-            // again (ones that came back undone or found the page full are met again by it); a
-            // complete frame doesn't change when prefetched glyphs arrive.
-            const accepted = session.workers.acceptRasters(&session.text.glyphs, session.text.epoch);
-            if (accepted.inserted + accepted.full + accepted.undone > 0 and session.shortfall.glyphs_waiting > 0) wake.redraw = true;
+        session.drainResults();
+        // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn again
+        // (ones that came back undone or found the page full are met again by it); a complete
+        // frame doesn't change when prefetched glyphs arrive.
+        const accepted = if (session.workers_running) session.workers.acceptRasters(&session.text.glyphs, session.text.epoch) else null;
+        open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            const wake = &win.wake;
+            if (accepted) |glyphs| if (glyphs.inserted + glyphs.full + glyphs.undone > 0 and win.shortfall.glyphs_waiting > 0) {
+                wake.redraw = true;
+            };
+            const view = &win.state.view;
+            if (wake.redraw or wake.cursor) session.followCursor(win);
+            const was = before[lane];
+            // Another document shown starts still (`showDoc`); the same one's scroll was moved.
+            if (view.doc == was.doc) win.state.scrollShifted(view.scroll_64 - was.scroll_64);
+            wake.redraw = wake.redraw or view.scroll_64 != was.scroll_64 or view.doc != was.doc or session.tabsGone(win) != was.gone;
+            wake.status = view.doc != was.doc or !std.meta.eql(was.notes, session.statusNotes(win, view.doc));
         }
-        if (wake.redraw or wake.cursor) session.followCursor(view, state.viewSize().height_px);
-        wake.redraw = wake.redraw or view.scroll_64 != scroll_before or view.doc != shown_before or session.tabsGone(state) != gone_before;
-        wake.status = view.doc != shown_before or !std.meta.eql(notes, session.statusNotes(view.doc));
-        return wake;
     }
 
-    /// Cursor sync (`cursor_sync.zig`): moves the view so nvim's cursor line in the shown document
-    /// is in view, in the version shown (which may trail the buffer by one parse; the next swap
-    /// corrects it).
-    fn followCursor(session: *Session, view: *View, view_height_px: u32) void {
+    /// Cursor sync (`cursor_sync.zig`): moves the window's view so nvim's cursor line in the
+    /// shown document is in view, in the version shown (which may trail the buffer by one parse;
+    /// the next swap corrects it).
+    fn followCursor(session: *Session, win: *Window) void {
+        const view = &win.state.view;
         const line = session.slot(view.doc).cursor_line orelse return;
-        const shown = session.content(view.doc);
+        const shown = session.viewIn(win);
         if (shown.laid_width_px == 0) return; // Not laid out yet: the first frame shows the top.
         const generation = shown.shownConst();
-        view.scroll_64 = cursor_sync.keepVisible(&generation.document, &generation.doc, generation.source, line, shown.page.padding_64, view.scroll_64, @intCast(@as(u64, view_height_px) * 64));
+        const view_height_64: i32 = @intCast(@as(u64, win.state.viewSize().height_px) * 64);
+        view.scroll_64 = cursor_sync.keepVisible(&generation.document, &generation.doc, generation.source, line, shown.page.padding_64, view.scroll_64, view_height_64);
+    }
+
+    /// The window an OPEN or FOCUS goes to: the last focused one (until M4 task 5d-2b routes
+    /// them as `:drop` does, §17 `open_routing`).
+    fn routedWindow(session: *Session) *Window {
+        const lane = session.slots.lastFocused().?; // The loop runs while a window is open.
+        return &session.windows[lane];
     }
 
     /// One request from another process (policy, ADR-041, ADR-042 and ADR-058). An OPEN shows its
-    /// file in the window's view (opening it first if it isn't in the table; until M4 task 5d's
-    /// routing every OPEN goes there) and reloads it unless nvim streams it. FOCUS shows its
-    /// document and raises the window. BUFFER, CURSOR and CLOSE apply to their document, shown or
-    /// hidden; a request for a file that isn't open is ignored.
-    fn onRequest(session: *Session, state: *FrameState, request: *const ipc.Request, wake: *Wake) void {
+    /// file in the routed window's view (opening it first if it isn't in the table) and reloads
+    /// it unless nvim streams it. FOCUS shows its document and raises that window. BUFFER, CURSOR
+    /// and CLOSE apply to their document, shown or hidden; a request for a file that isn't open
+    /// is ignored.
+    fn onRequest(session: *Session, request: *const ipc.Request) void {
         const path = request.path();
         const found = session.table.buffers.find(path);
         if (request.kind != .open) {
@@ -492,13 +683,18 @@ const Session = struct {
             const target = session.slot(id);
             switch (request.kind) {
                 .focus => {
-                    session.showWhenLoaded(state, id);
-                    wake.raise = true;
+                    const win = session.routedWindow();
+                    session.showWhenLoaded(win, id);
+                    win.wake.raise = true;
                 },
                 .buffer => session.onBuffer(id, request),
                 .cursor => {
                     target.cursor_line = request.line;
-                    if (id == state.view.doc) wake.cursor = true;
+                    var open = session.slots.iterator();
+                    while (open.next()) |lane| {
+                        const win = &session.windows[lane];
+                        if (id == win.state.view.doc) win.wake.cursor = true;
+                    }
                 },
                 .close => if (target.buffer != null) {
                     // Back to the file: a CLOSE with unsaved edits shows the disk's text again.
@@ -511,17 +707,18 @@ const Session = struct {
             }
             return;
         }
-        if (request.flags.new_window) log.info("new windows come with M4 task 5d: {s} opens in this one", .{path});
-        wake.show = true;
-        if (request.flags.focus) wake.raise = true;
-        const id = found orelse session.openDoc(state, path) orelse return;
+        if (request.flags.new_window) log.info("an OPEN asking for a new window comes with M4 task 5d-2b: {s} opens in the last focused one", .{path});
+        const win = session.routedWindow();
+        win.wake.show = true;
+        if (request.flags.focus) win.wake.raise = true;
+        const id = found orelse session.openDoc(win, path) orelse return;
         const target = session.slot(id);
         target.opened_at = std.Io.Timestamp.now(session.io, .awake);
         target.pending_stamp = .{ .origin = .open, .received_ns = request.received_ns };
         // nvim OPENs on every BufEnter: while its buffer streams, the buffer stays the source (a
         // reload from disk would drop unsaved edits).
         if (target.buffer == null) session.requestReload(id);
-        session.showWhenLoaded(state, id);
+        session.showWhenLoaded(win, id);
     }
 
     /// A BUFFER of document `id`: its text wins from now on (DESIGN §8). The same text again (nvim
@@ -541,15 +738,16 @@ const Session = struct {
 
     /// No document waits to be shown, and the shown one has no job running (the window's first
     /// frame after an OPEN waits for this).
-    fn openSettled(session: *const Session, state: *const FrameState) bool {
-        return session.pending_show == null and !session.scheduler.inFlight(state.view.doc);
+    fn openSettled(session: *const Session, win: *const Window) bool {
+        return win.pending_show == null and !session.scheduler.inFlight(win.state.view.doc);
     }
 
-    /// After a presented frame: the OPEN that asked for the shown file is served.
-    fn notePresented(session: *Session, id: DocId) void {
+    /// After window `win` presented a frame: the OPEN that asked for the file it shows is served.
+    fn notePresented(session: *Session, win: *const Window) void {
+        const id = win.state.view.doc;
         const shown = session.slot(id);
         const opened_at = shown.opened_at orelse return;
-        if (session.pending_show != null or session.scheduler.inFlight(id)) return;
+        if (win.pending_show != null or session.scheduler.inFlight(id)) return;
         log.info("{s} shown {d:.2} ms after its OPEN", .{ session.docPath(id), Phases.milliseconds(opened_at, std.Io.Timestamp.now(session.io, .awake)) });
         shown.opened_at = null;
     }
@@ -557,27 +755,34 @@ const Session = struct {
     /// A slot for `path` (absolute, resolved, not in the table), watched, its first parse not yet
     /// requested. A full table unloads the least recently shown hidden document (the user's
     /// choice, ADR-058) and says so; null when every slot is shown or loading (said too).
-    fn openDoc(session: *Session, state: *FrameState, path: []const u8) ?DocId {
+    fn openDoc(session: *Session, win: *Window, path: []const u8) ?DocId {
         var pinned: docs.Pinned = .empty;
-        pinned.set(state.view.doc);
-        // Nothing a tab shows is unloaded (§17 `buffers_full`), parked tabs included.
-        for (state.tabs.parkedConst()) |parked| for (parked) |tab| pinned.set(tab.doc);
-        if (session.pending_show) |pending| pinned.set(pending);
+        // Nothing a tab of any window shows is unloaded (§17 `buffers_full`), parked tabs included.
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const shown = &session.windows[lane];
+            pinned.set(shown.state.view.doc);
+            for (shown.state.tabs.parkedConst()) |parked| for (parked) |tab| pinned.set(tab.doc);
+            if (shown.pending_show) |pending| pinned.set(pending);
+        }
         for (0..limits.docs_max) |id| if (session.scheduler.inFlight(@intCast(id))) pinned.set(id);
         const buffers = &session.table.buffers;
         // A free slot may still hold the daemon's empty document, shown: pinned too.
         const claimed = buffers.claim(path, pinned) orelse {
             log.warn("cannot open {s}: all {d} documents are shown or loading", .{ path, limits.docs_max });
-            session.setBufferNote(state, .withText(.table_full, 0, path));
+            win.setBufferNote(.withText(.table_full, 0, path));
             return null;
         };
         const id = claimed.id;
         if (claimed.evicted) |evicted| {
             const old_path = buffers.evictedPath(id, evicted.path_len);
             log.info("unloading buffer {d} ({s}) to open {s}: {d} documents is the limit", .{ evicted.number, old_path, path, limits.docs_max });
-            session.setBufferNote(state, .withText(.evicted, evicted.number, old_path));
+            win.setBufferNote(.withText(.evicted, evicted.number, old_path));
             if (session.watcher_running) session.watcher.unwatch(id);
-            if (session.alternate == id) session.alternate = null;
+            var windows = session.slots.iterator();
+            while (windows.next()) |lane| {
+                if (session.windows[lane].alternate == id) session.windows[lane].alternate = null;
+            }
         }
         assert(!session.scheduler.inFlight(id));
         session.slot(id).reset();
@@ -587,117 +792,146 @@ const Session = struct {
 
     /// Shows document `id` in the window's view now if a version of it is loaded, else once its
     /// first job finishes (`drainResults`); the view keeps what it shows until then.
-    fn showWhenLoaded(session: *Session, state: *FrameState, id: DocId) void {
-        if (session.slot(id).loaded()) return session.showDoc(state, id);
-        session.pending_show = id;
+    fn showWhenLoaded(session: *Session, win: *Window, id: DocId) void {
+        if (session.slot(id).loaded()) return session.showDoc(win, id);
+        win.pending_show = id;
     }
 
     /// The window's view leaves its document for `id` (loaded): the scroll and h-scroll offsets
     /// stay with the document left (`docs.Place`, the user's choice: going back lands there), and
     /// `id`'s come back. Hints, caret and visual mode end (they belong to the layout left).
-    fn showDoc(session: *Session, state: *FrameState, id: DocId) void {
+    fn showDoc(session: *Session, win: *Window, id: DocId) void {
         assert(session.slot(id).loaded());
-        session.pending_show = null;
-        const view = &state.view;
+        win.pending_show = null;
+        const view = &win.state.view;
         if (id == view.doc) return;
-        session.leaveView(state);
-        session.parkPlace(view);
-        if (session.table.buffers.isUsed(view.doc)) session.alternate = view.doc;
+        win.leaveView();
+        session.parkPlace(win, view);
+        if (session.table.buffers.isUsed(view.doc)) win.alternate = view.doc;
         const back = session.slot(id).place;
         view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll };
-        session.enteredView(state);
+        session.convertArrived(win, back.lane);
+        session.enteredView(win);
         log.debug("showing {s}", .{session.docPath(id)});
+    }
+
+    /// The view's scroll was measured in lane `from` (a place left in another window, `:win`'s
+    /// copy of a view): it moves to the same block in this window's lane, laid out now at the
+    /// window's size (the next frame needs that layout anyway). Without a layout in `from` (its
+    /// window closed) the scroll stays as it is, clamped by the next frame.
+    fn convertArrived(session: *Session, win: *Window, from: document_view.Lane) void {
+        if (from == win.lane) return;
+        const state = &win.state;
+        if (state.size.isEmpty()) return;
+        const view = session.viewIn(win);
+        // A failure is the next frame's to report (it lays out the same width and scale).
+        _ = view.ensureLayout(&session.text, state.size.width_px, state.layoutScale()) catch return;
+        if (view.convertScroll(from, win.lane, state.view.scroll_64)) |scroll_64| {
+            state.view.scroll_64 = scroll_64;
+        } else log.debug("lane {d} has no layout of {s} any more: the scroll stays", .{ from, session.docPath(state.view.doc) });
     }
 
     /// Vim's last position per buffer (ADR-058): where `view` leaves its document (after
     /// `leaveView`: no animation runs).
-    fn parkPlace(session: *Session, view: *const View) void {
+    fn parkPlace(session: *Session, win: *const Window, view: *const View) void {
         assert(!view.smooth.active);
-        var place: docs.Place = .{ .scroll_64 = view.scroll_64, .hscroll = view.hscroll };
+        var place: docs.Place = .{ .scroll_64 = view.scroll_64, .hscroll = view.hscroll, .lane = win.lane };
         place.hscroll.focused = null;
         session.slot(view.doc).place = place;
     }
 
-    /// The window's view is about to show something else (another document, another tab): hints,
-    /// caret, visual and h-scroll mode end (they belong to the layout left), an animation lands.
-    fn leaveView(session: *Session, state: *FrameState) void {
-        session.hints.close();
-        switch (state.vim.mode) {
-            .hint, .caret, .visual_char, .visual_line, .hscroll => state.vim.enter(.normal),
-            else => {},
-        }
-        const view = &state.view;
-        if (view.smooth.active) view.scroll_64 = view.smooth.finish();
-        view.caret.leave();
-        view.hscroll.focused = null;
-    }
 
     /// The window's view shows something else now (`leaveView` ran): the search's current match
     /// and the published selection were the old one's.
-    fn enteredView(session: *Session, state: *FrameState) void {
-        const id = state.view.doc;
+    fn enteredView(session: *Session, win: *Window) void {
+        const id = win.state.view.doc;
         if (session.table.buffers.isUsed(id)) session.table.buffers.noteShown(id);
-        session.search_note = .none;
-        session.search.current = null; // An index into the matches of the document left.
-        session.primary_published = null;
-        state.dirty = true;
-        state.status_dirty = true;
+        win.search_note = .none;
+        win.search.current = null; // An index into the matches of the document left.
+        win.primary_published = null;
+        win.state.dirty = true;
+        win.state.status_dirty = true;
+        session.releaseUnused(win);
+    }
+
+    /// The layouts this window's lane keeps of documents it no longer shows (ADR-060): released,
+    /// unless the document's place was left in this lane (going back converts through it) or the
+    /// window waits for it. 64 documents × the window's tabs: a command, not a frame.
+    fn releaseUnused(session: *Session, win: *const Window) void {
+        for (0..limits.docs_max) |index| {
+            const id: DocId = @intCast(index);
+            const view = session.content(id);
+            if (view.laneStateOf(win.lane).laid_width_px == 0) continue;
+            if (tabShowing(win, id) != null or win.pending_show == id) continue;
+            if (session.slot(id).place.lane == win.lane) continue;
+            view.releaseLane(win.lane);
+        }
     }
 
     /// `{n}gt`, `gt`, `gT`: tab `index` becomes active (Vim's rules in `tabs.zig`).
-    fn gotoTab(session: *Session, state: *FrameState, index: u32) void {
-        if (index == state.tabs.active) return;
-        session.leaveView(state);
-        state.tabs.goto(&state.view, index);
-        session.enteredView(state);
-        log.debug("tab {d} of {d}: {s}", .{ index + 1, state.tabs.len, session.docPath(state.view.doc) });
+    fn gotoTab(session: *Session, win: *Window, index: u32) void {
+        if (index == win.state.tabs.active) return;
+        win.leaveView();
+        win.state.tabs.goto(&win.state.view, index);
+        session.enteredView(win);
+        log.debug("tab {d} of {d}: {s}", .{ index + 1, win.state.tabs.len, session.docPath(win.state.view.doc) });
     }
 
     /// `:tabnew [path]`: a tab right after the current one, showing the same document where the
     /// view stands (Vim's `:tab split`), then `path` in it as `:e` would. A path that can't be
     /// opened closes the tab again (the status line says why).
-    fn newTab(session: *Session, state: *FrameState, argument: []const u8, home: ?[]const u8) void {
-        session.leaveView(state);
-        var copy: View = .{ .doc = state.view.doc, .scroll_64 = state.view.scroll_64, .hscroll = state.view.hscroll };
+    fn newTab(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8) void {
+        win.leaveView();
+        var copy: View = .{ .doc = win.state.view.doc, .scroll_64 = win.state.view.scroll_64, .hscroll = win.state.view.hscroll };
         copy.hscroll.focused = null;
-        state.tabs.open(&state.view, copy) catch |err| switch (err) {
+        win.state.tabs.open(&win.state.view, copy) catch |err| switch (err) {
             error.TabsFull => {
                 log.warn(":tabnew: {d} tabs is the limit", .{limits.tabs_per_window_max});
-                return session.setBufferNote(state, .withText(.tabs_full, 0, ""));
+                return win.setBufferNote(.withText(.tabs_full, 0, ""));
             },
         };
-        session.enteredView(state);
-        if (argument.len > 0 and !session.edit(state, argument, home)) {
+        session.enteredView(win);
+        if (argument.len > 0 and !session.edit(win, argument, home)) {
             // Back where `:tabnew` was typed: closing would hand over to its right neighbour.
-            const from = state.tabs.active - 1;
-            const closed = session.closeTab(state);
+            const from = win.state.tabs.active - 1;
+            const closed = session.closeTab(win);
             assert(closed); // Two tabs at least: the one opened and its origin.
-            session.gotoTab(state, from);
+            session.gotoTab(win, from);
         }
     }
 
     /// `q`, `:q`: closes the active tab, its document stays loaded (a hidden buffer once no tab
     /// shows it) and keeps where the tab left it; the tab on its right, or the new last one, becomes
-    /// active. The last tab closes the window, as its close button does (M4 task 5d decides what
-    /// that means for the daemon). Returns whether a tab closed.
-    fn closeTab(session: *Session, state: *FrameState) bool {
-        if (state.tabs.len == 1) {
+    /// active. The last tab closes the window, as its close button does (`closeRequested`).
+    /// Returns whether a tab closed.
+    fn closeTab(session: *Session, win: *Window) bool {
+        if (win.state.tabs.len == 1) {
             log.info("the last tab closed: closing the window", .{});
-            state.quit = true;
+            win.state.close = true;
             return false;
         }
-        session.leaveView(state);
-        const closed = state.tabs.close(&state.view);
-        session.parkPlace(&closed);
-        if (session.pending_show) |pending| log.debug("{s} will show in the tab that is active when it loads", .{session.docPath(pending)});
-        session.enteredView(state);
+        win.leaveView();
+        const closed = win.state.tabs.close(&win.state.view);
+        session.parkPlace(win, &closed);
+        if (win.pending_show) |pending| log.debug("{s} will show in the tab that is active when it loads", .{session.docPath(pending)});
+        session.enteredView(win);
         return true;
     }
 
-    /// Document `id` is shown by some tab of the window (Vim's `a` in `:ls`); its view, or null.
-    fn tabShowing(state: *const FrameState, id: DocId) ?*const View {
-        if (state.view.doc == id) return &state.view;
-        for (state.tabs.parkedConst()) |parked| for (parked) |*tab| {
+    /// A tab showing document `id`: one of `win` first, else of another window; null: none.
+    fn showing(session: *Session, win: *const Window, id: DocId) ?struct { view: *const View, lane: document_view.Lane } {
+        if (tabShowing(win, id)) |view| return .{ .view = view, .lane = win.lane };
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            if (tabShowing(&session.windows[lane], id)) |view| return .{ .view = view, .lane = @intCast(lane) };
+        }
+        return null;
+    }
+
+    /// Document `id` is shown by some tab of the window; its view, or null.
+    fn tabShowing(win: *const Window, id: DocId) ?*const View {
+        if (win.state.view.doc == id) return &win.state.view;
+        for (win.state.tabs.parkedConst()) |parked| for (parked) |*tab| {
             if (tab.doc == id) return tab;
         };
         return null;
@@ -705,65 +939,92 @@ const Session = struct {
 
     /// `:e {path}`, `:b {n|name}`, `:bn`, `:bp`, `:ls` against the document table (DESIGN §9,
     /// ADR-058), with Vim's messages when they find nothing; the tab commands (M4 task 5c).
-    fn runViewCommand(session: *Session, state: *FrameState, request: FrameState.ViewRequest, home: ?[]const u8) void {
+    fn runViewCommand(session: *Session, win: *Window, request: FrameState.ViewRequest, home: ?[]const u8) void {
         const buffers = &session.table.buffers;
-        const argument = state.requestArgument();
+        const argument = win.state.requestArgument();
         switch (request) {
-            .edit => _ = session.edit(state, argument, home),
+            .edit => _ = session.edit(win, argument, home),
             .number => |number| if (buffers.byNumber(number)) |id| {
-                session.showWhenLoaded(state, id);
-            } else session.setBufferNote(state, .withText(.no_buffer, number, "")),
+                session.showWhenLoaded(win, id);
+            } else win.setBufferNote(.withText(.no_buffer, number, "")),
             .name => switch (buffers.match(argument)) {
-                .one => |id| session.showWhenLoaded(state, id),
-                .none => session.setBufferNote(state, .withText(.no_match, 0, argument)),
-                .many => session.setBufferNote(state, .withText(.many_matches, 0, argument)),
+                .one => |id| session.showWhenLoaded(win, id),
+                .none => win.setBufferNote(.withText(.no_match, 0, argument)),
+                .many => win.setBufferNote(.withText(.many_matches, 0, argument)),
             },
             .step => |steps| {
-                const from = state.view.doc;
+                const from = win.state.view.doc;
                 // The daemon's empty document has no number: `:bn` goes to the first buffer.
                 const to = if (!buffers.isUsed(from)) buffers.first() else if (steps == 0) from else buffers.step(from, steps);
-                if (to) |id| session.showWhenLoaded(state, id) else session.setBufferNote(state, .withText(.no_buffers, 0, ""));
+                if (to) |id| session.showWhenLoaded(win, id) else win.setBufferNote(.withText(.no_buffers, 0, ""));
             },
-            .list => session.openListing(state, home),
-            .tab_new => session.newTab(state, argument, home),
-            .tab_goto => |n| session.gotoTab(state, tabs_mod.gotoIndex(n, state.tabs.len)),
-            .tab_step => |steps| session.gotoTab(state, tabs_mod.stepIndex(state.tabs.active, state.tabs.len, steps)),
+            .list => session.openListing(win, home),
+            .tab_new => session.newTab(win, argument, home),
+            .tab_goto => |n| session.gotoTab(win, tabs_mod.gotoIndex(n, win.state.tabs.len)),
+            .tab_step => |steps| session.gotoTab(win, tabs_mod.stepIndex(win.state.tabs.active, win.state.tabs.len, steps)),
             .close => |count| for (0..count) |_| {
-                if (!session.closeTab(state)) break;
+                if (!session.closeTab(win)) break;
+            },
+            .window_new => session.requestWindow(win, argument, home),
+            .quit_all => {
+                log.info(":qa: ending the process", .{});
+                session.quit_requested = true;
             },
         }
     }
 
+    /// `:win [path]`: the path is resolved now, in this window (a bad one is refused here, as
+    /// `:e` refuses it); the loop opens the window, which needs the GPU (`openWindowFor`).
+    fn requestWindow(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8) void {
+        if (session.slots.count() == limits.windows_max) {
+            log.warn(":win: {d} windows is the limit", .{limits.windows_max});
+            return win.setBufferNote(.withText(.windows_full, 0, ""));
+        }
+        var request: WindowRequest = .{ .origin = win.lane };
+        if (argument.len > 0) {
+            var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+            const resolved = session.resolveEdit(win, argument, home, &resolved_buffer) orelse return;
+            @memcpy(request.path_buffer[0..resolved.len], resolved);
+            request.path_len = @intCast(resolved.len);
+        }
+        if (session.window_request != null) log.warn(":win twice in one batch of keys: the second one opens", .{});
+        session.window_request = request;
+    }
+
     /// `:ls`: a row per buffer in number order (`status_mod.composeListing`), over the page until
     /// the next key.
-    fn openListing(session: *Session, state: *FrameState, home: ?[]const u8) void {
+    fn openListing(session: *Session, win: *Window, home: ?[]const u8) void {
         const buffers = &session.table.buffers;
         var entries: [limits.docs_max]status_mod.ListingEntry = undefined;
         var count: usize = 0;
         for (0..limits.docs_max) |index| {
             const id: DocId = @intCast(index);
             if (!buffers.isUsed(id)) continue;
-            const shown = tabShowing(state, id);
-            const scroll_64 = if (shown) |view| view.scroll_64 else session.slot(id).place.scroll_64;
-            entries[count] = .{ .number = buffers.number(id), .current = id == state.view.doc, .visible = shown != null, .alternate = session.alternate == id, .path = buffers.path(id), .line = session.topLine(id, scroll_64) };
+            // Shown by a tab of this window, else of another (Vim's `a`: in some window), else
+            // hidden: its line where it was left. Each scroll in the lane it was measured in.
+            const shown = session.showing(win, id);
+            const place = &session.slot(id).place;
+            const line = if (shown) |at| session.topLine(id, at.lane, at.view.scroll_64) else session.topLine(id, place.lane, place.scroll_64);
+            entries[count] = .{ .number = buffers.number(id), .current = id == win.state.view.doc, .visible = shown != null, .alternate = win.alternate == id, .path = buffers.path(id), .line = line };
             count += 1;
         }
-        if (count == 0) return session.setBufferNote(state, .withText(.no_buffers, 0, ""));
+        if (count == 0) return win.setBufferNote(.withText(.no_buffers, 0, ""));
         std.mem.sortUnstable(status_mod.ListingEntry, entries[0..count], {}, struct {
             fn lessThan(_: void, a: status_mod.ListingEntry, b: status_mod.ListingEntry) bool {
                 return a.number < b.number;
             }
         }.lessThan);
-        session.listing.set(entries[0..count], home);
-        session.listing_open = true;
-        session.listing_keys = state.keys_run;
-        state.status_dirty = true;
+        win.listing.set(entries[0..count], home);
+        win.listing_open = true;
+        win.listing_keys = win.state.keys_run;
+        win.state.status_dirty = true;
     }
 
     /// The source line of the block at the top of a view at `scroll_64` (`:ls`'s `line N`); 1 when
     /// the document isn't laid out.
-    fn topLine(session: *Session, id: DocId, scroll_64: i32) u32 {
+    fn topLine(session: *Session, id: DocId, lane: document_view.Lane, scroll_64: i32) u32 {
         const view = session.content(id);
+        view.selectLane(lane);
         if (view.laid_width_px == 0) return 1;
         const generation = view.shownConst();
         const anchor = scroll_anchor.capture(&generation.document, &generation.doc, scroll_64 - view.page.padding_64, false) orelse return 1;
@@ -771,9 +1032,9 @@ const Session = struct {
     }
 
     /// `:ls`'s rows for the next frame, shaped for the window (null: closed, or not shaped).
-    fn listingRows(session: *Session, state: *const FrameState) ?*const layout_status.Listing {
-        if (!session.listing_open) return null;
-        return session.listing.update(session.text.pipeline(), state.size.width_px, state.scale);
+    fn listingRows(session: *Session, win: *Window) ?*const layout_status.Listing {
+        if (!win.listing_open) return null;
+        return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
     }
 
     /// `:e {path}` (`editPath`), resolved as the command line's paths are (absolute, symlinks
@@ -781,18 +1042,25 @@ const Session = struct {
     /// shown, another opened and shown once loaded. A realpath and a stat on the UI thread: a typed
     /// command, a few µs, never in the frame loop. False: refused now (the status line says why);
     /// a file that turns out unreadable is dropped later (`dropUnloaded`).
-    fn edit(session: *Session, state: *FrameState, argument: []const u8, home: ?[]const u8) bool {
+    fn edit(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8) bool {
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = session.resolveEdit(win, argument, home, &resolved_buffer) orelse return false;
+        return session.showPath(win, resolved);
+    }
+
+    /// `:e`'s and `:win`'s argument as an absolute, resolved path in `resolved_buffer` (≤
+    /// `limits.ipc_path_bytes_max` bytes); null: refused, the status line of `win` says why.
+    fn resolveEdit(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8, resolved_buffer: *[std.fs.max_path_bytes]u8) ?[]const u8 {
         assert(argument.len > 0); // `:e` alone is `.reload`.
         var joined: [limits.ipc_path_bytes_max]u8 = undefined;
-        const path = editPath(&joined, argument, session.docPath(state.view.doc), home) orelse {
+        const path = editPath(&joined, argument, session.docPath(win.state.view.doc), home) orelse {
             log.warn(":e {s}: the path is over {d} bytes", .{ argument, limits.ipc_path_bytes_max });
-            session.setBufferNote(state, .withText(.cannot_open, 0, argument));
-            return false;
+            win.setBufferNote(.withText(.cannot_open, 0, argument));
+            return null;
         };
-        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const resolved = resolved: {
             checkDocument(session.io, path) catch break :resolved null; // Logs why.
-            const len = std.Io.Dir.cwd().realPathFile(session.io, path, &resolved_buffer) catch |err| {
+            const len = std.Io.Dir.cwd().realPathFile(session.io, path, resolved_buffer) catch |err| {
                 log.warn("cannot resolve {s}: {t}", .{ path, err });
                 break :resolved null;
             };
@@ -802,105 +1070,88 @@ const Session = struct {
             }
             break :resolved resolved_buffer[0..len];
         } orelse {
-            session.setBufferNote(state, .withText(.cannot_open, 0, argument));
-            return false;
+            win.setBufferNote(.withText(.cannot_open, 0, argument));
+            return null;
         };
+        assert(resolved.len <= limits.ipc_path_bytes_max);
+        return resolved;
+    }
+
+    /// Shows the file at `resolved` (`resolveEdit`) in `win`: an open one now (or when loaded),
+    /// another opened first. False: the document table is full (the status line says so).
+    fn showPath(session: *Session, win: *Window, resolved: []const u8) bool {
         if (session.table.buffers.find(resolved)) |id| {
-            session.showWhenLoaded(state, id);
+            session.showWhenLoaded(win, id);
             return true;
         }
-        const id = session.openDoc(state, resolved) orelse return false;
+        const id = session.openDoc(win, resolved) orelse return false;
         session.requestReload(id);
-        session.showWhenLoaded(state, id);
+        session.showWhenLoaded(win, id);
         return true;
     }
 
     /// A document opened for the view whose first job couldn't read it: it leaves the table, and
     /// the status line says so (the worker logged why).
-    fn dropUnloaded(session: *Session, state: *FrameState, id: DocId) void {
-        assert(!session.slot(id).loaded() and !session.scheduler.inFlight(id) and id != state.view.doc);
-        if (session.pending_show == id) session.pending_show = null;
-        session.setBufferNote(state, .withText(.cannot_open, 0, session.docPath(id)));
+    /// Every window waiting for it stops waiting; `win`'s status line says why.
+    fn dropUnloaded(session: *Session, win: *Window, id: DocId) void {
+        assert(!session.slot(id).loaded() and !session.scheduler.inFlight(id) and id != win.state.view.doc);
+        var open = session.slots.iterator();
+        while (open.next()) |index| {
+            if (session.windows[index].pending_show == id) session.windows[index].pending_show = null;
+        }
+        win.setBufferNote(.withText(.cannot_open, 0, session.docPath(id)));
         if (session.watcher_running) session.watcher.unwatch(id);
         session.table.buffers.release(id);
         session.slot(id).reset();
     }
 
-    fn setBufferNote(session: *Session, state: *FrameState, message: docs.Message) void {
-        session.buffer_note = message;
-        session.buffer_note_keys = state.keys_run;
-        state.status_dirty = true;
-    }
-
     /// The status line's row for this frame (`app/status.zig`); null: it couldn't be shaped (logged).
-    fn statusRow(session: *Session, state: *const FrameState, home: ?[]const u8) ?*const layout_status.Status {
-        const id = state.view.doc;
-        status_mod.compose(&session.status_content, .{
-            .machine = &state.vim,
-            .search = session.search_note,
-            .pattern = session.search.pattern(),
-            .hint = session.hint_note,
-            .command = session.command_note,
-            .buffer = if (session.buffer_note) |*note| note else null,
-            .listing = session.listing_open,
+    fn statusRow(session: *Session, win: *Window, home: ?[]const u8) ?*const layout_status.Status {
+        const id = win.state.view.doc;
+        status_mod.compose(&win.status_content, .{
+            .machine = &win.state.vim,
+            .search = win.search_note,
+            .pattern = win.search.pattern(),
+            .hint = win.hint_note,
+            .command = win.command_note,
+            .buffer = if (win.buffer_note) |*note| note else null,
+            .listing = win.listing_open,
             .path = session.docPath(id),
             .home = home,
             .flags = .{ .gone = session.slot(id).gone, .layout_failed = session.content(id).layout_error != null },
-            .position = status_mod.position(state.view.scroll_64, state.view.scroll_max_64),
+            .position = status_mod.position(win.state.view.scroll_64, win.state.view.scroll_max_64),
         });
-        return session.status_line.update(session.text.pipeline(), &session.status_content, state.size.width_px, state.scale);
+        return win.status_line.update(session.text.pipeline(), &win.status_content, win.state.size.width_px, win.state.scale);
     }
 
     /// The tab bar's row for this frame; null: one tab (no bar), or it couldn't be shaped (logged).
-    fn tabBarRow(session: *Session, state: *const FrameState) ?*const layout_tab_bar.TabBar {
-        if (state.tabBarHeightPx() == 0) return null;
+    fn tabBarRow(session: *Session, win: *Window) ?*const layout_tab_bar.TabBar {
+        if (win.state.tabBarHeightPx() == 0) return null;
         var labels: [limits.tabs_per_window_max]tab_bar_mod.Label = undefined;
-        for (labels[0..state.tabs.len], 0..) |*label, index| {
-            const id = state.tabs.viewAt(&state.view, @intCast(index)).doc;
+        for (labels[0..win.state.tabs.len], 0..) |*label, index| {
+            const id = win.state.tabs.viewAt(&win.state.view, @intCast(index)).doc;
             label.* = .{ .path = session.docPath(id), .gone = session.slot(id).gone };
         }
-        return session.tab_bar.update(session.text.pipeline(), labels[0..state.tabs.len], state.tabs.active, state.size.width_px, state.scale);
+        return win.tab_bar.update(session.text.pipeline(), labels[0..win.state.tabs.len], win.state.tabs.active, win.state.size.width_px, win.state.scale);
     }
 
     /// Which tabs' documents are deleted (bit i: tab i), what the tab bar's labels flag: a wake
     /// that changes it redraws.
-    fn tabsGone(session: *const Session, state: *const FrameState) u64 {
+    fn tabsGone(session: *const Session, win: *const Window) u64 {
         comptime assert(limits.tabs_per_window_max <= 64);
         var gone: u64 = 0;
-        for (0..state.tabs.len) |index| {
-            if (session.table.docs[state.tabs.viewAt(&state.view, @intCast(index)).doc].gone) gone |= @as(u64, 1) << @intCast(index);
+        for (0..win.state.tabs.len) |index| {
+            if (session.table.docs[win.state.tabs.viewAt(&win.state.view, @intCast(index)).doc].gone) gone |= @as(u64, 1) << @intCast(index);
         }
         return gone;
     }
 
     /// What the status line says about the document: a wake that changes it redraws.
-    fn statusNotes(session: *const Session, id: DocId) StatusNotes {
+    fn statusNotes(session: *const Session, win: *const Window, id: DocId) StatusNotes {
         const shown = &session.table.docs[id];
-        return .{ .gone = shown.gone, .layout_failed = shown.content.layout_error != null, .search = session.search_note, .hint = session.hint_note, .buffer = session.buffer_note };
+        return .{ .gone = shown.gone, .layout_failed = shown.content.layout_error != null, .search = win.search_note, .hint = win.hint_note, .buffer = win.buffer_note };
     }
 
-    /// A failed command is shown until the next key (as a hint's note).
-    fn noteCommand(session: *Session, state: *FrameState) void {
-        if (state.command_error) |err| {
-            log.warn("command line: {t}", .{err});
-            session.command_note = err;
-            session.command_note_keys = state.keys_run;
-            state.status_dirty = true;
-        } else if (session.command_note != null and state.keys_run != session.command_note_keys) {
-            session.command_note = null;
-            state.status_dirty = true;
-        }
-        if (session.buffer_note != null and state.keys_run != session.buffer_note_keys) {
-            session.buffer_note = null;
-            state.status_dirty = true;
-        }
-        // Any key dismisses `:ls`'s rows, and runs as well (Vim's hit-enter prompt).
-        if (session.listing_open and state.keys_run != session.listing_keys) {
-            session.listing_open = false;
-            state.status_dirty = true;
-        }
-        state.command_error = null;
-    }
 
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
     pub fn onAction(session: *Session, id: watcher_mod.DocId, action: watcher_mod.Action) void {
@@ -922,8 +1173,10 @@ const Session = struct {
     /// worker, or fold the request into the pending one if a parse is running (`launch` picks the
     /// source when the job starts). The daemon's empty document has no file to read.
     /// Where `{ } [[ ]]` put the viewport's top, on the layout on screen (null: nothing laid out).
-    fn navigateTarget(session: *Session, id: DocId, request: navigate.Request, scroll_64: i32, scroll_max_64: i32) ?i32 {
-        const view = session.content(id);
+    fn navigateTarget(session: *Session, win: *const Window, request: navigate.Request) ?i32 {
+        const view = session.viewIn(win);
+        const scroll_64 = win.state.view.scroll_64;
+        const scroll_max_64 = win.state.view.scroll_max_64;
         if (view.laid_width_px == 0) return null;
         const generation = view.shownConst();
         const document = &generation.document;
@@ -932,60 +1185,60 @@ const Session = struct {
 
     /// Resolves a `/ ? n N` step against the layout on screen (`search.zig`): the current match,
     /// the scroll that shows it, and the title's note.
-    fn resolveSearch(session: *Session, state: *FrameState, request: FrameState.SearchRequest) void {
-        const view = session.content(state.view.doc);
+    fn resolveSearch(session: *Session, win: *Window, request: FrameState.SearchRequest) void {
+        const view = session.viewIn(win);
         if (view.laid_width_px == 0) {
-            state.search_request = null;
+            win.state.search_request = null;
             return;
         }
         const document = &view.shownConst().document;
-        const results = &session.search;
-        results.refresh(document, state.searchPattern(), view.layout_serial);
+        const results = &win.search;
+        results.refresh(document, win.state.searchPattern(), view.layout_serial);
         const found = results.found();
         const padding_64 = view.page.padding_64;
         switch (request) {
             .cancel => {
                 results.current = null;
-                session.search_note = .none;
-                state.search_request = null;
-                state.dirty = true;
+                win.search_note = .none;
+                win.state.search_request = null;
+                win.state.dirty = true;
             },
             .typed, .commit => {
-                const direction = state.search.typing_direction;
-                const origin_64 = state.search.origin_64;
+                const direction = win.state.search.typing_direction;
+                const origin_64 = win.state.search.origin_64;
                 if (found.len == 0) {
                     results.current = null;
                     const failed = request == .commit and results.pattern_len > 0;
-                    session.search_note = if (failed) .{ .not_found = .{ .prompt = promptOf(direction) } } else .none;
-                    return state.searchTo(origin_64);
+                    win.search_note = if (failed) .{ .not_found = .{ .prompt = promptOf(direction) } } else .none;
+                    return win.state.searchTo(origin_64);
                 }
                 const pick = search_mod.pickFrom(document, found, origin_64 - padding_64, direction);
-                session.showMatch(state, pick, origin_64, direction, direction);
+                session.showMatch(win, pick, origin_64, direction, direction);
             },
             .next => |steps| {
                 assert(steps != 0);
                 if (found.len == 0) {
-                    session.search_note = .{ .not_found = .{ .prompt = promptOf(state.search.direction) } };
-                    state.search_request = null;
-                    state.dirty = true;
+                    win.search_note = .{ .not_found = .{ .prompt = promptOf(win.state.search.direction) } };
+                    win.state.search_request = null;
+                    win.state.dirty = true;
                     return;
                 }
                 // `n` goes the last search's way, `N` the other.
-                const direction: search_mod.Direction = if ((steps > 0) == (state.search.direction == .forward)) .forward else .backward;
+                const direction: search_mod.Direction = if ((steps > 0) == (win.state.search.direction == .forward)) .forward else .backward;
                 const count: u32 = @abs(steps);
                 const count_matches: u32 = @intCast(found.len);
                 const on_screen = if (results.current) |current| blk: {
                     const span = layout_search.matchSpan(document, found[current]);
-                    const height_64 = viewHeight64(state);
-                    break :blk search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, state.view.scroll_64, height_64, state.view.scroll_max_64) == state.view.scroll_64;
+                    const height_64 = viewHeight64(&win.state);
+                    break :blk search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, win.state.view.scroll_64, height_64, win.state.view.scroll_max_64) == win.state.view.scroll_64;
                 } else false;
                 const pick: search_mod.Pick = if (on_screen) search_mod.step(count_matches, results.current.?, count, direction) else blk: {
                     // From the viewport's top: its first match (`n`) or the last above it (`N`) is step one.
-                    const first = search_mod.pickFrom(document, found, state.view.scroll_64 - padding_64, direction);
+                    const first = search_mod.pickFrom(document, found, win.state.view.scroll_64 - padding_64, direction);
                     const rest = search_mod.step(count_matches, first.index, count - 1, direction);
                     break :blk .{ .index = rest.index, .wrapped = first.wrapped or rest.wrapped };
                 };
-                session.showMatch(state, pick, state.view.scroll_64, state.search.direction, direction);
+                session.showMatch(win, pick, win.state.view.scroll_64, win.state.search.direction, direction);
             },
         }
     }
@@ -993,46 +1246,46 @@ const Session = struct {
     /// Makes match `pick` current and scrolls from `from_64` to show it (`search.reveal`). The
     /// note's prompt is the search's direction; its wrap message the step's (`N` after `/` that
     /// wraps says "search hit TOP", as Vim).
-    fn showMatch(session: *Session, state: *FrameState, pick: search_mod.Pick, from_64: i32, search_direction: search_mod.Direction, step_direction: search_mod.Direction) void {
-        const results = &session.search;
+    fn showMatch(session: *Session, win: *Window, pick: search_mod.Pick, from_64: i32, search_direction: search_mod.Direction, step_direction: search_mod.Direction) void {
+        const results = &win.search;
         const found = results.found();
         assert(pick.index < found.len);
         results.current = pick.index;
-        const document = &session.content(state.view.doc).shownConst().document;
+        const document = &session.viewIn(win).shownConst().document;
         const span = layout_search.matchSpan(document, found[pick.index]);
-        const padding_64 = session.content(state.view.doc).page.padding_64;
-        session.search_note = .{ .found = .{
+        const padding_64 = session.viewIn(win).page.padding_64;
+        win.search_note = .{ .found = .{
             .index = pick.index,
             .count = @intCast(found.len),
             .complete = results.complete,
             .wrapped = if (pick.wrapped) step_direction else null,
             .prompt = promptOf(search_direction),
         } };
-        state.searchTo(search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, from_64, viewHeight64(state), state.view.scroll_max_64));
+        win.state.searchTo(search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, from_64, viewHeight64(&win.state), win.state.view.scroll_max_64));
     }
 
     /// The matches the next frame paints: the shown layout searched again if it changed since (a
     /// live edit, a resize, a zoom). Called before `buildFrame`, which asserts nothing changes.
-    fn highlights(session: *Session, state: *const FrameState) render.block_draw.Highlights {
-        if (session.content(state.view.doc).laid_width_px == 0) return .{};
-        var result = session.searchHighlights(state);
-        if (state.view.caret.pos) |pos| {
-            assert(state.view.caret.layout_serial == session.content(state.view.doc).layout_serial); // `syncCaret` ran.
-            const document = &session.content(state.view.doc).shownConst().document;
+    fn highlights(session: *Session, win: *Window) render.block_draw.Highlights {
+        if (session.viewIn(win).laid_width_px == 0) return .{};
+        var result = session.searchHighlights(win);
+        if (win.state.view.caret.pos) |pos| {
+            assert(win.state.view.caret.layout_serial == session.viewIn(win).layout_serial); // `syncCaret` ran.
+            const document = &session.viewIn(win).shownConst().document;
             result.caret = .{ .text = pos.text, .cell = layout_caret.cell(document, pos), .cluster = pos.byte };
-            if (state.view.caret.range(&session.content(state.view.doc).shownConst().doc, document)) |range| result.selection = .{
+            if (win.state.view.caret.range(&session.viewIn(win).shownConst().doc, document)) |range| result.selection = .{
                 .range = range,
-                .fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
+                .fill = drawColor(if (win.state.scheme == .dark) theme.visual_dark else theme.visual_light),
             };
         }
         return result;
     }
 
-    fn searchHighlights(session: *Session, state: *const FrameState) render.block_draw.Highlights {
-        const pattern = state.searchPattern();
+    fn searchHighlights(session: *Session, win: *Window) render.block_draw.Highlights {
+        const pattern = win.state.searchPattern();
         if (pattern.len == 0) return .{};
-        const results = &session.search;
-        results.refresh(&session.content(state.view.doc).shownConst().document, pattern, session.content(state.view.doc).layout_serial);
+        const results = &win.search;
+        results.refresh(&session.viewIn(win).shownConst().document, pattern, session.viewIn(win).layout_serial);
         const found = results.found();
         return .{
             .matches = found,
@@ -1046,105 +1299,99 @@ const Session = struct {
     /// Runs hint mode's queued commands against the layout on screen (`hints.zig`), then closes
     /// a hint mode whose layout was replaced (a live edit, a resize, a zoom) and clears a note
     /// a later key made old.
-    fn resolveHints(session: *Session, state: *FrameState) void {
-        for (state.hintEvents()) |event| session.hintEvent(state, event);
-        state.hint_events_len = 0;
-        const hints = &session.hints;
-        if (hints.isOpen() and hints.layout_serial != session.content(state.view.doc).layout_serial) {
+    fn resolveHints(session: *Session, win: *Window) void {
+        for (win.state.hintEvents()) |event| session.hintEvent(win, event);
+        win.state.hint_events_len = 0;
+        const hints = &win.hints;
+        if (hints.isOpen() and hints.layout_serial != session.viewIn(win).layout_serial) {
             hints.close();
-            if (state.vim.mode == .hint) state.vim.enter(.normal);
-            session.setHintNote(state, .{ .kind = .changed });
+            if (win.state.vim.mode == .hint) win.state.vim.enter(.normal);
+            win.setHintNote(.{ .kind = .changed });
         }
-        if (session.hint_note.kind != .none and !hints.isOpen() and state.keys_run != session.hint_note_keys) {
-            session.setHintNote(state, .{});
+        if (win.hint_note.kind != .none and !hints.isOpen() and win.state.keys_run != win.hint_note_keys) {
+            win.setHintNote(.{});
         }
     }
 
-    fn hintEvent(session: *Session, state: *FrameState, event: FrameState.HintEvent) void {
-        const hints = &session.hints;
-        state.dirty = true;
+    fn hintEvent(session: *Session, win: *Window, event: FrameState.HintEvent) void {
+        const hints = &win.hints;
+        win.state.dirty = true;
         switch (event) {
             .open => |action| {
-                const view = session.content(state.view.doc);
+                const view = session.viewIn(win);
                 const count = if (view.laid_width_px == 0) 0 else blk: {
                     const generation = view.shownConst();
-                    const top_64 = state.view.scroll_64 - view.page.padding_64;
-                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(state), .scrolls = state.view.hscroll.entries(), .scroll_targets = action != .yank };
+                    const top_64 = win.state.view.scroll_64 - view.page.padding_64;
+                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(&win.state), .scrolls = win.state.view.hscroll.entries(), .scroll_targets = action != .yank };
                     break :blk hints.open(action, &generation.document, &generation.doc, in_view, view.layout_serial);
                 };
                 if (count == 0) {
-                    state.vim.enter(.normal);
-                    return session.setHintNote(state, .{ .kind = .empty });
+                    win.state.vim.enter(.normal);
+                    return win.setHintNote(.{ .kind = .empty });
                 }
-                session.setHintNote(state, .{ .kind = .open, .action = action, .count = count, .complete = hints.complete });
+                win.setHintNote(.{ .kind = .open, .action = action, .count = count, .complete = hints.complete });
             },
             // Closed by an earlier command of this batch (a match): the rest go nowhere.
             .key => |char| if (hints.isOpen()) switch (hints.feed(char)) {
                 .narrowed => {},
                 .no_match => {
-                    state.vim.enter(.normal);
-                    session.setHintNote(state, .{});
+                    win.state.vim.enter(.normal);
+                    win.setHintNote(.{});
                 },
                 .chosen => |index| {
                     // A wide container enters h-scroll mode from hint mode; the rest go to normal.
-                    session.activateHint(state, hints.action, hints.targets[index]);
-                    if (state.vim.mode == .hint) state.vim.enter(.normal);
+                    session.activateHint(win, hints.action, hints.targets[index]);
+                    if (win.state.vim.mode == .hint) win.state.vim.enter(.normal);
                 },
             },
             .backspace => if (hints.isOpen()) hints.backspace(),
             .cancel => {
                 hints.close();
-                session.setHintNote(state, .{});
+                win.setHintNote(.{});
             },
         }
     }
 
-    fn setHintNote(session: *Session, state: *FrameState, note: hints_mod.Note) void {
-        session.hint_note = note;
-        session.hint_note_keys = state.keys_run;
-        state.status_dirty = true;
-    }
-
     /// Does what `action` on `target` means (`hints.decide`) on the layout on screen.
-    fn activateHint(session: *Session, state: *FrameState, action: hints_mod.Action, target: layout_hints.Target) void {
-        const generation = session.content(state.view.doc).shownConst();
+    fn activateHint(session: *Session, win: *Window, action: hints_mod.Action, target: layout_hints.Target) void {
+        const generation = session.viewIn(win).shownConst();
         const doc = &generation.doc;
         const document = &generation.document;
         switch (hints_mod.decide(action, target, doc)) {
             // `#` alone is the page's top, as in a browser.
             .jump_anchor => |fragment| if (fragment.len == 0) {
-                session.hintJump(state, 0 - session.content(state.view.doc).page.padding_64);
+                session.hintJump(win, 0 - session.viewIn(win).page.padding_64);
             } else if (layout_hints.anchorTop(document, doc, fragment)) |top_64| {
-                session.hintJump(state, top_64);
-            } else session.setHintNote(state, .withText(.no_anchor, fragment)),
-            .jump_footnote => |footnote| session.hintJumpTo(state, layout_hints.blockTop(document, doc.footnote_defs.items(.block)[footnote])),
-            .jump_reference => |reference| session.hintJumpTo(state, layout_hints.referenceTop(document, doc, reference.footnote, reference.number)),
+                session.hintJump(win, top_64);
+            } else win.setHintNote(.withText(.no_anchor, fragment)),
+            .jump_footnote => |footnote| session.hintJumpTo(win, layout_hints.blockTop(document, doc.footnote_defs.items(.block)[footnote])),
+            .jump_reference => |reference| session.hintJumpTo(win, layout_hints.referenceTop(document, doc, reference.footnote, reference.number)),
             .copy_code => |text_index| {
                 const code = document.textBytes(text_index);
-                if (session.copyToClipboard(state, code)) {
+                if (session.copyToClipboard(win, code)) {
                     const line_count: u32 = @intCast(std.mem.countScalar(u8, code, '\n') + 1);
-                    session.setHintNote(state, .{ .kind = .copied_code, .count = line_count });
+                    win.setHintNote(.{ .kind = .copied_code, .count = line_count });
                 }
             },
-            .copy => |href| if (session.copyToClipboard(state, href)) session.setHintNote(state, .withText(.copied, href)),
+            .copy => |href| if (session.copyToClipboard(win, href)) win.setHintNote(.withText(.copied, href)),
             .copy_footnote_href => |f| {
                 var buffer: [limits.command_line_bytes_max * 4]u8 = undefined;
                 const href = hints_mod.footnoteHref(doc, f.footnote, f.back, f.number, &buffer) catch {
-                    return session.setHintNote(state, .{ .kind = .too_large, .count = @intCast(buffer.len) });
+                    return win.setHintNote(.{ .kind = .too_large, .count = @intCast(buffer.len) });
                 };
-                if (session.copyToClipboard(state, href)) session.setHintNote(state, .withText(.copied, href));
+                if (session.copyToClipboard(win, href)) win.setHintNote(.withText(.copied, href));
             },
             .hscroll => |clip| {
                 const max_64 = document.clips[clip].scrollMax64();
                 assert(max_64 > 0); // Only wide containers are targets.
-                state.view.hscroll.synced(session.content(state.view.doc).layout_serial, session.content(state.view.doc).laid_scale);
-                const focused = state.view.hscroll.focus(clip, max_64);
+                win.state.view.hscroll.synced(session.viewIn(win).layout_serial, session.viewIn(win).laid_scale);
+                const focused = win.state.view.hscroll.focus(clip, max_64);
                 if (focused.shed) |shed| log.info("{d} blocks are scrolled sideways (the limit): block {d} snaps back to its start", .{ limits.hscroll_blocks_max, shed });
-                state.vim.enter(.hscroll);
-                state.dirty = true; // Its thumb.
-                session.setHintNote(state, .{});
+                win.state.vim.enter(.hscroll);
+                win.state.dirty = true; // Its thumb.
+                win.setHintNote(.{});
             },
-            .not_yet => |what| session.setHintNote(state, .{ .kind = switch (what) {
+            .not_yet => |what| win.setHintNote(.{ .kind = switch (what) {
                 .open_link => .not_yet_link,
                 .new_tab => .not_yet_tab,
             } }),
@@ -1200,80 +1447,71 @@ const Session = struct {
 
     /// Before a frame: a caret placed on another layout of this version (a resize, a zoom) keeps
     /// its text and byte; a lost one ends the mode, and the title says so.
-    fn syncCaret(session: *Session, state: *FrameState) void {
-        const view = session.content(state.view.doc);
-        const caret = &state.view.caret;
+    fn syncCaret(session: *Session, win: *Window) void {
+        const view = session.viewIn(win);
+        const caret = &win.state.view.caret;
         if (caret.pos != null and view.laid_width_px > 0 and caret.layout_serial != view.layout_serial) {
             _ = caret.resync(&view.shownConst().document, view.layout_serial);
         }
         if (caret.lost) {
             caret.leave();
-            session.leaveCaretMode(state, .caret_lost);
+            win.leaveCaretMode(.caret_lost);
         }
     }
 
-    /// Ends caret (or visual) mode the app's way, with a note in the title.
-    fn leaveCaretMode(session: *Session, state: *FrameState, kind: hints_mod.Note.Kind) void {
-        switch (state.vim.mode) {
-            .caret, .visual_char, .visual_line => state.vim.enter(.normal),
-            else => {},
-        }
-        state.dirty = true;
-        session.setHintNote(state, .{ .kind = kind });
-    }
 
     /// Runs caret mode's queued commands against the layout on screen (`caret.zig`): places,
     /// moves and leaves the caret, and scrolls (down and sideways) to keep it in view.
-    fn resolveCaret(session: *Session, state: *FrameState) void {
-        defer state.caret_events_len = 0;
-        if (state.caret_events_len == 0) return;
-        session.syncCaret(state); // A layout since the last frame: the caret points into it first.
-        const view = session.content(state.view.doc);
-        for (state.caretEvents()) |event| {
-            state.dirty = true;
+    fn resolveCaret(session: *Session, win: *Window) void {
+        defer win.state.caret_events_len = 0;
+        if (win.state.caret_events_len == 0) return;
+        session.syncCaret(win); // A layout since the last frame: the caret points into it first.
+        const view = session.viewIn(win);
+        for (win.state.caretEvents()) |event| {
+            win.state.dirty = true;
             if (event == .leave) {
-                state.view.caret.leave();
+                win.state.view.caret.leave();
                 continue;
             }
-            if (view.laid_width_px == 0 or (event != .enter and state.view.caret.pos == null)) {
-                session.leaveCaretMode(state, .no_caret);
+            if (view.laid_width_px == 0 or (event != .enter and win.state.view.caret.pos == null)) {
+                win.leaveCaretMode(.no_caret);
                 continue;
             }
             const document = &view.shownConst().document;
             const padding_64 = view.page.padding_64;
-            const height_64 = viewHeight64(state);
+            const height_64 = viewHeight64(&win.state);
             switch (event) {
                 .enter => {
-                    const top_64 = state.scrollSettled() - padding_64;
-                    if (!state.view.caret.enter(document, top_64, top_64 + height_64, view.layout_serial)) session.leaveCaretMode(state, .no_caret);
+                    const top_64 = win.state.scrollSettled() - padding_64;
+                    if (!win.state.view.caret.enter(document, top_64, top_64 + height_64, view.layout_serial)) win.leaveCaretMode(.no_caret);
                 },
                 .move => |move| {
-                    _ = state.view.caret.move(document, move.motion, move.count, state.view.hscroll.entries());
-                    session.followCaret(state, document);
+                    _ = win.state.view.caret.move(document, move.motion, move.count, win.state.view.hscroll.entries());
+                    session.followCaret(win, document);
                 },
                 .visual => |kind| {
-                    state.view.caret.startVisual(switch (kind) {
+                    win.state.view.caret.startVisual(switch (kind) {
                         .char => .char,
                         .line => .line,
                     });
-                    state.status_dirty = true;
+                    win.state.status_dirty = true;
                 },
                 .visual_leave => {
-                    state.view.caret.endVisual();
-                    state.status_dirty = true;
+                    win.state.view.caret.endVisual();
+                    win.state.status_dirty = true;
                 },
                 .swap_ends => {
-                    state.view.caret.swapEnds();
-                    session.followCaret(state, document);
+                    win.state.view.caret.swapEnds();
+                    session.followCaret(win, document);
                 },
                 .yank => |what| {
-                    session.yankSelection(state, document, what);
-                    state.view.caret.endVisualAtStart();
-                    session.followCaret(state, document);
+                    session.yankSelection(win, document, what);
+                    win.state.view.caret.endVisualAtStart();
+                    session.followCaret(win, document);
                 },
                 .view => |where| {
-                    const span = layout_caret.lineSpan(document, state.view.caret.pos.?);
-                    state.caretTo(caret_mod.place(where, span.top_64 + padding_64, span.bottom_64 + padding_64, height_64, state.view.scroll_max_64));
+                    const span = layout_caret.lineSpan(document, win.state.view.caret.pos.?);
+                    win.state.caretTo(caret_mod.place(where, span.top_64 + padding_64, span.bottom_64 + padding_64, height_64, win.state.view.scroll_max_64));
                 },
                 .leave => unreachable, // Handled above.
             }
@@ -1281,46 +1519,46 @@ const Session = struct {
     }
 
     /// The view (down and sideways) follows the caret after it moved (`caret.zig`: Vim's way).
-    fn followCaret(session: *Session, state: *FrameState, document: *const LayoutDocument) void {
-        const pos = state.view.caret.pos.?;
-        const padding_64 = session.content(state.view.doc).page.padding_64;
+    fn followCaret(session: *Session, win: *Window, document: *const LayoutDocument) void {
+        const pos = win.state.view.caret.pos.?;
+        const padding_64 = session.viewIn(win).page.padding_64;
         const span = layout_caret.lineSpan(document, pos);
-        state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scrollSettled(), viewHeight64(state), state.view.scroll_max_64));
-        _ = caret_mod.reveal(&state.view.hscroll, document, pos, session.content(state.view.doc).laid_scale);
+        win.state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, win.state.scrollSettled(), viewHeight64(&win.state), win.state.view.scroll_max_64));
+        _ = caret_mod.reveal(&win.state.view.hscroll, document, pos, session.viewIn(win).laid_scale);
     }
 
     /// `y`/`Y` in visual mode (DESIGN §17): the selection's rendered text or its source lines to
     /// the clipboard and the primary selection; the title says how many lines, or why not.
-    fn yankSelection(session: *Session, state: *FrameState, document: *const LayoutDocument, what: FrameState.Yank) void {
-        const doc = &session.content(state.view.doc).shownConst().doc;
-        const r = state.view.caret.range(doc, document) orelse return; // The machine sends `y` only in visual mode.
+    fn yankSelection(session: *Session, win: *Window, document: *const LayoutDocument, what: FrameState.Yank) void {
+        const doc = &session.viewIn(win).shownConst().doc;
+        const r = win.state.view.caret.range(doc, document) orelse return; // The machine sends `y` only in visual mode.
         const bytes: []const u8 = switch (what) {
             .text => layout_yank.renderedText(doc, document, r, session.clipboard[0..limits.clipboard_bytes_max]) catch {
-                session.setHintNote(state, .{ .kind = .selection_too_large });
+                win.setHintNote(.{ .kind = .selection_too_large });
                 return;
             },
             .source => layout_yank.sourceSpan(doc, document, r),
         };
-        if (!session.copyToClipboard(state, bytes)) return;
-        session.primary_published = null; // The clipboard's copy went to primary as well.
+        if (!session.copyToClipboard(win, bytes)) return;
+        win.primary_published = null; // The clipboard's copy went to primary as well.
         const lines: u32 = @intCast(std.mem.countScalar(u8, bytes, '\n') + 1);
-        session.setHintNote(state, .{ .kind = if (what == .text) .copied_code else .yanked_source, .count = lines });
+        win.setHintNote(.{ .kind = if (what == .text) .copied_code else .yanked_source, .count = lines });
     }
 
     /// Visual mode's selection becomes the primary selection as it changes (DESIGN §9, §17: the
     /// user's choice, X11's way: middle click pastes what is selected), at most once a frame.
     /// Its rendered text is built in the clipboard staging; SDL copies it (its internal malloc).
-    fn publishPrimary(session: *Session, state: *const FrameState) void {
-        const view = session.content(state.view.doc);
-        const caret = &state.view.caret;
+    fn publishPrimary(session: *Session, win: *Window) void {
+        const view = session.viewIn(win);
+        const caret = &win.state.view.caret;
         const anchor = caret.anchor orelse {
-            session.primary_published = null;
+            win.primary_published = null;
             return;
         };
         if (view.laid_width_px == 0 or caret.layout_serial != view.layout_serial) return; // `syncCaret` first.
         const key: Published = .{ .anchor = anchor, .pos = caret.pos.?, .kind = caret.visual, .layout_serial = view.layout_serial };
-        if (session.primary_published) |published| if (std.meta.eql(published, key)) return;
-        session.primary_published = key;
+        if (win.primary_published) |published| if (std.meta.eql(published, key)) return;
+        win.primary_published = key;
         const shown = view.shownConst();
         const r = caret.range(&shown.doc, &shown.document).?;
         const bytes = layout_yank.renderedText(&shown.doc, &shown.document, r, session.clipboard[0..limits.clipboard_bytes_max]) catch {
@@ -1334,9 +1572,9 @@ const Session = struct {
     /// Before a frame: offsets made on another layout (a resize or a zoom laid the same document
     /// out again) are rescaled and clamped to it; a focused container that went (or fits now)
     /// ends h-scroll mode, and the title says so.
-    fn syncHScroll(session: *Session, state: *FrameState) void {
-        const view = session.content(state.view.doc);
-        const hscroll = &state.view.hscroll;
+    fn syncHScroll(session: *Session, win: *Window) void {
+        const view = session.viewIn(win);
+        const hscroll = &win.state.view.hscroll;
         if (view.laid_width_px > 0 and hscroll.layout_serial != view.layout_serial) {
             if (hscroll.len > 0) {
                 const ratio = if (hscroll.laid_scale > 0) view.laid_scale / hscroll.laid_scale else 1;
@@ -1346,43 +1584,43 @@ const Session = struct {
         }
         if (hscroll.focus_lost) {
             hscroll.focus_lost = false;
-            if (state.vim.mode == .hscroll) state.vim.enter(.normal);
-            session.setHintNote(state, .{ .kind = .hscroll_closed });
+            if (win.state.vim.mode == .hscroll) win.state.vim.enter(.normal);
+            win.setHintNote(.{ .kind = .hscroll_closed });
         }
     }
 
     /// A footnote or a reference: laid out unless the layout stopped short (a limit).
-    fn hintJumpTo(session: *Session, state: *FrameState, top_64: ?i32) void {
-        if (top_64) |top| session.hintJump(state, top) else session.setHintNote(state, .{ .kind = .not_laid_out });
+    fn hintJumpTo(session: *Session, win: *Window, top_64: ?i32) void {
+        if (top_64) |top| session.hintJump(win, top) else win.setHintNote(.{ .kind = .not_laid_out });
     }
 
     /// Puts content y `top_64` at the viewport's top, as a browser scrolls to an anchor. The
     /// jumplist (`C-o`) arrives with task 6.
-    fn hintJump(session: *Session, state: *FrameState, top_64: i32) void {
-        state.navigateTo(std.math.clamp(session.content(state.view.doc).page.padding_64 + top_64, 0, state.view.scroll_max_64));
+    fn hintJump(session: *Session, win: *Window, top_64: i32) void {
+        win.state.navigateTo(std.math.clamp(session.viewIn(win).page.padding_64 + top_64, 0, win.state.view.scroll_max_64));
     }
 
     /// Copies `bytes` to the clipboard and the primary selection (DESIGN §17); false, with the
     /// title saying why, if it didn't.
-    fn copyToClipboard(session: *Session, state: *FrameState, bytes: []const u8) bool {
+    fn copyToClipboard(session: *Session, win: *Window, bytes: []const u8) bool {
         if (bytes.len > limits.clipboard_bytes_max) {
-            session.setHintNote(state, .{ .kind = .too_large, .count = @intCast(bytes.len) });
+            win.setHintNote(.{ .kind = .too_large, .count = @intCast(bytes.len) });
             return false;
         }
         // `y` builds its text in the staging itself.
         if (bytes.ptr != session.clipboard.ptr) @memcpy(session.clipboard[0..bytes.len], bytes);
         session.clipboard[bytes.len] = 0;
         sdl.setClipboard(session.clipboard[0..bytes.len :0]) catch {
-            session.setHintNote(state, .{ .kind = .clipboard_failed });
+            win.setHintNote(.{ .kind = .clipboard_failed });
             return false;
         };
         return true;
     }
 
     /// The labels the next frame draws (none once the layout they were made on is replaced).
-    fn hintOverlay(session: *Session, id: DocId) render.hint_draw.Overlay {
-        const hints = &session.hints;
-        if (!hints.isOpen() or hints.layout_serial != session.content(id).layout_serial) return .{};
+    fn hintOverlay(session: *Session, win: *const Window) render.hint_draw.Overlay {
+        const hints = &win.hints;
+        if (!hints.isOpen() or hints.layout_serial != session.viewIn(win).layout_serial) return .{};
         return .{ .targets = hints.found(), .labels = hints.labelsOf(), .typed = hints.typedKeys() };
     }
 
@@ -1422,10 +1660,10 @@ const Session = struct {
     /// Takes every finished job: shows each new version (laid out before it is shown; the view, or
     /// the place a hidden document keeps for it, follows what was on screen), keeps the last good
     /// one when a parse or that layout fails, and launches the follow-up a request left pending.
-    /// A document opened for the view is shown once its first version is in (or dropped if it
-    /// couldn't be read). Returns whether the view shows something new.
-    fn drainResults(session: *Session, state: *FrameState) bool {
-        var swapped = false;
+    /// A document opened for a window's view is shown there once its first version is in (or
+    /// dropped if it couldn't be read). A window whose view shows something new gets
+    /// `wake.redraw`.
+    fn drainResults(session: *Session) void {
         while (session.workers.popResult()) |popped| {
             var result = popped;
             result.stamp.popped_ns = core.trace.nowNs(session.io);
@@ -1451,17 +1689,19 @@ const Session = struct {
             // Show before the follow-up: its target is then the generation just retired, and the new
             // layout copies blocks from the shown one, which the follow-up would empty.
             if (completion.show) {
-                // Every view of the document follows what it showed: the active tab's, the
-                // parked tabs' and the place it keeps for going back to it (ADR-058).
-                const on_screen = id == state.view.doc;
-                // One window until M4 task 5d-2: every view is in lane 0.
-                const lane: document_view.Lane = 0;
+                // Every view of the document follows what it showed, each in its window's lane
+                // (ADR-060): every window's active tab and parked tabs, and the place it keeps for
+                // going back to it (ADR-058), in the lane it was left in.
                 var follows: Follows = .{};
-                follows.add(&target.place.scroll_64, &target.place.hscroll, lane);
-                if (on_screen) follows.add(&state.view.scroll_64, &state.view.hscroll, lane);
-                for (state.tabs.parked()) |parked| for (parked) |*tab| {
-                    if (tab.doc == id) follows.add(&tab.scroll_64, &tab.hscroll, lane);
-                };
+                follows.add(&target.place.scroll_64, &target.place.hscroll, target.place.lane);
+                var open = session.slots.iterator();
+                while (open.next()) |index| {
+                    const win = &session.windows[index];
+                    if (win.state.view.doc == id) follows.add(&win.state.view.scroll_64, &win.state.view.hscroll, win.lane);
+                    for (win.state.tabs.parked()) |parked| for (parked) |*tab| {
+                        if (tab.doc == id) follows.add(&tab.scroll_64, &tab.hscroll, win.lane);
+                    };
+                }
                 // 16 KiB on the stack at most (1025 views × 16 B): a live edit, not a frame.
                 var scrolls: [DocumentView.scroll_views_max]DocumentView.LaneScroll = undefined;
                 for (follows.scrolls[0..follows.len], follows.lanes[0..follows.len], scrolls[0..follows.len]) |from, from_lane, *to| {
@@ -1472,9 +1712,16 @@ const Session = struct {
                         scroll_64.* = scroll.scroll_64;
                         carryHScroll(view, hscroll, first, scroll.lane);
                     }
+                    open = session.slots.iterator();
+                    var on_screen = false;
+                    while (open.next()) |index| {
+                        const win = &session.windows[index];
+                        if (win.state.view.doc != id) continue;
+                        carryCaret(view, &win.state.view.caret, first, win.lane);
+                        win.wake.redraw = true;
+                        on_screen = true;
+                    }
                     if (on_screen) {
-                        carryCaret(view, &state.view.caret, first, lane);
-                        swapped = true;
                         result.stamp.swapped_ns = core.trace.nowNs(session.io);
                         target.shown_stamp = result.stamp;
                     }
@@ -1487,22 +1734,26 @@ const Session = struct {
                 target.gone = false;
             }
             if (completion.launch) |epoch| session.launch(id, epoch);
-            if (session.pending_show == id) {
+            var open = session.slots.iterator();
+            while (open.next()) |index| {
+                const win = &session.windows[index];
+                if (win.pending_show != id) continue;
                 if (target.loaded()) {
                     // Its first version, swapped in for the view's next frame (stamped as its OPEN).
                     result.stamp.swapped_ns = core.trace.nowNs(session.io);
                     target.shown_stamp = result.stamp;
-                    session.showDoc(state, id);
-                    swapped = true;
-                } else if (!session.scheduler.inFlight(id)) session.dropUnloaded(state, id);
+                    session.showDoc(win, id);
+                    win.wake.redraw = true;
+                } else if (!session.scheduler.inFlight(id)) session.dropUnloaded(win, id);
             }
         }
-        return swapped;
     }
 
     /// Lays out for this window width and scale if needed; returns the document height in px.
-    fn layout(session: *Session, id: DocId, width_px: u32, scale: f32) Error!u32 {
-        const height_px = session.content(id).ensureLayout(&session.text, width_px, scale) catch |err| {
+    fn layout(session: *Session, id: DocId, lane: document_view.Lane, width_px: u32, scale: f32) Error!u32 {
+        const view = session.content(id);
+        view.selectLane(lane);
+        const height_px = view.ensureLayout(&session.text, width_px, scale) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
         };
@@ -1544,32 +1795,307 @@ const Session = struct {
     /// After a presented frame: the glyphs of the screens around it go to the workers when the
     /// policy says so (`prefetch.zig`, M3 task 7b-2). The frame's draw list was submitted, so the
     /// passes may reuse it. Allocates nothing, like a frame.
-    fn prefetchAround(session: *Session, id: DocId, viewport: document_view.Viewport) void {
+    fn prefetchAround(session: *Session, win: *Window, viewport: document_view.Viewport) void {
         if (!session.workers_running) return;
-        const shortfall = session.shortfall;
+        const shortfall = win.shortfall;
+        const view = session.viewIn(win);
         const frame: Prefetch.Frame = .{
             .scroll_64 = viewport.scroll_64,
             .view_height_64 = @intCast(@as(u64, viewport.size.height_px) * 64),
-            .layout_serial = session.content(id).layout_serial,
+            .layout_serial = view.layout_serial,
             .incomplete = shortfall.glyphs_deferred + shortfall.glyphs_waiting + shortfall.glyphs_skipped > 0,
         };
-        const order = session.prefetch.wanted(frame) orelse return;
-        session.prefetch.ran(frame);
+        const order = win.prefetch.wanted(frame) orelse return;
+        win.prefetch.ran(frame);
         const allocations = session.counting.count;
         for (order) |band| {
-            const queued = session.content(id).prefetch(&session.text, &session.list, viewport, band);
+            const queued = view.prefetch(&session.text, &session.list, viewport, band);
             const sent = session.workers.sendMisses(&session.text.glyphs, .prefetch);
             if (queued > 0) log.debug("prefetch {t}: {d} glyphs, {d} sent", .{ band, queued, sent });
         }
         assert(session.counting.count == allocations);
     }
 
+    /// Opens window `window` (its swapchain claimed, its format the display's) in the lowest free
+    /// slot, showing `view` (a scroll measured in another lane is the caller's to convert,
+    /// `convertArrived`, once the window has its size). Callers checked a slot is free.
+    fn openWindow(session: *Session, window: sdl.Window, swapchain: platform.gpu.Swapchain, view: View, mapped: bool) Error!*Window {
+        assert(swapchain.window.id == window.id);
+        const lane = session.slots.claim(window.id).?; // `requestWindow` checked; the first window has slot 0.
+        errdefer session.slots.release(lane);
+        const win = &session.windows[lane];
+        var state: FrameState = .{
+            .window = window,
+            .size = try window.sizePx(),
+            .scale = window.displayScale(),
+            .mode = session.mode,
+            .system_scheme = session.system_scheme,
+            .scheme = theme.resolve(session.mode, session.system_scheme),
+            .status_line = true,
+        };
+        state.view = view;
+        copySearch(&state.search, &session.shared_search);
+        win.start(swapchain, state);
+        win.mapped = mapped;
+        win.refresh_period_ms = @intCast(@max(window.refreshPeriodNs() / std.time.ns_per_ms, 1));
+        // The title names the shown file (for the compositor's window lists); the status line says the rest.
+        win.titled = session.titleKey(view.doc);
+        showTitle(window, session.docPath(view.doc));
+        session.enteredView(win);
+        assert(session.slots.isOpen(lane) and win.lane == lane);
+        return win;
+    }
+
+    /// `:win [path]` (`requestWindow`): a new OS window showing the document where the asking
+    /// window's view stands (§17 `win_no_path`), then the path in it as `:e` would. What fails is
+    /// logged and said on the asking window's status line; nothing else changes.
+    fn openWindowFor(session: *Session, display: Display, request: *const WindowRequest) void {
+        const begin = std.Io.Timestamp.now(session.io, .awake);
+        if (!session.slots.isOpen(request.origin)) return log.info(":win: its window closed in the same batch of events", .{});
+        const origin = &session.windows[request.origin];
+        const failed: docs.Message = .withText(.cannot_open_window, 0, "");
+        const window = sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height, .shown) catch {
+            return origin.setBufferNote(failed); // SDL's reason is logged.
+        };
+        const swapchain = display.gpu.claimWindow(window) catch {
+            window.destroy();
+            return origin.setBufferNote(failed);
+        };
+        if (swapchain.format != display.format) {
+            log.err("the new window's swapchain format {d} isn't the shared pipeline's {d}", .{ @intFromEnum(swapchain.format), @intFromEnum(display.format) });
+            display.gpu.releaseWindow(swapchain);
+            window.destroy();
+            return origin.setBufferNote(failed);
+        }
+        var copy: View = .{ .doc = origin.state.view.doc, .scroll_64 = origin.state.scrollSettled(), .hscroll = origin.state.view.hscroll };
+        copy.hscroll.focused = null;
+        const win = session.openWindow(window, swapchain, copy, true) catch {
+            display.gpu.releaseWindow(swapchain);
+            window.destroy();
+            return origin.setBufferNote(failed);
+        };
+        session.convertArrived(win, origin.lane);
+        if (request.path_len > 0) _ = session.showPath(win, request.path()); // A full table says so there.
+        log.info("window {d} opened in {d:.2} ms ({d} open)", .{ win.lane, Phases.milliseconds(begin, std.Io.Timestamp.now(session.io, .awake)), session.slots.count() });
+    }
+
+    /// Closes the windows whose `FrameState.close` is set (close button, `q` on the last tab).
+    /// False: the last window was among them, and the process ends (until M4 task 5d-2b, where a
+    /// daemon hides it instead, §17 `last_window`).
+    fn closeRequested(session: *Session, display: Display) bool {
+        var closing: [limits.windows_max]document_view.Lane = undefined;
+        var count: usize = 0;
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            if (!session.windows[lane].state.close) continue;
+            closing[count] = @intCast(lane);
+            count += 1;
+        }
+        if (count == 0) return true;
+        if (count == session.slots.count()) {
+            log.info("the last window closed: ending the process", .{});
+            return false;
+        }
+        for (closing[0..count]) |lane| session.closeWindow(display, &session.windows[lane]);
+        return true;
+    }
+
+    /// Destroys a window and frees its slot: its view's place is kept (Vim's last position), and
+    /// its lane's layouts are released in every document, so a window taking the slot later finds
+    /// none (a place left in this lane keeps its scroll as it is, `convertArrived`).
+    fn closeWindow(session: *Session, display: Display, win: *Window) void {
+        assert(session.slots.isOpen(win.lane));
+        win.leaveView();
+        session.parkPlace(win, &win.state.view);
+        win.hints.close();
+        for (&session.table.docs) |*doc| doc.content.releaseLane(win.lane);
+        display.gpu.releaseWindow(win.swapchain);
+        win.state.window.destroy();
+        session.slots.release(win.lane);
+        log.info("window {d} closed ({d} open)", .{ win.lane, session.slots.count() });
+    }
+
+    fn closeEveryWindow(session: *Session, display: Display) void {
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            display.gpu.releaseWindow(win.swapchain);
+            win.state.window.destroy();
+        }
+        session.slots = .{};
+    }
+
+    /// One event from SDL to the window it names, or to all of them. True: the process quits.
+    fn dispatch(session: *Session, event: sdl.Event, woken: *bool) bool {
+        switch (event) {
+            .quit => return true,
+            .wake => woken.* = true,
+            .other => {},
+            // Every window follows the desktop (a pinned mode ignores it until `:set bg=system`).
+            .system_theme => |system_theme| {
+                session.system_scheme = schemeOf(system_theme);
+                var open = session.slots.iterator();
+                while (open.next()) |lane| session.windows[lane].state.apply(event);
+            },
+            .window_focus_gained => |window| if (session.slots.find(window.id)) |lane| session.slots.noteFocus(lane),
+            .window_close_requested, .window_exposed => |window| session.applyTo(window, event),
+            .window_pixel_size => |resize| session.applyTo(resize.window, event),
+            .window_display_scale => |rescale| session.applyTo(rescale.window, event),
+            .key_press => |key| session.applyTo(key.window, event),
+        }
+        return false;
+    }
+
+    fn applyTo(session: *Session, window: sdl.Window, event: sdl.Event) void {
+        // An event that outlived its window (queued, then `:q` closed it): dropped.
+        const lane = session.slots.find(window.id) orelse return;
+        session.windows[lane].state.apply(event);
+    }
+
+    /// A window's queued commands, run against the layout it shows (its lane).
+    fn runCommands(session: *Session, win: *Window, home: ?[]const u8) void {
+        const state = &win.state;
+        if (state.navigate_request) |request| {
+            if (session.navigateTarget(win, request)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
+        }
+        if (state.search_request) |request| session.resolveSearch(win, request);
+        session.resolveHints(win);
+        session.resolveCaret(win);
+        session.publishPrimary(win);
+        // Esc in normal mode hid the highlights: the note about them goes too.
+        if (!state.search.highlight and state.vim.mode != .search and win.search_note != .none) {
+            win.search_note = .none;
+            state.status_dirty = true;
+        }
+        if (state.reload_requested) session.requestReload(state.view.doc);
+        state.reload_requested = false;
+        if (state.view_request) |request| session.runViewCommand(win, request, home);
+        state.view_request = null;
+    }
+
+    /// One search and one theme mode for the process (§17 `search_scope`, `theme_scope`): what a
+    /// window changed this batch goes to every other window, which draws again (its matches are
+    /// found in its own layout on its next frame, `searchHighlights`).
+    fn shareSearchAndMode(session: *Session) void {
+        var open = session.slots.iterator();
+        var search_from: ?document_view.Lane = null;
+        var mode_from: ?document_view.Lane = null;
+        while (open.next()) |lane| {
+            const state = &session.windows[lane].state;
+            if (!sameSearch(&state.search, &session.shared_search)) search_from = @intCast(lane);
+            if (state.mode != session.mode) mode_from = @intCast(lane);
+        }
+        if (search_from) |from| copySearch(&session.shared_search, &session.windows[from].state.search);
+        if (mode_from) |from| {
+            session.mode = session.windows[from].state.mode;
+            log.info("theme mode {t}", .{session.mode});
+        }
+        if (search_from == null and mode_from == null) return;
+        open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const state = &session.windows[lane].state;
+            if (search_from != null and lane != search_from.?) {
+                copySearch(&state.search, &session.shared_search);
+                session.windows[lane].search_note = .none;
+                state.dirty = true;
+            }
+            if (state.mode != session.mode) state.setMode(session.mode);
+        }
+    }
+
+    /// After a batch of events: what the other threads sent (`onWake`, once for all windows) and
+    /// the window's notes, status line and title.
+    fn afterEvents(session: *Session, win: *Window, woken: bool) void {
+        const state = &win.state;
+        if (woken) {
+            const wake = win.wake;
+            if (wake.redraw) state.dirty = true;
+            if (wake.status) state.status_dirty = true;
+            if (wake.show and !win.mapped) {
+                state.window.show();
+                win.awaiting_open = true;
+                win.mapped = true;
+                state.dirty = true;
+            }
+            if (wake.raise) state.window.raise();
+            win.wake = .{};
+        }
+        win.noteCommand();
+        // The status line is composed with every frame: a change to what it says only asks for one.
+        if (state.status_dirty) state.dirty = true;
+        state.status_dirty = false;
+        if (!std.meta.eql(win.titled, session.titleKey(state.view.doc))) {
+            win.titled = session.titleKey(state.view.doc);
+            showTitle(state.window, session.docPath(state.view.doc));
+        }
+    }
+
+    /// Draws window `win` if it wants a frame. True: `--first-frame-and-exit` is done.
+    fn drawWindow(session: *Session, display: Display, win: *Window, phases: *Phases, options: Options) Error!bool {
+        const state = &win.state;
+        if (win.awaiting_open) {
+            // Keep the shown (empty) layout at the window's size, so the file is laid out once.
+            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale());
+            if (session.openSettled(win)) win.awaiting_open = false;
+        }
+        if (!win.mapped or win.awaiting_open or !state.wantsFrame()) return false;
+        state.tick(core.trace.nowNs(session.io));
+        const shown = state.view.doc;
+        const height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale());
+        session.syncHScroll(win);
+        session.syncCaret(win);
+        state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
+        const viewport: document_view.Viewport = .{
+            .size = state.viewSize(),
+            .top_px = state.tabBarHeightPx(),
+            .scale = state.layoutScale(),
+            .scheme = state.scheme,
+            .scroll_64 = state.view.scroll_64,
+            .raster_cap = .{
+                .io = session.io,
+                .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
+                .workers = session.workers_running,
+            },
+            .highlights = session.highlights(win),
+            .hints = session.hintOverlay(win),
+            .listing = session.listingRows(win),
+            .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
+            // Composed after everything above changed the frame's state, so it says what's drawn.
+            .status = session.statusRow(win, options.home),
+            .tab_bar = session.tabBarRow(win),
+            .tab_underline = drawColor(if (state.scheme == .dark) style.tab_bar.underline_dark else style.tab_bar.underline_light),
+        };
+        const frame = session.buildFrame(shown, win.lane, viewport, &win.shortfall);
+        // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
+        var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
+        const stamp = &session.slot(shown).shown_stamp;
+        if (stamp.*) |*pending| pending.built_ns = core.trace.nowNs(session.io);
+        const result = try display.gpu.presentFrame(win.swapchain, display.renderer, frame, if (stamp.* != null) &present else null);
+        // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
+        // and only a presented frame ends the cold-start measurement.
+        if (result != .presented) return false;
+        // Glyphs the deadline left out: draw again without waiting for an event (M3 task 7a),
+        // unless the page is full of this screen's glyphs (more frames wouldn't add any). Glyphs
+        // left to the workers redraw on their wake instead (M3 task 7b).
+        win.catching_up = win.shortfall.glyphs_deferred > 0 and win.shortfall.glyphs_skipped == 0;
+        state.dirty = win.catching_up;
+        session.prefetchAround(win, viewport);
+        session.notePresented(win);
+        session.finishStamp(shown, &present, options.trace);
+        if (!options.first_frame_and_exit) return false;
+        phases.mark("first frame");
+        phases.print();
+        return true;
+    }
+
     /// Builds the frame and checks the AGENTS.md rule: no allocation while building it. The
     /// counting allocator sees the app's allocators; the footprint, the arenas and faces that
-    /// frame building can reach without one (`document_view.Footprint`).
-    fn buildFrame(session: *Session, id: DocId, viewport: document_view.Viewport) platform.gpu.Frame {
+    /// frame building can reach without one (`document_view.Footprint`). What the frame left out
+    /// (already logged) goes to `shortfall_out`. Document `id` in layout lane `lane`.
+    fn buildFrame(session: *Session, id: DocId, lane: document_view.Lane, viewport: document_view.Viewport, shortfall_out: *document_view.Shortfall) platform.gpu.Frame {
         const allocations = session.counting.count;
         const view = session.content(id);
+        view.selectLane(lane);
         const footprint: document_view.Footprint = .of(&session.text, view);
         var shortfall: document_view.Shortfall = .{};
         const frame = view.buildFrame(&session.text, &session.list, viewport, &shortfall);
@@ -1579,7 +2105,7 @@ const Session = struct {
         if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
         if (shortfall.instances_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
         if (shortfall.segments_full) log.warn("the draw list has no clip segment left ({d}, one per code block or table in view): the rest of this frame is not drawn", .{limits.draw_segments_max});
-        session.shortfall = shortfall;
+        shortfall_out.* = shortfall;
         return frame;
     }
 };
@@ -1617,7 +2143,7 @@ const Startup = struct {
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);
         const at = startup.layout_at orelse return;
         if (at.size.isEmpty()) return;
-        _ = try startup.session.layout(0, at.size.width_px, at.scale);
+        _ = try startup.session.layout(0, 0, at.size.width_px, at.scale);
         startup.session.content(0).warmGlyphs(&startup.session.text, &startup.session.list, .{
             .size = at.size,
             .scale = at.scale,
@@ -1726,6 +2252,19 @@ fn createGpu(io: std.Io, narrowing: *platform.vulkan_drivers.Narrowing, worker: 
     };
 }
 
+/// What the loop needs to open, draw and close windows: one quad pipeline serves every window
+/// (M4 task 5d-2: a window costs its swapchain, not a pipeline), so every swapchain must have the
+/// format it was built for.
+const Display = struct {
+    gpu: Gpu,
+    renderer: *platform.gpu.QuadRenderer,
+    format: @FieldType(platform.gpu.Swapchain, "format"),
+};
+
+/// The window loop (M4 task 5d-2): draws every window that wants a frame, blocks for events
+/// (idle = 0 % CPU), routes each to its window, runs each window's commands, then opens and
+/// closes windows and takes what the other threads sent. Owns every window from here: the first
+/// one (`window`, `swapchain`) and those `:win` opens are all closed when it returns.
 fn runWindow(
     gpu: Gpu,
     window: sdl.Window,
@@ -1736,159 +2275,66 @@ fn runWindow(
     phases: *Phases,
     options: Options,
 ) Error!void {
-
-    const system_scheme = schemeOf(sdl.systemTheme());
-    var state: FrameState = .{
-        .window = window,
-        .size = try window.sizePx(),
-        .scale = window.displayScale(),
-        .mode = options.theme_mode,
-        .system_scheme = system_scheme,
-        .scheme = theme.resolve(options.theme_mode, system_scheme),
-        .status_line = true,
+    const display: Display = .{ .gpu = gpu, .renderer = renderer, .format = swapchain.format };
+    session.mode = options.theme_mode;
+    session.system_scheme = schemeOf(sdl.systemTheme());
+    // The daemon's window is unmapped until the first OPEN: nothing to draw into until then.
+    const first = session.openWindow(window, swapchain, .{}, options.path != null) catch |err| {
+        gpu.releaseWindow(swapchain);
+        window.destroy();
+        return err;
     };
-    // The title names the shown file (for the compositor's window lists); the status line says the rest.
-    var titled = session.titleKey(state.view.doc);
-    showTitle(window, session.docPath(state.view.doc));
+    defer session.closeEveryWindow(display);
     log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, {d}x{d} px, scale {d}, {t}", .{
         NarrowingFormat{ .narrowing = narrowing }, sdl.videoDriver(),
         gpu.driverName(),
         swapchain.present_mode,
-        state.size.width_px,
-        state.size.height_px,
-        state.scale,
-        state.scheme,
+        first.state.size.width_px,
+        first.state.size.height_px,
+        first.state.scale,
+        first.state.scheme,
     });
-
-    // The daemon's window is unmapped until the first OPEN: nothing to draw into until then.
-    var mapped = options.path != null;
-    // Mapped for an OPEN whose file isn't laid out yet. The window maps at once (the compositor's
-    // configure round trip overlaps the parse) but draws nothing until the file is ready: no empty
-    // frame (≈ 5 ms the first present waits for), no flash of an empty window.
-    var awaiting_open = false;
-    // The last presented frame left glyphs for the next one (`Shortfall.glyphs_deferred`).
-    var catching_up = false;
-    const refresh_period_ms: u31 = @intCast(@max(window.refreshPeriodNs() / std.time.ns_per_ms, 1));
     while (true) {
-        if (awaiting_open) {
-            // Keep the shown (empty) layout at the window's size, so the file is laid out once.
-            _ = try session.layout(state.view.doc, state.size.width_px, state.layoutScale());
-            if (session.openSettled(&state)) awaiting_open = false;
-        }
-        if (mapped and !awaiting_open and state.wantsFrame()) {
-            state.tick(core.trace.nowNs(session.io));
-            const shown = state.view.doc;
-            const height_px = try session.layout(shown, state.size.width_px, state.layoutScale());
-            session.syncHScroll(&state);
-            session.syncCaret(&state);
-            state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
-            const viewport: document_view.Viewport = .{
-                .size = state.viewSize(),
-                .top_px = state.tabBarHeightPx(),
-                .scale = state.layoutScale(),
-                .scheme = state.scheme,
-                .scroll_64 = state.view.scroll_64,
-                .raster_cap = .{
-                    .io = session.io,
-                    .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
-                    .workers = session.workers_running,
-                },
-                .highlights = session.highlights(&state),
-                .hints = session.hintOverlay(shown),
-                .listing = session.listingRows(&state),
-                .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
-                // Composed after everything above changed the frame's state, so it says what's drawn.
-                .status = session.statusRow(&state, options.home),
-                .tab_bar = session.tabBarRow(&state),
-                .tab_underline = drawColor(if (state.scheme == .dark) style.tab_bar.underline_dark else style.tab_bar.underline_light),
-            };
-            const frame = session.buildFrame(shown, viewport);
-            // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
-            var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
-            const stamp = &session.slot(shown).shown_stamp;
-            if (stamp.*) |*pending| pending.built_ns = core.trace.nowNs(session.io);
-            const result = try gpu.presentFrame(swapchain, renderer, frame, if (stamp.* != null) &present else null);
-            // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
-            // and only a presented frame ends the cold-start measurement.
-            if (result == .presented) {
-                // Glyphs the deadline left out: draw again without waiting for an event (M3 task 7a),
-                // unless the page is full of this screen's glyphs (more frames wouldn't add any).
-                // Glyphs left to the workers redraw on their wake instead (M3 task 7b).
-                catching_up = session.shortfall.glyphs_deferred > 0 and session.shortfall.glyphs_skipped == 0;
-                state.dirty = catching_up;
-                session.prefetchAround(shown, viewport);
-                session.notePresented(shown);
-                session.finishStamp(shown, &present, options.trace);
-            }
-            if (options.first_frame_and_exit and result == .presented) {
-                phases.mark("first frame");
-                phases.print();
-                return;
-            }
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            if (try session.drawWindow(display, &session.windows[lane], phases, options)) return; // `--first-frame-and-exit`
         }
         // Block for one event, then drain everything already queued before drawing again, so a
         // burst (an interactive resize sends one event per configure) costs one frame, not one each.
-        // While catching up on deferred glyphs, only take what is queued (each such frame
-        // rasterises ≥ 1 glyph, so this ends); idle, block (0 % CPU).
-        // Only what the checks below compare: the whole state holds every tab's view (60 KiB: 64 × 912 B).
-        const before = .{ .mode = state.mode, .size = state.size, .scale = state.scale, .scheme = state.scheme };
-        if (catching_up) {
-            catching_up = false;
-        } else if (state.animating() and mapped) {
-            // Animating: the next frame one refresh from now (a mailbox swapchain doesn't wait for
-            // vsync), or sooner if a key arrives.
-            if (sdl.waitEventTimeout(refresh_period_ms)) |event| state.apply(event);
-        } else state.apply(try sdl.waitEvent());
-        while (sdl.pollEvent()) |event| state.apply(event);
-        if (state.quit) return;
-        if (state.navigate_request) |request| {
-            if (session.navigateTarget(state.view.doc, request, state.view.scroll_64, state.view.scroll_max_64)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
+        // While a window catches up on deferred glyphs, only take what is queued (each such frame
+        // rasterises ≥ 1 glyph, so this ends); while one animates, wait one refresh at most.
+        var catching_up = false;
+        var wait_ms: ?u31 = null;
+        open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            catching_up = catching_up or win.catching_up;
+            win.catching_up = false;
+            if (win.mapped and win.state.animating()) wait_ms = @min(wait_ms orelse win.refresh_period_ms, win.refresh_period_ms);
         }
-        if (state.search_request) |request| session.resolveSearch(&state, request);
-        session.resolveHints(&state);
-        session.resolveCaret(&state);
-        session.publishPrimary(&state);
-        // Esc in normal mode hid the highlights: the note about them goes too.
-        if (!state.search.highlight and state.vim.mode != .search and session.search_note != .none) {
-            session.search_note = .none;
-            state.status_dirty = true;
+        var woken = false;
+        var quit = false;
+        if (!catching_up) {
+            if (wait_ms) |timeout_ms| {
+                // Animating: the next frame one refresh from now (a mailbox swapchain doesn't wait
+                // for vsync), or sooner if a key arrives.
+                if (sdl.waitEventTimeout(timeout_ms)) |event| quit = session.dispatch(event, &woken);
+            } else quit = session.dispatch(try sdl.waitEvent(), &woken);
         }
-        if (state.reload_requested) session.requestReload(state.view.doc);
-        state.reload_requested = false;
-        if (state.view_request) |request| session.runViewCommand(&state, request, options.home);
-        state.view_request = null;
-        if (state.quit) return; // `q` on the last tab closes the window now, not on the next event.
-        if (state.woken) {
-            const shown_before = state.view.doc;
-            const scroll_before_64 = state.view.scroll_64;
-            const woke = session.onWake(&state);
-            // Another document shown starts still (`showDoc`); the same one's scroll was moved.
-            if (state.view.doc == shown_before) state.scrollShifted(state.view.scroll_64 - scroll_before_64);
-            if (woke.redraw) state.dirty = true;
-            if (woke.status) state.status_dirty = true;
-            if (woke.show and !mapped) {
-                window.show();
-                awaiting_open = true;
-                mapped = true;
-                state.dirty = true;
-            }
-            if (woke.raise) window.raise();
+        while (sdl.pollEvent()) |event| quit = session.dispatch(event, &woken) or quit;
+        if (quit) return log.info("asked to quit: closing every window", .{});
+        open = session.slots.iterator();
+        while (open.next()) |lane| session.runCommands(&session.windows[lane], options.home);
+        session.shareSearchAndMode();
+        if (session.quit_requested) return;
+        if (session.window_request) |*request| {
+            session.openWindowFor(display, request);
+            session.window_request = null;
         }
-        state.woken = false;
-        session.noteCommand(&state);
-        // The status line is composed with every frame: a change to what it says only asks for one.
-        if (state.status_dirty) state.dirty = true;
-        state.status_dirty = false;
-        if (!std.meta.eql(titled, session.titleKey(state.view.doc))) {
-            titled = session.titleKey(state.view.doc);
-            showTitle(window, session.docPath(state.view.doc));
-        }
-        if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
-        if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
-            log.debug("now {d}x{d} px, scale {d}, {t}", .{
-                state.size.width_px, state.size.height_px, state.scale, state.scheme,
-            });
-        }
+        if (!session.closeRequested(display)) return; // The last window closed.
+        if (woken) session.onWake();
+        open = session.slots.iterator();
+        while (open.next()) |lane| session.afterEvents(&session.windows[lane], woken);
     }
 }
 
@@ -1991,7 +2437,7 @@ fn showTitle(window: sdl.Window, path: []const u8) void {
 fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, render_png: RenderPng) Error!void {
     const width_px = render_png.widthPhysicalPx();
     assert(width_px > 0 and width_px <= limits.render_png_width_px_max); // checkRenderSize
-    const height_px = try session.layout(0, width_px, render_png.scale);
+    const height_px = try session.layout(0, 0, width_px, render_png.scale);
     if (height_px > limits.render_png_height_px_max) {
         log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
         return error.RenderTooLarge;
@@ -2001,13 +2447,14 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     defer gpu.destroyOffscreen(offscreen);
     var renderer = try gpu.createOffscreenRenderer();
     defer renderer.destroy();
-    const frame = session.buildFrame(0, .{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0 });
+    var shortfall: document_view.Shortfall = .{};
+    const frame = session.buildFrame(0, 0, .{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0 }, &shortfall);
     const rgba = try gpu.renderAndRead(offscreen, &renderer, frame);
     defer gpu.unmapOffscreen(offscreen);
     try writePng(io, session.counting.allocator(), render_png.output_path, size, rgba);
     // The PNG is written for inspection, but a render that left something out fails (goldens
     // and scripts must not pass on a truncated image; the warning above says what).
-    if (session.shortfall.any()) return error.RenderIncomplete;
+    if (shortfall.any()) return error.RenderIncomplete;
 }
 
 fn writePng(io: std.Io, gpa: std.mem.Allocator, path: []const u8, size: sdl.SizePx, rgba: []const u8) Error!void {

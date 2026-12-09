@@ -496,6 +496,52 @@ pub const DocumentView = struct {
         assert(view.laid_width_px == 0);
     }
 
+    /// A scroll measured in lane `from`'s layout, in lane `to`'s (M4 task 5d-2: a place left in
+    /// one window, shown in another; `:win` copying a view): the same block at the viewport's
+    /// top, as far into it in proportion to its height there. Null when either lane has no
+    /// layout (the caller keeps the scroll as it is). Same version in both: the n-th laid block
+    /// is the same block, so no key lookup.
+    pub fn convertScroll(view: *const DocumentView, from: Lane, to: Lane, scroll_64: i32) ?i32 {
+        if (from == to) return scroll_64;
+        const from_state = view.laneStateOf(from);
+        const to_state = view.laneStateOf(to);
+        if (from_state.laid_width_px == 0 or to_state.laid_width_px == 0) return null;
+        const generation = view.shownConst();
+        const source = generation.laneDocument(from);
+        const target = generation.laneDocument(to);
+        if (source.laid_count == 0 or target.laid_count == 0) return 0;
+        const y_64 = scroll_64 - from_state.page.padding_64;
+        // In the page's top padding: as far into the other padding, in proportion.
+        if (y_64 <= 0) return scaleBy(scroll_64, to_state.page.padding_64, from_state.page.padding_64);
+        const index = @min(source.firstBelow(y_64), source.laid_count - 1);
+        const from_block = source.laid[index];
+        const to_block = target.laid[@min(index, target.laid_count - 1)];
+        const offset_64 = y_64 - from_block.top_64;
+        // Inside the block: in proportion to its height. In the gap above it (`firstBelow` gives
+        // the first block ending below the top) or past the last one: that far from its edge,
+        // scaled by the layouts' scale ratio.
+        const scale_ratio = to_state.laid_scale / from_state.laid_scale;
+        const to_offset_64 = if (offset_64 < 0)
+            gapScaled(offset_64, scale_ratio)
+        else if (offset_64 < from_block.height_64)
+            scaleBy(offset_64, to_block.height_64, from_block.height_64)
+        else
+            to_block.height_64 + gapScaled(offset_64 - from_block.height_64, scale_ratio);
+        return @max(to_block.top_64 + to_offset_64 + to_state.page.padding_64, 0);
+    }
+
+    fn gapScaled(gap_64: i32, ratio: f32) i32 {
+        assert(ratio > 0);
+        return @intFromFloat(@round(@as(f32, @floatFromInt(gap_64)) * ratio));
+    }
+
+    /// `value × numerator / denominator` in 64-bit, rounded toward zero; `value` when the
+    /// denominator is 0 (an empty block or padding).
+    fn scaleBy(value: i32, numerator: i32, denominator: i32) i32 {
+        if (denominator == 0) return value;
+        return @intCast(@divTrunc(@as(i64, value) * numerator, denominator));
+    }
+
     /// The layout fields of lane `lane` (the view's own come from the fields).
     pub fn laneStateOf(view: *const DocumentView, lane: Lane) LaneState {
         assert(lane < lanes_max);
@@ -1006,6 +1052,36 @@ test "a new version lays out every lane, memo-copied from its own, and each scro
     try std.testing.expectEqual(@as(u32, 900), view.laid_width_px);
     try std.testing.expectEqual(@as(f32, 1), view.shown().document.scale);
     try std.testing.expectEqual(@as(u32, 0), view.laneStateOf(2).laid_width_px);
+}
+
+test "a scroll converts between lanes on the block at the top, in proportion inside it (M4 task 5d-2)" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{}).write(&buffer));
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    view.selectLane(1);
+    _ = try view.ensureLayout(&system, 450, 1.25); // Narrower and bigger: paragraphs wrap more.
+    // A block's top goes to the same block's top; the page's top stays the top.
+    for ([_]u32{ 0, 7, 20 }) |index| {
+        try std.testing.expectEqual(paragraphScroll(&view, 1, index, 0), view.convertScroll(0, 1, paragraphScroll(&view, 0, index, 0)).?);
+        try std.testing.expectEqual(paragraphScroll(&view, 0, index, 0), view.convertScroll(1, 0, paragraphScroll(&view, 1, index, 0)).?);
+    }
+    try std.testing.expectEqual(@as(?i32, 0), view.convertScroll(0, 1, 0));
+    // Halfway into paragraph 7 in lane 0 is halfway into it in lane 1.
+    const document_0 = view.shownConst().laneDocument(0);
+    const document_1 = view.shownConst().laneDocument(1);
+    const half_0 = @divTrunc(document_0.laid[7].height_64, 2);
+    const converted = view.convertScroll(0, 1, paragraphScroll(&view, 0, 7, 0) + half_0).?;
+    const into_1 = converted - paragraphScroll(&view, 1, 7, 0);
+    try std.testing.expect(@abs(into_1 - @divTrunc(document_1.laid[7].height_64, 2)) <= 1);
+    try std.testing.expect(document_1.laid[7].height_64 > document_0.laid[7].height_64);
+    // The same lane, unchanged; a lane without a layout: no answer.
+    try std.testing.expectEqual(@as(?i32, 1234), view.convertScroll(1, 1, 1234));
+    try std.testing.expectEqual(@as(?i32, null), view.convertScroll(0, 2, 1234));
 }
 
 test "a released lane isn't laid out by a new version, and is laid out again when a window uses it" {

@@ -423,6 +423,9 @@ const sdl: Translator = .init(translate_c, .{
   failed ("run test fonts stderr", then "failed command"), even when every test passed. Keep measurements out
   of tests: put them in `tools/bench.zig` or a scratch program.
 - **[src]** `std.fs.path.basename(path) []const u8` still exists (fs/path.zig:1525).
+- **[compiled]** `std.StaticBitSet(n)` (M4 task 5d-2a, `app/windows.zig`): `toggleAll()` (bit_set.zig:523),
+  `findFirstSet() ?usize`, `count() usize`, `unset(i)`, `iterator(.{})` → `next() ?usize` (takes `*const Self`).
+  `@FieldType(T, "field")` names a struct field's type (`@FieldType(platform.gpu.Swapchain, "format")`).
 - **[src]** `std.StaticBitSet(n)`: no `initEmpty()`; use the decls `.empty` / `.full` (bit_set.zig:405),
   then `isSet(i)`, `set(i)`. `std.unicode.utf8ByteSequenceLength(byte) !u3`, `utf8Decode(bytes) !u21`,
   `replacement_character` (unicode.zig). `std.hash.XxHash3.hash(seed: u64, input) u64`.

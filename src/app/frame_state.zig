@@ -63,7 +63,9 @@ pub const FrameState = struct {
     scheme: theme.Scheme,
     /// The next frame would look different from the last presented one.
     dirty: bool = true,
-    quit: bool = false,
+    /// The window closes (its close button, `q` on its last tab; the app decides what that means
+    /// for the process, DESIGN §17 `last_window`).
+    close: bool = false,
     /// The active tab's view (DESIGN §9 "Object model", M4 tasks 5b–5c): the document it shows and
     /// where. Every command moves this one; the other tabs' views are parked in `tabs`.
     view: View = .{},
@@ -133,6 +135,11 @@ pub const FrameState = struct {
         /// `q`, `:q`: close this many tabs, the current one first (two in one batch add up); the
         /// last tab closes the window.
         close: u32,
+        /// `:win [path]`: a new OS window showing the path (the argument) or, with none, the same
+        /// document where this view stands (§17 `win_no_path`).
+        window_new,
+        /// `:qa`: the process ends, daemon included (§17 `last_window`).
+        quit_all,
     };
 
     /// The request's argument (`view_request`): a path or a buffer name.
@@ -292,7 +299,7 @@ pub const FrameState = struct {
     }
 
     pub fn wantsFrame(state: FrameState) bool {
-        return (state.dirty or state.animating()) and !state.quit and !state.size.isEmpty();
+        return (state.dirty or state.animating()) and !state.close and !state.size.isEmpty();
     }
 
     /// A smooth scroll is moving (the page's or an h-scroll's `0`/`$`): the loop draws the next
@@ -333,14 +340,16 @@ pub const FrameState = struct {
 
     /// Folds one event into the state. Sets `dirty` only when the next frame would look different,
     /// so a repeated size, scale or theme (whether or not SDL already filters them) costs nothing.
-    /// Events for other windows are ignored: M0 has one window, and M4 routes events by window ID.
+    /// Events for other windows are ignored (the app routes each event to its window already).
     pub fn apply(state: *FrameState, event: sdl.Event) void {
         switch (event) {
-            .quit => state.quit = true,
-            // M0 has one window, so closing it quits. From M4, closing one window keeps the others.
+            // The process ends: every window closes (the app's loop sees `.quit` first).
+            .quit => state.close = true,
             .window_close_requested => |window| {
-                if (window.id == state.window.id) state.quit = true;
+                if (window.id == state.window.id) state.close = true;
             },
+            // The app's window table keeps the focus order (`windows.Table.noteFocus`).
+            .window_focus_gained => {},
             // The compositor dropped our contents (or just mapped us): always draw.
             .window_exposed => |window| {
                 if (window.id == state.window.id) state.dirty = true;
@@ -483,7 +492,8 @@ pub const FrameState = struct {
                     .list_buffers => state.requestView(.list, ""),
                     .tab_new => |path| state.requestView(.tab_new, path orelse ""),
                     .quit => state.requestView(.{ .close = 1 }, ""),
-                    .window_new, .quit_all => state.command_error = error.NotYetImplemented, // M4 task 5d.
+                    .window_new => |path| state.requestView(.window_new, path orelse ""),
+                    .quit_all => state.requestView(.quit_all, ""),
                 }
             },
             .tab_next => state.requestView(.{ .tab_step = 1 }, ""),
@@ -692,16 +702,16 @@ test "an unhandled event never causes a frame (idle = 0 % CPU)" {
     try testing.expect(!state.wantsFrame());
 }
 
-test "quit ends the loop" {
+test "quit closes the window" {
     var state = stateTest();
     state.apply(.quit);
-    try testing.expect(state.quit);
+    try testing.expect(state.close);
 }
 
-test "closing the only window ends the loop (M0: one window)" {
+test "its close button closes the window" {
     var state = stateTest();
     state.apply(.{ .window_close_requested = window_test });
-    try testing.expect(state.quit);
+    try testing.expect(state.close);
 }
 
 test "an exposed window is drawn again" {
@@ -770,7 +780,7 @@ test "events for another window change nothing" {
     state.apply(.{ .window_exposed = window_other });
     state.apply(.{ .window_pixel_size = .{ .window = window_other, .size = .{ .width_px = 1, .height_px = 1 } } });
     state.apply(.{ .window_display_scale = .{ .window = window_other, .scale = 2.0 } });
-    try testing.expect(!state.quit);
+    try testing.expect(!state.close);
     try testing.expect(!state.wantsFrame());
     try testing.expectEqual(stateTest().size, state.size);
 }
@@ -1142,9 +1152,27 @@ test "`/` echoes in the title like `:`; a known command without an executor yet 
     try testing.expect(state.status_dirty);
     press(&state, sdl.keycode.escape, false);
     try testing.expect(state.vim.linePrompt() == null);
+    typeLine(&state, ":set wrap");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
+}
+
+test "windows: :win [path] and :qa ask the app" {
+    var state = stateTest();
     typeLine(&state, ":win");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error); // M4 task 5d.
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .window_new), state.view_request);
+    try testing.expectEqualStrings("", state.requestArgument());
+    state.view_request = null;
+    typeLine(&state, ":win b.md");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .window_new), state.view_request);
+    try testing.expectEqualStrings("b.md", state.requestArgument());
+    state.view_request = null;
+    typeLine(&state, ":qa");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .quit_all), state.view_request);
+    try testing.expect(state.command_error == null);
 }
 
 test "tabs: gt, gT, {n}gt, q and :tabnew ask the app; a key repeat adds up" {
