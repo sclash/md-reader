@@ -938,6 +938,14 @@ for side-by-side review.
 `http:` only with `:set insecureimages`.
 **Decoding:** `stb_image` (PNG, JPEG, GIF first frame, BMP) on workers. SVG via the ADR-013 winner.
 Downscale at decode when over `image_pixels_max`.
+**M5 task 1a (implemented):** `src/image/decode.zig` wraps the pinned stb_image (a source-only tarball; one
+implementation unit in `src/c/`, so one translate-c module `c_stb` and one importer). Strokes are RGBA8, straight
+alpha, top row first; `info` reads the header only (the reserved box) and `decode` checks the area *before* stb
+allocates. Between `image_pixels_max` (64 MP) and a 2× hard cap the image is box-downscaled to fit; past the cap it
+is refused with `error.TooManyPixels` (the stb temporary alone would be 512 MiB). `src/image/cache.zig` is the bounded
+LRU both caches use: 512 fixed slots, `image_cache_bytes` for decoded pixels and `gpu_texture_bytes` for textures,
+least-recently-used eviction, no allocation after `init`, 64-bit source hashes as keys. EXIF orientation is not
+applied (stb doesn't); WebP/AVIF are placeholders until a later decoder.
 **Remote fetch:** `std.http.Client` with the system CA bundle (`Certificate.Bundle.rescan`), 4 fetch workers,
 10 s timeout, ≤ 5 redirects, ≤ `image_encoded_bytes_max`. Disk cache at
 `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>`, capped at 512 MiB with LRU by mtime (ETag revalidation later).
@@ -1085,6 +1093,12 @@ outline_keys:    fuzzy case-insensitive subsequence filter from typing; `C-n`/`C
                  Enter jumps, Esc closes; a layout change closes it (2026-12-09, ADR-065)
 win_no_path:     `:win` without a path shows the same document where the view stands (as `:tabnew`, Vim's
                  `:split`), laid out in the new window's own lane (2026-12-09)
+image_placeholder: a GitHub-like bordered box while an image decodes, and with `:set remoteimages=off`: 1 px
+                 border-default, canvas-subtle fill, 6 px radius, the alt text in fg.default and the host/path in
+                 fg.muted, centred in the reserved box (2026-12-09, M5 task 1)
+image_broken:    the same box for a missing or undecodable image, with a danger-coloured border and a short reason
+                 ("missing", "undecodable"); the status line carries the reason when the image's hint is used
+                 (2026-12-09, M5 task 1)
 ```
 
 ---

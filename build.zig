@@ -17,6 +17,9 @@ const Modules = struct {
     c_ub: *std.Build.Module,
     c_ft: *std.Build.Module,
     c_cmark: *std.Build.Module,
+    c_stb: *std.Build.Module,
+    /// Data plane: image decode and its bounded caches (DESIGN §14), the only importer of `c_stb`.
+    image: *std.Build.Module,
     /// Data plane: the cmark-gfm bridge (DESIGN §4), the only importer of `c_cmark`.
     md: *std.Build.Module,
     /// The only importer of `c_sdl` (SDL now; inotify, IPC, xdg-open later).
@@ -67,6 +70,7 @@ pub fn build(b: *std.Build) void {
         .{ "limits", mods.limits },
         .{ "core", mods.core },
         .{ "md", mods.md },
+        .{ "image", mods.image },
         .{ "platform", mods.platform },
         .{ "fonts", mods.fonts },
         .{ "text", mods.text },
@@ -249,6 +253,8 @@ fn createModules(
     const c_ft = translateC(b, target, optimize, "src/c/freetype.h", "freetype2");
     const cmark = vendoredCmark(b, target, optimize, strip);
     const c_cmark = translateCmark(b, target, optimize, cmark);
+    const stb = vendoredStb(b, target, optimize, strip);
+    const c_stb = translateStb(b, target, optimize, stb);
     const md = b.createModule(.{
         .root_source_file = b.path("src/md/md.zig"),
         .target = target,
@@ -272,6 +278,18 @@ fn createModules(
     for (md_fixtures) |name| {
         md.addAnonymousImport(b.fmt("fixture:{s}", .{name}), .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{name})) });
     }
+    const image = b.createModule(.{
+        .root_source_file = b.path("src/image/image.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "c_stb", .module = c_stb },
+        },
+    });
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,
@@ -395,6 +413,8 @@ fn createModules(
         .c_ub = c_ub,
         .c_ft = c_ft,
         .c_cmark = c_cmark,
+        .c_stb = c_stb,
+        .image = image,
         .md = md,
         .platform = platform,
         .fonts = fonts,
@@ -580,6 +600,56 @@ fn translateCmark(
     translator.addIncludePath(cmark.generated_dir);
     translator.defineCMacro("CMARK_GFM_STATIC_DEFINE", null);
     translator.linkLibrary(cmark.lib);
+    return translator.mod;
+}
+
+/// Vendored stb_image: a source-only tarball pinned in build.zig.zon. Its implementation is one
+/// translation unit in `src/c/`; the header there is the translate-c interface (ADR-015).
+const VendoredStb = struct {
+    lib: *std.Build.Step.Compile,
+    dep: *std.Build.Dependency,
+};
+
+fn vendoredStb(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
+) VendoredStb {
+    const dep = b.dependency("stb", .{});
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+    });
+    mod.addIncludePath(dep.path(""));
+    mod.addCSourceFiles(.{
+        .root = b.path("src/c"),
+        .files = &.{"stb_image_impl.c"},
+        .flags = &.{ "-std=c99" },
+    });
+    return .{
+        .lib = b.addLibrary(.{ .name = "stb_image", .root_module = mod, .linkage = .static }),
+        .dep = dep,
+    };
+}
+
+/// Like `translateC`, but for the vendored decoder: the include path into the tarball and our own
+/// static library instead of a system one.
+fn translateStb(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    stb: VendoredStb,
+) *std.Build.Module {
+    const translator: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/stb_image.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translator.addIncludePath(stb.dep.path(""));
+    translator.linkLibrary(stb.lib);
     return translator.mod;
 }
 

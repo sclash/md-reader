@@ -410,6 +410,22 @@ const sdl: Translator = .init(translate_c, .{
 - **[observed]** `std.hash.XxHash3` (`std.hash.XxHash3.init(seed)`, `.update(bytes)`, `.final()`) is the
   §4.5 memo key hash. `std.MultiArrayList(T).get(i) T` returns a value: to change one field, read, mutate,
   `set(i, whole)` (there is no per-field `set`; a struct-literal `set` zeroes unlisted fields).
+- **[compiled]** A vendored header-only C library (stb_image, M5 1a): `zig fetch --save=<name> <tarball>`
+  adds a source-only dep (no build.zig in it). Put one header in `src/c/` that sets the feature macros and
+  `#include`s the library, and one `.c` in `src/c/` with the implementation define and the *same* macros;
+  compile it with `mod.addCSourceFiles(.{ .root = b.path("src/c"), .files = &.{"stb_image_impl.c"} })`,
+  `mod.addIncludePath(dep.path(""))`, `b.addLibrary(.{ .name, .root_module = mod, .linkage = .static })`,
+  then translate the header with `Translator.addIncludePath(dep.path(""))` + `.linkLibrary(lib)`. The macros
+  must match, or the translated declarations disagree with the implementation.
+- **[compiled]** `std.math.cast(c_int, len) orelse return error.DecodeFailed` (an error literal cannot be the
+  `orelse` payload); `std.math.mul(u64, a, b) catch return error.TooManyPixels`.
+- **[compiled]** A `[*c]u8` from a C call slices with `raw[0..n]`; a `?[*c]u8` return
+  (`stbi_load_from_memory`) needs `orelse return error.DecodeFailed`.
+- **[compiled]** `&array[0..n]` is a `*const [n]u8`, not a slice: pass `array[0..n]` to a `[]const u8`
+  parameter (M5 1a). To mutate an optional payload's field, `if (entries[at]) |*entry| { entry.stamp = …; }`;
+  `@splat(null)` initialises `[N]?T`.
+- **[compiled]** `std.Random.DefaultPrng.init(seed).random()` has `.bytes(buf)` and `.uintLessThan(T, n)`;
+  a seeded loop plus `std.testing.fuzz` is the repo's fuzz pattern (`image/decode.zig`).
 
 ## Build system (0.17)
 - **[notes]** `zig build` runs `build.zig` in a separate *configurer*; a separate *maker* runs the graph.

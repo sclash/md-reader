@@ -194,6 +194,10 @@ pub const gpu_texture_bytes: u64 = 256 * MiB;
 pub const image_encoded_bytes_max: u64 = 32 * MiB;
 /// Larger images are downscaled on decode.
 pub const image_pixels_max: u64 = 64_000_000;
+/// Slots in the decoded-image and GPU-texture LRU caches (`image/cache.zig`): 512 × ≈ 40 B = 20 KB
+/// a cache. A 256 MiB budget averages 512 KiB an image; a 4K screenshot (8 MB) still leaves room
+/// for ~30 neighbours, and a full table evicts its least recently used entry (M5 task 1a).
+pub const image_cache_entries_max: u32 = 512;
 
 // Layout.
 /// A laid-out document's height (and a paragraph's), in physical px. Positions are i32 in 1/64 px:
@@ -252,6 +256,11 @@ comptime {
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);
+    // One `image_pixels_max` image (64 MP × 4 B = 256 MB) fits a decoded cache or a texture cache
+    // alone; anything bigger is downscaled by the decoder (DESIGN §14).
+    std.debug.assert(image_cache_bytes >= image_pixels_max * 4);
+    std.debug.assert(gpu_texture_bytes >= image_pixels_max * 4);
+    std.debug.assert(image_cache_entries_max >= 1);
     // A height in range, in 1/64 px, is at most half the i32 range.
     std.debug.assert(@as(u64, layout_height_px_max) * 64 <= (std.math.maxInt(i32) + 1) / 2);
     std.debug.assert(display_scale_min > 0 and display_scale_min < 1 and display_scale_max >= 2);
