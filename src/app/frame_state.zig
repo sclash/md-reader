@@ -16,6 +16,7 @@ const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
 const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
 const docs = @import("docs.zig");
+const tabs_mod = @import("tabs.zig");
 
 const sdl = platform.sdl;
 const theme = style.theme;
@@ -44,6 +45,8 @@ pub const View = struct {
     caret: caret_mod.Caret = .{},
 };
 
+pub const Tabs = tabs_mod.Tabs(View, limits.tabs_per_window_max);
+
 pub const FrameState = struct {
     window: sdl.Window,
     /// The window's size; the document gets `viewSize()`, what the chrome leaves.
@@ -61,9 +64,11 @@ pub const FrameState = struct {
     /// The next frame would look different from the last presented one.
     dirty: bool = true,
     quit: bool = false,
-    /// The window's view (DESIGN §9 "Object model", M4 task 5b): the document it shows and where.
-    /// One per window until 5c's tabs give each tab its own.
+    /// The active tab's view (DESIGN §9 "Object model", M4 tasks 5b–5c): the document it shows and
+    /// where. Every command moves this one; the other tabs' views are parked in `tabs`.
     view: View = .{},
+    /// The window's tabs (M4 task 5c): the others' views, which one is active, how many.
+    tabs: Tabs = .{},
     /// `C-+`/`C--`/`C-0`, `:set zoom=`: a factor on the display scale (`layoutScale`). One per
     /// window, whatever document it shows (the user's choice, ADR-058).
     zoom: f32 = 1,
@@ -96,17 +101,18 @@ pub const FrameState = struct {
     command_error: ?CommandError = null,
     /// `:e` was entered: the app asks the scheduler to read the file again, then clears this.
     reload_requested: bool = false,
-    /// `:e {path}`, `:b`, `:bn`, `:bp`, `:ls` (M4 task 5b): the app resolves it against the document
-    /// table (`Session.runBufferCommand`), then clears this. The argument is copied (the machine's
-    /// line is reused).
-    buffer_request: ?BufferRequest = null,
-    buffer_argument: [limits.command_line_bytes_max]u8 = undefined,
-    buffer_argument_len: u32 = 0,
+    /// `:e {path}`, `:b`, `:bn`, `:bp`, `:ls` (M4 task 5b), the tab commands (5c): the app resolves
+    /// it against the document table and the tabs (`Session.runViewCommand`), then clears this. One
+    /// channel, so a buffer command typed after `gt` goes to the tab `gt` went to. The argument is
+    /// copied (the machine's line is reused).
+    view_request: ?ViewRequest = null,
+    request_argument: [limits.command_line_bytes_max]u8 = undefined,
+    request_argument_len: u32 = 0,
     /// A worker (or, from M3 tasks 2 and 4, the watcher or IPC) has something for the UI: the app
     /// drains its queues, then clears this. Draining may set `dirty`; the wake alone doesn't.
     woken: bool = false,
 
-    pub const BufferRequest = union(enum) {
+    pub const ViewRequest = union(enum) {
         /// `:e {path}`: the argument is the path.
         edit,
         /// `:b {n}`.
@@ -117,25 +123,42 @@ pub const FrameState = struct {
         step: i32,
         /// `:ls`.
         list,
+        /// `:tabnew [path]`: a tab after the current one, showing the path (the argument) or, with
+        /// none, the same document.
+        tab_new,
+        /// `{n}gt`: tab n (from 1).
+        tab_goto: u32,
+        /// `gt` (+1), `{n}gT` (−n): steps through the tabs, wrapping. Two in one batch add up.
+        tab_step: i32,
+        /// `q`, `:q`: close this many tabs, the current one first (two in one batch add up); the
+        /// last tab closes the window.
+        close: u32,
     };
 
-    /// The buffer command's argument (`buffer_request`).
-    pub fn bufferArgument(state: *const FrameState) []const u8 {
-        return state.buffer_argument[0..state.buffer_argument_len];
+    /// The request's argument (`view_request`): a path or a buffer name.
+    pub fn requestArgument(state: *const FrameState) []const u8 {
+        return state.request_argument[0..state.request_argument_len];
     }
 
-    fn requestBuffer(state: *FrameState, request: BufferRequest, argument: []const u8) void {
-        assert(argument.len <= state.buffer_argument.len); // The command line's own limit.
-        if (state.buffer_request) |pending| {
-            if (pending == .step and request == .step) {
-                state.buffer_request = .{ .step = pending.step +| request.step };
+    fn requestView(state: *FrameState, request: ViewRequest, argument: []const u8) void {
+        assert(argument.len <= state.request_argument.len); // The command line's own limit.
+        if (state.view_request) |pending| {
+            // A key repeat (`gt` held, `q q`) adds up instead of dropping a step.
+            const folded: ?ViewRequest = switch (pending) {
+                .step => |steps| if (request == .step) .{ .step = steps +| request.step } else null,
+                .tab_step => |steps| if (request == .tab_step) .{ .tab_step = steps +| request.tab_step } else null,
+                .close => |count| if (request == .close) .{ .close = count +| request.close } else null,
+                else => null,
+            };
+            if (folded) |sum| {
+                state.view_request = sum;
                 return;
             }
-            log.warn("two buffer commands in one batch of keys: {t} replaces {t}", .{ request, pending });
+            log.warn("two buffer or tab commands in one batch of keys: {t} replaces {t}", .{ request, pending });
         }
-        @memcpy(state.buffer_argument[0..argument.len], argument);
-        state.buffer_argument_len = @intCast(argument.len);
-        state.buffer_request = request;
+        @memcpy(state.request_argument[0..argument.len], argument);
+        state.request_argument_len = @intCast(argument.len);
+        state.view_request = request;
     }
 
     /// Vim's last search pattern and direction, and what the highlights show.
@@ -248,13 +271,22 @@ pub const FrameState = struct {
     pub const scroll_line_css_px = 24;
 
     /// A frame is drawn only when something changed, and never into an empty (minimised) window.
-    /// The status line's height at the window's scale (not zoomed: it's chrome), or 0.
+    /// The status line's and the tab bar's heights at the window's scale (not zoomed: they're
+    /// chrome), or 0.
     pub fn chromeHeightPx(state: *const FrameState) u32 {
         if (!state.status_line) return 0;
-        return @intCast(layout.status.heightPx(state.scale));
+        return @as(u32, @intCast(layout.status.heightPx(state.scale))) + state.tabBarHeightPx();
     }
 
-    /// The document's area: the window minus the chrome (empty in a window shorter than it).
+    /// The tab bar's height: shown with two or more tabs (DESIGN §7 "Chrome", Vim's
+    /// `showtabline=1`), in a window with chrome; else 0.
+    pub fn tabBarHeightPx(state: *const FrameState) u32 {
+        if (!state.status_line or state.tabs.len < 2) return 0;
+        return @intCast(layout.tab_bar.heightPx(state.scale));
+    }
+
+    /// The document's area: the window minus the chrome (empty in a window shorter than it). It
+    /// starts `tabBarHeightPx()` below the window's top.
     pub fn viewSize(state: *const FrameState) sdl.SizePx {
         return .{ .width_px = state.size.width_px, .height_px = state.size.height_px -| state.chromeHeightPx() };
     }
@@ -441,17 +473,23 @@ pub const FrameState = struct {
                         .remote_images, .wrap => state.command_error = error.NotYetImplemented,
                     },
                     .reload => state.reload_requested = true,
-                    .edit => |path| state.requestBuffer(.edit, path),
+                    .edit => |path| state.requestView(.edit, path),
                     .buffer => |which| switch (which) {
-                        .number => |number| state.requestBuffer(.{ .number = number }, ""),
-                        .name => |name| state.requestBuffer(.name, name),
+                        .number => |number| state.requestView(.{ .number = number }, ""),
+                        .name => |name| state.requestView(.name, name),
                     },
-                    .buffer_next => state.requestBuffer(.{ .step = 1 }, ""),
-                    .buffer_previous => state.requestBuffer(.{ .step = -1 }, ""),
-                    .list_buffers => state.requestBuffer(.list, ""),
-                    .tab_new, .window_new, .quit, .quit_all => state.command_error = error.NotYetImplemented,
+                    .buffer_next => state.requestView(.{ .step = 1 }, ""),
+                    .buffer_previous => state.requestView(.{ .step = -1 }, ""),
+                    .list_buffers => state.requestView(.list, ""),
+                    .tab_new => |path| state.requestView(.tab_new, path orelse ""),
+                    .quit => state.requestView(.{ .close = 1 }, ""),
+                    .window_new, .quit_all => state.command_error = error.NotYetImplemented, // M4 task 5d.
                 }
             },
+            .tab_next => state.requestView(.{ .tab_step = 1 }, ""),
+            .tab_previous => |count| state.requestView(.{ .tab_step = -@as(i32, @intCast(@min(count, std.math.maxInt(i32)))) }, ""),
+            .tab_goto => |n| state.requestView(.{ .tab_goto = n }, ""),
+            .close_view => state.requestView(.{ .close = 1 }, ""),
             .hint_open => |action| state.pushHint(.{ .open = action }),
             .hint_key => |char| state.pushHint(.{ .key = char }),
             .hint_backspace => state.pushHint(.backspace),
@@ -1104,9 +1142,43 @@ test "`/` echoes in the title like `:`; a known command without an executor yet 
     try testing.expect(state.status_dirty);
     press(&state, sdl.keycode.escape, false);
     try testing.expect(state.vim.linePrompt() == null);
-    typeLine(&state, ":tabnew");
+    typeLine(&state, ":win");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
+    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error); // M4 task 5d.
+}
+
+test "tabs: gt, gT, {n}gt, q and :tabnew ask the app; a key repeat adds up" {
+    var state = stateTest();
+    typeLine(&state, "gtgt");
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .tab_step = 2 }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, "3gT");
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .tab_step = -3 }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, "2gt");
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .tab_goto = 2 }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, "qq");
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .close = 2 }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, ":q");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .close = 1 }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, ":tabnew ../b.md");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .tab_new), state.view_request);
+    try testing.expectEqualStrings("../b.md", state.requestArgument());
+    // The tab bar takes a row only with two tabs, and only in a window with chrome.
+    try state.tabs.open(&state.view, .{});
+    try testing.expectEqual(@as(u32, 0), state.tabBarHeightPx()); // Headless: no chrome.
+    state.status_line = true;
+    try testing.expectEqual(@as(u32, 24), state.tabBarHeightPx());
+    try testing.expectEqual(@as(u32, 2), state.tabs.len);
+    _ = state.tabs.close(&state.view);
+    try testing.expectEqual(@as(u32, 0), state.tabBarHeightPx()); // One tab: no bar.
+    try state.tabs.open(&state.view, .{});
+    try testing.expectEqual(state.size.height_px - 48, state.viewSize().height_px);
 }
 
 test "search: typing asks for incremental steps from where the line opened; Esc goes back there" {
@@ -1223,26 +1295,26 @@ test "buffer commands wait for the app with their argument copied; :bn :bp in on
     var state = stateTest();
     typeLine(&state, ":e docs/my notes.md");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?FrameState.BufferRequest, .edit), state.buffer_request);
-    try testing.expectEqualStrings("docs/my notes.md", state.bufferArgument());
-    state.buffer_request = null;
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .edit), state.view_request);
+    try testing.expectEqualStrings("docs/my notes.md", state.requestArgument());
+    state.view_request = null;
     typeLine(&state, ":b 3");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?FrameState.BufferRequest, .{ .number = 3 }), state.buffer_request);
-    state.buffer_request = null;
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .number = 3 }), state.view_request);
+    state.view_request = null;
     typeLine(&state, ":b READ");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?FrameState.BufferRequest, .name), state.buffer_request);
-    try testing.expectEqualStrings("READ", state.bufferArgument());
-    state.buffer_request = null;
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .name), state.view_request);
+    try testing.expectEqualStrings("READ", state.requestArgument());
+    state.view_request = null;
     for ([_][]const u8{ ":bn", ":bn", ":bp", ":bn" }) |line| {
         typeLine(&state, line);
         press(&state, sdl.keycode.enter, false);
     }
-    try testing.expectEqual(@as(?FrameState.BufferRequest, .{ .step = 2 }), state.buffer_request);
-    state.buffer_request = null;
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .step = 2 }), state.view_request);
+    state.view_request = null;
     typeLine(&state, ":ls");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?FrameState.BufferRequest, .list), state.buffer_request);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .list), state.view_request);
     try testing.expectEqual(@as(?CommandError, null), state.command_error);
 }

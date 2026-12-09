@@ -250,8 +250,10 @@ pub const Line = struct {
 /// One `:ls` row's facts (`composeListing`).
 pub const ListingEntry = struct {
     number: u32,
-    /// The window's view shows it (`%a`); the one shown before (`#`).
+    /// The window's view shows it (`%`); the one shown before (`#`).
     current: bool,
+    /// A tab shows it (`a`, Vim's buffer in a window), else it's hidden (`h`).
+    visible: bool,
     alternate: bool,
     path: []const u8,
     /// The source line at the top of where its view stands (Vim's cursor line).
@@ -269,7 +271,7 @@ comptime {
 /// Vim's `:ls` (`buflist_list`), the user's choice of look (ADR-058): the command typed, then per
 /// buffer `{n:3}{u}{%#}{ah}{ro}{+} "name"` padded to column 40 and `line N`. mdr has no unlisted,
 /// read-only-flagged or modified buffers, so those columns are blank; every listed buffer is
-/// loaded, so it's `a` (in the window) or `h` (hidden). Names are shown from `~` as the status
+/// loaded, so it's `a` (in a tab) or `h` (hidden). Names are shown from `~` as the status
 /// line's path; control characters become `?` (a row is a line).
 pub fn composeListing(out: *std.Io.Writer, entries: []const ListingEntry, home: ?[]const u8) std.Io.Writer.Error!void {
     try out.writeAll(":ls");
@@ -278,7 +280,7 @@ pub fn composeListing(out: *std.Io.Writer, entries: []const ListingEntry, home: 
         var row_buffer: [listing_row_bytes_max]u8 = undefined;
         var row: std.Io.Writer = .fixed(&row_buffer);
         const flag: u8 = if (entry.current) '%' else if (entry.alternate) '#' else ' ';
-        const active: u8 = if (entry.current) 'a' else 'h';
+        const active: u8 = if (entry.visible) 'a' else 'h';
         row.print("{d:>3} {c}{c}   \"", .{ entry.number, flag, active }) catch unreachable; // Sized for it.
         writeName(&row, entry.path, home);
         row.writeByte('"') catch unreachable;
@@ -361,14 +363,14 @@ test "composeListing: Vim's columns, flags, ~ and cut names, one row per buffer"
     @memset(&long, 'n');
     long[0] = '/';
     try composeListing(&out, &.{
-        .{ .number = 1, .current = true, .alternate = false, .path = "/home/u/README.md", .line = 1 },
-        .{ .number = 2, .current = false, .alternate = true, .path = "/p/docs/DESIGN.md", .line = 737 },
-        .{ .number = 13, .current = false, .alternate = false, .path = "/p/a\nb.md", .line = 12 },
-        .{ .number = 14, .current = false, .alternate = false, .path = &long, .line = 3 },
+        .{ .number = 1, .current = true, .visible = true, .alternate = false, .path = "/home/u/README.md", .line = 1 },
+        .{ .number = 2, .current = false, .visible = false, .alternate = true, .path = "/p/docs/DESIGN.md", .line = 737 },
+        .{ .number = 13, .current = false, .visible = true, .alternate = false, .path = "/p/a\nb.md", .line = 12 }, // In another tab.
+        .{ .number = 14, .current = false, .visible = false, .alternate = false, .path = &long, .line = 3 },
     }, "/home/u");
     var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
     try testing.expectEqualStrings(":ls", rows.next().?);
-    const expected = [_][]const u8{ "  1 %a   \"~/README.md\"", "  2 #h   \"/p/docs/DESIGN.md\"", " 13  h   \"/p/a?b.md\"" };
+    const expected = [_][]const u8{ "  1 %a   \"~/README.md\"", "  2 #h   \"/p/docs/DESIGN.md\"", " 13  a   \"/p/a?b.md\"" };
     const lines_shown = [_][]const u8{ "line 1", "line 737", "line 12" };
     for (expected, lines_shown) |start, end| {
         const row = rows.next().?;

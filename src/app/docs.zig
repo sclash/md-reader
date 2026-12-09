@@ -285,7 +285,7 @@ pub const Message = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { no_buffer, no_match, many_matches, no_buffers, cannot_open, table_full, evicted };
+    pub const Kind = enum { no_buffer, no_match, many_matches, no_buffers, cannot_open, table_full, evicted, tabs_full };
     pub const text_bytes_max = 160;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 64;
@@ -325,6 +325,8 @@ pub const Message = struct {
             .cannot_open => try out.print("E484: Can't open file {s}", .{message.text()}),
             .table_full => try out.print("{d} documents are open and shown or loading: none could make room", .{limits.docs_max}),
             .evicted => try out.print("unloaded buffer {d} \"{s}\" to make room ({d} documents open)", .{ message.number, message.text(), limits.docs_max }),
+            // Vim has no limit on tab pages; mdr's is a window's `limits.tabs_per_window_max`.
+            .tabs_full => try out.print("{d} tabs are open in this window: close one first", .{limits.tabs_per_window_max}),
         }
     }
 };

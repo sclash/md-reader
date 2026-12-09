@@ -766,3 +766,47 @@ test "status_line: a typed line too wide keeps its end in view; a long path keep
         try testing.expect(note.text_top_64 >= note.rule_px * 64 and note.text_top_64 + note.left.paragraph.height_64 <= note.height_px * 64);
     }
 }
+
+test "tab_bar: labels packed left, the active item underlined; too many tabs move the row to show the active one" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const tab_bar = layout.tab_bar;
+    var buffers = try text.lines.Buffers.init(testing.allocator, tab_bar.text_bytes_max, 2 * tab_bar.text_bytes_max);
+    defer buffers.deinit(testing.allocator);
+    const labels = "1 README.md" ++ "2 DESIGN.md" ++ "3 notes.md";
+    const ends = [_]u32{ 11, 22, 32 };
+    for ([_]f32{ 1, 1.25, 2 }) |scale| {
+        const width_px: u32 = @intFromFloat(600 * scale);
+        const padding_64: i32 = @intFromFloat(@round(8 * scale * 64));
+        const bar = try tab_bar.layoutTabBar(f.pipeline(), &buffers, .{ .text = labels, .ends = &ends, .active = 1 }, width_px, scale);
+        try testing.expectEqual(tab_bar.heightPx(scale), bar.height_px);
+        try testing.expectEqual(@as(usize, 1), bar.paragraph.lines.len);
+        // Fits: the row's padding before the first item, nothing moved.
+        try testing.expectApproxEqAbs(@as(f64, @floatFromInt(padding_64)), @as(f64, @floatFromInt(bar.x_64)), 1);
+        // The underline spans the active item: its text and the padding on both sides, after the
+        // first item and its gap.
+        const runs = bar.paragraph.runs;
+        var text_start_64: i32 = std.math.maxInt(i32);
+        var text_end_64: i32 = 0;
+        for (runs) |run| if (run.span == 1) {
+            text_start_64 = @min(text_start_64, run.x_64);
+            text_end_64 = @max(text_end_64, run.x_64 + run.width_64);
+        };
+        try testing.expectEqual(bar.x_64 + text_start_64 - padding_64, bar.underline_x_64);
+        try testing.expectEqual(text_end_64 - text_start_64 + 2 * padding_64, bar.underline_width_64);
+        try testing.expect(bar.underline_x_64 > bar.x_64 + 3 * padding_64); // Item 1, its padding and the gap.
+        // Centred above the rule on a whole pixel.
+        try testing.expectEqual(@as(i32, 0), @mod(bar.text_top_64, 64));
+        try testing.expect(bar.text_top_64 + bar.paragraph.height_64 <= (bar.height_px - bar.rule_px) * 64);
+
+        // A narrow window and the last tab active: the line moves left until its right edge shows.
+        const narrow_px: u32 = @intFromFloat(150 * scale);
+        const last = try tab_bar.layoutTabBar(f.pipeline(), &buffers, .{ .text = labels, .ends = &ends, .active = 2 }, narrow_px, scale);
+        try testing.expect(last.x_64 < 0);
+        try testing.expectApproxEqAbs(@as(f64, @floatFromInt(narrow_px * 64)) - @as(f64, @floatFromInt(padding_64)), @as(f64, @floatFromInt(last.underline_x_64 + last.underline_width_64)), 1);
+        // The first tab active in that window: nothing moves.
+        const first = try tab_bar.layoutTabBar(f.pipeline(), &buffers, .{ .text = labels, .ends = &ends, .active = 0 }, narrow_px, scale);
+        try testing.expectEqual(first.x_64, bar.x_64);
+    }
+}

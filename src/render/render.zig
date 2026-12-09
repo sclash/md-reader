@@ -7,6 +7,7 @@ pub const text_draw = @import("text_draw.zig");
 pub const block_draw = @import("block_draw.zig");
 pub const hint_draw = @import("hint_draw.zig");
 pub const status_draw = @import("status_draw.zig");
+pub const tab_bar_draw = @import("tab_bar_draw.zig");
 
 test {
     _ = png;
@@ -15,4 +16,5 @@ test {
     _ = block_draw;
     _ = hint_draw;
     _ = status_draw;
+    _ = tab_bar_draw;
 }

@@ -16,6 +16,7 @@ pub const caret = @import("caret.zig");
 pub const selection = @import("selection.zig");
 pub const yank = @import("yank.zig");
 pub const status = @import("status.zig");
+pub const tab_bar = @import("tab_bar.zig");
 
 test {
     _ = units;
@@ -33,5 +34,6 @@ test {
     _ = selection;
     _ = yank;
     _ = status;
+    _ = tab_bar;
     _ = @import("layout_test.zig");
 }

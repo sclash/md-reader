@@ -119,7 +119,9 @@ pub const Footprint = struct {
 
 /// Where a frame goes and how it looks.
 pub const Viewport = struct {
+    /// The document's area: `top_px` below the window's top (under the tab bar), `size` big.
     size: platform.sdl.SizePx,
+    top_px: u32 = 0,
     scale: f32,
     scheme: style.theme.Scheme,
     /// From the page's top to the viewport's top, in physical 1/64 px.
@@ -139,6 +141,10 @@ pub const Viewport = struct {
     status: ?*const layout.status.Status = null,
     /// `:ls`'s rows, over the page above the status line (M4 task 5b): drawn only with `status`.
     listing: ?*const layout.status.Listing = null,
+    /// The tab bar (M4 task 5c), drawn last above the document's area (`top_px` tall); null: one
+    /// tab (or a headless render), and `top_px` is 0.
+    tab_bar: ?*const layout.tab_bar.TabBar = null,
+    tab_underline: render.draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
@@ -415,16 +421,29 @@ pub const DocumentView = struct {
     /// caller clamps it to the new page). If that layout fails, nothing changes: the last good render stays, and
     /// `layout_error` says why. Either way the back generation is the next job's target.
     pub fn showNext(view: *DocumentView, system: *TextSystem, scroll_64: i32) LayoutError!i32 {
+        var scrolls = [1]i32{scroll_64};
+        try view.showNextAll(system, &scrolls);
+        return scrolls[0];
+    }
+
+    /// `showNext` for every view of the document at once (M4 task 5c: its tabs and the place a
+    /// hidden one keeps): each scroll in `scrolls_64` follows the block it was on. On an error
+    /// they're unchanged.
+    pub fn showNextAll(view: *DocumentView, system: *TextSystem, scrolls_64: []i32) LayoutError!void {
         // A new document's first version replaces nothing (ADR-058): it is never laid out yet.
         assert(view.back().filled and (view.shown().filled or view.laid_width_px == 0));
+        assert(scrolls_64.len >= 1 and scrolls_64.len <= scroll_views_max);
         if (view.laid_width_px == 0) { // Never laid out: the next frame lays the new IR out.
             view.front ^= 1;
-            return scroll_64;
+            return;
         }
         const current = view.shown();
         const next = view.back();
         const page = view.page;
-        const anchor = scroll_anchor.capture(&current.document, &current.doc, scroll_64 - page.padding_64, scroll_64 == 0);
+        var anchors: [scroll_views_max]?scroll_anchor.Anchor = undefined;
+        for (scrolls_64, anchors[0..scrolls_64.len]) |scroll_64, *anchor| {
+            anchor.* = scroll_anchor.capture(&current.document, &current.doc, scroll_64 - page.padding_64, scroll_64 == 0);
+        }
         next.document.layoutReusing(&next.doc, system.pipeline(), page.content_width_64, view.laid_scale, &current.document) catch |err| switch (err) {
             error.DocumentTooTall => {},
             error.ShapeFailed, error.TooManyGlyphs => |other| {
@@ -438,9 +457,14 @@ pub const DocumentView = struct {
         view.layout_serial = system.nextLayoutSerial();
         view.layout_error = null;
         view.failed_width_px = 0;
-        const y_64 = (if (anchor) |a| scroll_anchor.restore(a, &next.document, &next.doc) else null) orelse return 0;
-        return @max(y_64 + page.padding_64, 0);
+        for (scrolls_64, anchors[0..scrolls_64.len]) |*scroll_64, anchor| {
+            const restored = if (anchor) |a| scroll_anchor.restore(a, &next.document, &next.doc) else null;
+            scroll_64.* = if (restored) |y_64| @max(y_64 + page.padding_64, 0) else 0;
+        }
     }
+
+    /// The most views one document can have: a tab each in a window, and its place.
+    pub const scroll_views_max = limits.tabs_per_window_max + 1;
 
     /// Lays the document out again if the window width or the scale changed. Returns the height of
     /// the page (the laid-out blocks and the wrapper's padding), in physical px. A document taller
@@ -543,6 +567,8 @@ pub const DocumentView = struct {
         shifted.hints = .{};
         shifted.status = null;
         shifted.listing = null;
+        shifted.tab_bar = null;
+        shifted.top_px = 0; // Glyphs only: where the page sits doesn't change which ones.
         shifted.size.height_px = @max(viewport.size.height_px / 2, 1);
         const height_64: i32 = @intCast(@as(u64, viewport.size.height_px) * 64);
         const band_64: i32 = @intCast(@as(u64, shifted.size.height_px) * 64);
@@ -575,10 +601,15 @@ pub const DocumentView = struct {
             .raster = &budget,
             // Chrome positions glyphs on whole pixels at ≤ 1× (ADR-022); DESIGN §5 keeps one bin at ≥ 2×.
             .subpixel = scale > 1 and scale < 2,
-            .viewport_height_px = @intCast(viewport.size.height_px),
+            // The page from the window's top: what the tab bar covers is drawn, then covered (one
+            // row of glyphs, a few dozen), so culling stays one bound.
+            .viewport_height_px = @intCast(viewport.top_px + viewport.size.height_px),
         };
+        assert((viewport.tab_bar != null) == (viewport.top_px > 0));
         const colors = paletteOf(viewport.scheme);
-        const origin_y_64 = view.page.padding_64 - viewport.scroll_64;
+        const top_64: i32 = @intCast(viewport.top_px * 64);
+        const origin_y_64 = top_64 + view.page.padding_64 - viewport.scroll_64;
+        const bottom_px: i32 = @intCast(viewport.top_px + viewport.size.height_px);
         const document = &view.shown().document;
         shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
@@ -593,14 +624,21 @@ pub const DocumentView = struct {
         };
         // Last, opaque: the message rows and the status row cover whatever of the page reaches under them.
         if (viewport.status) |status| if (viewport.listing) |listing| {
-            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, @intCast(viewport.size.height_px), status.rule_px, &colors) catch blk: {
+            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, bottom_px, status.rule_px, &colors) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
                 shortfall.instances_full = !shortfall.segments_full;
                 break :blk 0;
             };
         };
         if (viewport.status) |status| {
-            shortfall.glyphs_skipped += render.status_draw.draw(target, status, @intCast(viewport.size.height_px), &colors) catch blk: {
+            shortfall.glyphs_skipped += render.status_draw.draw(target, status, bottom_px, &colors) catch blk: {
+                shortfall.segments_full = list.segments_dropped > 0;
+                shortfall.instances_full = !shortfall.segments_full;
+                break :blk 0;
+            };
+        }
+        if (viewport.tab_bar) |bar| {
+            shortfall.glyphs_skipped += render.tab_bar_draw.draw(target, bar, &colors, viewport.tab_underline) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
                 shortfall.instances_full = !shortfall.segments_full;
                 break :blk 0;
@@ -703,6 +741,28 @@ test "a new version keeps the view on the block it showed (scroll anchoring)" {
         " and more and more and more and more and more and more and more and more and more and more";
     const taller = try showEdit(&system, .{}, .{ .append = long, .append_to = 2 }, scroll_px);
     try std.testing.expect(taller.scroll_px > scroll_px and @rem(taller.scroll_px - scroll_px, 24) == 0);
+}
+
+test "every view of a document follows its own block (tabs, M4 task 5c): one at the top, one inside, one at the end" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var buffer: [4096]u8 = undefined;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, (Paragraphs{}).write(&buffer));
+    defer view.deinit();
+    const page_px: i32 = @intCast(try view.ensureLayout(&system, 900, 1));
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    try view.back().loadBytes(std.testing.io, (Paragraphs{ .insert = "New.\n\n", .insert_at = 3 }).write(&buffer), &parse_arena);
+    // As `showNext` would move each alone: the top stays, paragraph 20 and the end move by one
+    // paragraph (40 px).
+    const inside_px = 45 + 20 * 40 + 5;
+    var scrolls_64 = [_]i32{ 0, inside_px * 64, (page_px - 100) * 64 };
+    try view.showNextAll(&system, &scrolls_64);
+    try std.testing.expectEqual(@as(i32, 0), scrolls_64[0]);
+    try std.testing.expectEqual(@as(i32, (inside_px + 40) * 64), scrolls_64[1]);
+    try std.testing.expectEqual(@as(i32, (page_px - 100 + 40) * 64), scrolls_64[2]);
 }
 
 test "a view at the very top stays there when text is inserted above the first block" {

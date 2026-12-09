@@ -15,6 +15,8 @@ pub const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const View = @import("frame_state.zig").View;
+const tabs_mod = @import("tabs.zig");
+const tab_bar_mod = @import("tab_bar.zig");
 const docs = @import("docs.zig");
 const Doc = docs.Doc;
 const DocId = docs.DocId;
@@ -35,6 +37,7 @@ const layout_caret = @import("layout").caret;
 const layout_selection = @import("layout").selection;
 const layout_yank = @import("layout").yank;
 const layout_status = @import("layout").status;
+const layout_tab_bar = @import("layout").tab_bar;
 pub const status_mod = @import("status.zig");
 const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
@@ -278,6 +281,8 @@ const Session = struct {
     /// `:ls`'s rows (Vim's message rows, ADR-058), shown over the page until the next key.
     listing: status_mod.Listing = undefined,
     listing_open: bool = false,
+    /// The tab bar (M4 task 5c): its labels shaped for the window, with two or more tabs.
+    tab_bar: tab_bar_mod.Bar = undefined,
     listing_keys: u32 = 0,
 
     /// `path` null: the daemon's empty document. Either goes in slot 0.
@@ -329,6 +334,8 @@ const Session = struct {
         errdefer session.status_line.deinit(gpa);
         try session.listing.init(gpa);
         errdefer session.listing.deinit(gpa);
+        try session.tab_bar.init(gpa);
+        errdefer session.tab_bar.deinit(gpa);
         session.search.init() catch return error.OutOfMemory;
         errdefer session.search.deinit();
         session.clipboard_arena = core.BoundedArena.init(limits.clipboard_bytes_max + 1 + 4096) catch return error.OutOfMemory;
@@ -345,6 +352,7 @@ const Session = struct {
         const gpa = session.counting.allocator();
         session.clipboard_arena.deinit();
         session.search.deinit();
+        session.tab_bar.deinit(gpa);
         session.listing.deinit(gpa);
         session.status_line.deinit(gpa);
         session.list.deinit(gpa);
@@ -435,6 +443,7 @@ const Session = struct {
     fn onWake(session: *Session, state: *FrameState) Wake {
         const view = &state.view;
         const notes = session.statusNotes(view.doc);
+        const gone_before = session.tabsGone(state);
         const shown_before = view.doc;
         const scroll_before = view.scroll_64;
         var wake: Wake = .{};
@@ -451,7 +460,7 @@ const Session = struct {
             if (accepted.inserted + accepted.full + accepted.undone > 0 and session.shortfall.glyphs_waiting > 0) wake.redraw = true;
         }
         if (wake.redraw or wake.cursor) session.followCursor(view, state.viewSize().height_px);
-        wake.redraw = wake.redraw or view.scroll_64 != scroll_before or view.doc != shown_before;
+        wake.redraw = wake.redraw or view.scroll_64 != scroll_before or view.doc != shown_before or session.tabsGone(state) != gone_before;
         wake.status = view.doc != shown_before or !std.meta.eql(notes, session.statusNotes(view.doc));
         return wake;
     }
@@ -551,6 +560,8 @@ const Session = struct {
     fn openDoc(session: *Session, state: *FrameState, path: []const u8) ?DocId {
         var pinned: docs.Pinned = .empty;
         pinned.set(state.view.doc);
+        // Nothing a tab shows is unloaded (§17 `buffers_full`), parked tabs included.
+        for (state.tabs.parkedConst()) |parked| for (parked) |tab| pinned.set(tab.doc);
         if (session.pending_show) |pending| pinned.set(pending);
         for (0..limits.docs_max) |id| if (session.scheduler.inFlight(@intCast(id))) pinned.set(id);
         const buffers = &session.table.buffers;
@@ -589,33 +600,116 @@ const Session = struct {
         session.pending_show = null;
         const view = &state.view;
         if (id == view.doc) return;
+        session.leaveView(state);
+        session.parkPlace(view);
+        if (session.table.buffers.isUsed(view.doc)) session.alternate = view.doc;
+        const back = session.slot(id).place;
+        view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll };
+        session.enteredView(state);
+        log.debug("showing {s}", .{session.docPath(id)});
+    }
+
+    /// Vim's last position per buffer (ADR-058): where `view` leaves its document (after
+    /// `leaveView`: no animation runs).
+    fn parkPlace(session: *Session, view: *const View) void {
+        assert(!view.smooth.active);
         var place: docs.Place = .{ .scroll_64 = view.scroll_64, .hscroll = view.hscroll };
         place.hscroll.focused = null;
         session.slot(view.doc).place = place;
-        if (session.table.buffers.isUsed(view.doc)) session.alternate = view.doc;
+    }
+
+    /// The window's view is about to show something else (another document, another tab): hints,
+    /// caret, visual and h-scroll mode end (they belong to the layout left), an animation lands.
+    fn leaveView(session: *Session, state: *FrameState) void {
         session.hints.close();
         switch (state.vim.mode) {
             .hint, .caret, .visual_char, .visual_line, .hscroll => state.vim.enter(.normal),
             else => {},
         }
-        const back = session.slot(id).place;
-        view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll };
+        const view = &state.view;
+        if (view.smooth.active) view.scroll_64 = view.smooth.finish();
+        view.caret.leave();
+        view.hscroll.focused = null;
+    }
+
+    /// The window's view shows something else now (`leaveView` ran): the search's current match
+    /// and the published selection were the old one's.
+    fn enteredView(session: *Session, state: *FrameState) void {
+        const id = state.view.doc;
         if (session.table.buffers.isUsed(id)) session.table.buffers.noteShown(id);
         session.search_note = .none;
         session.search.current = null; // An index into the matches of the document left.
         session.primary_published = null;
         state.dirty = true;
         state.status_dirty = true;
-        log.debug("showing {s}", .{session.docPath(id)});
+    }
+
+    /// `{n}gt`, `gt`, `gT`: tab `index` becomes active (Vim's rules in `tabs.zig`).
+    fn gotoTab(session: *Session, state: *FrameState, index: u32) void {
+        if (index == state.tabs.active) return;
+        session.leaveView(state);
+        state.tabs.goto(&state.view, index);
+        session.enteredView(state);
+        log.debug("tab {d} of {d}: {s}", .{ index + 1, state.tabs.len, session.docPath(state.view.doc) });
+    }
+
+    /// `:tabnew [path]`: a tab right after the current one, showing the same document where the
+    /// view stands (Vim's `:tab split`), then `path` in it as `:e` would. A path that can't be
+    /// opened closes the tab again (the status line says why).
+    fn newTab(session: *Session, state: *FrameState, argument: []const u8, home: ?[]const u8) void {
+        session.leaveView(state);
+        var copy: View = .{ .doc = state.view.doc, .scroll_64 = state.view.scroll_64, .hscroll = state.view.hscroll };
+        copy.hscroll.focused = null;
+        state.tabs.open(&state.view, copy) catch |err| switch (err) {
+            error.TabsFull => {
+                log.warn(":tabnew: {d} tabs is the limit", .{limits.tabs_per_window_max});
+                return session.setBufferNote(state, .withText(.tabs_full, 0, ""));
+            },
+        };
+        session.enteredView(state);
+        if (argument.len > 0 and !session.edit(state, argument, home)) {
+            // Back where `:tabnew` was typed: closing would hand over to its right neighbour.
+            const from = state.tabs.active - 1;
+            const closed = session.closeTab(state);
+            assert(closed); // Two tabs at least: the one opened and its origin.
+            session.gotoTab(state, from);
+        }
+    }
+
+    /// `q`, `:q`: closes the active tab, its document stays loaded (a hidden buffer once no tab
+    /// shows it) and keeps where the tab left it; the tab on its right, or the new last one, becomes
+    /// active. The last tab closes the window, as its close button does (M4 task 5d decides what
+    /// that means for the daemon). Returns whether a tab closed.
+    fn closeTab(session: *Session, state: *FrameState) bool {
+        if (state.tabs.len == 1) {
+            log.info("the last tab closed: closing the window", .{});
+            state.quit = true;
+            return false;
+        }
+        session.leaveView(state);
+        const closed = state.tabs.close(&state.view);
+        session.parkPlace(&closed);
+        if (session.pending_show) |pending| log.debug("{s} will show in the tab that is active when it loads", .{session.docPath(pending)});
+        session.enteredView(state);
+        return true;
+    }
+
+    /// Document `id` is shown by some tab of the window (Vim's `a` in `:ls`); its view, or null.
+    fn tabShowing(state: *const FrameState, id: DocId) ?*const View {
+        if (state.view.doc == id) return &state.view;
+        for (state.tabs.parkedConst()) |parked| for (parked) |*tab| {
+            if (tab.doc == id) return tab;
+        };
+        return null;
     }
 
     /// `:e {path}`, `:b {n|name}`, `:bn`, `:bp`, `:ls` against the document table (DESIGN §9,
-    /// ADR-058), with Vim's messages when they find nothing.
-    fn runBufferCommand(session: *Session, state: *FrameState, request: FrameState.BufferRequest, home: ?[]const u8) void {
+    /// ADR-058), with Vim's messages when they find nothing; the tab commands (M4 task 5c).
+    fn runViewCommand(session: *Session, state: *FrameState, request: FrameState.ViewRequest, home: ?[]const u8) void {
         const buffers = &session.table.buffers;
-        const argument = state.bufferArgument();
+        const argument = state.requestArgument();
         switch (request) {
-            .edit => session.edit(state, argument, home),
+            .edit => _ = session.edit(state, argument, home),
             .number => |number| if (buffers.byNumber(number)) |id| {
                 session.showWhenLoaded(state, id);
             } else session.setBufferNote(state, .withText(.no_buffer, number, "")),
@@ -631,6 +725,12 @@ const Session = struct {
                 if (to) |id| session.showWhenLoaded(state, id) else session.setBufferNote(state, .withText(.no_buffers, 0, ""));
             },
             .list => session.openListing(state, home),
+            .tab_new => session.newTab(state, argument, home),
+            .tab_goto => |n| session.gotoTab(state, tabs_mod.gotoIndex(n, state.tabs.len)),
+            .tab_step => |steps| session.gotoTab(state, tabs_mod.stepIndex(state.tabs.active, state.tabs.len, steps)),
+            .close => |count| for (0..count) |_| {
+                if (!session.closeTab(state)) break;
+            },
         }
     }
 
@@ -643,9 +743,9 @@ const Session = struct {
         for (0..limits.docs_max) |index| {
             const id: DocId = @intCast(index);
             if (!buffers.isUsed(id)) continue;
-            const current = id == state.view.doc;
-            const scroll_64 = if (current) state.view.scroll_64 else session.slot(id).place.scroll_64;
-            entries[count] = .{ .number = buffers.number(id), .current = current, .alternate = session.alternate == id, .path = buffers.path(id), .line = session.topLine(id, scroll_64) };
+            const shown = tabShowing(state, id);
+            const scroll_64 = if (shown) |view| view.scroll_64 else session.slot(id).place.scroll_64;
+            entries[count] = .{ .number = buffers.number(id), .current = id == state.view.doc, .visible = shown != null, .alternate = session.alternate == id, .path = buffers.path(id), .line = session.topLine(id, scroll_64) };
             count += 1;
         }
         if (count == 0) return session.setBufferNote(state, .withText(.no_buffers, 0, ""));
@@ -679,13 +779,15 @@ const Session = struct {
     /// `:e {path}` (`editPath`), resolved as the command line's paths are (absolute, symlinks
     /// resolved) and refused unless it's a file within `limits.doc_bytes_max`: an open one is
     /// shown, another opened and shown once loaded. A realpath and a stat on the UI thread: a typed
-    /// command, a few µs, never in the frame loop.
-    fn edit(session: *Session, state: *FrameState, argument: []const u8, home: ?[]const u8) void {
+    /// command, a few µs, never in the frame loop. False: refused now (the status line says why);
+    /// a file that turns out unreadable is dropped later (`dropUnloaded`).
+    fn edit(session: *Session, state: *FrameState, argument: []const u8, home: ?[]const u8) bool {
         assert(argument.len > 0); // `:e` alone is `.reload`.
         var joined: [limits.ipc_path_bytes_max]u8 = undefined;
         const path = editPath(&joined, argument, session.docPath(state.view.doc), home) orelse {
             log.warn(":e {s}: the path is over {d} bytes", .{ argument, limits.ipc_path_bytes_max });
-            return session.setBufferNote(state, .withText(.cannot_open, 0, argument));
+            session.setBufferNote(state, .withText(.cannot_open, 0, argument));
+            return false;
         };
         var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const resolved = resolved: {
@@ -699,11 +801,18 @@ const Session = struct {
                 break :resolved null;
             }
             break :resolved resolved_buffer[0..len];
-        } orelse return session.setBufferNote(state, .withText(.cannot_open, 0, argument));
-        if (session.table.buffers.find(resolved)) |id| return session.showWhenLoaded(state, id);
-        const id = session.openDoc(state, resolved) orelse return;
+        } orelse {
+            session.setBufferNote(state, .withText(.cannot_open, 0, argument));
+            return false;
+        };
+        if (session.table.buffers.find(resolved)) |id| {
+            session.showWhenLoaded(state, id);
+            return true;
+        }
+        const id = session.openDoc(state, resolved) orelse return false;
         session.requestReload(id);
         session.showWhenLoaded(state, id);
+        return true;
     }
 
     /// A document opened for the view whose first job couldn't read it: it leaves the table, and
@@ -740,6 +849,28 @@ const Session = struct {
             .position = status_mod.position(state.view.scroll_64, state.view.scroll_max_64),
         });
         return session.status_line.update(session.text.pipeline(), &session.status_content, state.size.width_px, state.scale);
+    }
+
+    /// The tab bar's row for this frame; null: one tab (no bar), or it couldn't be shaped (logged).
+    fn tabBarRow(session: *Session, state: *const FrameState) ?*const layout_tab_bar.TabBar {
+        if (state.tabBarHeightPx() == 0) return null;
+        var labels: [limits.tabs_per_window_max]tab_bar_mod.Label = undefined;
+        for (labels[0..state.tabs.len], 0..) |*label, index| {
+            const id = state.tabs.viewAt(&state.view, @intCast(index)).doc;
+            label.* = .{ .path = session.docPath(id), .gone = session.slot(id).gone };
+        }
+        return session.tab_bar.update(session.text.pipeline(), labels[0..state.tabs.len], state.tabs.active, state.size.width_px, state.scale);
+    }
+
+    /// Which tabs' documents are deleted (bit i: tab i), what the tab bar's labels flag: a wake
+    /// that changes it redraws.
+    fn tabsGone(session: *const Session, state: *const FrameState) u64 {
+        comptime assert(limits.tabs_per_window_max <= 64);
+        var gone: u64 = 0;
+        for (0..state.tabs.len) |index| {
+            if (session.table.docs[state.tabs.viewAt(&state.view, @intCast(index)).doc].gone) gone |= @as(u64, 1) << @intCast(index);
+        }
+        return gone;
     }
 
     /// What the status line says about the document: a wake that changes it redraws.
@@ -1022,6 +1153,20 @@ const Session = struct {
 
     /// After `showNext` swapped a new version in: the old layout is the back generation until the
     /// follow-up job (launched after this) refills it, so the offsets follow their containers now.
+    /// The views a new version of one document moves (`drainResults`): its tabs' and its place.
+    const Follows = struct {
+        scrolls: [DocumentView.scroll_views_max]*i32 = undefined,
+        hscrolls: [DocumentView.scroll_views_max]*hscroll_mod.HScroll = undefined,
+        len: u32 = 0,
+
+        fn add(follows: *Follows, scroll_64: *i32, hscroll: *hscroll_mod.HScroll) void {
+            assert(follows.len < follows.scrolls.len); // A tab each and the place.
+            follows.scrolls[follows.len] = scroll_64;
+            follows.hscrolls[follows.len] = hscroll;
+            follows.len += 1;
+        }
+    };
+
     fn carryHScroll(view: *DocumentView, hscroll: *hscroll_mod.HScroll, new_file: bool) void {
         if (new_file or view.laid_width_px == 0) {
             hscroll.reset();
@@ -1300,13 +1445,22 @@ const Session = struct {
             // Show before the follow-up: its target is then the generation just retired, and the new
             // layout copies blocks from the shown one, which the follow-up would empty.
             if (completion.show) {
-                // The view follows the shown document; a hidden one's place follows it the same way.
+                // Every view of the document follows what it showed: the active tab's, the
+                // parked tabs' and the place it keeps for going back to it (ADR-058).
                 const on_screen = id == state.view.doc;
-                const scroll_64 = if (on_screen) &state.view.scroll_64 else &target.place.scroll_64;
-                const hscroll = if (on_screen) &state.view.hscroll else &target.place.hscroll;
-                if (view.showNext(&session.text, if (first) 0 else scroll_64.*)) |scroll| {
-                    scroll_64.* = scroll;
-                    carryHScroll(view, hscroll, first);
+                var follows: Follows = .{};
+                follows.add(&target.place.scroll_64, &target.place.hscroll);
+                if (on_screen) follows.add(&state.view.scroll_64, &state.view.hscroll);
+                for (state.tabs.parked()) |parked| for (parked) |*tab| {
+                    if (tab.doc == id) follows.add(&tab.scroll_64, &tab.hscroll);
+                };
+                var scrolls_64: [DocumentView.scroll_views_max]i32 = undefined;
+                for (follows.scrolls[0..follows.len], scrolls_64[0..follows.len]) |from, *to| to.* = if (first) 0 else from.*;
+                if (view.showNextAll(&session.text, scrolls_64[0..follows.len])) |_| {
+                    for (follows.scrolls[0..follows.len], follows.hscrolls[0..follows.len], scrolls_64[0..follows.len]) |scroll_64, hscroll, scroll| {
+                        scroll_64.* = scroll;
+                        carryHScroll(view, hscroll, first);
+                    }
                     if (on_screen) {
                         carryCaret(view, &state.view.caret, first);
                         swapped = true;
@@ -1619,6 +1773,7 @@ fn runWindow(
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
             const viewport: document_view.Viewport = .{
                 .size = state.viewSize(),
+                .top_px = state.tabBarHeightPx(),
                 .scale = state.layoutScale(),
                 .scheme = state.scheme,
                 .scroll_64 = state.view.scroll_64,
@@ -1633,6 +1788,8 @@ fn runWindow(
                 .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
                 // Composed after everything above changed the frame's state, so it says what's drawn.
                 .status = session.statusRow(&state, options.home),
+                .tab_bar = session.tabBarRow(&state),
+                .tab_underline = drawColor(if (state.scheme == .dark) style.tab_bar.underline_dark else style.tab_bar.underline_light),
             };
             const frame = session.buildFrame(shown, viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
@@ -1662,7 +1819,8 @@ fn runWindow(
         // burst (an interactive resize sends one event per configure) costs one frame, not one each.
         // While catching up on deferred glyphs, only take what is queued (each such frame
         // rasterises ≥ 1 glyph, so this ends); idle, block (0 % CPU).
-        const before = state;
+        // Only what the checks below compare: the whole state holds every tab's view (60 KiB: 64 × 912 B).
+        const before = .{ .mode = state.mode, .size = state.size, .scale = state.scale, .scheme = state.scheme };
         if (catching_up) {
             catching_up = false;
         } else if (state.animating() and mapped) {
@@ -1686,8 +1844,9 @@ fn runWindow(
         }
         if (state.reload_requested) session.requestReload(state.view.doc);
         state.reload_requested = false;
-        if (state.buffer_request) |request| session.runBufferCommand(&state, request, options.home);
-        state.buffer_request = null;
+        if (state.view_request) |request| session.runViewCommand(&state, request, options.home);
+        state.view_request = null;
+        if (state.quit) return; // `q` on the last tab closes the window now, not on the next event.
         if (state.woken) {
             const shown_before = state.view.doc;
             const scroll_before_64 = state.view.scroll_64;
@@ -1956,6 +2115,8 @@ test {
     _ = @import("incoming.zig");
     _ = @import("cursor_sync.zig");
     _ = @import("status.zig");
+    _ = @import("tabs.zig");
+    _ = @import("tab_bar.zig");
     _ = edit_trace;
     _ = watcher_mod;
     _ = document_view;
