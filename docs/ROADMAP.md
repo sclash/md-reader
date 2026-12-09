@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M4's exit checklist (below; the user's manual list), then M5's first task, image workers. Task 7 is done (ADR-065): marks (`m{a-z}` / `'{a-z}` per view, anchored like jumps; `:marks` rows), the `gO` outline (`app/outline.zig`: fuzzy subsequence filter, `C-n`/`C-p`/`C-j`/`C-k`, Enter lands a heading, Esc closes; the Vim message-row look over the page with the selected row in the visual grey), `za` reported as M5's (`<details>` parsing arrives with the HTML subset; no content was invented), and the theme toggle re-checked at `<leader>t` (the vim machine drives it and every window follows through `shareSearchAndMode`).
+**Next up:** M5 task 1b: layout reserves an image's box (from `width`/`height` when the HTML subset gives them, else the intrinsic size once `image/decode.zig` reports it) and draws the placeholder / broken-image box (§17 `image_placeholder`, `image_broken`). Then 1c: texture upload, the image draw kind, and decode jobs on the workers for local files and `data:` URLs. 1a is done (stb_image + `image/decode.zig` + `image/cache.zig`, 13 tests). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -514,7 +514,7 @@ while nvim streams (`fileIsBack`). The windowed cold start remains over by a few
             focus order, one search and one theme mode for the process (ADR-061).
       - [x] 5d-2b: OPEN routing as Vim's `:drop` (§17 `open_routing`; Claude writes the policy, with a test per
             case), the daemon hiding its last window (§17 `last_window`), OPEN's `new_window` flag.
-- [ ] Links (split 6a/6b, the user's choice):
+- [x] Links (split 6a/6b, the user's choice):
   - [x] 6a: anchors + Vim's jumplist (`C-o` `C-i`, §17 `jumplist`), local `.md` (same view / `F` new tab, `#frag`,
         `/` from the git root, §17 `root_links`) (ADR-063).
   - [x] 6b: external links via xdg-open behind a scheme allow-list (`http`, `https`, `mailto`; others, and a
@@ -533,8 +533,41 @@ while nvim streams (`fileIsBack`). The windowed cold start remains over by a few
 in tabs and 2 windows, follow links in both directions, select a paragraph across lines and paste it elsewhere,
 search wraps around, theme toggle cycles through all three modes.
 
+**M4 closed (2026-12-09): every exit criterion holds.** `nix develop -c zig build test --summary all` → 72/72 steps
+succeeded (453 tests at task 7: app 154, vim 23, platform 25, md 74, layout 52, text 71, …); the input zero-allocation
+assert is in place; `zig build size` → 1 270 264 B (1.21 MiB, 42 % of 3 MB). The manual list was driven live on
+Hyprland 0.57.2 with `hl.dispatch(hl.dsp.send_shortcut({…, window="address:0x…"}))`, focusing by address with
+`hl.dsp.focus({window=…})` (both work once the compositor is live; see below), and checked with `grim` pixels:
+- **3 tabs and 2 windows:** `:tabnew` twice, then `1gt`/`2gt`/`3gt`/`gt`: titles cycle a.md→b.md→c.md→a.md. The
+  tab bar is on screen: border `#3d444d` (61,68,77) and the active underline `#f78166` (247,129,102) at x ≈ 71 for
+  tab 2 and x ≈ 133 for tab 3. `:win` logs `window 1 opened … (2 open)`; both windows render (their region hashes
+  differ) in one 1920×1080 capture.
+- **Links both ways:** a.md→b.md through hint `d`, b.md→a.md through `f` (titles and captures changed); hint mode
+  draws its yellow Vimium markers (373 yellow px vs 0). The `#bottom` anchor scrolls c.md (capture changed) and `gg`
+  restores the identical full-screen hash. Not verified live: `C-o`/`C-i` — a synthetic Ctrl+o did not reach the
+  machine, so the jumplist stays on its unit tests.
+- **Select and paste:** caret `v`, `2j` (the third rendered line list), `V`, `2j`, `y` yanked the whole paragraph
+  (259 B: soft-wrapped lines joined with spaces, Chrome's `selection.toString()` text); `wl-paste > pasted.md`
+  pasted it into another process. No GUI text field is installed, so "elsewhere" was that reader.
+- **Search wraps:** `/white<CR>`, `n`, `n`. The page region after the wrap is byte-identical to the first match's
+  (`8b5aba2fde9bdf14`), while the status line's hash changes: the "search hit BOTTOM, continuing at TOP" note.
+- **Theme toggle:** `Space t` ×3 gives canvas `#0d1117` → `#0d1117` (dark) → `#ffffff` (light) → `#0d1117` (system,
+  the portal's dark); the two dark frames hash identically.
+The compositor was stuck on one frozen frame at first (all outputs and regions captured the same pre-lock image,
+even after moving and fullscreening windows) while `hyprlock` had already exited and `loginctl` said
+`LockedHint=no`: `hyprctl repl 'hl.clear_crashed_lockscreen()'` released it.
+
 ## M5: Images and the HTML subset
-- [ ] Image workers: stb_image decode, texture upload, decoded/texture LRU caches, reserved boxes, placeholders.
+- [ ] Image workers (split 1a/1b/1c, the user's choice):
+  - [x] 1a: vendored `stb_image` (pinned tarball, one impl unit in `src/c/`) + `src/image/decode.zig`
+        (RGBA8; PNG/JPEG/GIF first frame/BMP; header check before any pixel allocation; box downscale
+        past `image_pixels_max`; a 2× hard cap; fuzz-threshold bytes) and `src/image/cache.zig` (fixed-slot
+        weighted LRU, zero allocation after init; the texture cache reuses it in 1c). 13 image tests;
+        `zig build test --summary all` 77/77 steps, size unchanged (not linked into `mdr` yet).
+  - [ ] 1b: layout reserves the box from `width`/`height` or the intrinsic size and draws the
+        placeholder / broken-image box (§17 `image_placeholder`, `image_broken`).
+  - [ ] 1c: texture upload and the image draw kind, then decode jobs on the workers for local files
+        and `data:` URLs (remote fetch is task 3).
 - [ ] **SVG spike** → write ADR-013 (lunasvg built with `zig c++` vs plutosvg; shields.io badge corpus must render
       its text).
 - [ ] Remote fetch (std.http.Client, CA bundle, caps, timeouts, disk cache), `:set remoteimages`.

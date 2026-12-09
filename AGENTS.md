@@ -29,12 +29,15 @@ M3 in progress: workers + coalescing scheduler, inotify watcher, layout memo + s
 IPC server with `--daemon`, the Neovim plugin with buffer streaming and cursor sync, and per-version tracing with the
 live benchmarks (ADR-038–043), incremental reparse and the enforced edit-to-photon row (ADR-044–045), the per-frame raster deadline (ADR-046) and
 raster jobs on the workers with prefetch (ADR-047–048) are done; M3 is closed (review, ADR-049).
-M4 in progress: the vim machine, normal mode, search, hint and h-scroll modes, caret and visual mode with `y`/`Y`
-(ADR-050–056), the status line (task 5a, ADR-057), the document table with buffers (task 5b, ADR-058) and tabs with
+M4 done (review-free per the user's checklist task; ADR-050–065): the vim machine, normal mode, search, hint and h-scroll modes, caret and visual mode with `y`/`Y`
+(ADR-050–056), the status line (task 5a, ADR-057), the document table with buffers (task 5b, ADR-058), tabs with
 the tab bar (task 5c, ADR-059), layout lanes (task 5d-1, ADR-060), OS windows (task 5d-2a, ADR-061), OPEN routing with
-the daemon's last window (task 5d-2b, ADR-062), links 6a (anchors, jumplist, local `.md`, ADR-063) and links 6b
-(external links and local files through `xdg-open`, ADR-064) are done; task 7 (marks, `gO` outline, zoom, `za`, the
-theme toggle key) is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+the daemon's last window (task 5d-2b, ADR-062), links 6a/6b (ADR-063–064) and task 7 (ADR-065). M4 is closed
+(2026-12-09): the manual exit checklist was verified live (3 tabs, 2 windows, links both ways, a 259 B paragraph
+yank pasted through `wl-paste`, search wrap-around, and the theme cycle dark→dark→light→dark). M5 is in progress:
+task 1 is split 1a/1b/1c (the user's choice); 1a (`src/image/decode.zig` over the pinned stb_image and
+`src/image/cache.zig`, 13 tests) is done, 1b (reserved boxes and placeholders) is next.
+**Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
