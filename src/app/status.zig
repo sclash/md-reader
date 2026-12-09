@@ -191,6 +191,7 @@ fn commandMessage(err: CommandError) []const u8 {
         error.CaretKeysDropped => "keys came faster than frames: some were dropped",
         error.NoPreviousPattern => "E35: No previous regular expression",
         error.HintKeysDropped => "keys came faster than frames: some were dropped",
+        error.JumpMarksDropped => "jumps came faster than frames: some left no jumplist entry",
     };
 }
 

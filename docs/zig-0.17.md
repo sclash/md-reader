@@ -242,6 +242,17 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[notes]** Many mid-level `std.posix` wrappers were removed in 0.16: use `std.Io` for
   high-level work and `std.posix.system` / `std.os.linux` for low-level work.
 - **[src]** `std.DynLib.open(path)` / `openZ` (for tree-sitter grammar `.so`).
+- **[src]** `std.process.spawn` (process.zig:462) **allocates**: `spawnPosix` (Io/Threaded.zig:15387) builds argv/env
+  in an `ArenaAllocator` over the Io's allocator (:15429), then `posix.system.fork()` (:15463, fork, not vfork or
+  posix_spawn). `SpawnOptions` (process.zig:383–461) has `pgid`, `start_suspended`, `uid`/`gid`, but no
+  `setsid`/detach. Raw syscalls (return `usize`): `std.os.linux.fork()` (os/linux.zig:1105), `setsid()` (:2649),
+  `execve(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8)` (:1087),
+  `waitpid(pid, status: *i32, flags: u32)` (:2252, wait4; `std.os.linux.W.NOHANG` = 1, :4666; no `std.posix`
+  wrapper). `std.posix.sigaction(sig: SIG, act, oact) void` (posix.zig:948, panics on error); `std.os.linux.SIG.CHLD`,
+  `SIG.IGN` (os/linux.zig:4753).
+- **[src]** Percent-decoding: `std.Uri.percentDecodeInPlace(buffer: []u8) []u8` (Uri.zig:171),
+  `percentDecodeBackwards(output: []u8, input: []const u8) []u8` (:147). mdr uses its own bounded
+  `layout.hints.percentDecode`, which rejects malformed escapes.
 - **[src]** `std.http.Client` exists; `std.crypto.Certificate.Bundle.rescan(cb, gpa, io, now)`.
 - **[src]** Hashes: `std.hash.XxHash3`, `std.hash.Wyhash`.
 

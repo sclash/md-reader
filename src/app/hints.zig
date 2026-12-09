@@ -130,11 +130,11 @@ pub const Effect = union(enum) {
     copy_footnote_href: struct { footnote: u32, back: bool, number: u32 },
     /// Enter h-scroll mode on this scroll container (`Document.clips`, task 3b).
     hscroll: u32,
-    /// Not until a later task: opening links (task 6) or tabs (task 5).
-    not_yet: NotYet,
+    /// Open a local Markdown file (`href` as written): in this view, or in a new tab (`F`).
+    follow: struct { href: []const u8, new_tab: bool },
+    /// Not until task 6b: external links and other local files go to xdg-open.
+    not_yet_open,
 };
-
-pub const NotYet = enum { open_link, new_tab };
 
 /// What `action` on `target` does.
 pub fn decide(action: Action, target: Target, doc: *const ir.Doc) Effect {
@@ -156,8 +156,8 @@ pub fn decide(action: Action, target: Target, doc: *const ir.Doc) Effect {
             break :link switch (doc.links.items(.kind)[target.index]) {
                 // GitHub prefixes its ids with `user-content-`; a link may name either.
                 .anchor => .{ .jump_anchor = withoutPrefix(href[1..], "user-content-") },
-                .external, .local_file => .{ .not_yet = .open_link },
-                .local_md => .{ .not_yet = if (action == .new_tab) .new_tab else .open_link },
+                .external, .local_file => .not_yet_open,
+                .local_md => .{ .follow = .{ .href = href, .new_tab = action == .new_tab } },
             };
         },
     };
@@ -196,7 +196,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -240,8 +240,7 @@ pub const Note = struct {
             .copied => try out.print("yanked {s}", .{note.text()}),
             .no_anchor => try out.print("no heading for #{s}", .{note.text()}),
             .not_laid_out => try out.writeAll("its target isn't laid out (a layout limit)"),
-            .not_yet_link => try out.writeAll("following links isn't there yet (M4 task 6)"),
-            .not_yet_tab => try out.writeAll("tabs aren't there yet (M4 task 5)"),
+            .not_yet_link => try out.writeAll("opening external links and files isn't there yet (M4 task 6b)"),
             .too_large => try out.print("not yanked: {d} bytes is over the clipboard limit", .{note.count}),
             .clipboard_failed => try out.writeAll("not yanked: the clipboard refused it"),
             .changed => try out.writeAll("hints closed: the layout changed"),

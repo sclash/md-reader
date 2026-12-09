@@ -17,6 +17,8 @@ const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
 const docs = @import("docs.zig");
 const tabs_mod = @import("tabs.zig");
+const jumplist_mod = @import("jumplist.zig");
+const scroll_anchor = @import("scroll_anchor.zig");
 
 const sdl = platform.sdl;
 const theme = style.theme;
@@ -43,7 +45,30 @@ pub const View = struct {
     /// Caret mode's caret (M4 task 4a, ADR-055): the app places, moves and carries it against the
     /// shown layout (`caret_events`, `Session.resolveCaret`).
     caret: caret_mod.Caret = .{},
+    /// Where its jumps left from (M4 task 6a, §17 `jumplist`): kept when the view shows another
+    /// document (a link, `:e`, `:b`), copied into a tab split off it (Vim's `:tab split`).
+    jumps: Jumps = .{},
 };
+
+/// A jumplist entry: a document and a place in it, as scroll anchoring keeps one (a block and the
+/// offset into it), so a live edit, a resize or a zoom since the jump still lands on the same text.
+pub const Jump = struct {
+    doc: docs.DocId,
+    anchor: scroll_anchor.Anchor,
+
+    /// The page's top of `doc`, also where a jump lands without a layout to anchor in.
+    pub fn top(doc: docs.DocId) Jump {
+        return .{ .doc = doc, .anchor = .{ .key = 0, .laid = 0, .src_start = 0, .offset_64 = 0, .at_top = true } };
+    }
+
+    /// Vim's "same line": the same block, at the same offset (the earlier one is dropped).
+    pub fn same(a: Jump, b: Jump) bool {
+        if (a.doc != b.doc or a.anchor.at_top != b.anchor.at_top) return false;
+        return a.anchor.at_top or (a.anchor.key == b.anchor.key and a.anchor.offset_64 == b.anchor.offset_64);
+    }
+};
+
+pub const Jumps = jumplist_mod.Jumplist(Jump, limits.jumplist_entries_max);
 
 pub const Tabs = tabs_mod.Tabs(View, limits.tabs_per_window_max);
 
@@ -82,6 +107,12 @@ pub const FrameState = struct {
     caret_events_len: u8 = 0,
     /// `{ } [[ ]]` wait for the app, which resolves them against the shown layout (`navigate`).
     navigate_request: ?navigate.Request = null,
+    /// Where the jumps run here (`gg`, `G`, `{n}%`) left from, in the order typed: the app turns
+    /// each into a `Jump` against the shown layout (`Session.resolveJumps`), then empties this.
+    jump_marks: [jump_marks_max]i32 = undefined,
+    jump_marks_len: u8 = 0,
+    /// `C-o` (−count) and `C-i` (+count) typed since the app last resolved them; they add up.
+    jump_steps: i32 = 0,
     /// `/ ? n N`: the last pattern and the highlights' state (DESIGN §9, ADR-052).
     search: Search = .{},
     /// A search step waiting for the app, which resolves it against the shown layout (`search`).
@@ -211,6 +242,32 @@ pub const FrameState = struct {
     pub const Yank = enum { text, source };
     /// A key repeat at 40 Hz brings ≤ 2 keys a frame; 16 leaves room for a stalled frame.
     pub const caret_events_max = 16;
+    /// As `caret_events_max`: `gg`/`G` held is ≤ 2 jumps a frame.
+    pub const jump_marks_max = 16;
+
+    pub fn jumpMarks(state: *const FrameState) []const i32 {
+        return state.jump_marks[0..state.jump_marks_len];
+    }
+
+    /// A jump is about to leave the view's place: where it would settle (an animation's target).
+    fn markJump(state: *FrameState) void {
+        if (state.jump_marks_len == jump_marks_max) {
+            state.command_error = error.JumpMarksDropped;
+            return;
+        }
+        state.jump_marks[state.jump_marks_len] = state.landing64();
+        state.jump_marks_len += 1;
+    }
+
+    /// Where the view settles: an animation's target, else where it is.
+    pub fn landing64(state: *const FrameState) i32 {
+        return if (state.view.smooth.active) state.view.smooth.to_64 else state.view.scroll_64;
+    }
+
+    /// The app lands a jump (`C-o`, an anchor in a document just shown): instant, as a browser's.
+    pub fn landJump(state: *FrameState, scroll_64: i32) void {
+        state.jumpTo(scroll_64);
+    }
 
     pub fn caretEvents(state: *const FrameState) []const CaretEvent {
         return state.caret_events[0..state.caret_events_len];
@@ -424,8 +481,16 @@ pub const FrameState = struct {
             .scroll_lines => |lines| state.scrollBy(lines *| line_64),
             .scroll_half_pages => |halves| state.smoothBy(halves *| @divTrunc(height_64, 2)),
             .scroll_pages => |pages| state.smoothBy(pages *| page_64),
-            .top => state.smoothTo(0),
-            .bottom => state.smoothTo(state.view.scroll_max_64),
+            .top => {
+                state.markJump();
+                state.smoothTo(0);
+            },
+            .bottom => {
+                state.markJump();
+                state.smoothTo(state.view.scroll_max_64);
+            },
+            .jump_back => |count| state.jump_steps -|= @intCast(@min(count, limits.vim_count_max)),
+            .jump_forward => |count| state.jump_steps +|= @intCast(@min(count, limits.vim_count_max)),
             .blocks => |count| state.navigate_request = .{ .stops = .blocks, .count = count },
             .headings => |count| state.navigate_request = .{ .stops = .headings, .count = count },
             .reload => state.reload_requested = true,
@@ -464,7 +529,10 @@ pub const FrameState = struct {
                 state.search.highlight = true;
                 state.search_request = .{ .next = steps };
             },
-            .percent => |percent| state.jumpTo(@intCast(@divTrunc(@as(i64, state.view.scroll_max_64) * percent, 100))),
+            .percent => |percent| {
+                state.markJump();
+                state.jumpTo(@intCast(@divTrunc(@as(i64, state.view.scroll_max_64) * percent, 100)));
+            },
             .theme_cycle => state.setMode(nextMode(state.mode)),
             .command_line_open, .command_line_update, .command_line_cancel => state.status_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
@@ -650,6 +718,8 @@ pub const CommandError = vim.cmdline.ParseError || error{
     NoPreviousPattern,
     /// More hint keys arrived in one batch than `FrameState.hint_events_max`.
     HintKeysDropped,
+    /// More jumps arrived in one batch than `FrameState.jump_marks_max`: the rest left no mark.
+    JumpMarksDropped,
 };
 
 /// An SDL key press as the vim machine sees it: the typed character (layout-correct), the keys
@@ -957,6 +1027,27 @@ test "j k gg G scroll within [0, scroll_max_64], and a scroll that changes nothi
     try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64);
     press(&state, 'g', true); // Shift+g as SDL may report it.
     try testing.expectEqual(@as(i32, 100 * 64), state.view.scroll_64);
+}
+
+test "gg, G and {n}% leave a jump mark where the view settles; C-o and C-i add up" {
+    var state = stateTest();
+    state.setScrollMax(1000);
+    press(&state, 'j', false);
+    const after_j = state.view.scroll_64;
+    press(&state, 'g', true); // G: animated, so the mark is where it was going.
+    press(&state, 'g', false);
+    press(&state, 'g', false); // gg mid-animation: from G's target.
+    try testing.expectEqualSlices(i32, &.{ after_j, 1000 * 64 }, state.jumpMarks());
+    press(&state, '5', false);
+    press(&state, '%', true);
+    try testing.expectEqual(@as(usize, 3), state.jumpMarks().len);
+    try testing.expectEqual(@as(i32, 0), state.jumpMarks()[2]); // gg landed it at once (`%` finishes it).
+    pressCtrl(&state, 'o');
+    pressCtrl(&state, 'o');
+    pressCtrl(&state, 'i');
+    try testing.expectEqual(@as(i32, -1), state.jump_steps);
+    press(&state, 'j', false); // Not a jump.
+    try testing.expectEqual(@as(usize, 3), state.jumpMarks().len);
 }
 
 test "another key between the two g's cancels gg" {

@@ -12,6 +12,9 @@ const MiB: u64 = 1024 * KiB;
 pub const docs_max: u32 = 64;
 pub const windows_max: u32 = 16;
 pub const tabs_per_window_max: u32 = 64;
+/// A view's jumplist (Vim's JUMPLISTSIZE): 32 B an entry, 3.2 KB a view; a full list drops its
+/// oldest entry (Vim's way, not an error).
+pub const jumplist_entries_max: u32 = 100;
 /// Layouts one document keeps at once (ADR-060): a lane per window that shows it, each at that
 /// window's width and scale. A lane reserves its layout arena when first laid out, not before.
 pub const layout_lanes_max: u32 = windows_max;

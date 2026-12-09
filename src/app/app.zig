@@ -15,6 +15,8 @@ pub const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const View = @import("frame_state.zig").View;
+const Jump = @import("frame_state.zig").Jump;
+const links = @import("links.zig");
 const tabs_mod = @import("tabs.zig");
 const tab_bar_mod = @import("tab_bar.zig");
 const docs = @import("docs.zig");
@@ -233,6 +235,42 @@ const Table = struct {
     docs: [limits.docs_max]Doc,
 };
 
+/// Document `id` left the table: no jumplist of the window's tabs goes there any more.
+fn forgetJumps(win: *Window, id: DocId) void {
+    const ofDoc = struct {
+        fn gone(doc: DocId, jump: Jump) bool {
+            return jump.doc == doc;
+        }
+    }.gone;
+    win.state.view.jumps.forget(id, ofDoc);
+    for (win.state.tabs.parked()) |parked| for (parked) |*tab| tab.jumps.forget(id, ofDoc);
+}
+
+/// A hint effect that scrolls within the document (`F` splits a tab off for it).
+fn isJump(effect: hints_mod.Effect) bool {
+    return switch (effect) {
+        .jump_anchor, .jump_footnote, .jump_reference => true,
+        else => false,
+    };
+}
+
+/// Where a pending jump lands once its document is laid out (`Session.landPendingJump`).
+const PendingJump = struct {
+    doc: DocId,
+    to: union(enum) {
+        anchor: scroll_anchor.Anchor,
+        /// A link's `#fragment` (percent-encoded, as `layout.hints.anchorTop` takes it).
+        fragment: struct {
+            bytes: [links.fragment_bytes_max]u8,
+            len: u32,
+
+            fn name(fragment: *const @This()) []const u8 {
+                return fragment.bytes[0..fragment.len];
+            }
+        },
+    },
+};
+
 /// One OS window (M4 task 5d-2): its SDL window and swapchain, the `FrameState` its keys drive, and
 /// what it draws besides the page (search matches, hints, the status line, `:ls`, the tab bar).
 /// Every slot's buffers are reserved at startup (`Session.init`); `Session.openWindow` sets the rest.
@@ -247,6 +285,9 @@ const Window = struct {
     /// Opened (an OPEN, `:e`) but not loaded yet: the view keeps the document it shows until this
     /// one's first version is in, then switches to it (`showDoc`).
     pending_show: ?DocId = null,
+    /// A jump waiting for its document to be shown and laid out in this window (`C-o` into
+    /// another document, `other.md#frag`, M4 task 6a): `drawWindow` lands it.
+    pending_jump: ?PendingJump = null,
     /// The shown layout's search matches (M4 task 2b, ADR-052), and what the status line says of
     /// them. The pattern is the process's (`Session.shared_search`), the matches this lane's.
     search: search_mod.Results = undefined,
@@ -812,6 +853,7 @@ const Session = struct {
             var windows = session.slots.iterator();
             while (windows.next()) |lane| {
                 if (session.windows[lane].alternate == id) session.windows[lane].alternate = null;
+                forgetJumps(&session.windows[lane], id);
             }
         }
         assert(!session.scheduler.inFlight(id));
@@ -839,7 +881,9 @@ const Session = struct {
         session.parkPlace(win, view);
         if (session.table.buffers.isUsed(view.doc)) win.alternate = view.doc;
         const back = session.slot(id).place;
+        const jumps = view.jumps; // The tab's, not the document's (3.2 KB).
         view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll };
+        view.jumps = jumps;
         session.convertArrived(win, back.lane);
         session.enteredView(win);
         log.debug("showing {s}", .{session.docPath(id)});
@@ -912,7 +956,8 @@ const Session = struct {
     /// opened closes the tab again (the status line says why).
     fn newTab(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8) void {
         win.leaveView();
-        var copy: View = .{ .doc = win.state.view.doc, .scroll_64 = win.state.view.scroll_64, .hscroll = win.state.view.hscroll };
+        // Vim's `:tab split` copies the window's jumplist too.
+        var copy: View = .{ .doc = win.state.view.doc, .scroll_64 = win.state.view.scroll_64, .hscroll = win.state.view.hscroll, .jumps = win.state.view.jumps };
         copy.hscroll.focused = null;
         win.state.tabs.open(&win.state.view, copy) catch |err| switch (err) {
             error.TabsFull => {
@@ -975,10 +1020,10 @@ const Session = struct {
         switch (request) {
             .edit => _ = session.edit(win, argument, home),
             .number => |number| if (buffers.byNumber(number)) |id| {
-                session.showWhenLoaded(win, id);
+                session.switchTo(win, id);
             } else win.setBufferNote(.withText(.no_buffer, number, "")),
             .name => switch (buffers.match(argument)) {
-                .one => |id| session.showWhenLoaded(win, id),
+                .one => |id| session.switchTo(win, id),
                 .none => win.setBufferNote(.withText(.no_match, 0, argument)),
                 .many => win.setBufferNote(.withText(.many_matches, 0, argument)),
             },
@@ -986,7 +1031,7 @@ const Session = struct {
                 const from = win.state.view.doc;
                 // The daemon's empty document has no number: `:bn` goes to the first buffer.
                 const to = if (!buffers.isUsed(from)) buffers.first() else if (steps == 0) from else buffers.step(from, steps);
-                if (to) |id| session.showWhenLoaded(win, id) else win.setBufferNote(.withText(.no_buffers, 0, ""));
+                if (to) |id| session.switchTo(win, id) else win.setBufferNote(.withText(.no_buffers, 0, ""));
             },
             .list => session.openListing(win, home),
             .tab_new => session.newTab(win, argument, home),
@@ -1001,6 +1046,12 @@ const Session = struct {
                 session.quit_requested = true;
             },
         }
+    }
+
+    /// `:b`, `:bn`, `:bp`: another document is a jump (Vim's), then shown as `showWhenLoaded`.
+    fn switchTo(session: *Session, win: *Window, id: DocId) void {
+        if (id != win.state.view.doc) session.markJump(win);
+        session.showWhenLoaded(win, id);
     }
 
     /// `:win [path]`: the path is resolved now, in this window (a bad one is refused here, as
@@ -1075,7 +1126,8 @@ const Session = struct {
     fn edit(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8) bool {
         var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const resolved = session.resolveEdit(win, argument, home, &resolved_buffer) orelse return false;
-        return session.showPath(win, resolved);
+        if (session.table.buffers.find(resolved) != win.state.view.doc) session.markJump(win);
+        return session.showPath(win, resolved) != null;
     }
 
     /// `:e`'s and `:win`'s argument as an absolute, resolved path in `resolved_buffer` (≤
@@ -1088,6 +1140,13 @@ const Session = struct {
             win.setBufferNote(.withText(.cannot_open, 0, argument));
             return null;
         };
+        return session.resolveExisting(win, path, argument, resolved_buffer);
+    }
+
+    /// `path` (absolute or from the working directory) resolved, if it is a document mdr opens;
+    /// null: refused, the status line of `win` says why, naming `argument` (what was typed or
+    /// linked).
+    fn resolveExisting(session: *Session, win: *Window, path: []const u8, argument: []const u8, resolved_buffer: *[std.fs.max_path_bytes]u8) ?[]const u8 {
         const resolved = resolved: {
             checkDocument(session.io, path) catch break :resolved null; // Logs why.
             const len = std.Io.Dir.cwd().realPathFile(session.io, path, resolved_buffer) catch |err| {
@@ -1109,15 +1168,15 @@ const Session = struct {
 
     /// Shows the file at `resolved` (`resolveEdit`) in `win`: an open one now (or when loaded),
     /// another opened first. False: the document table is full (the status line says so).
-    fn showPath(session: *Session, win: *Window, resolved: []const u8) bool {
+    fn showPath(session: *Session, win: *Window, resolved: []const u8) ?DocId {
         if (session.table.buffers.find(resolved)) |id| {
             session.showWhenLoaded(win, id);
-            return true;
+            return id;
         }
-        const id = session.openDoc(win, resolved) orelse return false;
+        const id = session.openDoc(win, resolved) orelse return null;
         session.requestReload(id);
         session.showWhenLoaded(win, id);
-        return true;
+        return id;
     }
 
     /// A document opened for the view whose first job couldn't read it: it leaves the table, and
@@ -1243,6 +1302,8 @@ const Session = struct {
                     return win.state.searchTo(origin_64);
                 }
                 const pick = search_mod.pickFrom(document, found, origin_64 - padding_64, direction);
+                // A search that found something is a jump from where it started (Vim).
+                if (request == .commit) win.state.view.jumps.push(session.jumpAt(win, origin_64));
                 session.showMatch(win, pick, origin_64, direction, direction);
             },
             .next => |steps| {
@@ -1268,6 +1329,7 @@ const Session = struct {
                     const rest = search_mod.step(count_matches, first.index, count - 1, direction);
                     break :blk .{ .index = rest.index, .wrapped = first.wrapped or rest.wrapped };
                 };
+                win.state.view.jumps.push(session.jumpAt(win, win.state.view.scroll_64));
                 session.showMatch(win, pick, win.state.view.scroll_64, win.state.search.direction, direction);
             },
         }
@@ -1387,7 +1449,14 @@ const Session = struct {
         const generation = session.viewIn(win).shownConst();
         const doc = &generation.doc;
         const document = &generation.document;
-        switch (hints_mod.decide(action, target, doc)) {
+        const effect = hints_mod.decide(action, target, doc);
+        // `F` on a jump within the document: a tab split off this one jumps (a browser's new tab).
+        if (action == .new_tab and isJump(effect)) {
+            const tabs_before = win.state.tabs.len;
+            session.newTab(win, "", null);
+            if (win.state.tabs.len == tabs_before) return; // Full: the status line says so.
+        }
+        switch (effect) {
             // `#` alone is the page's top, as in a browser.
             .jump_anchor => |fragment| if (fragment.len == 0) {
                 session.hintJump(win, 0 - session.viewIn(win).page.padding_64);
@@ -1421,10 +1490,8 @@ const Session = struct {
                 win.state.dirty = true; // Its thumb.
                 win.setHintNote(.{});
             },
-            .not_yet => |what| win.setHintNote(.{ .kind = switch (what) {
-                .open_link => .not_yet_link,
-                .new_tab => .not_yet_tab,
-            } }),
+            .follow => |follow| session.followLink(win, follow.href, follow.new_tab),
+            .not_yet_open => win.setHintNote(.{ .kind = .not_yet_link }),
         }
     }
 
@@ -1619,14 +1686,107 @@ const Session = struct {
         }
     }
 
+    /// The jump marks and `C-o`/`C-i` of the last batch of keys (`FrameState`), against the shown
+    /// layout: each mark goes on the jumplist, then the steps go where the list says.
+    fn resolveJumps(session: *Session, win: *Window) void {
+        const state = &win.state;
+        for (state.jumpMarks()) |from_64| state.view.jumps.push(session.jumpAt(win, from_64));
+        state.jump_marks_len = 0;
+        const steps = state.jump_steps;
+        if (steps == 0) return;
+        state.jump_steps = 0;
+        const to = state.view.jumps.step(session.jumpAt(win, state.landing64()), steps) orelse return;
+        if (to.doc != state.view.doc) {
+            assert(session.table.buffers.isUsed(to.doc)); // An unloaded document's entries are forgotten.
+            session.showWhenLoaded(win, to.doc);
+        }
+        win.pending_jump = .{ .doc = to.doc, .to = .{ .anchor = to.anchor } };
+        state.dirty = true;
+    }
+
+    /// The view at `scroll_64` of the window's shown document, as a jumplist entry.
+    fn jumpAt(session: *Session, win: *Window, scroll_64: i32) Jump {
+        const id = win.state.view.doc;
+        const view = session.viewIn(win);
+        if (view.laid_width_px == 0) return .top(id);
+        const generation = view.shownConst();
+        const at_top = scroll_64 <= 0;
+        const anchor = scroll_anchor.capture(&generation.document, &generation.doc, scroll_64 - view.page.padding_64, at_top) orelse return .top(id);
+        return .{ .doc = id, .anchor = anchor };
+    }
+
+    /// A jump leaves the view's place now (an anchor, a footnote, `{`, a link, `:e`): the jumplist
+    /// keeps it.
+    fn markJump(session: *Session, win: *Window) void {
+        win.state.view.jumps.push(session.jumpAt(win, win.state.landing64()));
+    }
+
+    /// In `drawWindow`, once the shown document is laid out: lands a pending jump on it, or drops
+    /// one whose document the window no longer goes to (`:b` elsewhere before it loaded).
+    fn landPendingJump(session: *Session, win: *Window) void {
+        const pending = &(win.pending_jump orelse return);
+        if (pending.doc != win.state.view.doc) {
+            if (win.pending_show != pending.doc) win.pending_jump = null;
+            return;
+        }
+        defer win.pending_jump = null;
+        const view = session.viewIn(win);
+        assert(view.laid_width_px > 0); // `drawWindow` laid it out.
+        const generation = view.shownConst();
+        switch (pending.to) {
+            .anchor => |anchor| {
+                const restored = scroll_anchor.restore(anchor, &generation.document, &generation.doc);
+                win.state.landJump(if (restored) |y_64| @max(y_64 + view.page.padding_64, 0) else 0);
+            },
+            .fragment => |*fragment| {
+                const name = fragment.name();
+                if (name.len == 0) return win.state.landJump(0); // `other.md#`: its top.
+                if (layout_hints.anchorTop(&generation.document, &generation.doc, name)) |top_64| {
+                    win.state.landJump(view.page.padding_64 + top_64);
+                } else win.setHintNote(.withText(.no_anchor, name));
+            },
+        }
+    }
+
+    /// A local Markdown link (DESIGN §9 "Links"): its file in this view (a jump: `C-o` comes back,
+    /// as Vim's `gf`) or in a new tab (`F`), then its `#fragment` once laid out. Without one the
+    /// file shows where its view last left it (§17 `buffer_return`).
+    fn followLink(session: *Session, win: *Window, href: []const u8, new_tab: bool) void {
+        const parts = links.split(href);
+        const doc_path = session.docPath(win.state.view.doc);
+        const repo_root = if (parts.path.len > 0 and parts.path[0] == '/') links.repoRoot(session.io, doc_path) else null;
+        var joined_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const joined = links.join(&joined_buffer, parts.path, doc_path, repo_root) catch |err| {
+            log.warn("link {s}: {t}", .{ href, err });
+            return win.setBufferNote(.withText(.cannot_open, 0, href));
+        };
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = session.resolveExisting(win, joined, href, &resolved_buffer) orelse return;
+        if (new_tab) {
+            const tabs_before = win.state.tabs.len;
+            session.newTab(win, resolved, null);
+            if (win.state.tabs.len == tabs_before) return; // Refused: the status line says why.
+        } else {
+            session.markJump(win);
+            if (session.showPath(win, resolved) == null) return;
+        }
+        const fragment = parts.fragment orelse return;
+        const id = session.table.buffers.find(resolved) orelse return;
+        if (fragment.len > links.fragment_bytes_max) return win.setHintNote(.withText(.no_anchor, fragment));
+        win.pending_jump = .{ .doc = id, .to = .{ .fragment = .{ .bytes = undefined, .len = @intCast(fragment.len) } } };
+        @memcpy(win.pending_jump.?.to.fragment.bytes[0..fragment.len], fragment);
+        win.state.dirty = true;
+    }
+
     /// A footnote or a reference: laid out unless the layout stopped short (a limit).
     fn hintJumpTo(session: *Session, win: *Window, top_64: ?i32) void {
         if (top_64) |top| session.hintJump(win, top) else win.setHintNote(.{ .kind = .not_laid_out });
     }
 
-    /// Puts content y `top_64` at the viewport's top, as a browser scrolls to an anchor. The
-    /// jumplist (`C-o`) arrives with task 6.
+    /// Puts content y `top_64` at the viewport's top, as a browser scrolls to an anchor; the place
+    /// left goes on the jumplist (`C-o` comes back).
     fn hintJump(session: *Session, win: *Window, top_64: i32) void {
+        session.markJump(win);
         win.state.navigateTo(std.math.clamp(session.viewIn(win).page.padding_64 + top_64, 0, win.state.view.scroll_max_64));
     }
 
@@ -2029,8 +2189,12 @@ const Session = struct {
     /// A window's queued commands, run against the layout it shows (its lane).
     fn runCommands(session: *Session, win: *Window, home: ?[]const u8) void {
         const state = &win.state;
+        session.resolveJumps(win);
         if (state.navigate_request) |request| {
-            if (session.navigateTarget(win, request)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
+            if (session.navigateTarget(win, request)) |scroll_64| {
+                session.markJump(win); // `{ } [[ ]]` are jumps in Vim.
+                state.navigateTo(scroll_64);
+            } else state.navigate_request = null;
         }
         if (state.search_request) |request| session.resolveSearch(win, request);
         session.resolveHints(win);
@@ -2119,6 +2283,7 @@ const Session = struct {
         session.syncHScroll(win);
         session.syncCaret(win);
         state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
+        session.landPendingJump(win);
         const viewport: document_view.Viewport = .{
             .size = state.viewSize(),
             .top_px = state.tabBarHeightPx(),
@@ -2646,6 +2811,8 @@ test {
     _ = @import("cursor_sync.zig");
     _ = @import("status.zig");
     _ = @import("tabs.zig");
+    _ = @import("jumplist.zig");
+    _ = @import("links.zig");
     _ = @import("routing.zig");
     _ = @import("tab_bar.zig");
     _ = edit_trace;

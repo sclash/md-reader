@@ -241,7 +241,7 @@ pub fn anchorTop(document: *const Document, doc: *const ir.Doc, fragment: []cons
 }
 
 /// `%XX` → the byte; null if it doesn't fit `out` or an escape is malformed.
-fn percentDecode(in: []const u8, out: []u8) ?[]const u8 {
+pub fn percentDecode(in: []const u8, out: []u8) ?[]const u8 {
     var len: usize = 0;
     var index: usize = 0;
     while (index < in.len) : (len += 1) {
