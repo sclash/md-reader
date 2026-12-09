@@ -97,6 +97,24 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** Child environment: `std.process.run`/`spawn` without `.environ_map` pass the environment block
   **captured at startup** (Io/Threaded.zig ~15449 in spawn, `t.environ.process_environ`), not libc's live `environ`.
   `init.environ_map` is also a startup copy. So libc `setenv` after startup reaches neither.
+- **[compiled]** Below `std.process`, with raw syscalls (`platform/xdg_open.zig`): `linux.fork() usize` (the pid, or
+  −errno: `switch (linux.errno(rc)) { .SUCCESS => …, else => |err| … }`), `linux.execve(path: [*:0]const u8,
+  argv: [*:null]const ?[*:0]const u8, envp: [*:null]const ?[*:0]const u8) usize` (a `[2:null]?[*:0]const u8`
+  array passed as `&argv` coerces), `linux.waitpid(pid: linux.pid_t, status: *i32, 0) usize` and
+  `linux.W.IFEXITED(u32)` / `EXITSTATUS(u32)` (`@bitCast` the `i32`), `linux.setsid() usize`,
+  `linux.close_range(first: fd_t, last: fd_t, .{ .UNSHARE = false, .CLOEXEC = false })` (CLOSE_RANGE's fields
+  have no defaults), `linux.exit(status: i32) noreturn` (the **`exit` syscall, not `exit_group`**: in a forked child
+  it is `_exit` — no atexit handlers), `linux.write(fd, ptr, len)`, `linux.close(fd)`. A child of a fork in a
+  threaded process may call only async-signal-safe things: no allocator, no logger, no std lock.
+- **[compiled]** libc's **live** environment is `std.c.environ: [*:null]?[*:0]u8` (needs `link_libc`; `@ptrCast` it
+  for `execve`'s `[*:null]const ?[*:0]const u8`), and `std.c.getenv(name: [*:0]const u8) ?[*:0]u8` (`std.mem.span`
+  it). Unlike the startup copies above, it sees a later `setenv` (ADR-016's Vulkan driver choice).
+- **[compiled]** `std.Io.Dir.realPathFile(io, sub_path, out) !usize` resolves directories too (probed: `/tmp`), so
+  call `statFile` after it to learn the kind. `Stat.permissions: std.Io.File.Permissions`, and
+  `permissions.toMode() & 0o111` is the executable bits; `Permissions.fromMode(0o755)`,
+  `file.setPermissions(io, permissions)` after `createFile`. `Dir.readFile(io, sub_path, buffer) ![]u8`
+  (`readFileAlloc` takes an `Io.Limit`, not a byte count).
+- **[compiled]** `std.fmt.bufPrintSentinel(buffer, fmt, args, 0) ![:0]const u8`; `bufPrintZ` is gone in 0.17.
 - **[src]** Sleep: `try io.sleep(.fromMilliseconds(2), .awake)` (`Io.Duration.fromMilliseconds(i64)`).
   Sorting: `std.mem.sortUnstable(T, items, {}, std.sort.asc(T))`.
 

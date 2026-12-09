@@ -486,6 +486,12 @@ const Session = struct {
     /// + 1 reserved at startup, touched only as far as a yank fills it.
     clipboard_arena: core.BoundedArena = undefined,
     clipboard: []u8 = &.{},
+    /// The desktop's handler (`xdg-open`, M4 task 6b), found on `PATH` once at startup: a
+    /// document may point elsewhere, but it may not launch a program itself.
+    spawner: platform.xdg_open.Spawner = .{},
+    /// One argument for it (a URL or an absolute path), NUL-terminated: fixed, so following a
+    /// link in a frame allocates nothing.
+    open_argument: [limits.open_argument_bytes_max + 1]u8 = undefined,
     /// A `:win` for the loop to open (it holds the GPU), and a `:qa`.
     window_request: ?WindowRequest = null,
     quit_requested: bool = false,
@@ -493,6 +499,8 @@ const Session = struct {
     /// `path` null: the daemon's empty document. Either goes in slot 0.
     fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8) Error!void {
         session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined, .windows = undefined };
+        // `PATH` is read once (a few stats), never in the frame a link is followed.
+        session.spawner = platform.xdg_open.Spawner.init(io);
         if (path) |given| if (given.len > limits.ipc_path_bytes_max) {
             log.err("the path {s} is {d} bytes; the limit is {d}", .{ given, given.len, limits.ipc_path_bytes_max });
             return error.DocumentOpen;
@@ -1491,7 +1499,8 @@ const Session = struct {
                 win.setHintNote(.{});
             },
             .follow => |follow| session.followLink(win, follow.href, follow.new_tab),
-            .not_yet_open => win.setHintNote(.{ .kind = .not_yet_link }),
+            .open_uri => |href| session.openUri(win, href),
+            .open_file => |href| session.openFile(win, href),
         }
     }
 
@@ -1776,6 +1785,71 @@ const Session = struct {
         win.pending_jump = .{ .doc = id, .to = .{ .fragment = .{ .bytes = undefined, .len = @intCast(fragment.len) } } };
         @memcpy(win.pending_jump.?.to.fragment.bytes[0..fragment.len], fragment);
         win.state.dirty = true;
+    }
+
+    /// A URL from a hint (DESIGN §9 "Links", M4 task 6b): `http`, `https` and `mailto` go to the
+    /// desktop's handler; every other scheme — and a network-path link, which has none — is
+    /// refused with a message (ADR-037: the IR classes every scheme as external; the allow-list
+    /// is here, not in the IR).
+    fn openUri(session: *Session, win: *Window, href: []const u8) void {
+        const scheme_name = links.scheme(href) orelse return win.setHintNote(.withText(.refused_scheme, href));
+        if (!links.allowedScheme(scheme_name)) return win.setHintNote(.withText(.refused_scheme, href));
+        const argument = session.stageOpenArgument(href) orelse return win.setHintNote(.withText(.open_failed, href));
+        // `xdg-open` matches schemes case-sensitively; RFC 3986 makes them case-insensitive.
+        for (argument[0..scheme_name.len]) |*byte| byte.* = std.ascii.toLower(byte.*);
+        session.spawn(win, argument);
+    }
+
+    /// A link to a local file that isn't Markdown (M4 task 6b, §17 `local_files`): the path rules
+    /// are a local `.md` link's (§17 `root_links`), and a document may not launch a program.
+    fn openFile(session: *Session, win: *Window, href: []const u8) void {
+        const parts = links.split(href);
+        if (parts.path.len == 0) return win.setHintNote(.withText(.missing_file, href));
+        const doc_path = session.docPath(win.state.view.doc);
+        const repo_root = if (parts.path[0] == '/') links.repoRoot(session.io, doc_path) else null;
+        var joined_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const joined = links.join(&joined_buffer, parts.path, doc_path, repo_root) catch |err| {
+            log.warn("file link {s}: {t}", .{ href, err });
+            return win.setHintNote(.withText(.missing_file, href));
+        };
+        // The handler gets an absolute path (so no argument starts with `-`), symlinks resolved,
+        // and the name it would open (its `.desktop` check).
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved_len = std.Io.Dir.cwd().realPathFile(session.io, joined, &resolved_buffer) catch |err| {
+            log.info("file link {s}: {t}", .{ href, err });
+            return win.setHintNote(.withText(.missing_file, href));
+        };
+        const resolved = resolved_buffer[0..resolved_len];
+        const stat = std.Io.Dir.cwd().statFile(session.io, resolved, .{}) catch |err| {
+            log.info("file link {s}: {t}", .{ href, err });
+            return win.setHintNote(.withText(.missing_file, href));
+        };
+        if (links.fileProblem(stat.kind, stat.permissions, resolved)) |problem| {
+            return win.setHintNote(.withText(switch (problem) {
+                .not_file => .refused_not_file,
+                .runnable => .refused_runnable,
+            }, href));
+        }
+        const argument = session.stageOpenArgument(resolved) orelse return win.setHintNote(.withText(.open_failed, href));
+        session.spawn(win, argument);
+    }
+
+    /// `argument` in the fixed staging buffer, NUL-terminated; null if it doesn't fit.
+    fn stageOpenArgument(session: *Session, argument: []const u8) ?[:0]u8 {
+        assert(argument.len > 0);
+        if (argument.len > limits.open_argument_bytes_max) return null;
+        @memcpy(session.open_argument[0..argument.len], argument);
+        session.open_argument[argument.len] = 0;
+        return session.open_argument[0..argument.len :0];
+    }
+
+    /// Hands `argument` to the desktop's handler. Success says nothing (the handler's window is
+    /// the feedback); a failure says why on the status line.
+    fn spawn(session: *Session, win: *Window, argument: [:0]const u8) void {
+        session.spawner.spawn(argument) catch |err| switch (err) {
+            error.NotFound => win.setHintNote(.{ .kind = .no_handler }),
+            error.SpawnFailed => win.setHintNote(.{ .kind = .open_failed }),
+        };
     }
 
     /// A footnote or a reference: laid out unless the layout stopped short (a limit).

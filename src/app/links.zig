@@ -55,6 +55,44 @@ pub fn join(out: []u8, path: []const u8, doc_path: []const u8, repo_root: ?[]con
     return joined catch error.TooLong;
 }
 
+/// The URI scheme `href` starts with (`http` in `http://x`), as written; null for an address
+/// without a scheme. RFC 3986: a letter, then letters, digits, `+`, `-` or `.`, then `:`. A
+/// network-path reference (`//host/x`) has none, and neither has a path (`./x:y`).
+pub fn scheme(href: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, href, ':') orelse return null;
+    if (colon == 0 or !std.ascii.isAlphabetic(href[0])) return null;
+    for (href[1..colon]) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return null;
+    }
+    return href[0..colon];
+}
+
+/// The schemes the desktop's handler may open (DESIGN §9 "Links", §17 `local_files`, M4 task
+/// 6b; the user's choice): a document may point anywhere, but only these may launch a program.
+pub fn allowedScheme(scheme_name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(scheme_name, "http") or
+        std.ascii.eqlIgnoreCase(scheme_name, "https") or
+        std.ascii.eqlIgnoreCase(scheme_name, "mailto");
+}
+
+/// Why a local file doesn't go to the desktop's handler (M4 task 6b, §17 `local_files`).
+pub const FileProblem = enum {
+    /// A directory, a device, a FIFO or a socket: not a file the handler opens.
+    not_file,
+    /// An executable file (any exec bit) or a `.desktop` entry: a document may not launch a
+    /// program, and both would let it.
+    runnable,
+};
+
+/// `path` may go to the desktop's handler, or this is why not. `kind` and `permissions` are its
+/// `stat` (which follows symlinks: a symlink to a program is a program).
+pub fn fileProblem(kind: std.Io.File.Kind, permissions: std.Io.File.Permissions, path: []const u8) ?FileProblem {
+    if (kind != .file) return .not_file;
+    if (permissions.toMode() & 0o111 != 0) return .runnable;
+    if (std.ascii.endsWithIgnoreCase(path, ".desktop")) return .runnable;
+    return null;
+}
+
 /// The directory holding `.git` (a directory, or a worktree's file) nearest above `doc_path`
 /// (absolute): a slice of `doc_path`; null outside a repository. One stat per level.
 pub fn repoRoot(io: std.Io, doc_path: []const u8) ?[]const u8 {
@@ -74,6 +112,43 @@ test split {
     try testing.expectEqualDeep(Href{ .path = "a.md", .fragment = "x" }, split("a.md#x"));
     try testing.expectEqualDeep(Href{ .path = "a.md", .fragment = "x?y" }, split("a.md?q=1#x?y"));
     try testing.expectEqualDeep(Href{ .path = "a.md", .fragment = "" }, split("a.md#"));
+}
+
+test "scheme: RFC 3986, as the bridge's classification reads it" {
+    try testing.expectEqualStrings("http", scheme("http://example.com/x").?);
+    try testing.expectEqualStrings("HTTPS", scheme("HTTPS://example.com").?);
+    try testing.expectEqualStrings("mailto", scheme("mailto:a@b.c").?);
+    try testing.expectEqualStrings("file", scheme("file:///etc/passwd").?);
+    try testing.expectEqualStrings("javascript", scheme("javascript:x()").?);
+    try testing.expectEqualStrings("vscode", scheme("vscode://x").?);
+    try testing.expectEqual(null, scheme("//evil.example/x")); // No scheme: a network-path reference.
+    try testing.expectEqual(null, scheme("./x:y"));
+    try testing.expectEqual(null, scheme("1http://x"));
+    try testing.expectEqual(null, scheme("a/b:c"));
+    try testing.expectEqual(null, scheme("a.md#x:y"));
+}
+
+test "allowedScheme: only http, https and mailto, in any case" {
+    for ([_][]const u8{ "http", "https", "mailto", "HTTP", "Https", "MAILTO" }) |allowed| {
+        try testing.expect(allowedScheme(allowed));
+    }
+    for ([_][]const u8{ "file", "javascript", "vscode", "data", "tel", "ftp", "", "httpx", "mail" }) |refused| {
+        try testing.expect(!allowedScheme(refused));
+    }
+}
+
+test "fileProblem: a regular file may open; a directory or a runnable file may not" {
+    const regular = std.Io.File.Permissions.fromMode(0o644);
+    try testing.expectEqual(null, fileProblem(.file, regular, "/p/notes.txt"));
+    try testing.expectEqual(null, fileProblem(.file, regular, "/p/README"));
+    try testing.expectEqual(FileProblem.not_file, fileProblem(.directory, std.Io.File.Permissions.fromMode(0o755), "/p/docs"));
+    try testing.expectEqual(FileProblem.not_file, fileProblem(.named_pipe, regular, "/p/fifo"));
+    // Any exec bit: a program a document could start.
+    for ([_]std.posix.mode_t{ 0o100, 0o010, 0o001, 0o755 }) |mode| {
+        try testing.expectEqual(FileProblem.runnable, fileProblem(.file, std.Io.File.Permissions.fromMode(mode), "/p/run.sh"));
+    }
+    // GitHub's own installers are `.desktop` entries without an exec bit.
+    try testing.expectEqual(FileProblem.runnable, fileProblem(.file, regular, "/p/app.Desktop"));
 }
 
 test join {

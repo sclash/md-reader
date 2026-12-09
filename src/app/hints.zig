@@ -132,8 +132,12 @@ pub const Effect = union(enum) {
     hscroll: u32,
     /// Open a local Markdown file (`href` as written): in this view, or in a new tab (`F`).
     follow: struct { href: []const u8, new_tab: bool },
-    /// Not until task 6b: external links and other local files go to xdg-open.
-    not_yet_open,
+    /// Open `href` with the desktop's handler (M4 task 6b): only `http`, `https` and `mailto`
+    /// links do; every other scheme is refused with a message.
+    open_uri: []const u8,
+    /// Open the local file `href` names with the desktop's handler, if it isn't runnable
+    /// (§17 `local_files`).
+    open_file: []const u8,
 };
 
 /// What `action` on `target` does.
@@ -156,7 +160,9 @@ pub fn decide(action: Action, target: Target, doc: *const ir.Doc) Effect {
             break :link switch (doc.links.items(.kind)[target.index]) {
                 // GitHub prefixes its ids with `user-content-`; a link may name either.
                 .anchor => .{ .jump_anchor = withoutPrefix(href[1..], "user-content-") },
-                .external, .local_file => .not_yet_open,
+                // `F` on either is `f`: the desktop's handler decides where it shows.
+                .external => .{ .open_uri = href },
+                .local_file => .{ .open_file = href },
                 .local_md => .{ .follow = .{ .href = href, .new_tab = action == .new_tab } },
             };
         },
@@ -196,7 +202,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -240,7 +246,12 @@ pub const Note = struct {
             .copied => try out.print("yanked {s}", .{note.text()}),
             .no_anchor => try out.print("no heading for #{s}", .{note.text()}),
             .not_laid_out => try out.writeAll("its target isn't laid out (a layout limit)"),
-            .not_yet_link => try out.writeAll("opening external links and files isn't there yet (M4 task 6b)"),
+            .refused_scheme => try out.print("not opened: {s} (only http, https and mailto links open)", .{note.text()}),
+            .refused_runnable => try out.print("not opened: {s} is a runnable file", .{note.text()}),
+            .refused_not_file => try out.print("not opened: {s} is not a regular file", .{note.text()}),
+            .missing_file => try out.print("not opened: no such file {s}", .{note.text()}),
+            .open_failed => try out.writeAll("not opened: xdg-open could not start (see the log)"),
+            .no_handler => try out.writeAll("not opened: no xdg-open on PATH"),
             .too_large => try out.print("not yanked: {d} bytes is over the clipboard limit", .{note.count}),
             .clipboard_failed => try out.writeAll("not yanked: the clipboard refused it"),
             .changed => try out.writeAll("hints closed: the layout changed"),

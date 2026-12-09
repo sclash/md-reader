@@ -6,6 +6,7 @@ pub const gpu = @import("gpu.zig");
 pub const vulkan_drivers = @import("vulkan_drivers.zig");
 pub const inotify = @import("inotify.zig");
 pub const ipc_socket = @import("ipc_socket.zig");
+pub const xdg_open = @import("xdg_open.zig");
 
 test {
     _ = sdl;
@@ -13,4 +14,5 @@ test {
     _ = vulkan_drivers;
     _ = inotify;
     _ = ipc_socket;
+    _ = xdg_open;
 }

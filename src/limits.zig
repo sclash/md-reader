@@ -51,6 +51,11 @@ pub const hscroll_blocks_max: u32 = 64;
 pub const zoom_min: f32 = 0.5;
 pub const zoom_max: f32 = 3;
 
+/// One argument for the desktop's handler (`xdg-open`, M4 task 6b): a link's URL, or a local
+/// file's absolute path (the longest path is `std.fs.max_path_bytes` − 1). A longer one is
+/// refused with a message. Fixed, so following a link allocates nothing.
+pub const open_argument_bytes_max: u32 = std.fs.max_path_bytes;
+
 // Live update.
 /// Connections the IPC server holds at once (DESIGN §8). One more is told "too many clients"
 /// and closed.
