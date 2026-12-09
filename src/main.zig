@@ -30,6 +30,7 @@ pub fn main(init: std.process.Init) !void {
     // The edit-to-photon bench (ADR-043): an environment variable, so a daemon spawned by the
     // nvim plugin inherits it from the editor's environment as well.
     if (init.environ_map.get("MDR_TRACE")) |flag| options.trace = std.mem.eql(u8, flag, "1");
+    options.home = init.environ_map.get("HOME");
     // The bench and headless renders are measurements: they never talk to a running instance.
     const single_instance = options.render_png == null and !options.first_frame_and_exit;
     var absolute: [std.fs.max_path_bytes]u8 = undefined;

@@ -1,0 +1,289 @@
+//! What the status line says (DESIGN §9, §17 `status_line`: the user's choice, M4 task 5a), and
+//! its row shaped only when that changed. Control plane: `compose` picks the texts from the vim
+//! machine, the notes and the document (the title used to echo them until 5a); the data plane
+//! shapes them (`layout.status`) and draws them (`render.status_draw`).
+//!
+//! The left part, newest first, as Vim's command row: the open `:`/`/` line (its end kept in
+//! view), else a hint's note (it lasts until the next key), a command's error, the mode message
+//! (`-- VISUAL --`, `-- VISUAL LINE --`, `-- H-SCROLL --`), else the last search's note. Errors
+//! (`E486`, a refused command) are painted as Vim's `ErrorMsg`. The right part: the document's
+//! path (`~` for the home directory), `[deleted]` / `[layout failed]`, then Vim's ruler position.
+//!
+//! Hot path: `compose` runs once a frame (a few formatted writes into fixed buffers, < 1 µs);
+//! `Line.update` hashes the texts and shapes again only when they, the width or the scale changed.
+//! Nothing allocates after `init`.
+const std = @import("std");
+const limits = @import("limits");
+const layout = @import("layout");
+const style = @import("style");
+const text = @import("text");
+const vim = @import("vim");
+const search_mod = @import("search.zig");
+const hints_mod = @import("hints.zig");
+pub const CommandError = @import("frame_state.zig").CommandError;
+/// The machine `compose` reads (for tools that compose without the vim module).
+pub const Machine = vim.machine.Machine;
+
+const assert = std.debug.assert;
+const lines = text.lines;
+const log = std.log.scoped(.status);
+
+/// Vim's ruler position (`'ruler'`'s last field): `All` when the whole document is in view, `Top`
+/// and `Bot` at the ends, else how far down the view's top is, as a whole percentage.
+pub const Position = union(enum) {
+    all,
+    top,
+    bottom,
+    percent: u7,
+
+    pub fn write(ruler: Position, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (ruler) {
+            .all => try out.writeAll("All"),
+            .top => try out.writeAll("Top"),
+            .bottom => try out.writeAll("Bot"),
+            .percent => |value| try out.print("{d}%", .{value}),
+        }
+    }
+};
+
+/// Vim's rule over pixels instead of lines: above = `scroll_64`, below = `scroll_max_64 −
+/// scroll_64`, the percentage `above × 100 / (above + below)` rounded down (`get_rel_pos`), so
+/// a view one pixel from the top says 0 % and one pixel from the bottom 99 %.
+pub fn position(scroll_64: i32, scroll_max_64: i32) Position {
+    assert(scroll_max_64 >= 0);
+    if (scroll_max_64 == 0) return .all;
+    if (scroll_64 <= 0) return .top;
+    if (scroll_64 >= scroll_max_64) return .bottom;
+    const percent = @divFloor(@as(i64, scroll_64) * 100, scroll_max_64);
+    assert(percent >= 0 and percent <= 99);
+    return .{ .percent = @intCast(percent) };
+}
+
+test position {
+    try std.testing.expectEqual(Position.all, position(0, 0)); // Shorter than the view.
+    try std.testing.expectEqual(Position.top, position(0, 6400));
+    try std.testing.expectEqual(Position.top, position(-64, 6400)); // Rubber-band overshoot.
+    try std.testing.expectEqual(Position.bottom, position(6400, 6400));
+    try std.testing.expectEqual(Position{ .percent = 0 }, position(1, 6400));
+    try std.testing.expectEqual(Position{ .percent = 50 }, position(3200, 6400));
+    try std.testing.expectEqual(Position{ .percent = 99 }, position(6399, 6400));
+    // A 16 Mpx tall document doesn't overflow.
+    try std.testing.expectEqual(Position{ .percent = 49 }, position(std.math.maxInt(i32) / 2 - 1, std.math.maxInt(i32) - 1));
+}
+
+/// The document's states the right part flags.
+pub const Flags = struct { gone: bool = false, layout_failed: bool = false };
+
+/// Everything `compose` reads.
+pub const Sources = struct {
+    machine: *const vim.machine.Machine,
+    search: search_mod.Note = .none,
+    /// The pattern `search` is about.
+    pattern: []const u8 = "",
+    hint: hints_mod.Note = .{},
+    command: ?CommandError = null,
+    path: []const u8 = "",
+    /// The user's home directory: a path inside it is shown from `~`.
+    home: ?[]const u8 = null,
+    flags: Flags = .{},
+    position: Position = .all,
+};
+
+/// The two texts, in fixed buffers.
+pub const Content = struct {
+    left_buffer: [layout.status.left_bytes_max]u8 = undefined,
+    left_len: u32 = 0,
+    left_paint: style.theme.Paint = style.status.text,
+    left_tail: bool = false,
+    right_buffer: [layout.status.right_bytes_max]u8 = undefined,
+    right_len: u32 = 0,
+
+    pub fn input(content: *const Content) layout.status.Input {
+        return .{
+            .left = content.left_buffer[0..content.left_len],
+            .left_paint = content.left_paint,
+            .left_tail = content.left_tail,
+            .right = content.right_buffer[0..content.right_len],
+        };
+    }
+};
+
+// Sized for the longest of each (`compose` asserts it never cuts).
+comptime {
+    assert(layout.status.left_bytes_max >= 1 + limits.command_line_bytes_max);
+    assert(layout.status.left_bytes_max >= hints_mod.Note.bytes_max and layout.status.left_bytes_max >= search_mod.Note.bytes_max);
+    assert(layout.status.right_bytes_max >= limits.ipc_path_bytes_max + " [deleted] [layout failed]  100%".len);
+}
+
+pub fn compose(content: *Content, sources: Sources) void {
+    var left: std.Io.Writer = .fixed(&content.left_buffer);
+    content.left_paint = style.status.text;
+    content.left_tail = false;
+    writeLeft(&left, content, sources) catch unreachable; // Sized for the longest (comptime above).
+    content.left_len = @intCast(left.buffered().len);
+    var right: std.Io.Writer = .fixed(&content.right_buffer);
+    writeRight(&right, sources) catch unreachable; // Sized for the longest path (comptime above).
+    content.right_len = @intCast(right.buffered().len);
+}
+
+fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Writer.Error!void {
+    const machine = sources.machine;
+    if (machine.linePrompt()) |prompt| {
+        content.left_tail = true;
+        return out.print("{c}{s}", .{ prompt, machine.lineText() });
+    }
+    if (sources.hint.kind != .none) return sources.hint.write(out);
+    if (sources.command) |err| {
+        content.left_paint = style.status.error_text;
+        return out.writeAll(commandMessage(err));
+    }
+    // Entering a mode replaces the last search's message, as in Vim.
+    const mode_message = switch (machine.mode) {
+        .hscroll => "-- H-SCROLL -- h l 0 $, Esc leaves",
+        .visual_char => "-- VISUAL --",
+        .visual_line => "-- VISUAL LINE --",
+        else => "",
+    };
+    if (mode_message.len > 0) return out.writeAll(mode_message);
+    if (sources.search != .none) {
+        if (sources.search == .not_found) content.left_paint = style.status.error_text;
+        return sources.search.write(sources.pattern, out);
+    }
+}
+
+fn writeRight(out: *std.Io.Writer, sources: Sources) std.Io.Writer.Error!void {
+    if (sources.path.len > 0) {
+        const home = sources.home orelse "";
+        const inside_home = home.len > 1 and std.mem.startsWith(u8, sources.path, home) and
+            sources.path.len > home.len and sources.path[home.len] == '/';
+        if (inside_home) try out.print("~{s}", .{sources.path[home.len..]}) else try out.writeAll(sources.path);
+        if (sources.flags.gone) try out.writeAll(" [deleted]");
+        if (sources.flags.layout_failed) try out.writeAll(" [layout failed]");
+        try out.writeAll("  ");
+    }
+    try sources.position.write(out);
+}
+
+/// Vim's message for each error, its number where Vim has one.
+fn commandMessage(err: CommandError) []const u8 {
+    return switch (err) {
+        error.UnknownCommand => "E492: Not an editor command",
+        error.UnknownOption => "E518: Unknown option",
+        error.InvalidValue => "E474: Invalid argument",
+        error.TrailingCharacters => "E488: Trailing characters",
+        error.ArgumentRequired => "E471: Argument required",
+        error.CommandLineFull => "the command line is full: a key was dropped",
+        error.NotYetImplemented => "not implemented yet (a later M4 task)",
+        error.CaretKeysDropped => "keys came faster than frames: some were dropped",
+        error.NoPreviousPattern => "E35: No previous regular expression",
+        error.HintKeysDropped => "keys came faster than frames: some were dropped",
+    };
+}
+
+/// The status line's shaped row, kept until its texts, width or scale change.
+pub const Line = struct {
+    buffers: [2]lines.Buffers,
+    laid: ?layout.status.Status = null,
+    /// What `laid` was shaped from (`hashOf`).
+    key: u64 = 0,
+    /// The last shaping failed for this key: logged once, not retried every frame.
+    failed_key: ?u64 = null,
+
+    /// Startup: the two parts' buffers (≈ 4 KiB of path + 1 KiB of line, a few hundred KiB).
+    pub fn init(line: *Line, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        line.* = .{ .buffers = undefined };
+        line.buffers[0] = try .init(gpa, layout.status.left_bytes_max, 2 * layout.status.left_bytes_max);
+        errdefer line.buffers[0].deinit(gpa);
+        line.buffers[1] = try .init(gpa, layout.status.right_bytes_max, 2 * layout.status.right_bytes_max);
+    }
+
+    pub fn deinit(line: *Line, gpa: std.mem.Allocator) void {
+        line.buffers[1].deinit(gpa);
+        line.buffers[0].deinit(gpa);
+        line.* = undefined;
+    }
+
+    /// The row for `content` at this width and scale, shaped again only if one of them changed.
+    /// Null: its shaping failed (logged once per content).
+    pub fn update(line: *Line, pipeline: lines.Pipeline, content: *const Content, width_px: u32, scale: f32) ?*const layout.status.Status {
+        assert(width_px > 0 and scale > 0);
+        const input = content.input();
+        const key = hashOf(input, width_px, scale);
+        if (line.laid != null and line.key == key) return &line.laid.?;
+        if (line.failed_key == key) return null;
+        line.laid = layout.status.layoutStatus(pipeline, &line.buffers[0], &line.buffers[1], input, width_px, scale) catch |err| {
+            log.err("the status line couldn't be shaped ({t}): not drawn", .{err});
+            line.laid = null;
+            line.failed_key = key;
+            return null;
+        };
+        line.key = key;
+        line.failed_key = null;
+        return &line.laid.?;
+    }
+
+    fn hashOf(input: layout.status.Input, width_px: u32, scale: f32) u64 {
+        var hasher: std.hash.Wyhash = .init(0);
+        hasher.update(input.left);
+        hasher.update(&.{ 0, @intFromEnum(input.left_paint), @intFromBool(input.left_tail) });
+        hasher.update(input.right);
+        hasher.update(std.mem.asBytes(&width_px));
+        hasher.update(std.mem.asBytes(&scale));
+        return hasher.final();
+    }
+};
+
+const testing = std.testing;
+
+fn composed(sources: Sources) Content {
+    var content: Content = .{};
+    compose(&content, sources);
+    return content;
+}
+
+test "compose: the open line wins and keeps its end in view; the ruler always shows" {
+    var machine: vim.machine.Machine = .{};
+    for (":set bg=dark") |char| _ = machine.feed(.{ .char = char });
+    const content = composed(.{ .machine = &machine, .search = .{ .not_found = .{ .prompt = '/' } }, .pattern = "x", .path = "/home/u/docs/README.md", .home = "/home/u", .position = .{ .percent = 42 } });
+    try testing.expectEqualStrings(":set bg=dark", content.input().left);
+    try testing.expect(content.left_tail);
+    try testing.expectEqual(style.status.text, content.left_paint);
+    try testing.expectEqualStrings("~/docs/README.md  42%", content.input().right);
+}
+
+test "compose: notes newest first, errors painted as Vim's ErrorMsg, the mode message over a search's" {
+    var machine: vim.machine.Machine = .{};
+    var content = composed(.{ .machine = &machine, .search = .{ .not_found = .{ .prompt = '/' } }, .pattern = "zzq" });
+    try testing.expectEqualStrings("E486: Pattern not found: zzq", content.input().left);
+    try testing.expectEqual(style.status.error_text, content.left_paint);
+    try testing.expectEqualStrings("All", content.input().right); // No path: the daemon's empty document.
+
+    content = composed(.{ .machine = &machine, .search = .{ .not_found = .{ .prompt = '/' } }, .pattern = "zzq", .command = error.UnknownCommand });
+    try testing.expectEqualStrings("E492: Not an editor command", content.input().left);
+
+    content = composed(.{ .machine = &machine, .search = .{ .not_found = .{ .prompt = '/' } }, .hint = .{ .kind = .empty }, .command = error.UnknownCommand });
+    try testing.expectEqualStrings("no hint targets in view", content.input().left);
+    try testing.expectEqual(style.status.text, content.left_paint);
+
+    machine.mode = .visual_line;
+    content = composed(.{ .machine = &machine, .search = .{ .not_found = .{ .prompt = '/' } }, .pattern = "zzq" });
+    try testing.expectEqualStrings("-- VISUAL LINE --", content.input().left); // The mode replaces the search's message.
+    try testing.expectEqual(style.status.text, content.left_paint);
+    machine.mode = .normal;
+    content = composed(.{ .machine = &machine });
+    try testing.expectEqualStrings("", content.input().left);
+}
+
+test "compose: the right part's path and flags" {
+    var machine: vim.machine.Machine = .{};
+    const flags: Flags = .{ .gone = true, .layout_failed = true };
+    var content = composed(.{ .machine = &machine, .path = "/srv/a.md", .home = "/home/u", .flags = flags, .position = .top });
+    try testing.expectEqualStrings("/srv/a.md [deleted] [layout failed]  Top", content.input().right);
+    // A sibling directory that only starts like the home isn't inside it.
+    content = composed(.{ .machine = &machine, .path = "/home/user2/a.md", .home = "/home/u", .position = .bottom });
+    try testing.expectEqualStrings("/home/user2/a.md  Bot", content.input().right);
+    // The longest path fits.
+    const long: [limits.ipc_path_bytes_max]u8 = @splat('a');
+    content = composed(.{ .machine = &machine, .path = &long, .flags = flags, .position = .{ .percent = 99 } });
+    try testing.expect(std.mem.endsWith(u8, content.input().right, "[layout failed]  99%"));
+}

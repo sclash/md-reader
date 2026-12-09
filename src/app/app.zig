@@ -29,6 +29,8 @@ const layout_search = @import("layout").search;
 const layout_caret = @import("layout").caret;
 const layout_selection = @import("layout").selection;
 const layout_yank = @import("layout").yank;
+const layout_status = @import("layout").status;
+pub const status_mod = @import("status.zig");
 const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
 const hscroll_mod = @import("hscroll.zig");
@@ -68,6 +70,8 @@ pub const Options = struct {
     /// This process is the single instance: serve IPC on its socket (window mode only). Null:
     /// standalone (headless, the cold-start bench, or no socket could be set up).
     instance: ?*const ipc.Instance = null,
+    /// `$HOME`: the status line shows a path inside it from `~`.
+    home: ?[]const u8 = null,
 };
 
 pub const RenderPng = struct {
@@ -281,6 +285,12 @@ const Session = struct {
     clipboard: []u8 = &.{},
     /// The visual selection last put on the primary selection (`publishPrimary`); null: none.
     primary_published: ?Published = null,
+    /// The last command that failed, shown on the status line until the next key (Vim's messages).
+    command_note: ?status_mod.CommandError = null,
+    command_note_keys: u32 = 0,
+    /// The status line (M4 task 5a): what it says, and its row shaped for that.
+    status_content: status_mod.Content = .{},
+    status_line: status_mod.Line = undefined,
 
     const StreamedBuffer = struct {
         slot: incoming.SlotId,
@@ -332,6 +342,8 @@ const Session = struct {
         };
         session.list = try render.DrawList.init(gpa);
         errdefer session.list.deinit(gpa);
+        try session.status_line.init(gpa);
+        errdefer session.status_line.deinit(gpa);
         session.search.init() catch return error.OutOfMemory;
         errdefer session.search.deinit();
         session.clipboard_arena = core.BoundedArena.init(limits.clipboard_bytes_max + 1 + 4096) catch return error.OutOfMemory;
@@ -347,6 +359,7 @@ const Session = struct {
         if (session.watcher_running) session.watcher.stop();
         session.clipboard_arena.deinit();
         session.search.deinit();
+        session.status_line.deinit(session.counting.allocator());
         session.list.deinit(session.counting.allocator());
         session.view.deinit();
         session.text.deinit();
@@ -401,7 +414,8 @@ const Session = struct {
     /// What a `.wake` asks of the window.
     const Wake = struct {
         redraw: bool = false,
-        title: bool = false,
+        /// What the status line says of the document changed (`statusNotes`).
+        status: bool = false,
         /// An OPEN arrived: map the window if it is hidden (the daemon's).
         show: bool = false,
         /// An OPEN or FOCUS asked for focus.
@@ -415,7 +429,7 @@ const Session = struct {
     /// anchoring, then cursor sync), a new file resets it, and the frame or the title may have to
     /// change. `view_height_px`: the window's, for cursor sync.
     fn onWake(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, caret: *caret_mod.Caret, view_height_px: u32) Wake {
-        const notes = session.titleNotes();
+        const notes = session.statusNotes();
         const scroll_before = scroll_64.*;
         var wake: Wake = .{};
         if (session.server_running) {
@@ -432,7 +446,7 @@ const Session = struct {
         }
         if (wake.redraw or wake.cursor) session.followCursor(scroll_64, view_height_px);
         wake.redraw = wake.redraw or scroll_64.* != scroll_before;
-        wake.title = !std.meta.eql(notes, session.titleNotes());
+        wake.status = !std.meta.eql(notes, session.statusNotes());
         return wake;
     }
 
@@ -529,9 +543,39 @@ const Session = struct {
         log.debug("switching to {s}", .{path});
     }
 
-    /// What the title says about the document (until M4's status line).
-    fn titleNotes(session: *const Session) TitleNotes {
+    /// The status line's row for this frame (`app/status.zig`); null: it couldn't be shaped (logged).
+    fn statusRow(session: *Session, state: *const FrameState, home: ?[]const u8) ?*const layout_status.Status {
+        status_mod.compose(&session.status_content, .{
+            .machine = &state.vim,
+            .search = session.search_note,
+            .pattern = session.search.pattern(),
+            .hint = session.hint_note,
+            .command = session.command_note,
+            .path = session.docPath(),
+            .home = home,
+            .flags = .{ .gone = session.gone, .layout_failed = session.view.layout_error != null },
+            .position = status_mod.position(state.scroll_64, state.scroll_max_64),
+        });
+        return session.status_line.update(session.text.pipeline(), &session.status_content, state.size.width_px, state.scale);
+    }
+
+    /// What the status line says about the document: a wake that changes it redraws.
+    fn statusNotes(session: *const Session) StatusNotes {
         return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null, .search = session.search_note, .hint = session.hint_note };
+    }
+
+    /// A failed command is shown until the next key (as a hint's note).
+    fn noteCommand(session: *Session, state: *FrameState) void {
+        if (state.command_error) |err| {
+            log.warn("command line: {t}", .{err});
+            session.command_note = err;
+            session.command_note_keys = state.keys_run;
+            state.status_dirty = true;
+        } else if (session.command_note != null and state.keys_run != session.command_note_keys) {
+            session.command_note = null;
+            state.status_dirty = true;
+        }
+        state.command_error = null;
     }
 
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
@@ -732,7 +776,7 @@ const Session = struct {
     fn setHintNote(session: *Session, state: *FrameState, note: hints_mod.Note) void {
         session.hint_note = note;
         session.hint_note_keys = state.keys_run;
-        state.title_dirty = true;
+        state.status_dirty = true;
     }
 
     /// Does what `action` on `target` means (`hints.decide`) on the layout on screen.
@@ -868,11 +912,11 @@ const Session = struct {
                         .char => .char,
                         .line => .line,
                     });
-                    state.title_dirty = true;
+                    state.status_dirty = true;
                 },
                 .visual_leave => {
                     state.caret.endVisual();
-                    state.title_dirty = true;
+                    state.status_dirty = true;
                 },
                 .swap_ends => {
                     state.caret.swapEnds();
@@ -1332,7 +1376,11 @@ fn runWindow(
         .mode = options.theme_mode,
         .system_scheme = system_scheme,
         .scheme = theme.resolve(options.theme_mode, system_scheme),
+        .status_line = true,
     };
+    // The title names the shown file (for the compositor's window lists); the status line says the rest.
+    var titled_serial = session.open_serial;
+    showTitle(window, session.docPath());
     log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, {d}x{d} px, scale {d}, {t}", .{
         NarrowingFormat{ .narrowing = narrowing }, sdl.videoDriver(),
         gpu.driverName(),
@@ -1360,14 +1408,12 @@ fn runWindow(
         }
         if (mapped and !awaiting_open and state.wantsFrame()) {
             state.tick(core.trace.nowNs(session.io));
-            const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.layoutScale());
             session.syncHScroll(&state);
             session.syncCaret(&state);
-            if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes(), session.search.pattern());
-            state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
+            state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
             const viewport: document_view.Viewport = .{
-                .size = state.size,
+                .size = state.viewSize(),
                 .scale = state.layoutScale(),
                 .scheme = state.scheme,
                 .scroll_64 = state.scroll_64,
@@ -1379,6 +1425,8 @@ fn runWindow(
                 .highlights = session.highlights(&state),
                 .hints = session.hintOverlay(),
                 .scrolls = .{ .entries = state.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
+                // Composed after everything above changed the frame's state, so it says what's drawn.
+                .status = session.statusRow(&state, options.home),
             };
             const frame = session.buildFrame(viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
@@ -1427,16 +1475,16 @@ fn runWindow(
         // Esc in normal mode hid the highlights: the note about them goes too.
         if (!state.search.highlight and state.vim.mode != .search and session.search_note != .none) {
             session.search_note = .none;
-            state.title_dirty = true;
+            state.status_dirty = true;
         }
         if (state.reload_requested) session.requestReload();
         state.reload_requested = false;
         if (state.woken) {
             const scroll_before_64 = state.scroll_64;
-            const woke = session.onWake(&state.scroll_64, &state.hscroll, &state.caret, state.size.height_px);
+            const woke = session.onWake(&state.scroll_64, &state.hscroll, &state.caret, state.viewSize().height_px);
             state.scrollShifted(state.scroll_64 - scroll_before_64);
             if (woke.redraw) state.dirty = true;
-            if (woke.title) state.title_dirty = true;
+            if (woke.status) state.status_dirty = true;
             if (woke.show and !mapped) {
                 window.show();
                 awaiting_open = true;
@@ -1446,10 +1494,14 @@ fn runWindow(
             if (woke.raise) window.raise();
         }
         state.woken = false;
-        if (state.command_error) |err| log.warn("command line: {t}", .{err});
-        state.command_error = null;
-        if (state.title_dirty) showTitle(window, &state.vim, session.titleNotes(), session.search.pattern());
-        state.title_dirty = false;
+        session.noteCommand(&state);
+        // The status line is composed with every frame: a change to what it says only asks for one.
+        if (state.status_dirty) state.dirty = true;
+        state.status_dirty = false;
+        if (titled_serial != session.open_serial) {
+            titled_serial = session.open_serial;
+            showTitle(window, session.docPath());
+        }
         if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
             log.debug("now {d}x{d} px, scale {d}, {t}", .{
@@ -1495,39 +1547,16 @@ test fileIsBack {
     try std.testing.expect(!fileIsBack(.{ .from_file = true, .read = false, .epoch = 8, .gone_epoch = 7 }));
 }
 
-const TitleNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note, hint: hints_mod.Note };
+const StatusNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note, hint: hints_mod.Note };
 
-/// The open `:` or `/` line is echoed in the window title ("mdr — :set bg=dar"), and M3's
-/// "deleted" state shown there, until M4 draws a status line. With no line open, the last search's
-/// note ("mdr — /foo [3/17]", `search.Note`); `pattern` is the one it is about.
-fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: TitleNotes, pattern: []const u8) void {
-    var title: [limits.command_line_bytes_max + search_mod.Note.bytes_max + hints_mod.Note.bytes_max + 48]u8 = undefined;
-    const note = if (notes.gone and notes.layout_failed)
-        " (deleted, layout failed)"
-    else if (notes.gone)
-        " (deleted)"
-    else if (notes.layout_failed)
-        " (layout failed)"
+/// "mdr — README.md": the shown file's name (the daemon's empty document: "mdr").
+fn showTitle(window: sdl.Window, path: []const u8) void {
+    var title: [title_default.len + " — ".len + limits.ipc_path_bytes_max + 1]u8 = undefined;
+    const name = std.fs.path.basename(path);
+    const shown = if (name.len == 0)
+        std.mem.printSentinel(&title, "{s}", .{title_default}, 0) catch unreachable // Sized for the longest name.
     else
-        "";
-    var search_buffer: [search_mod.Note.bytes_max]u8 = undefined;
-    var search_out: std.Io.Writer = .fixed(&search_buffer);
-    notes.search.write(pattern, &search_out) catch unreachable; // `Note.bytes_max` holds the longest (tested).
-    var hint_buffer: [hints_mod.Note.bytes_max]u8 = undefined;
-    var hint_out: std.Io.Writer = .fixed(&hint_buffer);
-    notes.hint.write(&hint_out) catch unreachable; // `Note.bytes_max` holds the longest (tested).
-    // A hint's note is newer than the search's (it lasts until the next key).
-    const searched = if (hint_out.buffered().len > 0) hint_out.buffered() else search_out.buffered();
-    const shown = if (machine.linePrompt()) |prompt|
-        std.mem.printSentinel(&title, "{s}{s} — {c}{s}", .{ title_default, note, prompt, machine.lineText() }, 0) catch unreachable // Sized for the longest line.
-    else if (searched.len > 0)
-        std.mem.printSentinel(&title, "{s}{s} — {s}", .{ title_default, note, searched }, 0) catch unreachable
-    else if (machine.mode == .hscroll)
-        std.mem.printSentinel(&title, "{s}{s} — -- H-SCROLL -- h l 0 $, Esc leaves", .{ title_default, note }, 0) catch unreachable
-    else if (machine.mode == .visual_char or machine.mode == .visual_line) // Vim's mode messages.
-        std.mem.printSentinel(&title, "{s}{s} — -- VISUAL{s} --", .{ title_default, note, if (machine.mode == .visual_line) " LINE" else "" }, 0) catch unreachable
-    else
-        std.mem.printSentinel(&title, "{s}{s}", .{ title_default, note }, 0) catch unreachable;
+        std.mem.printSentinel(&title, "{s} — {s}", .{ title_default, name }, 0) catch unreachable;
     window.setTitle(shown);
 }
 
@@ -1669,6 +1698,7 @@ test {
     _ = @import("ipc.zig");
     _ = @import("incoming.zig");
     _ = @import("cursor_sync.zig");
+    _ = @import("status.zig");
     _ = edit_trace;
     _ = watcher_mod;
     _ = document_view;

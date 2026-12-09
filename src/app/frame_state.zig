@@ -9,6 +9,7 @@ const std = @import("std");
 const limits = @import("limits");
 const platform = @import("platform");
 const style = @import("style");
+const layout = @import("layout");
 const vim = @import("vim");
 const navigate = @import("navigate.zig");
 const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
@@ -21,8 +22,12 @@ const assert = std.debug.assert;
 
 pub const FrameState = struct {
     window: sdl.Window,
+    /// The window's size; the document gets `viewSize()`, what the chrome leaves.
     size: sdl.SizePx,
     scale: f32,
+    /// The status line takes a row at the window's bottom (M4 task 5a; headless renders and
+    /// tests have none).
+    status_line: bool = false,
     mode: theme.Mode,
     /// What the desktop last reported (null: unknown). Kept while the mode is pinned, so
     /// `:set bg=system` resolves without asking SDL (this file makes no SDL calls).
@@ -74,7 +79,7 @@ pub const FrameState = struct {
     /// as Vim's messages do.
     keys_run: u32 = 0,
     /// The window title must show the command line again (the app sets it, then clears this).
-    title_dirty: bool = false,
+    status_dirty: bool = false,
     /// The last command that failed to parse (the app logs it, then clears this).
     command_error: ?CommandError = null,
     /// `:e` was entered: the app asks the scheduler to read the file again, then clears this.
@@ -193,6 +198,17 @@ pub const FrameState = struct {
     pub const scroll_line_css_px = 24;
 
     /// A frame is drawn only when something changed, and never into an empty (minimised) window.
+    /// The status line's height at the window's scale (not zoomed: it's chrome), or 0.
+    pub fn chromeHeightPx(state: *const FrameState) u32 {
+        if (!state.status_line) return 0;
+        return @intCast(layout.status.heightPx(state.scale));
+    }
+
+    /// The document's area: the window minus the chrome (empty in a window shorter than it).
+    pub fn viewSize(state: *const FrameState) sdl.SizePx {
+        return .{ .width_px = state.size.width_px, .height_px = state.size.height_px -| state.chromeHeightPx() };
+    }
+
     pub fn wantsFrame(state: FrameState) bool {
         return (state.dirty or state.animating()) and !state.quit and !state.size.isEmpty();
     }
@@ -311,7 +327,7 @@ pub const FrameState = struct {
     fn run(state: *FrameState, command: vim.machine.Command) void {
         const line_64 = state.lineHeight64();
         // No window is taller than the largest render; `@min` narrows to u15 here, so widen first.
-        const height_64 = @as(i32, @min(state.size.height_px, limits.render_png_height_px_max)) * 64;
+        const height_64 = @as(i32, @min(state.viewSize().height_px, limits.render_png_height_px_max)) * 64;
         const page_64 = @max(height_64 - 2 * line_64, line_64); // Vim: a screen minus two lines.
         switch (command) {
             .scroll_lines => |lines| state.scrollBy(lines *| line_64),
@@ -328,28 +344,28 @@ pub const FrameState = struct {
             .clear_highlights => if (state.search.highlight) {
                 state.search.highlight = false;
                 state.dirty = true;
-                state.title_dirty = true;
+                state.status_dirty = true;
             },
             .search_open => |direction| {
                 state.search.typing_direction = direction;
                 // An animation lands on its target first: Esc comes back to where the view settles.
                 if (state.smooth.active) state.scrollTo(state.smooth.finish());
                 state.search.origin_64 = state.scroll_64;
-                state.title_dirty = true;
+                state.status_dirty = true;
             },
             .search_update => {
                 state.search_request = .typed;
-                state.title_dirty = true;
+                state.status_dirty = true;
             },
             .search_commit => state.commitSearch(),
             .search_cancel => {
                 state.jumpTo(state.search.origin_64);
                 state.search_request = .cancel;
                 state.dirty = true;
-                state.title_dirty = true;
+                state.status_dirty = true;
             },
             .search_next => |steps| {
-                state.title_dirty = true;
+                state.status_dirty = true;
                 if (state.search.last_len == 0) {
                     state.command_error = error.NoPreviousPattern;
                     return;
@@ -359,14 +375,14 @@ pub const FrameState = struct {
             },
             .percent => |percent| state.jumpTo(@intCast(@divTrunc(@as(i64, state.scroll_max_64) * percent, 100))),
             .theme_cycle => state.setMode(nextMode(state.mode)),
-            .command_line_open, .command_line_update, .command_line_cancel => state.title_dirty = true,
+            .command_line_open, .command_line_update, .command_line_cancel => state.status_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
             .ex_error => |err| {
-                state.title_dirty = true;
+                state.status_dirty = true;
                 state.command_error = err;
             },
             .ex => |ex| {
-                state.title_dirty = true;
+                state.status_dirty = true;
                 switch (ex) {
                     .none => {},
                     .set => |option| switch (option) {
@@ -402,7 +418,7 @@ pub const FrameState = struct {
             .hscroll_leave => {
                 state.hscroll.leave();
                 state.dirty = true; // Its thumb goes if it is back at its start.
-                state.title_dirty = true;
+                state.status_dirty = true;
             },
             else => {}, // M4 tasks 2–7.
         }
@@ -411,7 +427,7 @@ pub const FrameState = struct {
     /// Enter on the `/` line: the typed pattern becomes the last one (an empty line repeats the
     /// last, as Vim's `/<CR>`), in the line's direction.
     fn commitSearch(state: *FrameState) void {
-        state.title_dirty = true;
+        state.status_dirty = true;
         const typed = state.vim.lineText();
         if (typed.len == 0) {
             if (state.search.last_len == 0) {
@@ -699,7 +715,7 @@ test ":set bg=dark Enter switches the theme; the keys typed don't scroll" {
     typeLine(&state, ":set bg=dark");
     try testing.expectEqualStrings("set bg=dark", state.vim.lineText());
     try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // `k`, `g` were text, not motions.
-    try testing.expect(state.title_dirty);
+    try testing.expect(state.status_dirty);
     try testing.expectEqual(theme.Scheme.light, state.scheme); // Nothing runs before Enter.
     press(&state, sdl.keycode.enter, false);
     try testing.expect(state.vim.linePrompt() == null);
@@ -792,9 +808,9 @@ test "<Space>t cycles system → dark → light → system; another key cancels 
 test "a modifier key alone leaves the command line and the title alone" {
     var state = stateTest();
     typeChar(&state, ':');
-    state.title_dirty = false;
+    state.status_dirty = false;
     state.apply(.{ .key_press = .{ .window = window_test, .keycode = 0x4000_00e1, .char = 0x4000_00e1, .shift = true, .repeat = false } }); // SDLK_LSHIFT
-    try testing.expect(!state.title_dirty);
+    try testing.expect(!state.status_dirty);
     try testing.expect(state.vim.linePrompt() != null);
 }
 
@@ -1027,7 +1043,7 @@ test "`/` echoes in the title like `:`; a known command without an executor yet 
     typeLine(&state, "/abc");
     try testing.expectEqual(@as(?u8, '/'), state.vim.linePrompt());
     try testing.expectEqualStrings("abc", state.vim.lineText());
-    try testing.expect(state.title_dirty);
+    try testing.expect(state.status_dirty);
     press(&state, sdl.keycode.escape, false);
     try testing.expect(state.vim.linePrompt() == null);
     typeLine(&state, ":tabnew");
@@ -1142,5 +1158,5 @@ test "h-scroll mode: l h move 40 css px, $ glides to the end, j does nothing, Es
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
     try testing.expectEqual(@as(?u32, null), state.hscroll.focusedClip());
     try testing.expectEqual(@as(u32, 1), state.hscroll.len); // Still scrolled: its thumb stays.
-    try testing.expect(state.title_dirty);
+    try testing.expect(state.status_dirty);
 }

@@ -101,6 +101,9 @@ pub const Viewport = struct {
     /// Wide tables and code scrolled sideways, and their thumbs (M4 task 3b): the app's
     /// `hscroll.HScroll` entries.
     scrolls: render.block_draw.Scrolls = .{},
+    /// The status line (M4 task 5a), drawn last below the document's area (`size`); null: none
+    /// (headless renders, prefetch passes).
+    status: ?*const layout.status.Status = null,
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
@@ -496,6 +499,7 @@ pub const DocumentView = struct {
         var shifted = viewport;
         shifted.highlights = .{}; // Glyphs only: nothing of this pass is drawn.
         shifted.hints = .{};
+        shifted.status = null;
         shifted.size.height_px = @max(viewport.size.height_px / 2, 1);
         const height_64: i32 = @intCast(@as(u64, viewport.size.height_px) * 64);
         const band_64: i32 = @intCast(@as(u64, shifted.size.height_px) * 64);
@@ -544,6 +548,14 @@ pub const DocumentView = struct {
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;
         };
+        // Last, opaque: the status row covers whatever of the page reaches under it.
+        if (viewport.status) |status| {
+            shortfall.glyphs_skipped += render.status_draw.draw(target, status, @intCast(viewport.size.height_px), &colors) catch blk: {
+                shortfall.segments_full = list.segments_dropped > 0;
+                shortfall.instances_full = !shortfall.segments_full;
+                break :blk 0;
+            };
+        }
     }
 
     fn takeDirty(view: *DocumentView, system: *TextSystem, which: text.glyph_cache.Page) gpu.Page {

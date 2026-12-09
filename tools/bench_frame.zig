@@ -23,6 +23,11 @@ const Gpu = platform.gpu.Gpu;
 const assert = std.debug.assert;
 
 const viewport_size: platform.sdl.SizePx = .{ .width_px = 3840, .height_px = 2160 };
+
+/// The document's area: the screen above the status line.
+fn documentSize(scale: f32) platform.sdl.SizePx {
+    return .{ .width_px = viewport_size.width_px, .height_px = viewport_size.height_px - @as(u32, @intCast(layout.status.heightPx(scale))) };
+}
 /// 1×: the most glyphs on screen; 2×: what a 4K display usually runs at.
 const scales = [_]f32{ 1, 2 };
 const frames_per_pass = 240;
@@ -150,6 +155,11 @@ const Scene = struct {
     scroll_max_px: i32,
     /// Search matches painted on every frame (M4 task 2b); none by default.
     highlights: render.block_draw.Highlights = .{},
+    /// The status line every window frame draws (M4 task 5a), composed and updated per frame as
+    /// the app does: its position changes as the view scrolls, so it is shaped again.
+    status_line: app.status_mod.Line = undefined,
+    status_content: app.status_mod.Content = .{},
+    machine: app.status_mod.Machine = .{},
 
     fn init(scene: *Scene, io: std.Io, source: []const u8, scale: f32) !void {
         scene.* = .{ .counting = .init(std.heap.page_allocator), .scale = scale, .system = undefined, .view = undefined, .list = undefined, .scroll_max_px = 0 };
@@ -159,11 +169,14 @@ const Scene = struct {
         errdefer scene.view.deinit();
         scene.list = try .init(scene.counting.allocator());
         errdefer scene.list.deinit(scene.counting.allocator());
+        try scene.status_line.init(scene.counting.allocator());
+        errdefer scene.status_line.deinit(scene.counting.allocator());
         const height_px = try scene.view.ensureLayout(&scene.system, viewport_size.width_px, scale);
-        scene.scroll_max_px = @max(@as(i32, @intCast(height_px)) - @as(i32, @intCast(viewport_size.height_px)), 0);
+        scene.scroll_max_px = @max(@as(i32, @intCast(height_px)) - @as(i32, @intCast(documentSize(scale).height_px)), 0);
     }
 
     fn deinit(scene: *Scene) void {
+        scene.status_line.deinit(scene.counting.allocator());
         scene.list.deinit(scene.counting.allocator());
         scene.view.deinit();
         scene.system.deinit();
@@ -181,8 +194,16 @@ const Scene = struct {
     /// app's `Session.sendMisses` does.
     fn buildWith(scene: *Scene, io: std.Io, scroll_px: i32, capped: bool, workers: ?*Workers) struct { platform.gpu.Frame, document_view.Shortfall } {
         var shortfall: document_view.Shortfall = .{};
+        app.status_mod.compose(&scene.status_content, .{
+            .machine = &scene.machine,
+            .path = "~/src/nixpkgs/README.md",
+            .position = app.status_mod.position(scroll_px * 64, scene.scroll_max_px * 64),
+        });
+        const status = scene.status_line.update(scene.system.pipeline(), &scene.status_content, viewport_size.width_px, scene.scale) orelse
+            @panic("bench: the status line couldn't be shaped");
         const frame = scene.view.buildFrame(&scene.system, &scene.list, .{
-            .size = viewport_size,
+            .size = documentSize(scene.scale),
+            .status = status,
             .scale = scene.scale,
             .scheme = .light,
             .scroll_64 = scroll_px * 64,
@@ -315,7 +336,7 @@ fn scrollPaced(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gp
         incomplete += @intFromBool(shortfall.glyphs_deferred + shortfall.glyphs_waiting > 0);
         if (prefetching) {
             const viewport: document_view.Viewport = .{
-                .size = viewport_size,
+                .size = documentSize(scene.scale),
                 .scale = scene.scale,
                 .scheme = .light,
                 .scroll_64 = scroll_px * 64,
@@ -323,7 +344,7 @@ fn scrollPaced(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gp
             };
             const at: app.prefetch_mod.Prefetch.Frame = .{
                 .scroll_64 = viewport.scroll_64,
-                .view_height_64 = @intCast(viewport_size.height_px * 64),
+                .view_height_64 = @intCast(documentSize(scene.scale).height_px * 64),
                 .layout_serial = scene.view.layout_serial,
                 .incomplete = shortfall.glyphs_deferred + shortfall.glyphs_waiting > 0,
             };

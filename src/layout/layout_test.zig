@@ -731,3 +731,38 @@ test "visual ranges: charwise is inclusive, linewise takes whole rendered lines,
     var tiny: [4]u8 = undefined;
     try testing.expectError(error.YankTooLarge, yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, world, d, .line), &tiny));
 }
+
+test "status_line: a typed line too wide keeps its end in view; a long path keeps its file name" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const status = layout.status;
+    var left_buffers = try text.lines.Buffers.init(testing.allocator, status.left_bytes_max, 2 * status.left_bytes_max);
+    defer left_buffers.deinit(testing.allocator);
+    var right_buffers = try text.lines.Buffers.init(testing.allocator, status.right_bytes_max, 2 * status.right_bytes_max);
+    defer right_buffers.deinit(testing.allocator);
+    const long_line: []const u8 = ":" ++ &@as([200]u8, @splat('x'));
+    const long_path = "/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/directory/README.md  42%";
+    for ([_]f32{ 1, 1.25, 2 }) |scale| {
+        const width_px: u32 = @intFromFloat(600 * scale);
+        const row = try status.layoutStatus(f.pipeline(), &left_buffers, &right_buffers, .{ .left = long_line, .left_tail = true, .right = long_path }, width_px, scale);
+        try testing.expectEqual(status.heightPx(scale), row.height_px);
+        // The right part: right-aligned at the padding, clipped to half the row, so its start is cut.
+        const right_line = row.right.paragraph.lines[0];
+        const padding_px: i32 = @intFromFloat(@floor(8 * scale));
+        try testing.expectApproxEqAbs(@as(f64, @floatFromInt(row.width_px - padding_px)), @as(f64, @floatFromInt(row.right.x_64 + right_line.x_64 + right_line.width_64)) / 64, 1);
+        try testing.expect(row.right.x_64 < row.right.clip_min_px * 64);
+        try testing.expect(row.right.clip_min_px >= @divTrunc(row.width_px, 2) - padding_px);
+        // The left part: its end at the clip's end (the cursor stays in view), its start cut.
+        const left_line = row.left.paragraph.lines[0];
+        try testing.expect(row.left.x_64 < row.left.clip_min_px * 64);
+        try testing.expectApproxEqAbs(@as(f64, @floatFromInt(row.left.clip_max_px)), @as(f64, @floatFromInt(row.left.x_64 + left_line.x_64 + left_line.width_64)) / 64, 1);
+        try testing.expect(row.left.clip_max_px < row.right.clip_min_px); // The gap between them.
+        // Without `left_tail` (a note), the start shows and the end is cut.
+        const note = try status.layoutStatus(f.pipeline(), &left_buffers, &right_buffers, .{ .left = long_line, .right = "Top" }, width_px, scale);
+        try testing.expectEqual(note.left.clip_min_px * 64, @divFloor(note.left.x_64, 64) * 64);
+        // The text's line box is centred under the rule on a whole pixel.
+        try testing.expectEqual(@as(i32, 0), @mod(note.text_top_64, 64));
+        try testing.expect(note.text_top_64 >= note.rule_px * 64 and note.text_top_64 + note.left.paragraph.height_64 <= note.height_px * 64);
+    }
+}
