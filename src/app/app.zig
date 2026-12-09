@@ -27,6 +27,7 @@ const search_mod = @import("search.zig");
 /// The layout's search (`Session.layout` is a method: the module needs a name of its own here).
 const layout_search = @import("layout").search;
 const hints_mod = @import("hints.zig");
+const hscroll_mod = @import("hscroll.zig");
 const layout_hints = @import("layout").hints;
 /// Public for `zig build bench` (a paced scroll with prefetch).
 pub const prefetch_mod = @import("prefetch.zig");
@@ -403,7 +404,7 @@ const Session = struct {
     /// then the workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
     /// anchoring, then cursor sync), a new file resets it, and the frame or the title may have to
     /// change. `view_height_px`: the window's, for cursor sync.
-    fn onWake(session: *Session, scroll_64: *i32, view_height_px: u32) Wake {
+    fn onWake(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, view_height_px: u32) Wake {
         const notes = session.titleNotes();
         const scroll_before = scroll_64.*;
         var wake: Wake = .{};
@@ -411,7 +412,7 @@ const Session = struct {
             while (session.server.popRequest()) |request| session.onRequest(&request, &wake);
         }
         if (session.watcher_running) session.watcher.drain(session);
-        wake.redraw = session.drainResults(scroll_64);
+        wake.redraw = session.drainResults(scroll_64, hscroll);
         if (session.workers_running) {
             // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn
             // again (ones that came back undone or found the page full are met again by it); a
@@ -673,7 +674,7 @@ const Session = struct {
                 const count = if (view.laid_width_px == 0) 0 else blk: {
                     const generation = view.shownConst();
                     const top_64 = state.scroll_64 - view.page.padding_64;
-                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(state) };
+                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(state), .scrolls = state.hscroll.entries(), .scroll_targets = action != .yank };
                     break :blk hints.open(action, &generation.document, &generation.doc, in_view, view.layout_serial);
                 };
                 if (count == 0) {
@@ -690,8 +691,9 @@ const Session = struct {
                     session.setHintNote(state, .{});
                 },
                 .chosen => |index| {
-                    state.vim.enter(.normal);
+                    // A wide container enters h-scroll mode from hint mode; the rest go to normal.
                     session.activateHint(state, hints.action, hints.targets[index]);
+                    if (state.vim.mode == .hint) state.vim.enter(.normal);
                 },
             },
             .backspace => if (hints.isOpen()) hints.backspace(),
@@ -737,10 +739,55 @@ const Session = struct {
                 };
                 if (session.copyToClipboard(state, href)) session.setHintNote(state, .withText(.copied, href));
             },
+            .hscroll => |clip| {
+                const max_64 = document.clips[clip].scrollMax64();
+                assert(max_64 > 0); // Only wide containers are targets.
+                state.hscroll.synced(session.view.layout_serial, session.view.laid_scale);
+                const focused = state.hscroll.focus(clip, max_64);
+                if (focused.shed) |shed| log.info("{d} blocks are scrolled sideways (the limit): block {d} snaps back to its start", .{ limits.hscroll_blocks_max, shed });
+                state.vim.enter(.hscroll);
+                state.dirty = true; // Its thumb.
+                session.setHintNote(state, .{});
+            },
             .not_yet => |what| session.setHintNote(state, .{ .kind = switch (what) {
                 .open_link => .not_yet_link,
                 .new_tab => .not_yet_tab,
             } }),
+        }
+    }
+
+    /// After `showNext` swapped a new version in: the old layout is the back generation until the
+    /// follow-up job (launched after this) refills it, so the offsets follow their containers now.
+    fn carryHScroll(session: *Session, hscroll: *hscroll_mod.HScroll, new_file: bool) void {
+        const view = &session.view;
+        if (new_file or view.laid_width_px == 0) {
+            hscroll.reset();
+        } else if (hscroll.len > 0) {
+            const old = view.back();
+            const new = view.shownConst();
+            const carried = hscroll.carry(&old.document, &old.doc, &new.document, &new.doc);
+            if (carried.dropped > 0) log.debug("h-scroll: {d} scrolled blocks had no place in the new version", .{carried.dropped});
+        }
+        if (view.laid_width_px > 0) hscroll.synced(view.layout_serial, view.laid_scale);
+    }
+
+    /// Before a frame: offsets made on another layout (a resize or a zoom laid the same document
+    /// out again) are rescaled and clamped to it; a focused container that went (or fits now)
+    /// ends h-scroll mode, and the title says so.
+    fn syncHScroll(session: *Session, state: *FrameState) void {
+        const view = &session.view;
+        const hscroll = &state.hscroll;
+        if (view.laid_width_px > 0 and hscroll.layout_serial != view.layout_serial) {
+            if (hscroll.len > 0) {
+                const ratio = if (hscroll.laid_scale > 0) view.laid_scale / hscroll.laid_scale else 1;
+                _ = hscroll.rescale(&view.shownConst().document, ratio);
+            }
+            hscroll.synced(view.layout_serial, view.laid_scale);
+        }
+        if (hscroll.focus_lost) {
+            hscroll.focus_lost = false;
+            if (state.vim.mode == .hscroll) state.vim.enter(.normal);
+            session.setHintNote(state, .{ .kind = .hscroll_closed });
         }
     }
 
@@ -819,7 +866,8 @@ const Session = struct {
     /// Takes every finished job: shows each new IR (laid out before it is shown, `scroll_64` moved
     /// to follow what was on screen), keeps the last good one when a parse or that layout fails,
     /// and launches the follow-up a request left pending. Returns whether a new IR is shown.
-    fn drainResults(session: *Session, scroll_64: *i32) bool {
+    /// `hscroll` follows its containers into each new layout (a new file drops them).
+    fn drainResults(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll) bool {
         var swapped = false;
         while (session.workers.popResult()) |popped| {
             var result = popped;
@@ -849,6 +897,7 @@ const Session = struct {
                 // A new file starts at its top; a new version keeps what was on screen.
                 if (session.view.showNext(&session.text, if (new_file) 0 else scroll_64.*)) |scroll| {
                     scroll_64.* = scroll;
+                    session.carryHScroll(hscroll, new_file);
                     session.shown_serial = session.job_serial;
                     swapped = true;
                     result.stamp.swapped_ns = core.trace.nowNs(session.io);
@@ -1139,6 +1188,7 @@ fn runWindow(
             state.tick(core.trace.nowNs(session.io));
             const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.layoutScale());
+            session.syncHScroll(&state);
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes(), session.search.pattern());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
             const viewport: document_view.Viewport = .{
@@ -1153,6 +1203,7 @@ fn runWindow(
                 },
                 .highlights = session.highlights(&state),
                 .hints = session.hintOverlay(),
+                .scrolls = .{ .entries = state.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
             };
             const frame = session.buildFrame(viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
@@ -1184,7 +1235,7 @@ fn runWindow(
         const before = state;
         if (catching_up) {
             catching_up = false;
-        } else if (state.smooth.active and mapped) {
+        } else if (state.animating() and mapped) {
             // Animating: the next frame one refresh from now (a mailbox swapchain doesn't wait for
             // vsync), or sooner if a key arrives.
             if (sdl.waitEventTimeout(refresh_period_ms)) |event| state.apply(event);
@@ -1205,7 +1256,7 @@ fn runWindow(
         state.reload_requested = false;
         if (state.woken) {
             const scroll_before_64 = state.scroll_64;
-            const woke = session.onWake(&state.scroll_64, state.size.height_px);
+            const woke = session.onWake(&state.scroll_64, &state.hscroll, state.size.height_px);
             state.scrollShifted(state.scroll_64 - scroll_before_64);
             if (woke.redraw) state.dirty = true;
             if (woke.title) state.title_dirty = true;
@@ -1294,6 +1345,8 @@ fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: Tit
         std.mem.printSentinel(&title, "{s}{s} — {c}{s}", .{ title_default, note, prompt, machine.lineText() }, 0) catch unreachable // Sized for the longest line.
     else if (searched.len > 0)
         std.mem.printSentinel(&title, "{s}{s} — {s}", .{ title_default, note, searched }, 0) catch unreachable
+    else if (machine.mode == .hscroll)
+        std.mem.printSentinel(&title, "{s}{s} — -- H-SCROLL -- h l 0 $, Esc leaves", .{ title_default, note }, 0) catch unreachable
     else
         std.mem.printSentinel(&title, "{s}{s}", .{ title_default, note }, 0) catch unreachable;
     window.setTitle(shown);
@@ -1427,6 +1480,7 @@ test {
     _ = navigate;
     _ = search_mod;
     _ = @import("smooth_scroll.zig");
+    _ = @import("hscroll.zig");
     _ = @import("frame_state.zig");
     _ = @import("scroll_anchor.zig");
     _ = @import("scheduler.zig");

@@ -12,6 +12,7 @@ const style = @import("style");
 const vim = @import("vim");
 const navigate = @import("navigate.zig");
 const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
+const hscroll_mod = @import("hscroll.zig");
 
 const sdl = platform.sdl;
 const theme = style.theme;
@@ -44,6 +45,9 @@ pub const FrameState = struct {
     smooth: SmoothScroll = .{},
     /// 0 turns smooth scrolling off (DESIGN §17: configurable).
     smooth_scroll_ns: u64 = 120 * std.time.ns_per_ms,
+    /// Wide tables and code scrolled sideways, and the one h-scroll mode moves (M4 task 3b). The
+    /// app focuses it from a hint and carries it across layouts (`Session.syncHScroll`).
+    hscroll: hscroll_mod.HScroll = .{},
     /// `{ } [[ ]]` wait for the app, which resolves them against the shown layout (`navigate`).
     navigate_request: ?navigate.Request = null,
     /// `/ ? n N`: the last pattern and the highlights' state (DESIGN §9, ADR-052).
@@ -141,7 +145,13 @@ pub const FrameState = struct {
 
     /// A frame is drawn only when something changed, and never into an empty (minimised) window.
     pub fn wantsFrame(state: FrameState) bool {
-        return (state.dirty or state.smooth.active) and !state.quit and !state.size.isEmpty();
+        return (state.dirty or state.animating()) and !state.quit and !state.size.isEmpty();
+    }
+
+    /// A smooth scroll is moving (the page's or an h-scroll's `0`/`$`): the loop draws the next
+    /// frame one refresh from now instead of blocking for an event.
+    pub fn animating(state: FrameState) bool {
+        return state.smooth.active or state.hscroll.smooth.active;
     }
 
     /// The scale the document is laid out and drawn at: the display's, zoomed, within what the
@@ -151,8 +161,9 @@ pub const FrameState = struct {
         return std.math.clamp(state.scale * state.zoom, limits.display_scale_min, limits.display_scale_max);
     }
 
-    /// Advances the smooth scroll to `now_ns` (the frame loop calls it before drawing).
+    /// Advances the smooth scrolls to `now_ns` (the frame loop calls it before drawing).
     pub fn tick(state: *FrameState, now_ns: u64) void {
+        if (state.hscroll.tick(now_ns, state.smooth_scroll_ns)) state.dirty = true;
         if (!state.smooth.active) return;
         const at_64 = state.smooth.position(now_ns, state.smooth_scroll_ns);
         state.scroll_64 = std.math.clamp(at_64, 0, state.scroll_max_64);
@@ -323,6 +334,19 @@ pub const FrameState = struct {
             .hint_backspace => state.pushHint(.backspace),
             .hint_cancel => state.pushHint(.cancel),
             .caret_enter => state.vim.enter(.normal),
+            .hscroll => |direction| {
+                const step_64 = 64 * @as(i32, @intFromFloat(@round(hscroll_mod.step_css_px * state.layoutScale())));
+                if (state.hscroll.stepBy(direction *| step_64)) state.dirty = true;
+            },
+            .hscroll_start, .hscroll_end => {
+                const end: @TypeOf(state.hscroll).End = if (command == .hscroll_start) .start else .end;
+                if (state.hscroll.glideTo(end, state.smooth_scroll_ns)) state.dirty = true;
+            },
+            .hscroll_leave => {
+                state.hscroll.leave();
+                state.dirty = true; // Its thumb goes if it is back at its start.
+                state.title_dirty = true;
+            },
             else => {}, // M4 tasks 2–7.
         }
     }
@@ -1014,4 +1038,36 @@ test "search: `/` typed mid-animation lands the animation on its target, which E
     try testing.expectEqual(target_64, state.search.origin_64);
     press(&state, sdl.keycode.escape, false);
     try testing.expectEqual(target_64, state.scroll_64);
+}
+
+test "h-scroll mode: l h move 40 css px, $ glides to the end, j does nothing, Esc leaves with the offset kept" {
+    var state = stateTest();
+    state.scale = 1.25;
+    // What the app does when a hint picks a wide container (clip 3, 200 px of range).
+    typeChar(&state, 'f');
+    state.hint_events_len = 0;
+    _ = state.hscroll.focus(3, 200 * 64);
+    state.vim.enter(.hscroll);
+    state.dirty = false;
+    typeChar(&state, 'l');
+    try testing.expectEqual(@as(i32, 50 * 64), state.hscroll.entries()[0].offset_64); // 40 css px at 1.25×
+    try testing.expect(state.wantsFrame());
+    typeChar(&state, 'h');
+    typeChar(&state, 'h'); // At the start already: no frame.
+    state.dirty = false;
+    typeChar(&state, 'h');
+    try testing.expect(!state.wantsFrame());
+    typeChar(&state, '$');
+    try testing.expect(state.wantsFrame()); // Animating.
+    const ms = std.time.ns_per_ms;
+    state.tick(1_000 * ms);
+    state.tick(1_000 * ms + state.smooth_scroll_ns);
+    try testing.expectEqual(@as(i32, 200 * 64), state.hscroll.entries()[0].offset_64);
+    typeChar(&state, 'j'); // Not an h-scroll key: the page stays.
+    try testing.expectEqual(@as(i32, 0), state.scroll_64);
+    press(&state, sdl.keycode.escape, false);
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+    try testing.expectEqual(@as(?u32, null), state.hscroll.focusedClip());
+    try testing.expectEqual(@as(u32, 1), state.hscroll.len); // Still scrolled: its thumb stays.
+    try testing.expect(state.title_dirty);
 }

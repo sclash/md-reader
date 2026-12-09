@@ -9,10 +9,13 @@
 //! (Skia's hairline), and a task checkbox is painted as Chrome's native theme paints it (M2 task
 //! 5c, `drawCheckbox`). A code block's text is drawn inside its clip (`snapClip`, a draw segment);
 //! an alert's octicon from the mask atlas (`drawIcon`). Search matches (`Highlights`) are painted
-//! under their text, in the text's clip, and their glyphs recoloured (M4 task 2b).
+//! under their text, in the text's clip, and their glyphs recoloured (M4 task 2b). A scroll
+//! container scrolled sideways (`Scrolls`, M4 task 3b) draws its clipped rects and text moved left
+//! by its offset, and an overlay thumb over its bottom edge (`drawThumb`).
 const std = @import("std");
 const text = @import("text");
 const layout = @import("layout");
+const style = @import("style");
 const draw_list = @import("draw_list.zig");
 const text_draw = @import("text_draw.zig");
 
@@ -31,6 +34,13 @@ pub const Highlights = struct {
     match: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
     current_fill: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
     text: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+};
+
+/// The scroll containers scrolled sideways, or focused by h-scroll mode (DESIGN §9, §17): each
+/// draws its content moved by its offset and the overlay thumb in `thumb`.
+pub const Scrolls = struct {
+    entries: []const layout.document.ClipScroll = &.{},
+    thumb: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
 };
 
 /// A disabled task checkbox as Chrome paints it (`ThemePainterDefault::ApplyZoomToRect`, then
@@ -155,9 +165,9 @@ fn drawMatches(target: text_draw.Target, paragraph: text.lines.Paragraph, matche
 }
 
 /// Draws the blocks of `document` that meet the target, with the document's content box at
-/// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up).
-/// Returns how many glyphs a full atlas page left out.
-pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights) Error!u32 {
+/// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up),
+/// each scroll container's content moved left by its offset in `scrolls`. Returns how many glyphs a full atlas page left out.
+pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights, scrolls: Scrolls) Error!u32 {
     assert(target.epoch >= 1);
     // Glyphs (emoji, descenders) can spill a little past their block: a block is drawn if its box
     // is within a margin of the target, and the text pass culls line by line.
@@ -171,6 +181,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
         if (top_64 >= bottom_64) break;
         // A table's rects are clipped to its box: one draw segment for the run of them.
         var rect_clip: u32 = layout.document.Text.no_clip;
+        var rect_dx_64: i32 = 0;
         var clip_x0: i32 = std.math.minInt(i32);
         var clip_x1: i32 = std.math.maxInt(i32);
         for (document.rects[laid.from.rects..laid.to.rects]) |rect| {
@@ -181,11 +192,12 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 clip_x0 = if (clip) |c| c.x_px else std.math.minInt(i32);
                 clip_x1 = if (clip) |c| c.x_px + c.width_px else std.math.maxInt(i32);
                 rect_clip = rect.clip;
+                rect_dx_64 = layout.document.ClipScroll.offsetOf(scrolls.entries, rect.clip);
             }
-            const x0 = roundDiv64(origin_x_64 + rect.x_64);
+            const x0 = roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64);
             const y_64 = top_64 + rect.y_64 + snapOf(top_64, rect);
             const y0 = roundDiv64(y_64);
-            const x1 = roundDiv64(origin_x_64 + rect.x_64 + rect.width_64);
+            const x1 = roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64 + rect.width_64);
             const y1 = roundDiv64(y_64 + rect.height_64);
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
@@ -235,10 +247,39 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             }
             const paragraph = document.paragraph(@intCast(text_index));
             const matches = layout.search.ofTexts(highlights.matches, @intCast(text_index), @intCast(text_index + 1));
-            try drawMatches(text_target, paragraph, matches, origin_x_64 + t.x_64, top_64 + t.y_64, highlights);
-            skipped += try text_draw.drawParagraph(text_target, paragraph, origin_x_64 + t.x_64, top_64 + t.y_64, colors, .{ .matches = matches, .color = highlights.text });
+            const x_64 = origin_x_64 - layout.document.ClipScroll.offsetOf(scrolls.entries, t.clip) + t.x_64;
+            try drawMatches(text_target, paragraph, matches, x_64, top_64 + t.y_64, highlights);
+            skipped += try text_draw.drawParagraph(text_target, paragraph, x_64, top_64 + t.y_64, colors, .{ .matches = matches, .color = highlights.text });
             if (clipped) try target.list.setClip(null);
+        }
+        for (scrolls.entries) |scroll| {
+            if (scroll.clip < laid.from.clips or scroll.clip >= laid.to.clips) continue;
+            try drawThumb(target, document.clips[scroll.clip], scroll.offset_64, document.scale, origin_x_64, top_64, scrolls.thumb);
         }
     }
     return skipped;
+}
+
+/// The overlay thumb of a scroll container scrolled sideways or focused (DESIGN §17: macOS's
+/// overlay scroller, `style.scrollbar`): inside its box's bottom and side edges, fully rounded, never layout space. Its length is the box's share of the scroll width
+/// (at least twice its thickness); its place, the offset's share of the scroll range. Snapped to
+/// pixels as a box is.
+fn drawThumb(target: text_draw.Target, clip: layout.document.Clip, offset_64: i32, scale: f32, origin_x_64: i32, top_64: i32, color: draw_list.Rgba8) Error!void {
+    const max_64 = clip.scrollMax64();
+    assert(offset_64 >= 0 and offset_64 <= max_64);
+    const thick_64: i32 = @intFromFloat(@round(style.scrollbar.thickness_css_px * scale * 64));
+    const margin_64: i32 = @intFromFloat(@round(style.scrollbar.margin_css_px * scale * 64));
+    const track_64 = clip.width_64 - 2 * margin_64;
+    if (track_64 <= 2 * thick_64 or clip.height_64 <= thick_64 + 2 * margin_64) return; // No room: no thumb.
+    const share_64: i32 = @intCast(@divTrunc(@as(i64, track_64) * clip.width_64, clip.scroll_width_64));
+    const length_64 = std.math.clamp(share_64, 2 * thick_64, track_64);
+    const travel_64: i64 = track_64 - length_64;
+    const along_64: i32 = if (max_64 == 0) 0 else @intCast(@divTrunc(travel_64 * offset_64, max_64));
+    const x0 = roundDiv64(origin_x_64 + clip.x_64 + margin_64 + along_64);
+    const x1 = roundDiv64(origin_x_64 + clip.x_64 + margin_64 + along_64 + length_64);
+    const y1 = roundDiv64(top_64 + clip.y_64 + clip.height_64 - margin_64);
+    const y0 = y1 - roundDiv64(thick_64);
+    if (y1 <= 0 or y0 >= target.viewport_height_px or x1 <= x0) return;
+    const height_px: f32 = @floatFromInt(y1 - y0);
+    try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), height_px, color, .{ .radius_px = height_px / 2 });
 }

@@ -128,6 +128,8 @@ pub const Effect = union(enum) {
     /// Copy GitHub's href of a footnote reference (`#user-content-fn-LABEL`) or a back-link's
     /// target (`#user-content-fnref-LABEL`, `-N` from the second reference on).
     copy_footnote_href: struct { footnote: u32, back: bool, number: u32 },
+    /// Enter h-scroll mode on this scroll container (`Document.clips`, task 3b).
+    hscroll: u32,
     /// Not until a later task: opening links (task 6) or tabs (task 5).
     not_yet: NotYet,
 };
@@ -138,6 +140,8 @@ pub const NotYet = enum { open_link, new_tab };
 pub fn decide(action: Action, target: Target, doc: *const ir.Doc) Effect {
     return switch (target.kind) {
         .code => .{ .copy_code = target.text },
+        // `yf` labels no container (`View.scroll_targets`); `F` scrolls it as `f` does.
+        .scroll => .{ .hscroll = target.index },
         .footnote_ref => switch (action) {
             .yank => .{ .copy_footnote_href = .{ .footnote = footnoteOfRun(doc, target.index), .back = false, .number = 0 } },
             .activate, .new_tab => .{ .jump_footnote = footnoteOfRun(doc, target.index) },
@@ -192,7 +196,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed, hscroll_closed };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -241,6 +245,7 @@ pub const Note = struct {
             .too_large => try out.print("not yanked: {d} bytes is over the clipboard limit", .{note.count}),
             .clipboard_failed => try out.writeAll("not yanked: the clipboard refused it"),
             .changed => try out.writeAll("hints closed: the layout changed"),
+            .hscroll_closed => try out.writeAll("h-scroll closed: its block changed or fits now"),
         }
     }
 };

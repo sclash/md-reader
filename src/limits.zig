@@ -36,6 +36,11 @@ pub const hint_targets_max: u32 = 1024;
 /// Bytes one yank puts on the clipboard (a code block, a link; task 4's selections): a
 /// document's size, so any code block fits. Reserved, touched only as far as a yank fills it.
 pub const clipboard_bytes_max: u32 = doc_bytes_max;
+/// Scroll containers (wide tables and code) a view keeps scrolled sideways at once (M4 task 3b).
+/// Each is one you entered h-scroll mode on and left scrolled, so a reading session rarely holds
+/// more than a handful. Past it, the oldest one not in h-scroll mode snaps back to its start, with
+/// a log line (the shed policy).
+pub const hscroll_blocks_max: u32 = 64;
 /// `:set zoom=` and `C-+`/`C--` stay within this range (a factor on the display scale).
 pub const zoom_min: f32 = 0.5;
 pub const zoom_max: f32 = 3;

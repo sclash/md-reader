@@ -133,6 +133,30 @@ pub const Clip = struct {
     /// Its content's width, its padding included (Chrome's scrollable overflow): what M4's
     /// horizontal scroll can reach. At least `width_64`.
     scroll_width_64: i32,
+
+    /// How far it scrolls sideways: its scroll width past its box (0: it fits).
+    pub fn scrollMax64(clip: Clip) i32 {
+        assert(clip.scroll_width_64 >= clip.width_64);
+        return clip.scroll_width_64 - clip.width_64;
+    }
+};
+
+/// A scroll container scrolled sideways (M4 task 3b, DESIGN §9): `Document.clips[clip]`'s content
+/// moves left by `offset_64` (0 ≤ offset ≤ `Clip.scrollMax64`). The view owns them; drawing and
+/// hint targets read them.
+pub const ClipScroll = struct {
+    clip: u32,
+    offset_64: i32,
+
+    /// The offset of `clip` in `scrolls` (≤ `limits.hscroll_blocks_max`: a linear scan), 0 if
+    /// it isn't scrolled or is `Text.no_clip`.
+    pub fn offsetOf(scrolls: []const ClipScroll, clip: u32) i32 {
+        if (clip == Text.no_clip) return 0;
+        for (scrolls) |scroll| {
+            if (scroll.clip == clip) return scroll.offset_64;
+        }
+        return 0;
+    }
 };
 
 /// One leaf block's lines, placed at (x, y) relative to its top-level block. The ranges index the

@@ -490,3 +490,56 @@ test "hints: the targets in view, in document order, and where their jumps land"
     for (letters.advances_64) |advance_64| try testing.expect(advance_64 >= 2 * 64 and advance_64 < 12 * 64);
     try testing.expect(letters.width64("fj") == letters.advances_64[0] + letters.advances_64[1]);
 }
+
+test "hint targets: a wide table and a wide code block are scroll targets; links scrolled out of a table get none" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    const long = "a_very_long_cell_value_that_keeps_going_and_going_and_going_and_going_and_going";
+    try parsed.init(
+        \\```
+        \\
+    ++ long ++ long ++ "\n" ++
+        \\```
+        \\
+        \\```
+        \\short
+        \\```
+        \\
+        \\| one | two | three |
+        \\|-----|-----|-------|
+        \\| [first](#a) |
+    ++ " " ++ long ++ " | " ++ long ++ " [last](#b) |\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    const hints = layout.hints;
+    var out: [limits.hint_targets_max]hints.Target = undefined;
+    const view: hints.View = .{ .top_64 = 0, .bottom_64 = document.height_64 };
+    // Clips: 0 the wide code, 1 the short code (no scroll target), 2 the table. A container
+    // comes before what it holds; the short code keeps only its copy label.
+    const all = hints.collect(&document, &parsed.doc, view, &out);
+    const kinds = [_]hints.Kind{ .scroll, .code, .code, .scroll, .link, .link };
+    try testing.expectEqual(kinds.len, all.count);
+    for (kinds, out[0..all.count]) |kind, target| try testing.expectEqual(kind, target.kind);
+    try testing.expectEqual(@as(u32, 0), out[0].index);
+    try testing.expectEqual(@as(u32, 2), out[3].index);
+    try testing.expect(!out[0].right and out[0].x_64 == document.clips[0].x_64);
+    const last_x_64 = out[5].x_64;
+    // `yf`: no scroll targets.
+    var yank_view = view;
+    yank_view.scroll_targets = false;
+    try testing.expectEqual(@as(u32, 4), hints.collect(&document, &parsed.doc, yank_view, &out).count);
+    // The table scrolled to its end: "first" is out of its box, "last" moved left by the offset.
+    const table = document.clips[2];
+    var scrolled = view;
+    scrolled.scrolls = &.{.{ .clip = 2, .offset_64 = table.scrollMax64() }};
+    const moved = hints.collect(&document, &parsed.doc, scrolled, &out);
+    try testing.expectEqual(@as(u32, 5), moved.count);
+    try testing.expectEqual(hints.Kind.link, out[4].kind);
+    try testing.expectEqualStrings("#b", parsed.doc.linkHref(out[4].index));
+    try testing.expectEqual(last_x_64 - table.scrollMax64(), out[4].x_64);
+}

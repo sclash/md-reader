@@ -98,6 +98,9 @@ pub const Viewport = struct {
     highlights: render.block_draw.Highlights = .{},
     /// Hint labels to draw over the page (M4 task 3a): slices of the app's `hints.Hints`.
     hints: render.hint_draw.Overlay = .{},
+    /// Wide tables and code scrolled sideways, and their thumbs (M4 task 3b): the app's
+    /// `hscroll.HScroll` entries.
+    scrolls: render.block_draw.Scrolls = .{},
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
@@ -530,7 +533,7 @@ pub const DocumentView = struct {
         const colors = paletteOf(viewport.scheme);
         const origin_y_64 = view.page.padding_64 - viewport.scroll_64;
         const document = &view.shown().document;
-        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights) catch blk: {
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;

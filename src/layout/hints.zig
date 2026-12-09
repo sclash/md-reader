@@ -3,7 +3,10 @@
 //! activation does; this reads the shown layout and the IR it was laid out from.
 //!
 //! Targets (3a): links (`a`), footnote references (`sup a`), footnote back-links (`↩`) and code
-//! blocks (copy). M5 adds `<details>` and images, M8 diagrams, 3b wide tables and code (h-scroll).
+//! blocks (copy). 3b adds scroll containers wider than their box (wide tables and code: h-scroll
+//! mode, labelled at their top-left and kept in the viewport like a code block's copy label); M5
+//! adds `<details>` and images, M8 diagrams. Inside a container scrolled sideways, fragments move
+//! with its offset (`View.scrolls`), and those scrolled out of its box get no label.
 //! A link wrapped over lines is one target at its first visible fragment, as Vimium labels an
 //! element once at its first visible client rect. Labels sit at a fragment's top-left; a code
 //! block's at its top-right, where GitHub's copy button is, kept inside the viewport when the
@@ -30,16 +33,17 @@ const lines = text.lines;
 const Document = document_zig.Document;
 const Info = inline_.Info;
 
-pub const Kind = enum(u8) { link, footnote_ref, backlink, code };
+pub const Kind = enum(u8) { link, footnote_ref, backlink, code, scroll };
 
 pub const Target = struct {
     kind: Kind,
     /// link: the IR link; footnote_ref: its IR run (`RunKind.footnote_ref`); backlink: the
-    /// footnote's index in `footnote_defs`; code: the code block's IR block.
+    /// footnote's index in `footnote_defs`; code: the code block's IR block; scroll: the
+    /// scroll container (`Document.clips`).
     index: u32,
     /// backlink: which reference it goes back to (1-based); else 0.
     number: u32 = 0,
-    /// The text it is in (code: the code's text, what a copy takes).
+    /// The text it is in (code: the code's text, what a copy takes; scroll: `ir.none`).
     text: u32,
     /// The label's corner, from the document's content box (y from its top, x from its left):
     /// its top-left, or with `right` its top-right.
@@ -48,8 +52,15 @@ pub const Target = struct {
     right: bool = false,
 };
 
-/// The viewport in the document's content coordinates: [top_64, bottom_64).
-pub const View = struct { top_64: i32, bottom_64: i32 };
+/// The viewport in the document's content coordinates: [top_64, bottom_64), with the scroll
+/// containers scrolled sideways. `scroll_targets`: label the wide ones (`yf` has nothing to yank
+/// from them).
+pub const View = struct {
+    top_64: i32,
+    bottom_64: i32,
+    scrolls: []const document_zig.ClipScroll = &.{},
+    scroll_targets: bool = true,
+};
 
 pub const Collected = struct {
     count: u32,
@@ -68,6 +79,11 @@ pub fn collect(document: *const Document, doc: *const ir.Doc, view: View, out: [
     var index = firstLaidBelow(laid, view.top_64);
     walk: while (index < laid.len and laid[index].top_64 < view.bottom_64) : (index += 1) {
         const block = laid[index];
+        if (view.scroll_targets) {
+            for (block.from.clips..block.to.clips) |clip| {
+                if (!collector.scroll(block, @intCast(clip))) break :walk;
+            }
+        }
         for (document.boxes[block.from.boxes..block.to.boxes]) |box| {
             if (!collector.box(block, box)) break :walk;
         }
@@ -82,6 +98,16 @@ const Collector = struct {
     out: []Target,
     count: u32 = 0,
     complete: bool = true,
+
+    /// Adds a scroll container wider than its box, if it meets the view; false once `out` is full.
+    /// Before its block's boxes: a container comes before what it holds, in document order.
+    fn scroll(c: *Collector, laid: document_zig.Laid, clip: u32) bool {
+        const box_clip = c.document.clips[clip];
+        if (box_clip.scrollMax64() == 0) return true;
+        const top_64 = laid.top_64 + box_clip.y_64;
+        if (top_64 >= c.view.bottom_64 or top_64 + box_clip.height_64 <= c.view.top_64) return true;
+        return c.push(.{ .kind = .scroll, .index = clip, .text = ir.none, .x_64 = box_clip.x_64, .y_64 = @max(top_64, c.view.top_64) });
+    }
 
     /// Adds the targets of one box; false once `out` is full.
     fn box(c: *Collector, laid: document_zig.Laid, b: document_zig.Box) bool {
@@ -98,16 +124,17 @@ const Collector = struct {
             if (fragment.key == ir.none) continue;
             const y_64 = laid.top_64 + fragment.y_64;
             if (y_64 >= c.view.bottom_64 or y_64 + fragment.height_64 <= c.view.top_64) continue;
+            const x_64 = fragment.x_64 - document_zig.ClipScroll.offsetOf(c.view.scrolls, t.clip);
             if (t.clip != document_zig.Text.no_clip) {
                 const clip = c.document.clips[t.clip];
-                if (fragment.x_64 >= clip.x_64 + clip.width_64 or fragment.x_64 + fragment.width_64 <= clip.x_64) continue;
+                if (x_64 >= clip.x_64 + clip.width_64 or x_64 + fragment.width_64 <= clip.x_64) continue;
             }
             // Once per element: a footnote reference's `sup` and `a`, a wrapped link's lines.
             const seen = for (c.out[first_target..c.count]) |earlier| {
                 if (earlier.text == b.text and keyOf(earlier) == fragment.key) break true;
             } else false;
             if (seen) continue;
-            var target: Target = .{ .kind = .link, .index = fragment.key, .text = b.text, .x_64 = fragment.x_64, .y_64 = y_64 };
+            var target: Target = .{ .kind = .link, .index = fragment.key, .text = b.text, .x_64 = x_64, .y_64 = y_64 };
             if (fragment.key & Info.footnote_key_bit != 0) {
                 target.kind = .footnote_ref;
                 target.index = fragment.key & ~Info.footnote_key_bit;
@@ -138,7 +165,7 @@ fn keyOf(target: Target) u32 {
         .link => target.index,
         .footnote_ref => target.index | Info.footnote_key_bit,
         .backlink => target.number | Info.backlink_key_bit,
-        .code => ir.none,
+        .code, .scroll => ir.none,
     };
 }
 

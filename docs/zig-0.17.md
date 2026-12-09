@@ -172,6 +172,9 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `std.posix.munmap(memory) void`. `std.posix.madvise(ptr: [*]align(page_size_min) u8, length,
   advice: u32) MadviseError!void` with `std.posix.MADV.DONTNEED` (plain ints).
   Used by `src/core/bounded_arena.zig`.
+- **[src]** `std.mem.copyForwards(comptime T: type, dest: []T, source: []const T) void` (mem.zig:251):
+  an element loop from the front, so it is safe for an overlapping move to a lower index (removing
+  from a fixed array, `app/hscroll.zig`).
 - **[src]** `std.heap.page_size_min` / `page_size_max` (comptime), `std.heap.pageSize()` (runtime).
 - **[src]** `std.mem.Alignment` is `enum(Log2Int(usize))` with tags `.@"1"` … `.@"64"`:
   `fromByteUnits(n)`, `toByteUnits()`, `forward(address) usize`, `backward(address)`,

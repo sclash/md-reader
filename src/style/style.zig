@@ -4,10 +4,12 @@
 pub const theme = @import("theme.zig");
 pub const metrics = @import("metrics.zig");
 pub const hint = @import("hint.zig");
+pub const scrollbar = @import("scrollbar.zig");
 
 test {
     _ = theme;
     _ = metrics;
     _ = hint;
+    _ = scrollbar;
     _ = @import("pinned_css.zig");
 }
