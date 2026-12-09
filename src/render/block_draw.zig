@@ -34,7 +34,13 @@ pub const Highlights = struct {
     match: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
     current_fill: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
     text: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+    /// Caret mode's cursor (DESIGN §17 `caret_look`: Vim's block, Neovim's `Cursor guifg=bg
+    /// guibg=fg`): its cell filled in the text colour, its glyphs in the canvas colour.
+    caret: ?Caret = null,
 };
+
+/// The cursor on text `text`: its cell (`layout.caret.cell`) and the cluster its glyphs share.
+pub const Caret = struct { text: u32, cell: layout.caret.Cell, cluster: u32 };
 
 /// The scroll containers scrolled sideways, or focused by h-scroll mode (DESIGN §9, §17): each
 /// draws its content moved by its offset and the overlay thumb in `thumb`.
@@ -164,6 +170,16 @@ fn drawMatches(target: text_draw.Target, paragraph: text.lines.Paragraph, matche
     }
 }
 
+/// The cursor's cell, with its text's top-left at (`x_64`, `top_64`), snapped as a highlight is.
+fn drawCaret(target: text_draw.Target, cell: layout.caret.Cell, x_64: i32, top_64: i32, fill: draw_list.Rgba8) Error!void {
+    const y0 = roundDiv64(top_64 + cell.top_64);
+    const y1 = roundDiv64(top_64 + cell.bottom_64);
+    const x0 = roundDiv64(x_64 + cell.x0_64);
+    const x1 = @max(roundDiv64(x_64 + cell.x1_64), x0 + 1);
+    if (y1 <= 0 or y0 >= target.viewport_height_px or y1 <= y0) return;
+    try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{});
+}
+
 /// Draws the blocks of `document` that meet the target, with the document's content box at
 /// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up),
 /// each scroll container's content moved left by its offset in `scrolls`. Returns how many glyphs a full atlas page left out.
@@ -249,7 +265,13 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             const matches = layout.search.ofTexts(highlights.matches, @intCast(text_index), @intCast(text_index + 1));
             const x_64 = origin_x_64 - layout.document.ClipScroll.offsetOf(scrolls.entries, t.clip) + t.x_64;
             try drawMatches(text_target, paragraph, matches, x_64, top_64 + t.y_64, highlights);
-            skipped += try text_draw.drawParagraph(text_target, paragraph, x_64, top_64 + t.y_64, colors, .{ .matches = matches, .color = highlights.text });
+            var marked: text_draw.Marked = .{ .matches = matches, .color = highlights.text };
+            if (highlights.caret) |caret| if (caret.text == text_index) {
+                try drawCaret(text_target, caret.cell, x_64, top_64 + t.y_64, colors[@intFromEnum(style.theme.Paint.fg_default)]);
+                marked.caret_cluster = caret.cluster;
+                marked.caret_color = colors[@intFromEnum(style.theme.Paint.bg_default)];
+            };
+            skipped += try text_draw.drawParagraph(text_target, paragraph, x_64, top_64 + t.y_64, colors, marked);
             if (clipped) try target.list.setClip(null);
         }
         for (scrolls.entries) |scroll| {

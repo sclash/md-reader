@@ -154,6 +154,18 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     try row(out, "hint targets, densest 4K screen (1×)", ms(hints_ns), "ms", try note(arena, "{d} targets, {d:.0} ns each", .{
         densest_count, @as(f64, @floatFromInt(hints_ns)) / @as(f64, @floatFromInt(@max(densest_count, 1))),
     }));
+    // M4 task 4a (ADR-055): caret motions, as each key in caret mode runs one (estimate: ≪ 0.1 ms
+    // a key). `j` from the first stop to the last line, and `w` through every word.
+    for ([_]Caret.Walk{ .lines, .words }) |walk| {
+        const caret: Caret = .{ .document = shown, .walk = walk };
+        const caret_ns = try median(io, &caret);
+        const walked = try caret.run();
+        const keys = walked.keys;
+        if (!walked.at_end) return error.CaretStuck;
+        try row(out, if (walk == .lines) "caret: j through the README (1×)" else "caret: w through the README (1×)", ms(caret_ns), "ms", try note(arena, "{d} keys, {d:.2} µs each", .{
+            keys, @as(f64, @floatFromInt(caret_ns)) / 1e3 / @as(f64, @floatFromInt(@max(keys, 1))),
+        }));
+    }
     var spaces: Spaces = try .init(arena, &system);
     const spaces_ns = try median(io, &spaces);
     try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
@@ -178,6 +190,32 @@ const Hints = struct {
 
     fn run(hints: *const Hints) error{}!layout.hints.Collected {
         return layout.hints.collect(hints.document, hints.doc, hints.view, hints.out);
+    }
+};
+
+/// Caret keys from the document's first stop to its end: returns how many keys moved it.
+const Caret = struct {
+    document: *const layout.Document,
+    walk: Walk,
+
+    const Walk = enum { lines, words };
+
+    /// Keys, and whether the walk reached the last text (it never sticks on the way).
+    fn run(c: *const Caret) error{}!struct { keys: u32, at_end: bool } {
+        const caret = layout.caret;
+        var pos = caret.documentEdge(c.document, true).?;
+        const want_64 = caret.screenX(c.document, pos, &.{});
+        var keys: u32 = 0;
+        while (true) {
+            const next = switch (c.walk) {
+                .lines => caret.vertical(c.document, pos, want_64, true, &.{}) orelse break,
+                .words => caret.word(c.document, pos, .next, false, 1),
+            };
+            if (std.meta.eql(next, pos)) break;
+            pos = next;
+            keys += 1;
+        }
+        return .{ .keys = keys, .at_end = caret.nextText(c.document, pos.text, true) == null };
     }
 };
 

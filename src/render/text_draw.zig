@@ -31,6 +31,11 @@ pub const Error = draw_list.DrawList.Error;
 pub const Marked = struct {
     matches: []const layout.search.Match = &.{},
     color: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+    /// The caret's cluster (caret mode): its glyphs draw in `caret_color`, over everything.
+    caret_cluster: u32 = no_caret,
+    caret_color: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
+
+    pub const no_caret: u32 = std.math.maxInt(u32);
 };
 
 pub const Target = struct {
@@ -84,7 +89,8 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
                 if (placed.x_64 < lo_64 or placed.x_64 > hi_64) continue;
                 // A binary search per glyph, only in a paragraph with matches on screen.
                 const marked_glyph = marked.matches.len > 0 and layout.search.covers(marked.matches, placed.cluster);
-                drawGlyph(target, .{ .face = run.face, .size_64 = run.size_64, .fallback = run.fallback }, placed.id, x_64 + placed.x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), if (marked_glyph) marked.color else color) catch |err| switch (err) {
+                const glyph_color = if (placed.cluster == marked.caret_cluster) marked.caret_color else if (marked_glyph) marked.color else color;
+                drawGlyph(target, .{ .face = run.face, .size_64 = run.size_64, .fallback = run.fallback }, placed.id, x_64 + placed.x_64, roundDiv64(top_64 + line.baseline_64 + placed.y_64 + snap_64), glyph_color) catch |err| switch (err) {
                     error.AtlasFull => skipped += 1,
                     error.DrawListFull => return error.DrawListFull,
                 };

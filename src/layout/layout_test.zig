@@ -543,3 +543,113 @@ test "hint targets: a wide table and a wide code block are scroll targets; links
     try testing.expectEqualStrings("#b", parsed.doc.linkHref(out[4].index));
     try testing.expectEqual(last_x_64 - table.scrollMax64(), out[4].x_64);
 }
+
+/// The text fragment whose rendered bytes start with `prefix` (the first, in document order).
+fn textStarting(document: *const layout.Document, prefix: []const u8) u32 {
+    for (0..document.counts.texts) |index| {
+        if (std.mem.startsWith(u8, document.textBytes(@intCast(index)), prefix)) return @intCast(index);
+    }
+    std.debug.panic("no text starts with \"{s}\"", .{prefix});
+}
+
+fn caretAt(document: *const layout.Document, prefix: []const u8, byte: u32) layout.caret.Pos {
+    return layout.caret.snap(document, .{ .text = textStarting(document, prefix), .byte = byte }).?;
+}
+
+/// The rendered bytes from `pos` to its text's end (what the caret sits on, and after).
+fn under(document: *const layout.Document, pos: layout.caret.Pos) []const u8 {
+    return document.textBytes(pos.text)[pos.byte..];
+}
+
+const caret_source =
+    \\# Title
+    \\
+    \\Hello world, this is a paragraph long enough to wrap onto a second line in a narrow window.
+    \\
+    \\| head a | head b |
+    \\| ------ | ------ |
+    \\| one two three four five six seven eight nine ten eleven twelve thirteen | x |
+    \\| below a | below b |
+    \\
+    \\```
+    \\code
+    \\
+    \\end
+    \\```
+    \\
+    \\- item
+;
+
+test "caret: stops, h/l at the text's ends, 0 ^ $, gg G, and the first visible word" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, caret_source, 400, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    const caret = layout.caret;
+    const title = caret.documentEdge(&document, true).?;
+    try testing.expectEqualStrings("Title", under(&document, title));
+    try testing.expectEqualStrings("le", under(&document, caret.step(&document, title, 3)));
+    try testing.expectEqualStrings("e", under(&document, caret.step(&document, title, 100))); // stops at the end
+    try testing.expectEqual(title, caret.step(&document, caret.step(&document, title, 2), -10));
+    // A wrapped paragraph: `$` stops before the hanging space, `l` crosses into line 2.
+    const hello = caretAt(&document, "Hello", 0);
+    const end = caret.lineEdge(&document, hello, .end);
+    try testing.expect(document.textBytes(end.text)[end.byte] != ' ');
+    const after = caret.step(&document, end, 2); // the space, then line 2's first stop
+    try testing.expectEqual(@as(u32, 1), caret.cell(&document, after).line);
+    try testing.expectEqual(@as(u32, 1), caret.cell(&document, caret.lineEdge(&document, after, .start)).line);
+    // `G`: the last text's last line's first non-blank: the list item (its marker isn't a stop).
+    const last = caret.documentEdge(&document, false).?;
+    try testing.expectEqualStrings("item", under(&document, last));
+    try testing.expectEqual(title, caret.firstVisible(&document, 0, 1 << 20).?);
+    try testing.expectEqualStrings("Hello world", under(&document, caret.firstVisible(&document, caret.lineSpan(&document, title).bottom_64, 1 << 20).?)[0..11]);
+}
+
+test "caret: w b e W cross texts; j k go to the line below, the cell below, an empty code line" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, caret_source, 400, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    const caret = layout.caret;
+    const hello = caretAt(&document, "Hello", 0);
+    try testing.expectEqualStrings("world,", under(&document, caret.word(&document, hello, .next, false, 1))[0..6]);
+    try testing.expectEqualStrings(", this", under(&document, caret.word(&document, hello, .next, false, 2))[0..6]);
+    try testing.expectEqualStrings("this", under(&document, caret.word(&document, hello, .next, true, 2))[0..4]); // W skips "world,"
+    try testing.expectEqualStrings("o world", under(&document, caret.word(&document, hello, .end, false, 1))[0..7]);
+    try testing.expectEqualStrings("Hello", under(&document, caret.word(&document, caret.word(&document, hello, .next, false, 1), .previous, false, 1))[0..5]);
+    // Across texts: `w` on the title's only word goes to the paragraph; `b` comes back.
+    const title = caret.documentEdge(&document, true).?;
+    try testing.expectEqual(hello, caret.word(&document, title, .next, false, 1));
+    try testing.expectEqual(title, caret.word(&document, hello, .previous, false, 1));
+    try testing.expectEqual(hello, caret.blockStep(&document, title, 1));
+    try testing.expectEqual(title, caret.blockStep(&document, caret.step(&document, hello, 3), -2));
+    // `j` from the title: the paragraph's first line; from its last line, the table's header.
+    const no_scrolls: []const layout.document.ClipScroll = &.{};
+    const x_title = caret.screenX(&document, title, no_scrolls);
+    try testing.expectEqual(hello, caret.vertical(&document, title, x_title, true, no_scrolls).?);
+    try testing.expectEqual(title, caret.vertical(&document, hello, x_title, false, no_scrolls).?);
+    // `j` from "x" (beside a cell that wraps) goes to "below b", not to the wrapped cell's line 2.
+    const x = caretAt(&document, "x", 0);
+    try testing.expect(caret.cell(&document, caretAt(&document, "one two", 0)).line == 0);
+    const below = caret.vertical(&document, x, caret.screenX(&document, x, no_scrolls), true, no_scrolls).?;
+    try testing.expectEqualStrings("below b", under(&document, below));
+    const head_b = caret.vertical(&document, x, caret.screenX(&document, x, no_scrolls), false, no_scrolls).?;
+    try testing.expectEqualStrings("head b", under(&document, head_b));
+    // A code block's empty line is a stop between its neighbours.
+    const code = caretAt(&document, "code", 0);
+    const x_code = caret.screenX(&document, code, no_scrolls);
+    const blank = caret.vertical(&document, code, x_code, true, no_scrolls).?;
+    try testing.expectEqual(code.text, blank.text);
+    try testing.expectEqual(@as(u8, '\n'), document.textBytes(blank.text)[blank.byte]);
+    const cell = caret.cell(&document, blank);
+    try testing.expect(cell.x1_64 > cell.x0_64 and cell.bottom_64 > cell.top_64);
+    try testing.expectEqualStrings("end", under(&document, caret.vertical(&document, blank, x_code, true, no_scrolls).?)[0..3]);
+    // `w` from "code" crosses the empty line (a blank) to "end".
+    try testing.expectEqualStrings("end", under(&document, caret.word(&document, code, .next, false, 1))[0..3]);
+}

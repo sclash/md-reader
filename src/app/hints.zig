@@ -196,7 +196,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed, hscroll_closed };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -246,6 +246,8 @@ pub const Note = struct {
             .clipboard_failed => try out.writeAll("not yanked: the clipboard refused it"),
             .changed => try out.writeAll("hints closed: the layout changed"),
             .hscroll_closed => try out.writeAll("h-scroll closed: its block changed or fits now"),
+            .no_caret => try out.writeAll("no text on screen for the caret"),
+            .caret_lost => try out.writeAll("caret mode closed: no text left"),
         }
     }
 };

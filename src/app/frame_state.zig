@@ -13,6 +13,7 @@ const vim = @import("vim");
 const navigate = @import("navigate.zig");
 const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
 const hscroll_mod = @import("hscroll.zig");
+const caret_mod = @import("caret.zig");
 
 const sdl = platform.sdl;
 const theme = style.theme;
@@ -48,6 +49,13 @@ pub const FrameState = struct {
     /// Wide tables and code scrolled sideways, and the one h-scroll mode moves (M4 task 3b). The
     /// app focuses it from a hint and carries it across layouts (`Session.syncHScroll`).
     hscroll: hscroll_mod.HScroll = .{},
+    /// Caret mode's caret (M4 task 4a, ADR-055): the app places, moves and carries it against the
+    /// shown layout (`caret_events`, `Session.resolveCaret`).
+    caret: caret_mod.Caret = .{},
+    /// Caret commands in the order typed, as `hint_events` (a key repeat may bring several in
+    /// one batch of events); the app resolves them, then empties this.
+    caret_events: [caret_events_max]CaretEvent = undefined,
+    caret_events_len: u8 = 0,
     /// `{ } [[ ]]` wait for the app, which resolves them against the shown layout (`navigate`).
     navigate_request: ?navigate.Request = null,
     /// `/ ? n N`: the last pattern and the highlights' state (DESIGN §9, ADR-052).
@@ -103,6 +111,28 @@ pub const FrameState = struct {
     /// A label is ≤ 3 keys (`vim.hint_labels.label_bytes_max`): `f`, 3 keys and a spare.
     pub const hint_events_max = 8;
 
+    pub const CaretEvent = union(enum) {
+        enter,
+        move: struct { motion: vim.machine.Motion, count: u32 },
+        view: vim.machine.CaretView,
+        leave,
+    };
+    /// A key repeat at 40 Hz brings ≤ 2 keys a frame; 16 leaves room for a stalled frame.
+    pub const caret_events_max = 16;
+
+    pub fn caretEvents(state: *const FrameState) []const CaretEvent {
+        return state.caret_events[0..state.caret_events_len];
+    }
+
+    fn pushCaret(state: *FrameState, event: CaretEvent) void {
+        if (state.caret_events_len == caret_events_max) {
+            state.command_error = error.CaretKeysDropped;
+            return;
+        }
+        state.caret_events[state.caret_events_len] = event;
+        state.caret_events_len += 1;
+    }
+
     pub fn hintEvents(state: *const FrameState) []const HintEvent {
         return state.hint_events[0..state.hint_events_len];
     }
@@ -134,6 +164,18 @@ pub const FrameState = struct {
     }
 
     /// Where the app resolved a `search_request`: an instant jump, as Vim's search moves at once.
+    /// Caret mode keeps its caret in view: an instant move, as Vim's (an animation lands first).
+    pub fn caretTo(state: *FrameState, scroll_64: i32) void {
+        state.jumpTo(scroll_64);
+        state.dirty = true;
+    }
+
+    /// Where the view rests: a running animation landed now (the caret is placed against it).
+    pub fn scrollSettled(state: *FrameState) i32 {
+        if (state.smooth.active) state.scrollTo(state.smooth.finish());
+        return state.scroll_64;
+    }
+
     pub fn searchTo(state: *FrameState, scroll_64: i32) void {
         state.search_request = null;
         state.jumpTo(scroll_64);
@@ -333,7 +375,15 @@ pub const FrameState = struct {
             .hint_key => |char| state.pushHint(.{ .key = char }),
             .hint_backspace => state.pushHint(.backspace),
             .hint_cancel => state.pushHint(.cancel),
-            .caret_enter => state.vim.enter(.normal),
+            .caret_enter => state.pushCaret(.enter),
+            .caret_move => |move| state.pushCaret(.{ .move = .{ .motion = move.motion, .count = move.count } }),
+            .caret_view => |where| state.pushCaret(.{ .view = where }),
+            .caret_leave => state.pushCaret(.leave),
+            .visual_enter => { // M4 task 4b; Esc is the machine's own way back to caret mode.
+                const back = state.vim.feed(.{ .named = .escape });
+                assert(back != null and back.? == .visual_leave);
+                state.command_error = error.NotYetImplemented;
+            },
             .hscroll => |direction| {
                 const step_64 = 64 * @as(i32, @intFromFloat(@round(hscroll_mod.step_css_px * state.layoutScale())));
                 if (state.hscroll.stepBy(direction *| step_64)) state.dirty = true;
@@ -465,6 +515,8 @@ pub const CommandError = vim.cmdline.ParseError || error{
     CommandLineFull,
     /// A command the parser knows whose executor arrives in a later M4 task.
     NotYetImplemented,
+    /// More caret keys arrived between two frames than `caret_events_max`: the rest were dropped.
+    CaretKeysDropped,
     /// `n`, `N` or an empty `/` line before any search (Vim's E35).
     NoPreviousPattern,
     /// More hint keys arrived in one batch than `FrameState.hint_events_max`.
@@ -923,13 +975,24 @@ test "{ } [[ ]] become a request the app resolves on the shown layout" {
     try testing.expectEqual(@as(?navigate.Request, .{ .stops = .headings, .count = -1 }), state.navigate_request);
 }
 
-test "caret mode, with nothing on screen yet, is left at once: `v` never traps the keys" {
+test "caret keys queue for the app in order; a full queue drops and reports" {
     var state = stateTest();
     state.setScrollMax(1000);
-    typeChar(&state, 'v');
+    for ("v3jzz") |char| typeChar(&state, char);
+    press(&state, sdl.keycode.escape, false);
+    const expected = [_]FrameState.CaretEvent{ .enter, .{ .move = .{ .motion = .down, .count = 3 } }, .{ .view = .center }, .leave };
+    try testing.expectEqualSlices(FrameState.CaretEvent, &expected, state.caretEvents());
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
-    typeChar(&state, 'j');
-    try testing.expectEqual(@as(i32, 24 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0), state.scroll_64); // `j` moved the caret, not the view.
+    state.caret_events_len = 0;
+    typeChar(&state, 'v');
+    for (0..FrameState.caret_events_max) |_| typeChar(&state, 'l');
+    try testing.expectEqual(@as(?CommandError, error.CaretKeysDropped), state.command_error);
+    // Visual mode is task 4b's: it says so and stays in caret mode.
+    state.command_error = null;
+    typeChar(&state, 'V');
+    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
+    try testing.expectEqual(vim.machine.Mode.caret, state.vim.mode);
 }
 
 test "hint mode queues its commands in order for the app; a full queue drops and reports" {

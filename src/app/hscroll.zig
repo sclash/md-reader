@@ -83,6 +83,32 @@ pub const HScroll = struct {
         return result;
     }
 
+    /// Caret mode (ADR-055): scrolls `clip` (its range `max_64`, its box `width_64` wide) by the
+    /// least that shows `x0_64..x1_64` (from the container's left edge, unscrolled), plus a
+    /// `margin_64` when it must move, as Chrome scrolls a caret into view. Adds the entry (the
+    /// oldest one is shed at the limit, as `focus` sheds) or drops one back at its start. Outside
+    /// h-scroll mode only. Returns whether the offset changed.
+    pub fn reveal(hscroll: *HScroll, clip: u32, x0_64: i32, x1_64: i32, width_64: i32, max_64: i32, margin_64: i32) bool {
+        assert(hscroll.focused == null and x0_64 <= x1_64 and margin_64 >= 0);
+        const index_found = hscroll.find(clip);
+        const offset_64: i32 = if (index_found) |index| hscroll.scrolls[index].offset_64 else 0;
+        var to_64 = offset_64;
+        if (x0_64 < offset_64) to_64 = x0_64 - margin_64;
+        if (x1_64 > to_64 + width_64) to_64 = x1_64 - width_64 + margin_64;
+        to_64 = std.math.clamp(to_64, 0, @max(max_64, 0));
+        if (to_64 == offset_64) return false;
+        if (index_found) |index| {
+            if (to_64 == 0) hscroll.removeAt(index) else hscroll.scrolls[index].offset_64 = to_64;
+        } else {
+            if (hscroll.len == limits.hscroll_blocks_max) hscroll.removeAt(0);
+            hscroll.scrolls[hscroll.len] = .{ .clip = clip, .offset_64 = to_64 };
+            hscroll.maxes_64[hscroll.len] = max_64;
+            hscroll.len += 1;
+        }
+        hscroll.checkInvariants();
+        return true;
+    }
+
     /// Leaves h-scroll mode: an animation lands, and an entry back at its start goes.
     pub fn leave(hscroll: *HScroll) void {
         const index = hscroll.focused orelse return;

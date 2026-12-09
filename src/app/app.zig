@@ -26,8 +26,10 @@ const navigate = @import("navigate.zig");
 const search_mod = @import("search.zig");
 /// The layout's search (`Session.layout` is a method: the module needs a name of its own here).
 const layout_search = @import("layout").search;
+const layout_caret = @import("layout").caret;
 const hints_mod = @import("hints.zig");
 const hscroll_mod = @import("hscroll.zig");
+const caret_mod = @import("caret.zig");
 const layout_hints = @import("layout").hints;
 /// Public for `zig build bench` (a paced scroll with prefetch).
 pub const prefetch_mod = @import("prefetch.zig");
@@ -404,7 +406,7 @@ const Session = struct {
     /// then the workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
     /// anchoring, then cursor sync), a new file resets it, and the frame or the title may have to
     /// change. `view_height_px`: the window's, for cursor sync.
-    fn onWake(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, view_height_px: u32) Wake {
+    fn onWake(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, caret: *caret_mod.Caret, view_height_px: u32) Wake {
         const notes = session.titleNotes();
         const scroll_before = scroll_64.*;
         var wake: Wake = .{};
@@ -412,7 +414,7 @@ const Session = struct {
             while (session.server.popRequest()) |request| session.onRequest(&request, &wake);
         }
         if (session.watcher_running) session.watcher.drain(session);
-        wake.redraw = session.drainResults(scroll_64, hscroll);
+        wake.redraw = session.drainResults(scroll_64, hscroll, caret);
         if (session.workers_running) {
             // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn
             // again (ones that came back undone or found the page full are met again by it); a
@@ -634,8 +636,19 @@ const Session = struct {
     /// The matches the next frame paints: the shown layout searched again if it changed since (a
     /// live edit, a resize, a zoom). Called before `buildFrame`, which asserts nothing changes.
     fn highlights(session: *Session, state: *const FrameState) render.block_draw.Highlights {
+        if (session.view.laid_width_px == 0) return .{};
+        var result = session.searchHighlights(state);
+        if (state.caret.pos) |pos| {
+            assert(state.caret.layout_serial == session.view.layout_serial); // `syncCaret` ran.
+            const document = &session.view.shownConst().document;
+            result.caret = .{ .text = pos.text, .cell = layout_caret.cell(document, pos), .cluster = pos.byte };
+        }
+        return result;
+    }
+
+    fn searchHighlights(session: *Session, state: *const FrameState) render.block_draw.Highlights {
         const pattern = state.searchPattern();
-        if (pattern.len == 0 or session.view.laid_width_px == 0) return .{};
+        if (pattern.len == 0) return .{};
         const results = &session.search;
         results.refresh(&session.view.shownConst().document, pattern, session.view.layout_serial);
         const found = results.found();
@@ -771,6 +784,84 @@ const Session = struct {
         if (view.laid_width_px > 0) hscroll.synced(view.layout_serial, view.laid_scale);
     }
 
+    /// After `showNext` swapped a new version in, as `carryHScroll`: the caret follows its text.
+    fn carryCaret(session: *Session, caret: *caret_mod.Caret, new_file: bool) void {
+        if (caret.pos == null) return;
+        const view = &session.view;
+        if (new_file or view.laid_width_px == 0) {
+            caret.leave();
+            caret.lost = true;
+            return;
+        }
+        const old = view.back();
+        const new = view.shownConst();
+        if (!caret.carry(&old.document, &old.doc, &new.document, &new.doc, view.layout_serial)) log.debug("caret: no text left in the new version", .{});
+    }
+
+    /// Before a frame: a caret placed on another layout of this version (a resize, a zoom) keeps
+    /// its text and byte; a lost one ends the mode, and the title says so.
+    fn syncCaret(session: *Session, state: *FrameState) void {
+        const view = &session.view;
+        const caret = &state.caret;
+        if (caret.pos != null and view.laid_width_px > 0 and caret.layout_serial != view.layout_serial) {
+            _ = caret.resync(&view.shownConst().document, view.layout_serial);
+        }
+        if (caret.lost) {
+            caret.leave();
+            session.leaveCaretMode(state, .caret_lost);
+        }
+    }
+
+    /// Ends caret (or visual) mode the app's way, with a note in the title.
+    fn leaveCaretMode(session: *Session, state: *FrameState, kind: hints_mod.Note.Kind) void {
+        switch (state.vim.mode) {
+            .caret, .visual_char, .visual_line => state.vim.enter(.normal),
+            else => {},
+        }
+        state.dirty = true;
+        session.setHintNote(state, .{ .kind = kind });
+    }
+
+    /// Runs caret mode's queued commands against the layout on screen (`caret.zig`): places,
+    /// moves and leaves the caret, and scrolls (down and sideways) to keep it in view.
+    fn resolveCaret(session: *Session, state: *FrameState) void {
+        defer state.caret_events_len = 0;
+        if (state.caret_events_len == 0) return;
+        session.syncCaret(state); // A layout since the last frame: the caret points into it first.
+        const view = &session.view;
+        for (state.caretEvents()) |event| {
+            state.dirty = true;
+            if (event == .leave) {
+                state.caret.leave();
+                continue;
+            }
+            if (view.laid_width_px == 0 or (event != .enter and state.caret.pos == null)) {
+                session.leaveCaretMode(state, .no_caret);
+                continue;
+            }
+            const document = &view.shownConst().document;
+            const padding_64 = view.page.padding_64;
+            const height_64 = viewHeight64(state);
+            switch (event) {
+                .enter => {
+                    const top_64 = state.scrollSettled() - padding_64;
+                    if (!state.caret.enter(document, top_64, top_64 + height_64, view.layout_serial)) session.leaveCaretMode(state, .no_caret);
+                },
+                .move => |move| {
+                    _ = state.caret.move(document, move.motion, move.count, state.hscroll.entries());
+                    const span = layout_caret.lineSpan(document, state.caret.pos.?);
+                    state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scrollSettled(), height_64, state.scroll_max_64));
+                    _ = caret_mod.reveal(&state.hscroll, document, state.caret.pos.?, view.laid_scale);
+                },
+                .view => |where| {
+                    const span = layout_caret.lineSpan(document, state.caret.pos.?);
+                    state.caretTo(caret_mod.place(where, span.top_64 + padding_64, span.bottom_64 + padding_64, height_64, state.scroll_max_64));
+                },
+                .leave => unreachable, // Handled above.
+            }
+        }
+    }
+
     /// Before a frame: offsets made on another layout (a resize or a zoom laid the same document
     /// out again) are rescaled and clamped to it; a focused container that went (or fits now)
     /// ends h-scroll mode, and the title says so.
@@ -867,7 +958,7 @@ const Session = struct {
     /// to follow what was on screen), keeps the last good one when a parse or that layout fails,
     /// and launches the follow-up a request left pending. Returns whether a new IR is shown.
     /// `hscroll` follows its containers into each new layout (a new file drops them).
-    fn drainResults(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll) bool {
+    fn drainResults(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, caret: *caret_mod.Caret) bool {
         var swapped = false;
         while (session.workers.popResult()) |popped| {
             var result = popped;
@@ -898,6 +989,7 @@ const Session = struct {
                 if (session.view.showNext(&session.text, if (new_file) 0 else scroll_64.*)) |scroll| {
                     scroll_64.* = scroll;
                     session.carryHScroll(hscroll, new_file);
+                    session.carryCaret(caret, new_file);
                     session.shown_serial = session.job_serial;
                     swapped = true;
                     result.stamp.swapped_ns = core.trace.nowNs(session.io);
@@ -1189,6 +1281,7 @@ fn runWindow(
             const notes = session.titleNotes();
             const height_px = try session.layout(state.size.width_px, state.layoutScale());
             session.syncHScroll(&state);
+            session.syncCaret(&state);
             if (!std.meta.eql(notes, session.titleNotes())) showTitle(window, &state.vim, session.titleNotes(), session.search.pattern());
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.size.height_px)));
             const viewport: document_view.Viewport = .{
@@ -1247,6 +1340,7 @@ fn runWindow(
         }
         if (state.search_request) |request| session.resolveSearch(&state, request);
         session.resolveHints(&state);
+        session.resolveCaret(&state);
         // Esc in normal mode hid the highlights: the note about them goes too.
         if (!state.search.highlight and state.vim.mode != .search and session.search_note != .none) {
             session.search_note = .none;
@@ -1256,7 +1350,7 @@ fn runWindow(
         state.reload_requested = false;
         if (state.woken) {
             const scroll_before_64 = state.scroll_64;
-            const woke = session.onWake(&state.scroll_64, &state.hscroll, state.size.height_px);
+            const woke = session.onWake(&state.scroll_64, &state.hscroll, &state.caret, state.size.height_px);
             state.scrollShifted(state.scroll_64 - scroll_before_64);
             if (woke.redraw) state.dirty = true;
             if (woke.title) state.title_dirty = true;
