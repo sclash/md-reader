@@ -30,11 +30,22 @@ pub const TextSystem = struct {
     shapes: text.ShapeCache,
     advances: text.AdvanceCache,
     glyphs: text.GlyphCache,
+    /// Shared by every document (M4 task 5b, ADR-058): the frame number, which is the glyph
+    /// cache's epoch (≥ 1 once a frame was built), and the atlas rectangles a frame uploads.
+    epoch: u32,
+    dirty_atlas: [2][dirty_rects_max]text.atlas.Rect,
+    dirty_gpu: [2][dirty_rects_max]gpu.Rect,
+    /// The last layout serial handed out (`nextLayoutSerial`): unique across documents, so what
+    /// was made on one document's layout (hints, the caret, search results, prefetch) never
+    /// passes for another's.
+    layout_serial_last: u32,
 
     pub const InitError = fonts.Error || text.FaceTable.Error || text.hb.Error || error{ArenaReserve};
 
     pub fn init(system: *TextSystem) InitError!void {
         text.unibreak.init();
+        system.epoch = 0;
+        system.layout_serial_last = 0;
         try system.set.init();
         errdefer system.set.deinit();
         system.memo = text.FaceMemo.init() catch return error.ArenaReserve;
@@ -59,6 +70,28 @@ pub const TextSystem = struct {
         system.memo.deinit();
         system.set.deinit();
         system.* = undefined;
+    }
+
+    fn takeDirty(system: *TextSystem, which: text.glyph_cache.Page) gpu.Page {
+        const page = system.glyphs.page(which);
+        const index = @intFromEnum(which);
+        const rects = page.takeDirty(&system.dirty_atlas[index]);
+        for (rects, system.dirty_gpu[index][0..rects.len]) |from, *to| {
+            to.* = .{ .x = from.x, .y = from.y, .width = from.width, .height = from.height };
+        }
+        return .{
+            .pixels = page.pixels,
+            .side_px = page.side_px,
+            .bytes_per_pixel = page.bytes_per_pixel,
+            .dirty = system.dirty_gpu[index][0..rects.len],
+        };
+    }
+
+    /// A serial for a new layout, never 0 ("none" for the prefetch policy).
+    pub fn nextLayoutSerial(system: *TextSystem) u32 {
+        system.layout_serial_last +%= 1;
+        if (system.layout_serial_last == 0) system.layout_serial_last = 1; // Wraps after 4 G layouts.
+        return system.layout_serial_last;
     }
 
     pub fn pipeline(system: *TextSystem) text.lines.Pipeline {
@@ -104,6 +137,8 @@ pub const Viewport = struct {
     /// The status line (M4 task 5a), drawn last below the document's area (`size`); null: none
     /// (headless renders, prefetch passes).
     status: ?*const layout.status.Status = null,
+    /// `:ls`'s rows, over the page above the status line (M4 task 5b): drawn only with `status`.
+    listing: ?*const layout.status.Listing = null,
 };
 
 /// What the last frame could not draw, for the caller to report (limits are never silent).
@@ -260,12 +295,17 @@ pub const Generation = struct {
 
     /// Empties the generation, keeping the arenas' touched pages for the next load.
     fn clear(generation: *Generation) void {
+        generation.clearRetaining(.used);
+    }
+
+    /// `used`: the arenas keep their touched pages for the next version; `none`: they give them
+    /// back (a slot that takes another document, ADR-058).
+    fn clearRetaining(generation: *Generation, retain: enum { used, none }) void {
         if (generation.filled) generation.doc.deinit(); // The layout arena stays (`makeDocument`).
         generation.filled = false;
         generation.source = &.{};
-        generation.strings.reset(generation.strings.usedBytes());
-        generation.ir_arena.reset(generation.ir_arena.usedBytes());
-        generation.source_arena.reset(generation.source_arena.usedBytes());
+        const arenas = [_]*core.BoundedArena{ &generation.strings, &generation.ir_arena, &generation.source_arena };
+        for (arenas) |arena| arena.reset(if (retain == .used) arena.usedBytes() else 0);
     }
 };
 
@@ -313,13 +353,10 @@ pub const DocumentView = struct {
     layout_error: ?LayoutError = null,
     failed_width_px: u32 = 0,
     failed_scale: f32 = 0,
-    /// Frame number, the atlas epoch: ≥ 1 once a frame was built.
-    epoch: u32 = 0,
-    /// Bumped by every layout shown (a new version, width or scale): what was prefetched for the
-    /// one before may not be what this one needs (M3 task 7b-2).
+    /// A new one for every layout shown (a new version, width or scale; `TextSystem.nextLayoutSerial`,
+    /// unique across documents): what was made on the one before (prefetch, hints, the caret) may
+    /// not fit this one. 0: never laid out.
     layout_serial: u32 = 0,
-    dirty_atlas: [2][dirty_rects_max]text.atlas.Rect = undefined,
-    dirty_gpu: [2][dirty_rects_max]gpu.Rect = undefined,
 
     pub const InitError = Generation.InitError;
 
@@ -347,6 +384,15 @@ pub const DocumentView = struct {
         view.* = undefined;
     }
 
+    /// Empties both generations, gives their pages back and forgets the layout, so the slot can
+    /// take another document (the document table's eviction, ADR-058). No job may be in flight:
+    /// its target is the back generation.
+    pub fn reset(view: *DocumentView) void {
+        for (&view.generations) |*generation| generation.clearRetaining(.none);
+        view.* = .{ .generations = view.generations };
+        assert(!view.shown().filled and view.laid_width_px == 0);
+    }
+
     pub fn shown(view: *DocumentView) *Generation {
         return &view.generations[view.front];
     }
@@ -369,7 +415,8 @@ pub const DocumentView = struct {
     /// caller clamps it to the new page). If that layout fails, nothing changes: the last good render stays, and
     /// `layout_error` says why. Either way the back generation is the next job's target.
     pub fn showNext(view: *DocumentView, system: *TextSystem, scroll_64: i32) LayoutError!i32 {
-        assert(view.back().filled and view.shown().filled);
+        // A new document's first version replaces nothing (ADR-058): it is never laid out yet.
+        assert(view.back().filled and (view.shown().filled or view.laid_width_px == 0));
         if (view.laid_width_px == 0) { // Never laid out: the next frame lays the new IR out.
             view.front ^= 1;
             return scroll_64;
@@ -388,7 +435,7 @@ pub const DocumentView = struct {
         noteLimits(&next.doc, &next.document, view.laid_width_px);
         log.debug("new version: {d} of {d} top-level blocks reused", .{ next.document.memo_hits, next.document.laid_count });
         view.front ^= 1;
-        view.noteLayout();
+        view.layout_serial = system.nextLayoutSerial();
         view.layout_error = null;
         view.failed_width_px = 0;
         const y_64 = (if (anchor) |a| scroll_anchor.restore(a, &next.document, &next.doc) else null) orelse return 0;
@@ -437,7 +484,7 @@ pub const DocumentView = struct {
         view.page = page;
         view.laid_width_px = width_px;
         view.laid_scale = scale;
-        view.noteLayout();
+        view.layout_serial = system.nextLayoutSerial();
     }
 
     /// The height of the page (the laid-out blocks and the wrapper's padding), in physical px.
@@ -457,7 +504,7 @@ pub const DocumentView = struct {
         return .{
             .instances = list.items(),
             .segments = list.finish(),
-            .pages = .{ view.takeDirty(system, .mask), view.takeDirty(system, .color) },
+            .pages = .{ system.takeDirty(.mask), system.takeDirty(.color) },
             .clear_srgba = .{ canvas.r, canvas.g, canvas.b, canvas.a },
         };
     }
@@ -475,23 +522,18 @@ pub const DocumentView = struct {
     /// Draws at the layout's scale: after a failed layout at a new one, the last good layout keeps
     /// its own (glyph sizes and pixel snapping come from it).
     fn drawVisible(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, shortfall: *Shortfall) void {
-        view.epoch += 1;
+        system.epoch += 1;
         view.drawAt(system, list, viewport, .{ .cap = viewport.raster_cap }, shortfall);
     }
 
     pub const Band = enum { above, below };
-
-    fn noteLayout(view: *DocumentView) void {
-        view.layout_serial +%= 1;
-        if (view.layout_serial == 0) view.layout_serial = 1; // 0: "none" for the prefetch policy.
-    }
 
     /// Queues for the workers the glyphs of the half screen above or below `viewport` that are neither
     /// cached nor pending (M3 task 7b-2): a draw pass at the shown frame's epoch (so its cached
     /// glyphs count as shown, and the bitmaps that come back evict nothing shown), whose budget
     /// rasterises nothing. Returns how many it queued; the caller sends them. `list` is reset.
     pub fn prefetch(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, band: Band) u32 {
-        assert(view.epoch > 0 and viewport.raster_cap != null); // After a window frame.
+        assert(system.epoch > 0 and viewport.raster_cap != null); // After a window frame.
         const before = system.glyphs.queuedMisses().len;
         // Half a screen deep (measured, ADR-048): the shown screen and the band fit a page of
         // distinct CJK at 2× (≈ 1.7 screens), and half a screen ahead is ≈ 7 quarter-screen
@@ -500,6 +542,7 @@ pub const DocumentView = struct {
         shifted.highlights = .{}; // Glyphs only: nothing of this pass is drawn.
         shifted.hints = .{};
         shifted.status = null;
+        shifted.listing = null;
         shifted.size.height_px = @max(viewport.size.height_px / 2, 1);
         const height_64: i32 = @intCast(@as(u64, viewport.size.height_px) * 64);
         const band_64: i32 = @intCast(@as(u64, shifted.size.height_px) * 64);
@@ -528,7 +571,7 @@ pub const DocumentView = struct {
             .list = list,
             .glyphs = &system.glyphs,
             .faces = &system.faces,
-            .epoch = view.epoch,
+            .epoch = system.epoch,
             .raster = &budget,
             // Chrome positions glyphs on whole pixels at ≤ 1× (ADR-022); DESIGN §5 keeps one bin at ≥ 2×.
             .subpixel = scale > 1 and scale < 2,
@@ -548,7 +591,14 @@ pub const DocumentView = struct {
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;
         };
-        // Last, opaque: the status row covers whatever of the page reaches under it.
+        // Last, opaque: the message rows and the status row cover whatever of the page reaches under them.
+        if (viewport.status) |status| if (viewport.listing) |listing| {
+            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, @intCast(viewport.size.height_px), status.rule_px, &colors) catch blk: {
+                shortfall.segments_full = list.segments_dropped > 0;
+                shortfall.instances_full = !shortfall.segments_full;
+                break :blk 0;
+            };
+        };
         if (viewport.status) |status| {
             shortfall.glyphs_skipped += render.status_draw.draw(target, status, @intCast(viewport.size.height_px), &colors) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
@@ -556,21 +606,6 @@ pub const DocumentView = struct {
                 break :blk 0;
             };
         }
-    }
-
-    fn takeDirty(view: *DocumentView, system: *TextSystem, which: text.glyph_cache.Page) gpu.Page {
-        const page = system.glyphs.page(which);
-        const index = @intFromEnum(which);
-        const rects = page.takeDirty(&view.dirty_atlas[index]);
-        for (rects, view.dirty_gpu[index][0..rects.len]) |from, *to| {
-            to.* = .{ .x = from.x, .y = from.y, .width = from.width, .height = from.height };
-        }
-        return .{
-            .pixels = page.pixels,
-            .side_px = page.side_px,
-            .bytes_per_pixel = page.bytes_per_pixel,
-            .dirty = view.dirty_gpu[index][0..rects.len],
-        };
     }
 };
 

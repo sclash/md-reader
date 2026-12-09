@@ -23,3 +23,8 @@ pub const rule: theme.Paint = .border_default;
 pub const text: theme.Paint = .fg_default;
 pub const right_text: theme.Paint = .fg_muted;
 pub const error_text: theme.Paint = .fg_danger;
+/// `:ls`'s rows over the page (Vim's message rows, M4 task 5b, ADR-058): GitHub's `text-small`
+/// line height per row, the status line's background and rule, and its "Press any key" prompt
+/// in `fg.success` (Vim's `Question` is green).
+pub const listing_row_css_px: f32 = 20;
+pub const prompt_text: theme.Paint = .fg_success;

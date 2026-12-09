@@ -290,7 +290,7 @@ fn jumpWithWorkers(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platfor
         if (shortfall.glyphs_deferred == 0) _ = try platform.sdl.waitEvent();
         while (platform.sdl.pollEvent()) |_| {}
         if (workers.popResult()) |result| parse_loaded = .of(result);
-        const accepted = workers.acceptRasters(&scene.system.glyphs, scene.view.epoch);
+        const accepted = workers.acceptRasters(&scene.system.glyphs, scene.system.epoch);
         if (accepted.inserted + accepted.full + accepted.undone > 0) raster_jobs += 1;
     }
     assert(frames < frames_max);
@@ -326,7 +326,7 @@ fn scrollPaced(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gp
     var next_ns = core.trace.nowNs(io);
     for (0..frames) |i| {
         while (platform.sdl.pollEvent()) |_| {}
-        _ = workers.acceptRasters(&scene.system.glyphs, @max(scene.view.epoch, 1));
+        _ = workers.acceptRasters(&scene.system.glyphs, @max(scene.system.epoch, 1));
         const scroll_px: i32 = @min(@as(i32, @intCast(i)) * step_px, scene.scroll_max_px);
         const start_ns = core.trace.nowNs(io);
         const frame, const shortfall = scene.buildWith(io, scroll_px, true, workers);

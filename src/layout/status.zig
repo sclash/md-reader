@@ -15,6 +15,7 @@
 //! the caller's, sized at startup).
 const std = @import("std");
 const text = @import("text");
+const fonts = @import("fonts");
 const style = @import("style");
 const inline_ = @import("inline.zig");
 const units = @import("units.zig");
@@ -83,8 +84,8 @@ pub fn layoutStatus(pipeline: lines.Pipeline, left_buffers: *lines.Buffers, righ
     const strut = inline_.strut(pipeline.faces, s, u, positioning);
     const size_64 = u.glyphSize(s.font_css_px);
 
-    var left: Part = .{ .paragraph = try shapeLine(pipeline, left_buffers, input.left, input.left_paint, size_64, strut, positioning) };
-    var right: Part = .{ .paragraph = try shapeLine(pipeline, right_buffers, input.right, status_style.right_text, size_64, strut, positioning) };
+    var left: Part = .{ .paragraph = try shapeLine(pipeline, left_buffers, input.left, .body, input.left_paint, size_64, strut, positioning) };
+    var right: Part = .{ .paragraph = try shapeLine(pipeline, right_buffers, input.right, .body, status_style.right_text, size_64, strut, positioning) };
 
     const width_64: i32 = @intCast(@as(u64, width_px) * 64);
     const padding_64 = u.length(status_style.padding_x_css_px);
@@ -123,12 +124,62 @@ pub fn layoutStatus(pipeline: lines.Pipeline, left_buffers: *lines.Buffers, righ
     return status;
 }
 
+/// `:ls`'s rows (M4 task 5b, ADR-058): ≤ `limits.docs_max` + 1 rows of a few hundred bytes each.
+pub const listing_bytes_max = 24 * 1024;
+
+/// Message rows over the page, above the status line (Vim's message area as it grows for `:ls`):
+/// one shaped paragraph, a row per line (its hard breaks), never wrapped. Monospace, as Vim's
+/// columns are.
+pub const Listing = struct {
+    paragraph: lines.Paragraph,
+    width_px: i32,
+    row_height_px: i32,
+    /// A row's text line box top, from the row's top (whole px, in 1/64).
+    text_top_64: i32,
+    x_64: i32,
+
+    pub fn rows(listing: *const Listing) u32 {
+        return @intCast(listing.paragraph.lines.len);
+    }
+
+    pub fn heightPx(listing: *const Listing) i32 {
+        return @as(i32, @intCast(listing.paragraph.lines.len)) * listing.row_height_px;
+    }
+
+    /// From the paragraph's top to line `row`'s: drawing that line alone at a row's top subtracts it.
+    pub fn lineOffset64(listing: *const Listing, row: u32) i32 {
+        const all = listing.paragraph.lines;
+        return all[row].baseline_64 - all[0].baseline_64;
+    }
+};
+
+/// Shapes `bytes` (rows separated by LF) in the status font at `scale`, a row per line.
+pub fn layoutListing(pipeline: lines.Pipeline, buffers: *lines.Buffers, bytes: []const u8, width_px: u32, scale: f32) lines.Error!Listing {
+    assert(width_px > 0 and scale > 0);
+    assert(bytes.len > 0 and bytes.len <= listing_bytes_max);
+    const u: units.Units = .init(scale);
+    const positioning: lines.Positioning = .forScale(scale);
+    const s: inline_.Style = .{ .font_css_px = status_style.font_css_px, .line_height = 1, .family = .mono, .paint = status_style.text };
+    const strut = inline_.strut(pipeline.faces, s, u, positioning);
+    const paragraph = try shapeLine(pipeline, buffers, bytes, .mono, status_style.text, u.glyphSize(s.font_css_px), strut, positioning);
+    const row_height_px = @max(@as(i32, @intFromFloat(@round(status_style.listing_row_css_px * scale))), 1);
+    const line_64 = paragraph.lines[0].height_64;
+    const centred_64 = @divTrunc(row_height_px * 64 - line_64, 2);
+    return .{
+        .paragraph = paragraph,
+        .width_px = @intCast(width_px),
+        .row_height_px = row_height_px,
+        .text_top_64 = @divFloor(centred_64 + 32, 64) * 64,
+        .x_64 = u.length(status_style.padding_x_css_px),
+    };
+}
+
 /// `bytes` on one line (never wrapped), its spaces kept, painted in `paint`.
-fn shapeLine(pipeline: lines.Pipeline, buffers: *lines.Buffers, bytes: []const u8, paint: style.theme.Paint, size_64: u32, strut: lines.Strut, positioning: lines.Positioning) lines.Error!lines.Paragraph {
+fn shapeLine(pipeline: lines.Pipeline, buffers: *lines.Buffers, bytes: []const u8, family: fonts.Family, paint: style.theme.Paint, size_64: u32, strut: lines.Strut, positioning: lines.Positioning) lines.Error!lines.Paragraph {
     if (bytes.len == 0) return Part.empty;
     const spans = [1]lines.Span{.{
         .end = @intCast(bytes.len),
-        .format = .{ .family = .body, .style = .regular },
+        .format = .{ .family = family, .style = .regular },
         .size_64 = size_64,
         .tag = @intFromEnum(paint),
         .preserve_spaces = true,

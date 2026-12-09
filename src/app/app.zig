@@ -14,6 +14,10 @@ const render = @import("render");
 pub const document_view = @import("document_view.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
+const View = @import("frame_state.zig").View;
+const docs = @import("docs.zig");
+const Doc = docs.Doc;
+const DocId = docs.DocId;
 const schemeOf = @import("frame_state.zig").schemeOf;
 const TextSystem = document_view.TextSystem;
 const DocumentView = document_view.DocumentView;
@@ -23,6 +27,7 @@ pub const workers_mod = @import("workers.zig");
 const Workers = workers_mod.Workers;
 const cursor_sync = @import("cursor_sync.zig");
 const navigate = @import("navigate.zig");
+const scroll_anchor = @import("scroll_anchor.zig");
 const search_mod = @import("search.zig");
 /// The layout's search (`Session.layout` is a method: the module needs a name of its own here).
 const layout_search = @import("layout").search;
@@ -210,31 +215,24 @@ const warm_up_markdown =
     \\
 ;
 
-/// Everything one document needs, created at startup (M1: one document, one window).
 /// What `publishPrimary` last published: a changed end, kind or layout publishes again.
 const Published = struct { anchor: caret_mod.Pos, pos: caret_mod.Pos, kind: layout_selection.Kind, layout_serial: u32 };
 
+/// Every open document (M4 task 5b, ADR-058): the bookkeeping and the documents, by `DocId`.
+/// Allocated once at startup (≈ 0.3 MB of paths, plus each slot's reserved address space).
+const Table = struct {
+    buffers: docs.Buffers,
+    docs: [limits.docs_max]Doc,
+};
+
+/// Everything the window and its documents need, created at startup (one window until M4 task 5d).
 const Session = struct {
     counting: *core.CountingAllocator,
-    /// The shown document's path (UI thread). An OPEN from another `mdr` replaces it (until M4's
-    /// tabs, ADR-041). Empty: the daemon before its first OPEN.
-    path_buffer: [limits.ipc_path_bytes_max]u8 = undefined,
-    path_len: u32 = 0,
-    /// The in-flight job's copy of the path: written at launch, when no job runs (≤ 1 in flight),
-    /// so an OPEN can change `path_buffer` while a worker reads this one.
-    job_path_buffer: [limits.ipc_path_bytes_max]u8 = undefined,
-    /// Bumped by every OPEN that switches files. A result whose job started under an older
-    /// serial is the previous file's: dropped. The shown IR's serial tells whether a result is
-    /// a new file (scroll to the top) or a new version (scroll anchoring).
-    open_serial: u32 = 0,
-    job_serial: u32 = 0,
-    shown_serial: u32 = 0,
     io: std.Io,
-    /// When the last OPEN arrived, until its file's first frame is presented (logged: the
-    /// instance's share of the 30 ms open budget).
-    opened_at: ?std.Io.Timestamp = null,
     text: TextSystem,
-    view: DocumentView,
+    /// The document table. Slot 0 holds the startup document (the daemon's empty one has no
+    /// number and no path: `docs.Buffers` sees a free slot, kept off `claim` while it's shown).
+    table: *Table,
     list: render.DrawList,
     /// What the last `buildFrame` could not draw (already logged).
     shortfall: document_view.Shortfall = .{},
@@ -249,28 +247,11 @@ const Session = struct {
     /// Started by `startLive` when this process is the single instance.
     server: ipc.Server = undefined,
     server_running: bool = false,
-    /// The file was deleted or renamed away: the last render stays, and the title says so
-    /// (M4's status line will). Cleared when a file job launched after the delete reads it.
-    gone: bool = false,
-    /// The epoch launched last when `gone` was set: that job may have read the file before the
-    /// delete, so its success doesn't say the file is back.
-    gone_epoch: u32 = 0,
-    /// The epoch of the job launched last.
-    launched_epoch: u32 = 0,
-    /// Where the document's text comes from (DESIGN §8 "Source of truth"): its file, or the
-    /// buffer an nvim client streams for it, which wins until CLOSE.
-    buffer: ?StreamedBuffer = null,
-    /// What the next job reads: a newer buffer, or the disk (`launch` decides between them).
-    buffer_dirty: bool = false,
-    /// nvim's cursor line in the document (1-based), kept in view after every new version.
-    cursor_line: ?u32 = null,
-    /// The buffer the job in flight reads, if it reads one.
-    job_buffer: ?StreamedBuffer = null,
-    /// What caused the next job, and when (ADR-043): the newest BUFFER or OPEN, else the first
-    /// file event or `:e` since the last launch.
-    pending_stamp: ?edit_trace.Stamp = null,
-    /// The version swapped in and not presented yet: its stamp, finished by the frame showing it.
-    shown_stamp: ?edit_trace.Stamp = null,
+    /// The document shown before the current one (Vim's alternate buffer, `#` in `:ls`).
+    alternate: ?DocId = null,
+    /// Opened (an OPEN, `:e`) but not loaded yet: the view keeps the document it shows until this
+    /// one's first version is in, then switches to it (`showDoc`).
+    pending_show: ?DocId = null,
     /// The shown layout's search matches (M4 task 2b, ADR-052), and what the title says of them.
     search: search_mod.Results = undefined,
     search_note: search_mod.Note = .none,
@@ -288,52 +269,54 @@ const Session = struct {
     /// The last command that failed, shown on the status line until the next key (Vim's messages).
     command_note: ?status_mod.CommandError = null,
     command_note_keys: u32 = 0,
+    /// What a buffer command or the table last said (`docs.Message`), until the next key.
+    buffer_note: ?docs.Message = null,
+    buffer_note_keys: u32 = 0,
     /// The status line (M4 task 5a): what it says, and its row shaped for that.
     status_content: status_mod.Content = .{},
     status_line: status_mod.Line = undefined,
+    /// `:ls`'s rows (Vim's message rows, ADR-058), shown over the page until the next key.
+    listing: status_mod.Listing = undefined,
+    listing_open: bool = false,
+    listing_keys: u32 = 0,
 
-    const StreamedBuffer = struct {
-        slot: incoming.SlotId,
-        serial: u32,
-        /// The newest text's hash: a disk version with the same text isn't parsed, and a BUFFER
-        /// repeating it (nvim's after `:w`) isn't either.
-        hash: u64,
-    };
-
-    /// M3 has one document; M4's document table gives each its own id.
-    const doc_id = 0;
-
-    /// `path` null: the daemon's empty document.
+    /// `path` null: the daemon's empty document. Either goes in slot 0.
     fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8) Error!void {
-        session.* = .{ .counting = counting, .io = io, .text = undefined, .view = undefined, .list = undefined };
-        if (path) |given| {
-            if (given.len > session.path_buffer.len) {
-                log.err("the path {s} is {d} bytes; the limit is {d}", .{ given, given.len, session.path_buffer.len });
-                return error.DocumentOpen;
-            }
-            @memcpy(session.path_buffer[0..given.len], given);
-            session.path_len = @intCast(given.len);
-        }
+        session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined };
+        if (path) |given| if (given.len > limits.ipc_path_bytes_max) {
+            log.err("the path {s} is {d} bytes; the limit is {d}", .{ given, given.len, limits.ipc_path_bytes_max });
+            return error.DocumentOpen;
+        };
         const gpa = counting.allocator();
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
         };
         errdefer session.text.deinit();
-        session.view.init() catch return error.OutOfMemory;
-        errdefer session.view.deinit();
+        // Startup allocation: every slot reserved now (0.52 ms for 64, measured), none later.
+        session.table = gpa.create(Table) catch return error.OutOfMemory;
+        errdefer gpa.destroy(session.table);
+        session.table.buffers = .{};
+        var reserved: usize = 0;
+        errdefer for (session.table.docs[0..reserved]) |*doc| doc.deinit();
+        for (&session.table.docs) |*doc| {
+            doc.init() catch return error.OutOfMemory;
+            reserved += 1;
+        }
         // Idempotent but not thread-safe (cmark's registry): here, before any worker exists.
         md.cmark.registerExtensions();
         // Startup's own parse arena: the workers bring theirs.
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();
+        const first = &session.table.docs[0].content;
         // checkDocument already refused oversized files; the limit here covers a race with a writer.
-        const loaded = if (path) |given|
-            session.view.shown().loadFile(io, given, &parse_arena)
-        else
-            session.view.shown().loadBytes(io, warm_up_markdown, &parse_arena);
+        const loaded = if (path) |given| blk: {
+            const claimed = session.table.buffers.claim(given, .empty).?; // An empty table.
+            assert(claimed.id == 0);
+            break :blk first.shown().loadFile(io, given, &parse_arena);
+        } else first.shown().loadBytes(io, warm_up_markdown, &parse_arena);
         loaded catch |err| {
-            log.err("cannot load {s}: {t}", .{ session.docPath(), err });
+            log.err("cannot load {s}: {t}", .{ path orelse "the warm-up document", err });
             return switch (err) {
                 error.DocumentOpen, error.DocumentRead => error.DocumentOpen,
                 error.DocumentTooLarge => error.DocumentTooLarge,
@@ -344,6 +327,8 @@ const Session = struct {
         errdefer session.list.deinit(gpa);
         try session.status_line.init(gpa);
         errdefer session.status_line.deinit(gpa);
+        try session.listing.init(gpa);
+        errdefer session.listing.deinit(gpa);
         session.search.init() catch return error.OutOfMemory;
         errdefer session.search.deinit();
         session.clipboard_arena = core.BoundedArena.init(limits.clipboard_bytes_max + 1 + 4096) catch return error.OutOfMemory;
@@ -352,30 +337,50 @@ const Session = struct {
     }
 
     fn deinit(session: *Session) void {
-        // The server first (it wakes the UI), then the workers: a job in flight writes into the
-        // view's back generation.
+        // The server first (it wakes the UI), then the workers: a job in flight writes into a
+        // document's back generation.
         if (session.server_running) session.server.stop();
         if (session.workers_running) session.workers.stop();
         if (session.watcher_running) session.watcher.stop();
+        const gpa = session.counting.allocator();
         session.clipboard_arena.deinit();
         session.search.deinit();
-        session.status_line.deinit(session.counting.allocator());
-        session.list.deinit(session.counting.allocator());
-        session.view.deinit();
+        session.listing.deinit(gpa);
+        session.status_line.deinit(gpa);
+        session.list.deinit(gpa);
+        for (&session.table.docs) |*doc| doc.deinit();
+        gpa.destroy(session.table);
         session.text.deinit();
         session.* = undefined;
+    }
+
+    fn slot(session: *Session, id: DocId) *Doc {
+        return &session.table.docs[id];
+    }
+
+    fn content(session: *Session, id: DocId) *DocumentView {
+        return &session.table.docs[id].content;
+    }
+
+    /// What the window title names: a slot's buffer number changes when it takes another file.
+    fn titleKey(session: *const Session, id: DocId) struct { doc: DocId, number: u32 } {
+        const buffers = &session.table.buffers;
+        return .{ .doc = id, .number = if (buffers.isUsed(id)) buffers.number(id) else 0 };
     }
 
     /// The daemon, after laying out the warm-up document: shows the empty one instead.
     fn showEmpty(session: *Session) Error!void {
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();
-        session.view.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
-        _ = session.view.showNext(&session.text, 0) catch return error.DocumentLayout;
+        const empty = session.content(0);
+        empty.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
+        _ = empty.showNext(&session.text, 0) catch return error.DocumentLayout;
     }
 
-    fn docPath(session: *const Session) []const u8 {
-        return session.path_buffer[0..session.path_len];
+    /// The document's path; empty for the daemon's empty document.
+    fn docPath(session: *const Session, id: DocId) []const u8 {
+        const buffers = &session.table.buffers;
+        return if (buffers.isUsed(id)) buffers.path(id) else "";
     }
 
     /// The live-update threads: workers (required), the file watcher and the IPC server (best
@@ -401,13 +406,13 @@ const Session = struct {
             return;
         };
         session.watcher_running = true;
-        if (session.path_len > 0) session.watchPath();
+        if (session.table.buffers.isUsed(0)) session.watchDoc(0);
     }
 
-    fn watchPath(session: *Session) void {
-        assert(session.watcher_running and session.path_len > 0);
-        session.watcher.watch(doc_id, session.docPath()) catch |err| {
-            log.warn("cannot watch {s} ({t}): saves won't show until `:e`", .{ session.docPath(), err });
+    fn watchDoc(session: *Session, id: DocId) void {
+        assert(session.watcher_running);
+        session.watcher.watch(id, session.docPath(id)) catch |err| {
+            log.warn("cannot watch {s} ({t}): saves won't show until `:e`", .{ session.docPath(id), err });
         };
     }
 
@@ -425,143 +430,322 @@ const Session = struct {
     };
 
     /// After a `.wake`: IPC requests and the watcher's events first (they may request reloads),
-    /// then the workers' results. `scroll_64` is the view's; a new version shown moves it (scroll
-    /// anchoring, then cursor sync), a new file resets it, and the frame or the title may have to
-    /// change. `view_height_px`: the window's, for cursor sync.
-    fn onWake(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, caret: *caret_mod.Caret, view_height_px: u32) Wake {
-        const notes = session.statusNotes();
-        const scroll_before = scroll_64.*;
+    /// then the workers' results. A new version shown moves the view (scroll anchoring, then
+    /// cursor sync); a document opened and now loaded replaces the shown one (`showDoc`).
+    fn onWake(session: *Session, state: *FrameState) Wake {
+        const view = &state.view;
+        const notes = session.statusNotes(view.doc);
+        const shown_before = view.doc;
+        const scroll_before = view.scroll_64;
         var wake: Wake = .{};
         if (session.server_running) {
-            while (session.server.popRequest()) |request| session.onRequest(&request, &wake);
+            while (session.server.popRequest()) |request| session.onRequest(state, &request, &wake);
         }
         if (session.watcher_running) session.watcher.drain(session);
-        wake.redraw = session.drainResults(scroll_64, hscroll, caret);
+        wake.redraw = session.drainResults(state);
         if (session.workers_running) {
             // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn
             // again (ones that came back undone or found the page full are met again by it); a
             // complete frame doesn't change when prefetched glyphs arrive.
-            const accepted = session.workers.acceptRasters(&session.text.glyphs, session.view.epoch);
+            const accepted = session.workers.acceptRasters(&session.text.glyphs, session.text.epoch);
             if (accepted.inserted + accepted.full + accepted.undone > 0 and session.shortfall.glyphs_waiting > 0) wake.redraw = true;
         }
-        if (wake.redraw or wake.cursor) session.followCursor(scroll_64, view_height_px);
-        wake.redraw = wake.redraw or scroll_64.* != scroll_before;
-        wake.status = !std.meta.eql(notes, session.statusNotes());
+        if (wake.redraw or wake.cursor) session.followCursor(view, state.viewSize().height_px);
+        wake.redraw = wake.redraw or view.scroll_64 != scroll_before or view.doc != shown_before;
+        wake.status = view.doc != shown_before or !std.meta.eql(notes, session.statusNotes(view.doc));
         return wake;
     }
 
-    /// Cursor sync (`cursor_sync.zig`): moves `scroll_64` so nvim's cursor line is in view, in the
-    /// version shown (which may trail the buffer by one parse; the next swap corrects it).
-    fn followCursor(session: *Session, scroll_64: *i32, view_height_px: u32) void {
-        const line = session.cursor_line orelse return;
-        if (session.view.laid_width_px == 0) return; // Not laid out yet: the first frame shows the top.
-        if (session.shown_serial != session.open_serial) return; // The previous file is still shown.
-        const shown = session.view.shownConst();
-        scroll_64.* = cursor_sync.keepVisible(&shown.document, &shown.doc, shown.source, line, session.view.page.padding_64, scroll_64.*, @intCast(@as(u64, view_height_px) * 64));
+    /// Cursor sync (`cursor_sync.zig`): moves the view so nvim's cursor line in the shown document
+    /// is in view, in the version shown (which may trail the buffer by one parse; the next swap
+    /// corrects it).
+    fn followCursor(session: *Session, view: *View, view_height_px: u32) void {
+        const line = session.slot(view.doc).cursor_line orelse return;
+        const shown = session.content(view.doc);
+        if (shown.laid_width_px == 0) return; // Not laid out yet: the first frame shows the top.
+        const generation = shown.shownConst();
+        view.scroll_64 = cursor_sync.keepVisible(&generation.document, &generation.doc, generation.source, line, shown.page.padding_64, view.scroll_64, @intCast(@as(u64, view_height_px) * 64));
     }
 
-    /// One request from another process (policy, ADR-041 and ADR-042). Until M4's tabs an OPEN
-    /// replaces the shown document; an OPEN of the shown file reloads it. A FOCUS, BUFFER, CURSOR
-    /// or CLOSE of another file is ignored (it isn't shown anywhere; nvim's plugin OPENs a buffer
-    /// on entering it, so the one being edited is the one shown).
-    fn onRequest(session: *Session, request: *const ipc.Request, wake: *Wake) void {
+    /// One request from another process (policy, ADR-041, ADR-042 and ADR-058). An OPEN shows its
+    /// file in the window's view (opening it first if it isn't in the table; until M4 task 5d's
+    /// routing every OPEN goes there) and reloads it unless nvim streams it. FOCUS shows its
+    /// document and raises the window. BUFFER, CURSOR and CLOSE apply to their document, shown or
+    /// hidden; a request for a file that isn't open is ignored.
+    fn onRequest(session: *Session, state: *FrameState, request: *const ipc.Request, wake: *Wake) void {
         const path = request.path();
-        const shown = std.mem.eql(u8, path, session.docPath());
-        if (!shown and request.kind != .open) {
-            if (request.kind != .cursor) log.debug("{t} of {s}, which isn't shown: ignored", .{ request.kind, path });
+        const found = session.table.buffers.find(path);
+        if (request.kind != .open) {
+            const id = found orelse {
+                if (request.kind != .cursor) log.debug("{t} of {s}, which isn't open: ignored", .{ request.kind, path });
+                return;
+            };
+            const target = session.slot(id);
+            switch (request.kind) {
+                .focus => {
+                    session.showWhenLoaded(state, id);
+                    wake.raise = true;
+                },
+                .buffer => session.onBuffer(id, request),
+                .cursor => {
+                    target.cursor_line = request.line;
+                    if (id == state.view.doc) wake.cursor = true;
+                },
+                .close => if (target.buffer != null) {
+                    // Back to the file: a CLOSE with unsaved edits shows the disk's text again.
+                    log.info("{s}: nvim let go of its buffer, showing the file", .{path});
+                    target.buffer = null;
+                    target.buffer_dirty = false;
+                    session.requestReload(id);
+                },
+                .open => unreachable, // Handled below.
+            }
             return;
         }
-        switch (request.kind) {
-            .focus => wake.raise = true,
-            .buffer => session.onBuffer(request),
-            .cursor => {
-                session.cursor_line = request.line;
-                wake.cursor = true;
-            },
-            .close => if (session.buffer != null) {
-                // Back to the file: a CLOSE with unsaved edits shows the disk's text again.
-                log.info("{s}: nvim let go of its buffer, showing the file", .{path});
-                session.buffer = null;
-                session.buffer_dirty = false;
-                session.requestReload();
-            },
-            .open => {
-                session.opened_at = std.Io.Timestamp.now(session.io, .awake);
-                session.pending_stamp = .{ .origin = .open, .received_ns = request.received_ns };
-                if (request.flags.new_window) log.info("new windows come with M4: {s} replaces the shown document", .{path});
-                wake.show = true;
-                if (request.flags.focus) wake.raise = true;
-                if (!shown) session.switchTo(path);
-                // nvim OPENs on every BufEnter: while its buffer streams, the buffer stays the
-                // source (a reload from disk would drop unsaved edits).
-                if (session.buffer == null) session.requestReload();
-            },
-        }
+        if (request.flags.new_window) log.info("new windows come with M4 task 5d: {s} opens in this one", .{path});
+        wake.show = true;
+        if (request.flags.focus) wake.raise = true;
+        const id = found orelse session.openDoc(state, path) orelse return;
+        const target = session.slot(id);
+        target.opened_at = std.Io.Timestamp.now(session.io, .awake);
+        target.pending_stamp = .{ .origin = .open, .received_ns = request.received_ns };
+        // nvim OPENs on every BufEnter: while its buffer streams, the buffer stays the source (a
+        // reload from disk would drop unsaved edits).
+        if (target.buffer == null) session.requestReload(id);
+        session.showWhenLoaded(state, id);
     }
 
-    /// A BUFFER of the shown document: its text wins from now on (DESIGN §8). The same text again
-    /// (nvim sends one after `:w`) is not parsed again.
-    fn onBuffer(session: *Session, request: *const ipc.Request) void {
+    /// A BUFFER of document `id`: its text wins from now on (DESIGN §8). The same text again (nvim
+    /// sends one after `:w`) is not parsed again.
+    fn onBuffer(session: *Session, id: DocId, request: *const ipc.Request) void {
+        const target = session.slot(id);
         const ticket = request.ticket;
-        if (session.buffer) |current| {
+        if (target.buffer) |current| {
             if (current.slot == ticket.slot and current.serial == ticket.serial and current.hash == ticket.hash) return;
         }
-        if (session.buffer == null) log.info("{s}: following nvim's buffer", .{session.docPath()});
-        session.buffer = .{ .slot = ticket.slot, .serial = ticket.serial, .hash = ticket.hash };
-        session.buffer_dirty = true;
-        session.pending_stamp = .{ .origin = .buffer, .tick = request.tick, .received_ns = request.received_ns };
-        session.requestReload();
+        if (target.buffer == null) log.info("{s}: following nvim's buffer", .{session.docPath(id)});
+        target.buffer = .{ .slot = ticket.slot, .serial = ticket.serial, .hash = ticket.hash };
+        target.buffer_dirty = true;
+        target.pending_stamp = .{ .origin = .buffer, .tick = request.tick, .received_ns = request.received_ns };
+        session.requestReload(id);
     }
 
-    /// The last OPEN's file is shown, or its job ended without one (the last good render stays).
-    fn openSettled(session: *const Session) bool {
-        return !session.scheduler.inFlight(doc_id);
+    /// No document waits to be shown, and the shown one has no job running (the window's first
+    /// frame after an OPEN waits for this).
+    fn openSettled(session: *const Session, state: *const FrameState) bool {
+        return session.pending_show == null and !session.scheduler.inFlight(state.view.doc);
     }
 
-    /// After a presented frame: the OPEN that asked for this file is served.
-    fn notePresented(session: *Session) void {
-        const opened_at = session.opened_at orelse return;
-        if (session.shown_serial != session.open_serial or session.scheduler.inFlight(doc_id)) return;
-        log.info("{s} shown {d:.2} ms after its OPEN", .{ session.docPath(), Phases.milliseconds(opened_at, std.Io.Timestamp.now(session.io, .awake)) });
-        session.opened_at = null;
+    /// After a presented frame: the OPEN that asked for the shown file is served.
+    fn notePresented(session: *Session, id: DocId) void {
+        const shown = session.slot(id);
+        const opened_at = shown.opened_at orelse return;
+        if (session.pending_show != null or session.scheduler.inFlight(id)) return;
+        log.info("{s} shown {d:.2} ms after its OPEN", .{ session.docPath(id), Phases.milliseconds(opened_at, std.Io.Timestamp.now(session.io, .awake)) });
+        shown.opened_at = null;
     }
 
-    /// Points the document at another file. Its first result is shown from the top; until then
-    /// the previous file stays on screen, and if the new one can't be read it stays (logged).
-    fn switchTo(session: *Session, path: []const u8) void {
-        assert(path.len <= session.path_buffer.len);
-        if (session.watcher_running and session.path_len > 0) session.watcher.unwatch(doc_id);
-        @memcpy(session.path_buffer[0..path.len], path);
-        session.path_len = @intCast(path.len);
-        session.open_serial +%= 1;
-        session.gone = false;
-        // Another file: its own buffer (if nvim streams one) follows the OPEN.
-        session.buffer = null;
-        session.buffer_dirty = false;
-        session.cursor_line = null;
-        if (session.watcher_running) session.watchPath();
-        log.debug("switching to {s}", .{path});
+    /// A slot for `path` (absolute, resolved, not in the table), watched, its first parse not yet
+    /// requested. A full table unloads the least recently shown hidden document (the user's
+    /// choice, ADR-058) and says so; null when every slot is shown or loading (said too).
+    fn openDoc(session: *Session, state: *FrameState, path: []const u8) ?DocId {
+        var pinned: docs.Pinned = .empty;
+        pinned.set(state.view.doc);
+        if (session.pending_show) |pending| pinned.set(pending);
+        for (0..limits.docs_max) |id| if (session.scheduler.inFlight(@intCast(id))) pinned.set(id);
+        const buffers = &session.table.buffers;
+        // A free slot may still hold the daemon's empty document, shown: pinned too.
+        const claimed = buffers.claim(path, pinned) orelse {
+            log.warn("cannot open {s}: all {d} documents are shown or loading", .{ path, limits.docs_max });
+            session.setBufferNote(state, .withText(.table_full, 0, path));
+            return null;
+        };
+        const id = claimed.id;
+        if (claimed.evicted) |evicted| {
+            const old_path = buffers.evictedPath(id, evicted.path_len);
+            log.info("unloading buffer {d} ({s}) to open {s}: {d} documents is the limit", .{ evicted.number, old_path, path, limits.docs_max });
+            session.setBufferNote(state, .withText(.evicted, evicted.number, old_path));
+            if (session.watcher_running) session.watcher.unwatch(id);
+            if (session.alternate == id) session.alternate = null;
+        }
+        assert(!session.scheduler.inFlight(id));
+        session.slot(id).reset();
+        if (session.watcher_running) session.watchDoc(id);
+        return id;
+    }
+
+    /// Shows document `id` in the window's view now if a version of it is loaded, else once its
+    /// first job finishes (`drainResults`); the view keeps what it shows until then.
+    fn showWhenLoaded(session: *Session, state: *FrameState, id: DocId) void {
+        if (session.slot(id).loaded()) return session.showDoc(state, id);
+        session.pending_show = id;
+    }
+
+    /// The window's view leaves its document for `id` (loaded): the scroll and h-scroll offsets
+    /// stay with the document left (`docs.Place`, the user's choice: going back lands there), and
+    /// `id`'s come back. Hints, caret and visual mode end (they belong to the layout left).
+    fn showDoc(session: *Session, state: *FrameState, id: DocId) void {
+        assert(session.slot(id).loaded());
+        session.pending_show = null;
+        const view = &state.view;
+        if (id == view.doc) return;
+        var place: docs.Place = .{ .scroll_64 = view.scroll_64, .hscroll = view.hscroll };
+        place.hscroll.focused = null;
+        session.slot(view.doc).place = place;
+        if (session.table.buffers.isUsed(view.doc)) session.alternate = view.doc;
+        session.hints.close();
+        switch (state.vim.mode) {
+            .hint, .caret, .visual_char, .visual_line, .hscroll => state.vim.enter(.normal),
+            else => {},
+        }
+        const back = session.slot(id).place;
+        view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll };
+        if (session.table.buffers.isUsed(id)) session.table.buffers.noteShown(id);
+        session.search_note = .none;
+        session.search.current = null; // An index into the matches of the document left.
+        session.primary_published = null;
+        state.dirty = true;
+        state.status_dirty = true;
+        log.debug("showing {s}", .{session.docPath(id)});
+    }
+
+    /// `:e {path}`, `:b {n|name}`, `:bn`, `:bp`, `:ls` against the document table (DESIGN §9,
+    /// ADR-058), with Vim's messages when they find nothing.
+    fn runBufferCommand(session: *Session, state: *FrameState, request: FrameState.BufferRequest, home: ?[]const u8) void {
+        const buffers = &session.table.buffers;
+        const argument = state.bufferArgument();
+        switch (request) {
+            .edit => session.edit(state, argument, home),
+            .number => |number| if (buffers.byNumber(number)) |id| {
+                session.showWhenLoaded(state, id);
+            } else session.setBufferNote(state, .withText(.no_buffer, number, "")),
+            .name => switch (buffers.match(argument)) {
+                .one => |id| session.showWhenLoaded(state, id),
+                .none => session.setBufferNote(state, .withText(.no_match, 0, argument)),
+                .many => session.setBufferNote(state, .withText(.many_matches, 0, argument)),
+            },
+            .step => |steps| {
+                const from = state.view.doc;
+                // The daemon's empty document has no number: `:bn` goes to the first buffer.
+                const to = if (!buffers.isUsed(from)) buffers.first() else if (steps == 0) from else buffers.step(from, steps);
+                if (to) |id| session.showWhenLoaded(state, id) else session.setBufferNote(state, .withText(.no_buffers, 0, ""));
+            },
+            .list => session.openListing(state, home),
+        }
+    }
+
+    /// `:ls`: a row per buffer in number order (`status_mod.composeListing`), over the page until
+    /// the next key.
+    fn openListing(session: *Session, state: *FrameState, home: ?[]const u8) void {
+        const buffers = &session.table.buffers;
+        var entries: [limits.docs_max]status_mod.ListingEntry = undefined;
+        var count: usize = 0;
+        for (0..limits.docs_max) |index| {
+            const id: DocId = @intCast(index);
+            if (!buffers.isUsed(id)) continue;
+            const current = id == state.view.doc;
+            const scroll_64 = if (current) state.view.scroll_64 else session.slot(id).place.scroll_64;
+            entries[count] = .{ .number = buffers.number(id), .current = current, .alternate = session.alternate == id, .path = buffers.path(id), .line = session.topLine(id, scroll_64) };
+            count += 1;
+        }
+        if (count == 0) return session.setBufferNote(state, .withText(.no_buffers, 0, ""));
+        std.mem.sortUnstable(status_mod.ListingEntry, entries[0..count], {}, struct {
+            fn lessThan(_: void, a: status_mod.ListingEntry, b: status_mod.ListingEntry) bool {
+                return a.number < b.number;
+            }
+        }.lessThan);
+        session.listing.set(entries[0..count], home);
+        session.listing_open = true;
+        session.listing_keys = state.keys_run;
+        state.status_dirty = true;
+    }
+
+    /// The source line of the block at the top of a view at `scroll_64` (`:ls`'s `line N`); 1 when
+    /// the document isn't laid out.
+    fn topLine(session: *Session, id: DocId, scroll_64: i32) u32 {
+        const view = session.content(id);
+        if (view.laid_width_px == 0) return 1;
+        const generation = view.shownConst();
+        const anchor = scroll_anchor.capture(&generation.document, &generation.doc, scroll_64 - view.page.padding_64, false) orelse return 1;
+        return lineOf(generation.doc.line_starts.items, anchor.src_start);
+    }
+
+    /// `:ls`'s rows for the next frame, shaped for the window (null: closed, or not shaped).
+    fn listingRows(session: *Session, state: *const FrameState) ?*const layout_status.Listing {
+        if (!session.listing_open) return null;
+        return session.listing.update(session.text.pipeline(), state.size.width_px, state.scale);
+    }
+
+    /// `:e {path}` (`editPath`), resolved as the command line's paths are (absolute, symlinks
+    /// resolved) and refused unless it's a file within `limits.doc_bytes_max`: an open one is
+    /// shown, another opened and shown once loaded. A realpath and a stat on the UI thread: a typed
+    /// command, a few µs, never in the frame loop.
+    fn edit(session: *Session, state: *FrameState, argument: []const u8, home: ?[]const u8) void {
+        assert(argument.len > 0); // `:e` alone is `.reload`.
+        var joined: [limits.ipc_path_bytes_max]u8 = undefined;
+        const path = editPath(&joined, argument, session.docPath(state.view.doc), home) orelse {
+            log.warn(":e {s}: the path is over {d} bytes", .{ argument, limits.ipc_path_bytes_max });
+            return session.setBufferNote(state, .withText(.cannot_open, 0, argument));
+        };
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = resolved: {
+            checkDocument(session.io, path) catch break :resolved null; // Logs why.
+            const len = std.Io.Dir.cwd().realPathFile(session.io, path, &resolved_buffer) catch |err| {
+                log.warn("cannot resolve {s}: {t}", .{ path, err });
+                break :resolved null;
+            };
+            if (len > limits.ipc_path_bytes_max) {
+                log.warn("{s} resolves to a path of {d} bytes; the limit is {d}", .{ path, len, limits.ipc_path_bytes_max });
+                break :resolved null;
+            }
+            break :resolved resolved_buffer[0..len];
+        } orelse return session.setBufferNote(state, .withText(.cannot_open, 0, argument));
+        if (session.table.buffers.find(resolved)) |id| return session.showWhenLoaded(state, id);
+        const id = session.openDoc(state, resolved) orelse return;
+        session.requestReload(id);
+        session.showWhenLoaded(state, id);
+    }
+
+    /// A document opened for the view whose first job couldn't read it: it leaves the table, and
+    /// the status line says so (the worker logged why).
+    fn dropUnloaded(session: *Session, state: *FrameState, id: DocId) void {
+        assert(!session.slot(id).loaded() and !session.scheduler.inFlight(id) and id != state.view.doc);
+        if (session.pending_show == id) session.pending_show = null;
+        session.setBufferNote(state, .withText(.cannot_open, 0, session.docPath(id)));
+        if (session.watcher_running) session.watcher.unwatch(id);
+        session.table.buffers.release(id);
+        session.slot(id).reset();
+    }
+
+    fn setBufferNote(session: *Session, state: *FrameState, message: docs.Message) void {
+        session.buffer_note = message;
+        session.buffer_note_keys = state.keys_run;
+        state.status_dirty = true;
     }
 
     /// The status line's row for this frame (`app/status.zig`); null: it couldn't be shaped (logged).
     fn statusRow(session: *Session, state: *const FrameState, home: ?[]const u8) ?*const layout_status.Status {
+        const id = state.view.doc;
         status_mod.compose(&session.status_content, .{
             .machine = &state.vim,
             .search = session.search_note,
             .pattern = session.search.pattern(),
             .hint = session.hint_note,
             .command = session.command_note,
-            .path = session.docPath(),
+            .buffer = if (session.buffer_note) |*note| note else null,
+            .listing = session.listing_open,
+            .path = session.docPath(id),
             .home = home,
-            .flags = .{ .gone = session.gone, .layout_failed = session.view.layout_error != null },
-            .position = status_mod.position(state.scroll_64, state.scroll_max_64),
+            .flags = .{ .gone = session.slot(id).gone, .layout_failed = session.content(id).layout_error != null },
+            .position = status_mod.position(state.view.scroll_64, state.view.scroll_max_64),
         });
         return session.status_line.update(session.text.pipeline(), &session.status_content, state.size.width_px, state.scale);
     }
 
     /// What the status line says about the document: a wake that changes it redraws.
-    fn statusNotes(session: *const Session) StatusNotes {
-        return .{ .gone = session.gone, .layout_failed = session.view.layout_error != null, .search = session.search_note, .hint = session.hint_note };
+    fn statusNotes(session: *const Session, id: DocId) StatusNotes {
+        const shown = &session.table.docs[id];
+        return .{ .gone = shown.gone, .layout_failed = shown.content.layout_error != null, .search = session.search_note, .hint = session.hint_note, .buffer = session.buffer_note };
     }
 
     /// A failed command is shown until the next key (as a hint's note).
@@ -575,19 +759,30 @@ const Session = struct {
             session.command_note = null;
             state.status_dirty = true;
         }
+        if (session.buffer_note != null and state.keys_run != session.buffer_note_keys) {
+            session.buffer_note = null;
+            state.status_dirty = true;
+        }
+        // Any key dismisses `:ls`'s rows, and runs as well (Vim's hit-enter prompt).
+        if (session.listing_open and state.keys_run != session.listing_keys) {
+            session.listing_open = false;
+            state.status_dirty = true;
+        }
         state.command_error = null;
     }
 
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
-    pub fn onAction(session: *Session, doc: watcher_mod.DocId, action: watcher_mod.Action) void {
-        assert(doc == doc_id);
+    pub fn onAction(session: *Session, id: watcher_mod.DocId, action: watcher_mod.Action) void {
+        // Unwatched when its slot was released, but the watcher's ring may still hold its events.
+        if (!session.table.buffers.isUsed(id)) return log.debug("a file event for a closed document: ignored", .{});
+        const target = session.slot(id);
         switch (action) {
             .ignore => {},
-            .reload, .reload_all => session.requestReload(),
-            .gone => if (!session.gone) {
-                session.gone = true;
-                session.gone_epoch = session.launched_epoch;
-                log.warn("{s} was deleted or moved away: showing its last render", .{session.docPath()});
+            .reload, .reload_all => session.requestReload(id),
+            .gone => if (!target.gone) {
+                target.gone = true;
+                target.gone_epoch = target.launched_epoch;
+                log.warn("{s} was deleted or moved away: showing its last render", .{session.docPath(id)});
             },
         }
     }
@@ -596,8 +791,8 @@ const Session = struct {
     /// worker, or fold the request into the pending one if a parse is running (`launch` picks the
     /// source when the job starts). The daemon's empty document has no file to read.
     /// Where `{ } [[ ]]` put the viewport's top, on the layout on screen (null: nothing laid out).
-    fn navigateTarget(session: *const Session, request: navigate.Request, scroll_64: i32, scroll_max_64: i32) ?i32 {
-        const view = &session.view;
+    fn navigateTarget(session: *Session, id: DocId, request: navigate.Request, scroll_64: i32, scroll_max_64: i32) ?i32 {
+        const view = session.content(id);
         if (view.laid_width_px == 0) return null;
         const generation = view.shownConst();
         const document = &generation.document;
@@ -607,7 +802,7 @@ const Session = struct {
     /// Resolves a `/ ? n N` step against the layout on screen (`search.zig`): the current match,
     /// the scroll that shows it, and the title's note.
     fn resolveSearch(session: *Session, state: *FrameState, request: FrameState.SearchRequest) void {
-        const view = &session.view;
+        const view = session.content(state.view.doc);
         if (view.laid_width_px == 0) {
             state.search_request = null;
             return;
@@ -651,15 +846,15 @@ const Session = struct {
                 const on_screen = if (results.current) |current| blk: {
                     const span = layout_search.matchSpan(document, found[current]);
                     const height_64 = viewHeight64(state);
-                    break :blk search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scroll_64, height_64, state.scroll_max_64) == state.scroll_64;
+                    break :blk search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, state.view.scroll_64, height_64, state.view.scroll_max_64) == state.view.scroll_64;
                 } else false;
                 const pick: search_mod.Pick = if (on_screen) search_mod.step(count_matches, results.current.?, count, direction) else blk: {
                     // From the viewport's top: its first match (`n`) or the last above it (`N`) is step one.
-                    const first = search_mod.pickFrom(document, found, state.scroll_64 - padding_64, direction);
+                    const first = search_mod.pickFrom(document, found, state.view.scroll_64 - padding_64, direction);
                     const rest = search_mod.step(count_matches, first.index, count - 1, direction);
                     break :blk .{ .index = rest.index, .wrapped = first.wrapped or rest.wrapped };
                 };
-                session.showMatch(state, pick, state.scroll_64, state.search.direction, direction);
+                session.showMatch(state, pick, state.view.scroll_64, state.search.direction, direction);
             },
         }
     }
@@ -672,9 +867,9 @@ const Session = struct {
         const found = results.found();
         assert(pick.index < found.len);
         results.current = pick.index;
-        const document = &session.view.shownConst().document;
+        const document = &session.content(state.view.doc).shownConst().document;
         const span = layout_search.matchSpan(document, found[pick.index]);
-        const padding_64 = session.view.page.padding_64;
+        const padding_64 = session.content(state.view.doc).page.padding_64;
         session.search_note = .{ .found = .{
             .index = pick.index,
             .count = @intCast(found.len),
@@ -682,19 +877,19 @@ const Session = struct {
             .wrapped = if (pick.wrapped) step_direction else null,
             .prompt = promptOf(search_direction),
         } };
-        state.searchTo(search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, from_64, viewHeight64(state), state.scroll_max_64));
+        state.searchTo(search_mod.reveal(span.top_64 + padding_64, span.bottom_64 + padding_64, from_64, viewHeight64(state), state.view.scroll_max_64));
     }
 
     /// The matches the next frame paints: the shown layout searched again if it changed since (a
     /// live edit, a resize, a zoom). Called before `buildFrame`, which asserts nothing changes.
     fn highlights(session: *Session, state: *const FrameState) render.block_draw.Highlights {
-        if (session.view.laid_width_px == 0) return .{};
+        if (session.content(state.view.doc).laid_width_px == 0) return .{};
         var result = session.searchHighlights(state);
-        if (state.caret.pos) |pos| {
-            assert(state.caret.layout_serial == session.view.layout_serial); // `syncCaret` ran.
-            const document = &session.view.shownConst().document;
+        if (state.view.caret.pos) |pos| {
+            assert(state.view.caret.layout_serial == session.content(state.view.doc).layout_serial); // `syncCaret` ran.
+            const document = &session.content(state.view.doc).shownConst().document;
             result.caret = .{ .text = pos.text, .cell = layout_caret.cell(document, pos), .cluster = pos.byte };
-            if (state.caret.range(&session.view.shownConst().doc, document)) |range| result.selection = .{
+            if (state.view.caret.range(&session.content(state.view.doc).shownConst().doc, document)) |range| result.selection = .{
                 .range = range,
                 .fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
             };
@@ -706,7 +901,7 @@ const Session = struct {
         const pattern = state.searchPattern();
         if (pattern.len == 0) return .{};
         const results = &session.search;
-        results.refresh(&session.view.shownConst().document, pattern, session.view.layout_serial);
+        results.refresh(&session.content(state.view.doc).shownConst().document, pattern, session.content(state.view.doc).layout_serial);
         const found = results.found();
         return .{
             .matches = found,
@@ -724,7 +919,7 @@ const Session = struct {
         for (state.hintEvents()) |event| session.hintEvent(state, event);
         state.hint_events_len = 0;
         const hints = &session.hints;
-        if (hints.isOpen() and hints.layout_serial != session.view.layout_serial) {
+        if (hints.isOpen() and hints.layout_serial != session.content(state.view.doc).layout_serial) {
             hints.close();
             if (state.vim.mode == .hint) state.vim.enter(.normal);
             session.setHintNote(state, .{ .kind = .changed });
@@ -739,11 +934,11 @@ const Session = struct {
         state.dirty = true;
         switch (event) {
             .open => |action| {
-                const view = &session.view;
+                const view = session.content(state.view.doc);
                 const count = if (view.laid_width_px == 0) 0 else blk: {
                     const generation = view.shownConst();
-                    const top_64 = state.scroll_64 - view.page.padding_64;
-                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(state), .scrolls = state.hscroll.entries(), .scroll_targets = action != .yank };
+                    const top_64 = state.view.scroll_64 - view.page.padding_64;
+                    const in_view: layout_hints.View = .{ .top_64 = top_64, .bottom_64 = top_64 + viewHeight64(state), .scrolls = state.view.hscroll.entries(), .scroll_targets = action != .yank };
                     break :blk hints.open(action, &generation.document, &generation.doc, in_view, view.layout_serial);
                 };
                 if (count == 0) {
@@ -781,13 +976,13 @@ const Session = struct {
 
     /// Does what `action` on `target` means (`hints.decide`) on the layout on screen.
     fn activateHint(session: *Session, state: *FrameState, action: hints_mod.Action, target: layout_hints.Target) void {
-        const generation = session.view.shownConst();
+        const generation = session.content(state.view.doc).shownConst();
         const doc = &generation.doc;
         const document = &generation.document;
         switch (hints_mod.decide(action, target, doc)) {
             // `#` alone is the page's top, as in a browser.
             .jump_anchor => |fragment| if (fragment.len == 0) {
-                session.hintJump(state, 0 - session.view.page.padding_64);
+                session.hintJump(state, 0 - session.content(state.view.doc).page.padding_64);
             } else if (layout_hints.anchorTop(document, doc, fragment)) |top_64| {
                 session.hintJump(state, top_64);
             } else session.setHintNote(state, .withText(.no_anchor, fragment)),
@@ -811,8 +1006,8 @@ const Session = struct {
             .hscroll => |clip| {
                 const max_64 = document.clips[clip].scrollMax64();
                 assert(max_64 > 0); // Only wide containers are targets.
-                state.hscroll.synced(session.view.layout_serial, session.view.laid_scale);
-                const focused = state.hscroll.focus(clip, max_64);
+                state.view.hscroll.synced(session.content(state.view.doc).layout_serial, session.content(state.view.doc).laid_scale);
+                const focused = state.view.hscroll.focus(clip, max_64);
                 if (focused.shed) |shed| log.info("{d} blocks are scrolled sideways (the limit): block {d} snaps back to its start", .{ limits.hscroll_blocks_max, shed });
                 state.vim.enter(.hscroll);
                 state.dirty = true; // Its thumb.
@@ -827,8 +1022,7 @@ const Session = struct {
 
     /// After `showNext` swapped a new version in: the old layout is the back generation until the
     /// follow-up job (launched after this) refills it, so the offsets follow their containers now.
-    fn carryHScroll(session: *Session, hscroll: *hscroll_mod.HScroll, new_file: bool) void {
-        const view = &session.view;
+    fn carryHScroll(view: *DocumentView, hscroll: *hscroll_mod.HScroll, new_file: bool) void {
         if (new_file or view.laid_width_px == 0) {
             hscroll.reset();
         } else if (hscroll.len > 0) {
@@ -841,9 +1035,8 @@ const Session = struct {
     }
 
     /// After `showNext` swapped a new version in, as `carryHScroll`: the caret follows its text.
-    fn carryCaret(session: *Session, caret: *caret_mod.Caret, new_file: bool) void {
+    fn carryCaret(view: *DocumentView, caret: *caret_mod.Caret, new_file: bool) void {
         if (caret.pos == null) return;
-        const view = &session.view;
         if (new_file or view.laid_width_px == 0) {
             caret.leave();
             caret.lost = true;
@@ -857,8 +1050,8 @@ const Session = struct {
     /// Before a frame: a caret placed on another layout of this version (a resize, a zoom) keeps
     /// its text and byte; a lost one ends the mode, and the title says so.
     fn syncCaret(session: *Session, state: *FrameState) void {
-        const view = &session.view;
-        const caret = &state.caret;
+        const view = session.content(state.view.doc);
+        const caret = &state.view.caret;
         if (caret.pos != null and view.laid_width_px > 0 and caret.layout_serial != view.layout_serial) {
             _ = caret.resync(&view.shownConst().document, view.layout_serial);
         }
@@ -884,14 +1077,14 @@ const Session = struct {
         defer state.caret_events_len = 0;
         if (state.caret_events_len == 0) return;
         session.syncCaret(state); // A layout since the last frame: the caret points into it first.
-        const view = &session.view;
+        const view = session.content(state.view.doc);
         for (state.caretEvents()) |event| {
             state.dirty = true;
             if (event == .leave) {
-                state.caret.leave();
+                state.view.caret.leave();
                 continue;
             }
-            if (view.laid_width_px == 0 or (event != .enter and state.caret.pos == null)) {
+            if (view.laid_width_px == 0 or (event != .enter and state.view.caret.pos == null)) {
                 session.leaveCaretMode(state, .no_caret);
                 continue;
             }
@@ -901,35 +1094,35 @@ const Session = struct {
             switch (event) {
                 .enter => {
                     const top_64 = state.scrollSettled() - padding_64;
-                    if (!state.caret.enter(document, top_64, top_64 + height_64, view.layout_serial)) session.leaveCaretMode(state, .no_caret);
+                    if (!state.view.caret.enter(document, top_64, top_64 + height_64, view.layout_serial)) session.leaveCaretMode(state, .no_caret);
                 },
                 .move => |move| {
-                    _ = state.caret.move(document, move.motion, move.count, state.hscroll.entries());
+                    _ = state.view.caret.move(document, move.motion, move.count, state.view.hscroll.entries());
                     session.followCaret(state, document);
                 },
                 .visual => |kind| {
-                    state.caret.startVisual(switch (kind) {
+                    state.view.caret.startVisual(switch (kind) {
                         .char => .char,
                         .line => .line,
                     });
                     state.status_dirty = true;
                 },
                 .visual_leave => {
-                    state.caret.endVisual();
+                    state.view.caret.endVisual();
                     state.status_dirty = true;
                 },
                 .swap_ends => {
-                    state.caret.swapEnds();
+                    state.view.caret.swapEnds();
                     session.followCaret(state, document);
                 },
                 .yank => |what| {
                     session.yankSelection(state, document, what);
-                    state.caret.endVisualAtStart();
+                    state.view.caret.endVisualAtStart();
                     session.followCaret(state, document);
                 },
                 .view => |where| {
-                    const span = layout_caret.lineSpan(document, state.caret.pos.?);
-                    state.caretTo(caret_mod.place(where, span.top_64 + padding_64, span.bottom_64 + padding_64, height_64, state.scroll_max_64));
+                    const span = layout_caret.lineSpan(document, state.view.caret.pos.?);
+                    state.caretTo(caret_mod.place(where, span.top_64 + padding_64, span.bottom_64 + padding_64, height_64, state.view.scroll_max_64));
                 },
                 .leave => unreachable, // Handled above.
             }
@@ -938,18 +1131,18 @@ const Session = struct {
 
     /// The view (down and sideways) follows the caret after it moved (`caret.zig`: Vim's way).
     fn followCaret(session: *Session, state: *FrameState, document: *const LayoutDocument) void {
-        const pos = state.caret.pos.?;
-        const padding_64 = session.view.page.padding_64;
+        const pos = state.view.caret.pos.?;
+        const padding_64 = session.content(state.view.doc).page.padding_64;
         const span = layout_caret.lineSpan(document, pos);
-        state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scrollSettled(), viewHeight64(state), state.scroll_max_64));
-        _ = caret_mod.reveal(&state.hscroll, document, pos, session.view.laid_scale);
+        state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scrollSettled(), viewHeight64(state), state.view.scroll_max_64));
+        _ = caret_mod.reveal(&state.view.hscroll, document, pos, session.content(state.view.doc).laid_scale);
     }
 
     /// `y`/`Y` in visual mode (DESIGN §17): the selection's rendered text or its source lines to
     /// the clipboard and the primary selection; the title says how many lines, or why not.
     fn yankSelection(session: *Session, state: *FrameState, document: *const LayoutDocument, what: FrameState.Yank) void {
-        const doc = &session.view.shownConst().doc;
-        const r = state.caret.range(doc, document) orelse return; // The machine sends `y` only in visual mode.
+        const doc = &session.content(state.view.doc).shownConst().doc;
+        const r = state.view.caret.range(doc, document) orelse return; // The machine sends `y` only in visual mode.
         const bytes: []const u8 = switch (what) {
             .text => layout_yank.renderedText(doc, document, r, session.clipboard[0..limits.clipboard_bytes_max]) catch {
                 session.setHintNote(state, .{ .kind = .selection_too_large });
@@ -967,8 +1160,8 @@ const Session = struct {
     /// user's choice, X11's way: middle click pastes what is selected), at most once a frame.
     /// Its rendered text is built in the clipboard staging; SDL copies it (its internal malloc).
     fn publishPrimary(session: *Session, state: *const FrameState) void {
-        const view = &session.view;
-        const caret = &state.caret;
+        const view = session.content(state.view.doc);
+        const caret = &state.view.caret;
         const anchor = caret.anchor orelse {
             session.primary_published = null;
             return;
@@ -991,8 +1184,8 @@ const Session = struct {
     /// out again) are rescaled and clamped to it; a focused container that went (or fits now)
     /// ends h-scroll mode, and the title says so.
     fn syncHScroll(session: *Session, state: *FrameState) void {
-        const view = &session.view;
-        const hscroll = &state.hscroll;
+        const view = session.content(state.view.doc);
+        const hscroll = &state.view.hscroll;
         if (view.laid_width_px > 0 and hscroll.layout_serial != view.layout_serial) {
             if (hscroll.len > 0) {
                 const ratio = if (hscroll.laid_scale > 0) view.laid_scale / hscroll.laid_scale else 1;
@@ -1015,7 +1208,7 @@ const Session = struct {
     /// Puts content y `top_64` at the viewport's top, as a browser scrolls to an anchor. The
     /// jumplist (`C-o`) arrives with task 6.
     fn hintJump(session: *Session, state: *FrameState, top_64: i32) void {
-        state.navigateTo(std.math.clamp(session.view.page.padding_64 + top_64, 0, state.scroll_max_64));
+        state.navigateTo(std.math.clamp(session.content(state.view.doc).page.padding_64 + top_64, 0, state.view.scroll_max_64));
     }
 
     /// Copies `bytes` to the clipboard and the primary selection (DESIGN §17); false, with the
@@ -1036,110 +1229,119 @@ const Session = struct {
     }
 
     /// The labels the next frame draws (none once the layout they were made on is replaced).
-    fn hintOverlay(session: *const Session) render.hint_draw.Overlay {
+    fn hintOverlay(session: *Session, id: DocId) render.hint_draw.Overlay {
         const hints = &session.hints;
-        if (!hints.isOpen() or hints.layout_serial != session.view.layout_serial) return .{};
+        if (!hints.isOpen() or hints.layout_serial != session.content(id).layout_serial) return .{};
         return .{ .targets = hints.found(), .labels = hints.labelsOf(), .typed = hints.typedKeys() };
     }
 
-    fn requestReload(session: *Session) void {
+    fn requestReload(session: *Session, id: DocId) void {
         assert(session.workers_running);
-        if (session.path_len == 0) return;
-        if (session.pending_stamp == null) session.pending_stamp = .{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
-        const epoch = session.scheduler.request(doc_id) orelse return;
-        session.launch(epoch);
+        if (!session.table.buffers.isUsed(id)) return; // The daemon's empty document has no file.
+        const target = session.slot(id);
+        if (target.pending_stamp == null) target.pending_stamp = .{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
+        const epoch = session.scheduler.request(id) orelse return;
+        session.launch(id, epoch);
     }
 
-    fn launch(session: *Session, epoch: u32) void {
-        assert(session.scheduler.inFlight(doc_id));
-        assert(session.path_len > 0);
-        session.job_serial = session.open_serial;
-        session.launched_epoch = epoch;
+    fn launch(session: *Session, id: DocId, epoch: u32) void {
+        assert(session.scheduler.inFlight(id));
+        const target = session.slot(id);
+        target.launched_epoch = epoch;
+        // The path can't change under the job: a slot with a job in flight is never claimed.
+        const path = session.table.buffers.path(id);
         // A newer buffer wins over the disk (and folds a disk event pending with it: the buffer
         // is the source while nvim streams it). Otherwise the file, unless it holds the buffer's
         // text (`:w`).
-        const source: workers_mod.Source = if (session.buffer) |buffer| if (session.buffer_dirty)
+        const source: workers_mod.Source = if (target.buffer) |buffer| if (target.buffer_dirty)
             .{ .buffer = .{ .incoming = session.server.buffers(), .slot = buffer.slot, .serial = buffer.serial } }
         else
-            .{ .file = .{ .path = session.jobPath(), .unchanged_hash = buffer.hash } }
+            .{ .file = .{ .path = path, .unchanged_hash = buffer.hash } }
         else
-            .{ .file = .{ .path = session.jobPath() } };
-        session.buffer_dirty = false;
-        session.job_buffer = if (source == .buffer) session.buffer else null;
+            .{ .file = .{ .path = path } };
+        target.buffer_dirty = false;
+        target.job_buffer = if (source == .buffer) target.buffer else null;
         // A follow-up nothing asked for since (a CLOSE lost to a full ring) is stamped now.
-        const stamp = session.pending_stamp orelse edit_trace.Stamp{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
-        session.pending_stamp = null;
-        const shown = session.view.shown();
-        session.workers.submit(.{ .doc = doc_id, .epoch = epoch, .target = session.view.back(), .previous = if (shown.filled) shown else null, .source = source, .stamp = stamp });
+        const stamp = target.pending_stamp orelse edit_trace.Stamp{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
+        target.pending_stamp = null;
+        const shown = target.content.shown();
+        session.workers.submit(.{ .doc = id, .epoch = epoch, .target = target.content.back(), .previous = if (shown.filled) shown else null, .source = source, .stamp = stamp });
     }
 
-    /// The path for a job: the previous job finished (≤ 1 in flight), so nothing reads the copy.
-    fn jobPath(session: *Session) []const u8 {
-        const job_path = session.job_path_buffer[0..session.path_len];
-        @memcpy(job_path, session.docPath());
-        return job_path;
-    }
-
-    /// Takes every finished job: shows each new IR (laid out before it is shown, `scroll_64` moved
-    /// to follow what was on screen), keeps the last good one when a parse or that layout fails,
-    /// and launches the follow-up a request left pending. Returns whether a new IR is shown.
-    /// `hscroll` follows its containers into each new layout (a new file drops them).
-    fn drainResults(session: *Session, scroll_64: *i32, hscroll: *hscroll_mod.HScroll, caret: *caret_mod.Caret) bool {
+    /// Takes every finished job: shows each new version (laid out before it is shown; the view, or
+    /// the place a hidden document keeps for it, follows what was on screen), keeps the last good
+    /// one when a parse or that layout fails, and launches the follow-up a request left pending.
+    /// A document opened for the view is shown once its first version is in (or dropped if it
+    /// couldn't be read). Returns whether the view shows something new.
+    fn drainResults(session: *Session, state: *FrameState) bool {
         var swapped = false;
         while (session.workers.popResult()) |popped| {
             var result = popped;
             result.stamp.popped_ns = core.trace.nowNs(session.io);
-            assert(result.doc == doc_id);
-            // The previous file's job, finished after an OPEN switched files: never shown (the
-            // OPEN's own request is pending behind it).
-            const stale = session.job_serial != session.open_serial;
-            const new_file = session.job_serial != session.shown_serial;
-            const filled_empty = result.err == null and session.view.back().source.len == 0 and session.view.shown().source.len > 0;
-            const outcome: Scheduler.Outcome = if (result.err != null or result.skipped != null or stale) .failed else if (filled_empty and !new_file) .filled_empty else .filled;
-            const released = result.skipped == .buffer_released and session.buffer != null and
-                session.job_buffer.?.slot == session.buffer.?.slot and session.job_buffer.?.serial == session.buffer.?.serial;
-            if (released and !stale) {
+            const id = result.doc;
+            assert(session.table.buffers.isUsed(id)); // Never released with a job in flight.
+            const target = session.slot(id);
+            const view = &target.content;
+            // A document's first version replaces nothing and starts at its top.
+            const first = !target.loaded();
+            const filled_empty = result.err == null and view.back().source.len == 0 and view.shown().source.len > 0;
+            const outcome: Scheduler.Outcome = if (result.err != null or result.skipped != null) .failed else if (filled_empty and !first) .filled_empty else .filled;
+            const released = result.skipped == .buffer_released and target.buffer != null and
+                target.job_buffer.?.slot == target.buffer.?.slot and target.job_buffer.?.serial == target.buffer.?.serial;
+            if (released) {
                 // Its CLOSE was lost (a full request ring): revert to the file all the same.
-                session.buffer = null;
-                session.buffer_dirty = false;
-                _ = session.scheduler.request(doc_id); // Folded into the follow-up launched below.
+                target.buffer = null;
+                target.buffer_dirty = false;
+                _ = session.scheduler.request(id); // Folded into the follow-up launched below.
             }
-            const completion = session.scheduler.complete(result.doc, result.epoch, outcome);
-            assert(!stale or completion.launch != null);
-            if (result.skipped == .same_as_buffer) log.debug("{s} on disk holds the streamed buffer's text: not parsed again", .{session.docPath()});
-            if (result.err != null and !stale) log.warn("cannot read {s} ({t}): the last good render stays", .{ session.docPath(), result.err.? });
+            const completion = session.scheduler.complete(id, result.epoch, outcome);
+            if (result.skipped == .same_as_buffer) log.debug("{s} on disk holds the streamed buffer's text: not parsed again", .{session.docPath(id)});
+            if (result.err) |err| log.warn("cannot read {s} ({t}): the last good render stays", .{ session.docPath(id), err });
             // Show before the follow-up: its target is then the generation just retired, and the new
             // layout copies blocks from the shown one, which the follow-up would empty.
             if (completion.show) {
-                // A new file starts at its top; a new version keeps what was on screen.
-                if (session.view.showNext(&session.text, if (new_file) 0 else scroll_64.*)) |scroll| {
+                // The view follows the shown document; a hidden one's place follows it the same way.
+                const on_screen = id == state.view.doc;
+                const scroll_64 = if (on_screen) &state.view.scroll_64 else &target.place.scroll_64;
+                const hscroll = if (on_screen) &state.view.hscroll else &target.place.hscroll;
+                if (view.showNext(&session.text, if (first) 0 else scroll_64.*)) |scroll| {
                     scroll_64.* = scroll;
-                    session.carryHScroll(hscroll, new_file);
-                    session.carryCaret(caret, new_file);
-                    session.shown_serial = session.job_serial;
-                    swapped = true;
-                    result.stamp.swapped_ns = core.trace.nowNs(session.io);
-                    session.shown_stamp = result.stamp;
+                    carryHScroll(view, hscroll, first);
+                    if (on_screen) {
+                        carryCaret(view, &state.view.caret, first);
+                        swapped = true;
+                        result.stamp.swapped_ns = core.trace.nowNs(session.io);
+                        target.shown_stamp = result.stamp;
+                    }
                 } else |err| {
-                    log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(), err });
+                    log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(id), err });
                 }
             }
-            if (session.gone and fileIsBack(.{ .from_file = session.job_buffer == null, .read = result.err == null and !stale, .epoch = result.epoch, .gone_epoch = session.gone_epoch })) {
-                log.info("{s} is back", .{session.docPath()});
-                session.gone = false;
+            if (target.gone and fileIsBack(.{ .from_file = target.job_buffer == null, .read = result.err == null, .epoch = result.epoch, .gone_epoch = target.gone_epoch })) {
+                log.info("{s} is back", .{session.docPath(id)});
+                target.gone = false;
             }
-            if (completion.launch) |epoch| session.launch(epoch);
+            if (completion.launch) |epoch| session.launch(id, epoch);
+            if (session.pending_show == id) {
+                if (target.loaded()) {
+                    // Its first version, swapped in for the view's next frame (stamped as its OPEN).
+                    result.stamp.swapped_ns = core.trace.nowNs(session.io);
+                    target.shown_stamp = result.stamp;
+                    session.showDoc(state, id);
+                    swapped = true;
+                } else if (!session.scheduler.inFlight(id)) session.dropUnloaded(state, id);
+            }
         }
         return swapped;
     }
 
     /// Lays out for this window width and scale if needed; returns the document height in px.
-    fn layout(session: *Session, width_px: u32, scale: f32) Error!u32 {
-        const height_px = session.view.ensureLayout(&session.text, width_px, scale) catch |err| {
+    fn layout(session: *Session, id: DocId, width_px: u32, scale: f32) Error!u32 {
+        const height_px = session.content(id).ensureLayout(&session.text, width_px, scale) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
         };
-        if (session.shown_stamp) |*stamp| {
+        if (session.slot(id).shown_stamp) |*stamp| {
             if (stamp.laid_ns == 0) stamp.laid_ns = core.trace.nowNs(session.io);
         }
         return height_px;
@@ -1147,9 +1349,10 @@ const Session = struct {
 
     /// The frame showing the swapped-in version was presented: its stamp is complete (ADR-043).
     /// `print`: `MDR_TRACE=1`, one line on stderr for the bench.
-    fn finishStamp(session: *Session, present: *const platform.gpu.PresentTrace, print: bool) void {
-        var stamp = session.shown_stamp orelse return;
-        session.shown_stamp = null;
+    fn finishStamp(session: *Session, id: DocId, present: *const platform.gpu.PresentTrace, print: bool) void {
+        const shown = session.slot(id);
+        var stamp = shown.shown_stamp orelse return;
+        shown.shown_stamp = null;
         stamp.acquired_ns = present.acquired_ns;
         stamp.submitted_ns = present.submitted_ns;
         stamp.gpu_done_ns = present.gpu_done_ns;
@@ -1176,20 +1379,20 @@ const Session = struct {
     /// After a presented frame: the glyphs of the screens around it go to the workers when the
     /// policy says so (`prefetch.zig`, M3 task 7b-2). The frame's draw list was submitted, so the
     /// passes may reuse it. Allocates nothing, like a frame.
-    fn prefetchAround(session: *Session, viewport: document_view.Viewport) void {
+    fn prefetchAround(session: *Session, id: DocId, viewport: document_view.Viewport) void {
         if (!session.workers_running) return;
         const shortfall = session.shortfall;
         const frame: Prefetch.Frame = .{
             .scroll_64 = viewport.scroll_64,
             .view_height_64 = @intCast(@as(u64, viewport.size.height_px) * 64),
-            .layout_serial = session.view.layout_serial,
+            .layout_serial = session.content(id).layout_serial,
             .incomplete = shortfall.glyphs_deferred + shortfall.glyphs_waiting + shortfall.glyphs_skipped > 0,
         };
         const order = session.prefetch.wanted(frame) orelse return;
         session.prefetch.ran(frame);
         const allocations = session.counting.count;
         for (order) |band| {
-            const queued = session.view.prefetch(&session.text, &session.list, viewport, band);
+            const queued = session.content(id).prefetch(&session.text, &session.list, viewport, band);
             const sent = session.workers.sendMisses(&session.text.glyphs, .prefetch);
             if (queued > 0) log.debug("prefetch {t}: {d} glyphs, {d} sent", .{ band, queued, sent });
         }
@@ -1199,14 +1402,15 @@ const Session = struct {
     /// Builds the frame and checks the AGENTS.md rule: no allocation while building it. The
     /// counting allocator sees the app's allocators; the footprint, the arenas and faces that
     /// frame building can reach without one (`document_view.Footprint`).
-    fn buildFrame(session: *Session, viewport: document_view.Viewport) platform.gpu.Frame {
+    fn buildFrame(session: *Session, id: DocId, viewport: document_view.Viewport) platform.gpu.Frame {
         const allocations = session.counting.count;
-        const footprint: document_view.Footprint = .of(&session.text, &session.view);
+        const view = session.content(id);
+        const footprint: document_view.Footprint = .of(&session.text, view);
         var shortfall: document_view.Shortfall = .{};
-        const frame = session.view.buildFrame(&session.text, &session.list, viewport, &shortfall);
+        const frame = view.buildFrame(&session.text, &session.list, viewport, &shortfall);
         session.sendMisses(&shortfall);
         assert(session.counting.count == allocations);
-        assert(std.meta.eql(document_view.Footprint.of(&session.text, &session.view), footprint));
+        assert(std.meta.eql(document_view.Footprint.of(&session.text, view), footprint));
         if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
         if (shortfall.instances_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
         if (shortfall.segments_full) log.warn("the draw list has no clip segment left ({d}, one per code block or table in view): the rest of this frame is not drawn", .{limits.draw_segments_max});
@@ -1248,8 +1452,8 @@ const Startup = struct {
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);
         const at = startup.layout_at orelse return;
         if (at.size.isEmpty()) return;
-        _ = try startup.session.layout(at.size.width_px, at.scale);
-        startup.session.view.warmGlyphs(&startup.session.text, &startup.session.list, .{
+        _ = try startup.session.layout(0, at.size.width_px, at.scale);
+        startup.session.content(0).warmGlyphs(&startup.session.text, &startup.session.list, .{
             .size = at.size,
             .scale = at.scale,
             .scheme = .light, // Glyph masks don't depend on the colour.
@@ -1379,8 +1583,8 @@ fn runWindow(
         .status_line = true,
     };
     // The title names the shown file (for the compositor's window lists); the status line says the rest.
-    var titled_serial = session.open_serial;
-    showTitle(window, session.docPath());
+    var titled = session.titleKey(state.view.doc);
+    showTitle(window, session.docPath(state.view.doc));
     log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, {d}x{d} px, scale {d}, {t}", .{
         NarrowingFormat{ .narrowing = narrowing }, sdl.videoDriver(),
         gpu.driverName(),
@@ -1403,12 +1607,13 @@ fn runWindow(
     while (true) {
         if (awaiting_open) {
             // Keep the shown (empty) layout at the window's size, so the file is laid out once.
-            _ = try session.layout(state.size.width_px, state.layoutScale());
-            if (session.openSettled()) awaiting_open = false;
+            _ = try session.layout(state.view.doc, state.size.width_px, state.layoutScale());
+            if (session.openSettled(&state)) awaiting_open = false;
         }
         if (mapped and !awaiting_open and state.wantsFrame()) {
             state.tick(core.trace.nowNs(session.io));
-            const height_px = try session.layout(state.size.width_px, state.layoutScale());
+            const shown = state.view.doc;
+            const height_px = try session.layout(shown, state.size.width_px, state.layoutScale());
             session.syncHScroll(&state);
             session.syncCaret(&state);
             state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
@@ -1416,23 +1621,25 @@ fn runWindow(
                 .size = state.viewSize(),
                 .scale = state.layoutScale(),
                 .scheme = state.scheme,
-                .scroll_64 = state.scroll_64,
+                .scroll_64 = state.view.scroll_64,
                 .raster_cap = .{
                     .io = session.io,
                     .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
                     .workers = session.workers_running,
                 },
                 .highlights = session.highlights(&state),
-                .hints = session.hintOverlay(),
-                .scrolls = .{ .entries = state.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
+                .hints = session.hintOverlay(shown),
+                .listing = session.listingRows(&state),
+                .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
                 // Composed after everything above changed the frame's state, so it says what's drawn.
                 .status = session.statusRow(&state, options.home),
             };
-            const frame = session.buildFrame(viewport);
+            const frame = session.buildFrame(shown, viewport);
             // Only a frame showing a new version is timed (and, with MDR_TRACE, waited for).
             var present: platform.gpu.PresentTrace = .{ .io = session.io, .wait_gpu = options.trace };
-            if (session.shown_stamp) |*stamp| stamp.built_ns = core.trace.nowNs(session.io);
-            const result = try gpu.presentFrame(swapchain, renderer, frame, if (session.shown_stamp != null) &present else null);
+            const stamp = &session.slot(shown).shown_stamp;
+            if (stamp.*) |*pending| pending.built_ns = core.trace.nowNs(session.io);
+            const result = try gpu.presentFrame(swapchain, renderer, frame, if (stamp.* != null) &present else null);
             // `.skipped` (minimised or occluded) keeps the frame dirty: it's drawn on the next expose,
             // and only a presented frame ends the cold-start measurement.
             if (result == .presented) {
@@ -1441,9 +1648,9 @@ fn runWindow(
                 // Glyphs left to the workers redraw on their wake instead (M3 task 7b).
                 catching_up = session.shortfall.glyphs_deferred > 0 and session.shortfall.glyphs_skipped == 0;
                 state.dirty = catching_up;
-                session.prefetchAround(viewport);
-                session.notePresented();
-                session.finishStamp(&present, options.trace);
+                session.prefetchAround(shown, viewport);
+                session.notePresented(shown);
+                session.finishStamp(shown, &present, options.trace);
             }
             if (options.first_frame_and_exit and result == .presented) {
                 phases.mark("first frame");
@@ -1466,7 +1673,7 @@ fn runWindow(
         while (sdl.pollEvent()) |event| state.apply(event);
         if (state.quit) return;
         if (state.navigate_request) |request| {
-            if (session.navigateTarget(request, state.scroll_64, state.scroll_max_64)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
+            if (session.navigateTarget(state.view.doc, request, state.view.scroll_64, state.view.scroll_max_64)) |scroll_64| state.navigateTo(scroll_64) else state.navigate_request = null;
         }
         if (state.search_request) |request| session.resolveSearch(&state, request);
         session.resolveHints(&state);
@@ -1477,12 +1684,16 @@ fn runWindow(
             session.search_note = .none;
             state.status_dirty = true;
         }
-        if (state.reload_requested) session.requestReload();
+        if (state.reload_requested) session.requestReload(state.view.doc);
         state.reload_requested = false;
+        if (state.buffer_request) |request| session.runBufferCommand(&state, request, options.home);
+        state.buffer_request = null;
         if (state.woken) {
-            const scroll_before_64 = state.scroll_64;
-            const woke = session.onWake(&state.scroll_64, &state.hscroll, &state.caret, state.viewSize().height_px);
-            state.scrollShifted(state.scroll_64 - scroll_before_64);
+            const shown_before = state.view.doc;
+            const scroll_before_64 = state.view.scroll_64;
+            const woke = session.onWake(&state);
+            // Another document shown starts still (`showDoc`); the same one's scroll was moved.
+            if (state.view.doc == shown_before) state.scrollShifted(state.view.scroll_64 - scroll_before_64);
             if (woke.redraw) state.dirty = true;
             if (woke.status) state.status_dirty = true;
             if (woke.show and !mapped) {
@@ -1498,9 +1709,9 @@ fn runWindow(
         // The status line is composed with every frame: a change to what it says only asks for one.
         if (state.status_dirty) state.dirty = true;
         state.status_dirty = false;
-        if (titled_serial != session.open_serial) {
-            titled_serial = session.open_serial;
-            showTitle(window, session.docPath());
+        if (!std.meta.eql(titled, session.titleKey(state.view.doc))) {
+            titled = session.titleKey(state.view.doc);
+            showTitle(window, session.docPath(state.view.doc));
         }
         if (before.mode != state.mode) log.info("theme mode {t}", .{state.mode});
         if (!std.meta.eql(before.size, state.size) or before.scale != state.scale or before.scheme != state.scheme) {
@@ -1509,6 +1720,52 @@ fn runWindow(
             });
         }
     }
+}
+
+/// `:e`'s argument as a path to resolve (DESIGN §9): absolute as typed, `~/…` from `home`, else
+/// relative to the directory of `base` (the shown document; the working directory without one).
+/// Null: longer than `buffer`.
+fn editPath(buffer: []u8, argument: []const u8, base: []const u8, home: ?[]const u8) ?[]const u8 {
+    assert(argument.len > 0);
+    if (argument[0] == '/') return if (argument.len <= buffer.len) argument else null;
+    if (home) |dir| if (std.mem.startsWith(u8, argument, "~/")) {
+        return std.fmt.bufPrint(buffer, "{s}{s}", .{ dir, argument[1..] }) catch null;
+    };
+    const dir = std.fs.path.dirname(base) orelse return if (argument.len <= buffer.len) argument else null;
+    return std.fmt.bufPrint(buffer, "{s}/{s}", .{ dir, argument }) catch null;
+}
+
+test editPath {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/p/docs/b.md", editPath(&buffer, "docs/b.md", "/p/README.md", "/home/u").?);
+    try std.testing.expectEqualStrings("/p/../c.md", editPath(&buffer, "../c.md", "/p/README.md", null).?);
+    try std.testing.expectEqualStrings("/abs/x.md", editPath(&buffer, "/abs/x.md", "/p/README.md", "/home/u").?);
+    try std.testing.expectEqualStrings("/home/u/notes.md", editPath(&buffer, "~/notes.md", "/p/README.md", "/home/u").?);
+    try std.testing.expectEqualStrings("/p/~/notes.md", editPath(&buffer, "~/notes.md", "/p/a.md", null).?); // No home known: a name.
+    try std.testing.expectEqualStrings("a.md", editPath(&buffer, "a.md", "", null).?); // The daemon: the working directory.
+    try std.testing.expectEqual(null, editPath(buffer[0..8], "long-name.md", "/p/a.md", null));
+}
+
+/// The 1-based line holding byte `offset`, from each line's first byte (`line_starts[0] == 0`).
+fn lineOf(line_starts: []const u32, offset: u32) u32 {
+    assert(line_starts.len > 0 and line_starts[0] == 0);
+    // The number of line starts ≤ offset, by bisection.
+    var low: usize = 0;
+    var high: usize = line_starts.len;
+    while (low < high) {
+        const middle = low + (high - low) / 2;
+        if (line_starts[middle] <= offset) low = middle + 1 else high = middle;
+    }
+    return @intCast(low);
+}
+
+test lineOf {
+    const starts = [_]u32{ 0, 10, 11, 30 };
+    try std.testing.expectEqual(@as(u32, 1), lineOf(&starts, 0));
+    try std.testing.expectEqual(@as(u32, 1), lineOf(&starts, 9));
+    try std.testing.expectEqual(@as(u32, 2), lineOf(&starts, 10));
+    try std.testing.expectEqual(@as(u32, 3), lineOf(&starts, 11));
+    try std.testing.expectEqual(@as(u32, 4), lineOf(&starts, 500));
 }
 
 fn promptOf(direction: search_mod.Direction) u8 {
@@ -1547,7 +1804,7 @@ test fileIsBack {
     try std.testing.expect(!fileIsBack(.{ .from_file = true, .read = false, .epoch = 8, .gone_epoch = 7 }));
 }
 
-const StatusNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note, hint: hints_mod.Note };
+const StatusNotes = struct { gone: bool, layout_failed: bool, search: search_mod.Note, hint: hints_mod.Note, buffer: ?docs.Message };
 
 /// "mdr — README.md": the shown file's name (the daemon's empty document: "mdr").
 fn showTitle(window: sdl.Window, path: []const u8) void {
@@ -1564,7 +1821,7 @@ fn showTitle(window: sdl.Window, path: []const u8) void {
 fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, render_png: RenderPng) Error!void {
     const width_px = render_png.widthPhysicalPx();
     assert(width_px > 0 and width_px <= limits.render_png_width_px_max); // checkRenderSize
-    const height_px = try session.layout(width_px, render_png.scale);
+    const height_px = try session.layout(0, width_px, render_png.scale);
     if (height_px > limits.render_png_height_px_max) {
         log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
         return error.RenderTooLarge;
@@ -1574,7 +1831,7 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     defer gpu.destroyOffscreen(offscreen);
     var renderer = try gpu.createOffscreenRenderer();
     defer renderer.destroy();
-    const frame = session.buildFrame(.{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0 });
+    const frame = session.buildFrame(0, .{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0 });
     const rgba = try gpu.renderAndRead(offscreen, &renderer, frame);
     defer gpu.unmapOffscreen(offscreen);
     try writePng(io, session.counting.allocator(), render_png.output_path, size, rgba);
@@ -1702,4 +1959,5 @@ test {
     _ = edit_trace;
     _ = watcher_mod;
     _ = document_view;
+    _ = docs;
 }

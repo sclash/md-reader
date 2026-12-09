@@ -15,10 +15,34 @@ const navigate = @import("navigate.zig");
 const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
 const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
+const docs = @import("docs.zig");
 
 const sdl = platform.sdl;
 const theme = style.theme;
 const assert = std.debug.assert;
+const log = std.log.scoped(.frame_state);
+
+/// One view of a document (DESIGN §9 "Object model", ADR-058): which one, and where in it. When it
+/// leaves a document, the scroll and the h-scroll offsets stay with the document (`docs.Place`).
+pub const View = struct {
+    /// The document table's slot it shows (`docs.Buffers`).
+    doc: docs.DocId = 0,
+    /// From the document's top to the viewport's top, in physical 1/64 px. Keys move it by whole
+    /// pixels; scroll anchoring (DESIGN §8) may leave a fraction, so content anchored across an
+    /// edit above it keeps its exact place and lands on the same pixels.
+    scroll_64: i32 = 0,
+    /// The largest scroll: the document's height minus the viewport's, never negative. The app
+    /// sets it after each layout (`setScrollMax`).
+    scroll_max_64: i32 = 0,
+    /// The page keys' animation (DESIGN §17); `scroll_64` follows it on each `tick`.
+    smooth: SmoothScroll = .{},
+    /// Wide tables and code scrolled sideways, and the one h-scroll mode moves (M4 task 3b). The
+    /// app focuses it from a hint and carries it across layouts (`Session.syncHScroll`).
+    hscroll: hscroll_mod.HScroll = .{},
+    /// Caret mode's caret (M4 task 4a, ADR-055): the app places, moves and carries it against the
+    /// shown layout (`caret_events`, `Session.resolveCaret`).
+    caret: caret_mod.Caret = .{},
+};
 
 pub const FrameState = struct {
     window: sdl.Window,
@@ -37,26 +61,14 @@ pub const FrameState = struct {
     /// The next frame would look different from the last presented one.
     dirty: bool = true,
     quit: bool = false,
-    /// From the document's top to the viewport's top, in physical 1/64 px (M1's temporary
-    /// scrolling; M4's vim machine and `View` replace it). Keys move it by whole pixels; scroll
-    /// anchoring (DESIGN §8) may leave a fraction, so content anchored across an edit above it
-    /// keeps its exact place and lands on the same pixels.
-    scroll_64: i32 = 0,
-    /// The largest scroll: the document's height minus the viewport's, never negative. The app
-    /// sets it after each layout (`setScrollMax`).
-    scroll_max_64: i32 = 0,
-    /// `C-+`/`C--`/`C-0`, `:set zoom=`: a factor on the display scale (`layoutScale`).
+    /// The window's view (DESIGN §9 "Object model", M4 task 5b): the document it shows and where.
+    /// One per window until 5c's tabs give each tab its own.
+    view: View = .{},
+    /// `C-+`/`C--`/`C-0`, `:set zoom=`: a factor on the display scale (`layoutScale`). One per
+    /// window, whatever document it shows (the user's choice, ADR-058).
     zoom: f32 = 1,
-    /// The page keys' animation (DESIGN §17); `scroll_64` follows it on each `tick`.
-    smooth: SmoothScroll = .{},
     /// 0 turns smooth scrolling off (DESIGN §17: configurable).
     smooth_scroll_ns: u64 = 120 * std.time.ns_per_ms,
-    /// Wide tables and code scrolled sideways, and the one h-scroll mode moves (M4 task 3b). The
-    /// app focuses it from a hint and carries it across layouts (`Session.syncHScroll`).
-    hscroll: hscroll_mod.HScroll = .{},
-    /// Caret mode's caret (M4 task 4a, ADR-055): the app places, moves and carries it against the
-    /// shown layout (`caret_events`, `Session.resolveCaret`).
-    caret: caret_mod.Caret = .{},
     /// Caret commands in the order typed, as `hint_events` (a key repeat may bring several in
     /// one batch of events); the app resolves them, then empties this.
     caret_events: [caret_events_max]CaretEvent = undefined,
@@ -84,9 +96,47 @@ pub const FrameState = struct {
     command_error: ?CommandError = null,
     /// `:e` was entered: the app asks the scheduler to read the file again, then clears this.
     reload_requested: bool = false,
+    /// `:e {path}`, `:b`, `:bn`, `:bp`, `:ls` (M4 task 5b): the app resolves it against the document
+    /// table (`Session.runBufferCommand`), then clears this. The argument is copied (the machine's
+    /// line is reused).
+    buffer_request: ?BufferRequest = null,
+    buffer_argument: [limits.command_line_bytes_max]u8 = undefined,
+    buffer_argument_len: u32 = 0,
     /// A worker (or, from M3 tasks 2 and 4, the watcher or IPC) has something for the UI: the app
     /// drains its queues, then clears this. Draining may set `dirty`; the wake alone doesn't.
     woken: bool = false,
+
+    pub const BufferRequest = union(enum) {
+        /// `:e {path}`: the argument is the path.
+        edit,
+        /// `:b {n}`.
+        number: u32,
+        /// `:b {name}`: the argument is the name.
+        name,
+        /// `:bn` (+), `:bp` (−): steps in buffer-number order. Two in one batch of events add up.
+        step: i32,
+        /// `:ls`.
+        list,
+    };
+
+    /// The buffer command's argument (`buffer_request`).
+    pub fn bufferArgument(state: *const FrameState) []const u8 {
+        return state.buffer_argument[0..state.buffer_argument_len];
+    }
+
+    fn requestBuffer(state: *FrameState, request: BufferRequest, argument: []const u8) void {
+        assert(argument.len <= state.buffer_argument.len); // The command line's own limit.
+        if (state.buffer_request) |pending| {
+            if (pending == .step and request == .step) {
+                state.buffer_request = .{ .step = pending.step +| request.step };
+                return;
+            }
+            log.warn("two buffer commands in one batch of keys: {t} replaces {t}", .{ request, pending });
+        }
+        @memcpy(state.buffer_argument[0..argument.len], argument);
+        state.buffer_argument_len = @intCast(argument.len);
+        state.buffer_request = request;
+    }
 
     /// Vim's last search pattern and direction, and what the highlights show.
     pub const Search = struct {
@@ -184,8 +234,8 @@ pub const FrameState = struct {
 
     /// Where the view rests: a running animation landed now (the caret is placed against it).
     pub fn scrollSettled(state: *FrameState) i32 {
-        if (state.smooth.active) state.scrollTo(state.smooth.finish());
-        return state.scroll_64;
+        if (state.view.smooth.active) state.scrollTo(state.view.smooth.finish());
+        return state.view.scroll_64;
     }
 
     pub fn searchTo(state: *FrameState, scroll_64: i32) void {
@@ -216,7 +266,7 @@ pub const FrameState = struct {
     /// A smooth scroll is moving (the page's or an h-scroll's `0`/`$`): the loop draws the next
     /// frame one refresh from now instead of blocking for an event.
     pub fn animating(state: FrameState) bool {
-        return state.smooth.active or state.hscroll.smooth.active;
+        return state.view.smooth.active or state.view.hscroll.smooth.active;
     }
 
     /// The scale the document is laid out and drawn at: the display's, zoomed, within what the
@@ -228,19 +278,19 @@ pub const FrameState = struct {
 
     /// Advances the smooth scrolls to `now_ns` (the frame loop calls it before drawing).
     pub fn tick(state: *FrameState, now_ns: u64) void {
-        if (state.hscroll.tick(now_ns, state.smooth_scroll_ns)) state.dirty = true;
-        if (!state.smooth.active) return;
-        const at_64 = state.smooth.position(now_ns, state.smooth_scroll_ns);
-        state.scroll_64 = std.math.clamp(at_64, 0, state.scroll_max_64);
+        if (state.view.hscroll.tick(now_ns, state.smooth_scroll_ns)) state.dirty = true;
+        if (!state.view.smooth.active) return;
+        const at_64 = state.view.smooth.position(now_ns, state.smooth_scroll_ns);
+        state.view.scroll_64 = std.math.clamp(at_64, 0, state.view.scroll_max_64);
         state.dirty = true;
     }
 
     /// The app moved `scroll_64` itself (scroll anchoring across an edit, nvim's cursor): an
     /// animation in flight moves with it, so it doesn't pull the view back.
     pub fn scrollShifted(state: *FrameState, delta_64: i32) void {
-        if (delta_64 == 0 or !state.smooth.active) return;
-        state.smooth.from_64 +|= delta_64;
-        state.smooth.to_64 = std.math.clamp(state.smooth.to_64 +| delta_64, 0, state.scroll_max_64);
+        if (delta_64 == 0 or !state.view.smooth.active) return;
+        state.view.smooth.from_64 +|= delta_64;
+        state.view.smooth.to_64 = std.math.clamp(state.view.smooth.to_64 +| delta_64, 0, state.view.scroll_max_64);
     }
 
     /// Where the app resolved a `navigate_request`: an instant jump, as `{ }` aren't page keys.
@@ -292,10 +342,10 @@ pub const FrameState = struct {
 
     /// After a layout: a shorter document (or a taller window) may pull the scroll back.
     pub fn setScrollMax(state: *FrameState, scroll_max_px: i32) void {
-        state.scroll_max_64 = @max(scroll_max_px, 0) * 64;
-        if (state.smooth.active) state.smooth.to_64 = @min(state.smooth.to_64, state.scroll_max_64);
-        state.scroll_64 = std.math.clamp(state.scroll_64, 0, state.scroll_max_64);
-        assert(state.scroll_64 >= 0 and state.scroll_64 <= state.scroll_max_64);
+        state.view.scroll_max_64 = @max(scroll_max_px, 0) * 64;
+        if (state.view.smooth.active) state.view.smooth.to_64 = @min(state.view.smooth.to_64, state.view.scroll_max_64);
+        state.view.scroll_64 = std.math.clamp(state.view.scroll_64, 0, state.view.scroll_max_64);
+        assert(state.view.scroll_64 >= 0 and state.view.scroll_64 <= state.view.scroll_max_64);
     }
 
     /// Sets the theme mode (`:set bg=`, later `<leader>t`) and resolves it against the desktop's
@@ -334,7 +384,7 @@ pub const FrameState = struct {
             .scroll_half_pages => |halves| state.smoothBy(halves *| @divTrunc(height_64, 2)),
             .scroll_pages => |pages| state.smoothBy(pages *| page_64),
             .top => state.smoothTo(0),
-            .bottom => state.smoothTo(state.scroll_max_64),
+            .bottom => state.smoothTo(state.view.scroll_max_64),
             .blocks => |count| state.navigate_request = .{ .stops = .blocks, .count = count },
             .headings => |count| state.navigate_request = .{ .stops = .headings, .count = count },
             .reload => state.reload_requested = true,
@@ -349,8 +399,8 @@ pub const FrameState = struct {
             .search_open => |direction| {
                 state.search.typing_direction = direction;
                 // An animation lands on its target first: Esc comes back to where the view settles.
-                if (state.smooth.active) state.scrollTo(state.smooth.finish());
-                state.search.origin_64 = state.scroll_64;
+                if (state.view.smooth.active) state.scrollTo(state.view.smooth.finish());
+                state.search.origin_64 = state.view.scroll_64;
                 state.status_dirty = true;
             },
             .search_update => {
@@ -373,7 +423,7 @@ pub const FrameState = struct {
                 state.search.highlight = true;
                 state.search_request = .{ .next = steps };
             },
-            .percent => |percent| state.jumpTo(@intCast(@divTrunc(@as(i64, state.scroll_max_64) * percent, 100))),
+            .percent => |percent| state.jumpTo(@intCast(@divTrunc(@as(i64, state.view.scroll_max_64) * percent, 100))),
             .theme_cycle => state.setMode(nextMode(state.mode)),
             .command_line_open, .command_line_update, .command_line_cancel => state.status_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
@@ -391,7 +441,15 @@ pub const FrameState = struct {
                         .remote_images, .wrap => state.command_error = error.NotYetImplemented,
                     },
                     .reload => state.reload_requested = true,
-                    .edit, .tab_new, .window_new, .buffer, .buffer_next, .buffer_previous, .list_buffers, .quit, .quit_all => state.command_error = error.NotYetImplemented,
+                    .edit => |path| state.requestBuffer(.edit, path),
+                    .buffer => |which| switch (which) {
+                        .number => |number| state.requestBuffer(.{ .number = number }, ""),
+                        .name => |name| state.requestBuffer(.name, name),
+                    },
+                    .buffer_next => state.requestBuffer(.{ .step = 1 }, ""),
+                    .buffer_previous => state.requestBuffer(.{ .step = -1 }, ""),
+                    .list_buffers => state.requestBuffer(.list, ""),
+                    .tab_new, .window_new, .quit, .quit_all => state.command_error = error.NotYetImplemented,
                 }
             },
             .hint_open => |action| state.pushHint(.{ .open = action }),
@@ -409,14 +467,14 @@ pub const FrameState = struct {
             .yank_source => state.pushCaret(.{ .yank = .source }),
             .hscroll => |direction| {
                 const step_64 = 64 * @as(i32, @intFromFloat(@round(hscroll_mod.step_css_px * state.layoutScale())));
-                if (state.hscroll.stepBy(direction *| step_64)) state.dirty = true;
+                if (state.view.hscroll.stepBy(direction *| step_64)) state.dirty = true;
             },
             .hscroll_start, .hscroll_end => {
-                const end: @TypeOf(state.hscroll).End = if (command == .hscroll_start) .start else .end;
-                if (state.hscroll.glideTo(end, state.smooth_scroll_ns)) state.dirty = true;
+                const end: @TypeOf(state.view.hscroll).End = if (command == .hscroll_start) .start else .end;
+                if (state.view.hscroll.glideTo(end, state.smooth_scroll_ns)) state.dirty = true;
             },
             .hscroll_leave => {
-                state.hscroll.leave();
+                state.view.hscroll.leave();
                 state.dirty = true; // Its thumb goes if it is back at its start.
                 state.status_dirty = true;
             },
@@ -451,29 +509,29 @@ pub const FrameState = struct {
 
     /// An instant move by `delta_64`, after any animation lands (no distance is lost).
     fn scrollBy(state: *FrameState, delta_64: i32) void {
-        const from_64 = if (state.smooth.active) state.smooth.finish() else state.scroll_64;
+        const from_64 = if (state.view.smooth.active) state.view.smooth.finish() else state.view.scroll_64;
         state.scrollTo(from_64 +| delta_64);
     }
 
     /// An instant move to `scroll_64`, cancelling any animation.
     fn jumpTo(state: *FrameState, scroll_64: i32) void {
-        if (state.smooth.active) _ = state.smooth.finish();
+        if (state.view.smooth.active) _ = state.view.smooth.finish();
         state.scrollTo(scroll_64);
     }
 
     /// A page key: animated from where the view is, towards the previous target plus `delta_64`.
     fn smoothBy(state: *FrameState, delta_64: i32) void {
-        const base_64 = if (state.smooth.active) state.smooth.to_64 else state.scroll_64;
+        const base_64 = if (state.view.smooth.active) state.view.smooth.to_64 else state.view.scroll_64;
         state.smoothTo(base_64 +| delta_64);
     }
 
     fn smoothTo(state: *FrameState, scroll_64: i32) void {
-        const target_64 = std.math.clamp(scroll_64, 0, state.scroll_max_64);
+        const target_64 = std.math.clamp(scroll_64, 0, state.view.scroll_max_64);
         if (state.smooth_scroll_ns == 0) {
-            if (state.smooth.active) _ = state.smooth.finish();
+            if (state.view.smooth.active) _ = state.view.smooth.finish();
             return state.scrollTo(target_64);
         }
-        state.smooth.retarget(state.scroll_64, target_64);
+        state.view.smooth.retarget(state.view.scroll_64, target_64);
     }
 
     /// Zooms around the viewport's top: the scroll keeps its fraction of the document (the next
@@ -482,18 +540,18 @@ pub const FrameState = struct {
         assert(zoom >= limits.zoom_min and zoom <= limits.zoom_max);
         if (zoom == state.zoom) return;
         const ratio = zoom / state.zoom;
-        if (state.smooth.active) _ = state.smooth.finish();
-        state.scroll_64 = @intFromFloat(@round(@as(f32, @floatFromInt(state.scroll_64)) * ratio));
+        if (state.view.smooth.active) _ = state.view.smooth.finish();
+        state.view.scroll_64 = @intFromFloat(@round(@as(f32, @floatFromInt(state.view.scroll_64)) * ratio));
         state.zoom = zoom;
         state.dirty = true;
     }
 
     /// Clamps to [0, scroll_max_64]; a frame only when the scroll actually moved.
     fn scrollTo(state: *FrameState, scroll_64: i32) void {
-        assert(!state.smooth.active);
-        const clamped = std.math.clamp(scroll_64, 0, state.scroll_max_64);
-        if (clamped == state.scroll_64) return;
-        state.scroll_64 = clamped;
+        assert(!state.view.smooth.active);
+        const clamped = std.math.clamp(scroll_64, 0, state.view.scroll_max_64);
+        if (clamped == state.view.scroll_64) return;
+        state.view.scroll_64 = clamped;
         state.dirty = true;
     }
 };
@@ -714,7 +772,7 @@ test ":set bg=dark Enter switches the theme; the keys typed don't scroll" {
     state.setScrollMax(1000);
     typeLine(&state, ":set bg=dark");
     try testing.expectEqualStrings("set bg=dark", state.vim.lineText());
-    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // `k`, `g` were text, not motions.
+    try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64); // `k`, `g` were text, not motions.
     try testing.expect(state.status_dirty);
     try testing.expectEqual(theme.Scheme.light, state.scheme); // Nothing runs before Enter.
     press(&state, sdl.keycode.enter, false);
@@ -753,7 +811,7 @@ test "Esc cancels the command line; Backspace edits it and closes it when empty"
     press(&state, sdl.keycode.backspace, false);
     try testing.expect(state.vim.linePrompt() == null);
     press(&state, 'j', false); // A motion again.
-    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64); // scroll_max is 0 here; no crash, no frame.
+    try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64); // scroll_max is 0 here; no crash, no frame.
 }
 
 test "a bad command or a full line is reported, never applied" {
@@ -799,7 +857,7 @@ test "<Space>t cycles system → dark → light → system; another key cancels 
     try testing.expectEqual(theme.Scheme.light, state.scheme);
     press(&state, ' ', false);
     press(&state, 'j', false); // Not bound after the leader: neither a theme change nor a scroll.
-    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64);
     try testing.expect(state.vim.pending == .none);
     press(&state, 't', false); // A bare `t` is not the toggle.
     try testing.expectEqual(theme.Mode.system, state.mode);
@@ -836,44 +894,44 @@ test "j k gg G scroll within [0, scroll_max_64], and a scroll that changes nothi
     state.smooth_scroll_ns = 0; // The positions alone (smooth scrolling has its own tests).
     state.setScrollMax(100);
     press(&state, 'j', false);
-    try testing.expectEqual(@as(i32, 30 * 64), state.scroll_64); // 24 css px at 1.25×
+    try testing.expectEqual(@as(i32, 30 * 64), state.view.scroll_64); // 24 css px at 1.25×
     try testing.expect(state.wantsFrame());
     press(&state, 'g', true); // G: SDL sends 'g' + shift (key codes are unshifted)
-    try testing.expectEqual(@as(i32, 100 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 100 * 64), state.view.scroll_64);
     state.dirty = false;
     press(&state, 'j', false); // Already at the bottom.
     try testing.expect(!state.wantsFrame());
     press(&state, 'k', false);
-    try testing.expectEqual(@as(i32, 70 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 70 * 64), state.view.scroll_64);
     press(&state, 'g', false);
-    try testing.expectEqual(@as(i32, 70 * 64), state.scroll_64); // Waits for the second g.
+    try testing.expectEqual(@as(i32, 70 * 64), state.view.scroll_64); // Waits for the second g.
     press(&state, 'g', false);
-    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64);
     press(&state, 'g', true); // Shift+g as SDL may report it.
-    try testing.expectEqual(@as(i32, 100 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 100 * 64), state.view.scroll_64);
 }
 
 test "another key between the two g's cancels gg" {
     var state = stateTest();
     state.setScrollMax(100);
-    state.scroll_64 = 50 * 64;
+    state.view.scroll_64 = 50 * 64;
     press(&state, 'g', false);
     press(&state, 'x', false);
     press(&state, 'g', false);
-    try testing.expectEqual(@as(i32, 50 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 50 * 64), state.view.scroll_64);
     try testing.expect(state.vim.pending == .g);
 }
 
 test "a shorter document pulls the scroll back; a document shorter than the window can't scroll" {
     var state = stateTest();
     state.setScrollMax(500);
-    state.scroll_64 = 400 * 64;
+    state.view.scroll_64 = 400 * 64;
     state.setScrollMax(300);
-    try testing.expectEqual(@as(i32, 300 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 300 * 64), state.view.scroll_64);
     state.setScrollMax(-20);
-    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64);
     press(&state, 'j', false);
-    try testing.expectEqual(@as(i32, 0 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0 * 64), state.view.scroll_64);
 }
 
 test "keyOf: the typed character, named keys, Ctrl; Super and keys that type nothing are bare" {
@@ -909,16 +967,16 @@ test "C-d C-u half pages, C-f C-b pages (a screen minus two lines), {n}% percent
     state.smooth_scroll_ns = 0; // Instant: the distances alone.
     state.setScrollMax(5000);
     pressCtrl(&state, 'd');
-    try testing.expectEqual(@as(i32, 550 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 550 * 64), state.view.scroll_64);
     pressCtrl(&state, 'f');
-    try testing.expectEqual(@as(i32, (550 + 1052) * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, (550 + 1052) * 64), state.view.scroll_64);
     pressCtrl(&state, 'b');
     pressCtrl(&state, 'u');
-    try testing.expectEqual(@as(i32, 0), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0), state.view.scroll_64);
     for ("50%") |char| typeChar(&state, char);
-    try testing.expectEqual(@as(i32, 2500 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 2500 * 64), state.view.scroll_64);
     for ("3j") |char| typeChar(&state, char);
-    try testing.expectEqual(@as(i32, (2500 + 3 * 24) * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, (2500 + 3 * 24) * 64), state.view.scroll_64);
 }
 
 test "smooth: page keys animate over 120 ms, targets add up, j lands the animation first" {
@@ -926,27 +984,27 @@ test "smooth: page keys animate over 120 ms, targets add up, j lands the animati
     state.setScrollMax(5000);
     state.dirty = false;
     pressCtrl(&state, 'd');
-    try testing.expectEqual(@as(i32, 0), state.scroll_64); // Nothing moves until the frame loop ticks.
+    try testing.expectEqual(@as(i32, 0), state.view.scroll_64); // Nothing moves until the frame loop ticks.
     try testing.expect(state.wantsFrame());
     state.tick(1_000_000_000);
     state.tick(1_000_000_000 + 60 * std.time.ns_per_ms);
-    const mid = state.scroll_64;
+    const mid = state.view.scroll_64;
     try testing.expect(mid > 0 and mid < 550 * 64);
     pressCtrl(&state, 'd'); // Retarget: 2 × 550 from the start, starting where the view is.
     state.tick(2_000_000_000);
-    try testing.expectEqual(mid, state.scroll_64);
+    try testing.expectEqual(mid, state.view.scroll_64);
     state.tick(2_000_000_000 + 120 * std.time.ns_per_ms);
-    try testing.expectEqual(@as(i32, 1100 * 64), state.scroll_64);
-    try testing.expect(!state.smooth.active);
+    try testing.expectEqual(@as(i32, 1100 * 64), state.view.scroll_64);
+    try testing.expect(!state.view.smooth.active);
     pressCtrl(&state, 'd');
     typeChar(&state, 'j'); // Lands on 1650 px, then one line.
-    try testing.expectEqual(@as(i32, (1650 + 24) * 64), state.scroll_64);
-    try testing.expect(!state.smooth.active);
+    try testing.expectEqual(@as(i32, (1650 + 24) * 64), state.view.scroll_64);
+    try testing.expect(!state.view.smooth.active);
     typeChar(&state, 'G');
     state.setScrollMax(3000); // A shorter document mid-animation: the target follows.
     state.tick(3_000_000_000);
     state.tick(3_000_000_000 + 200 * std.time.ns_per_ms);
-    try testing.expectEqual(@as(i32, 3000 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 3000 * 64), state.view.scroll_64);
 }
 
 test "smooth: a scroll the app makes mid-animation (anchoring) moves the animation with it" {
@@ -954,20 +1012,20 @@ test "smooth: a scroll the app makes mid-animation (anchoring) moves the animati
     state.setScrollMax(5000);
     typeChar(&state, 'G');
     state.tick(0);
-    state.scroll_64 += 100 * 64;
+    state.view.scroll_64 += 100 * 64;
     state.scrollShifted(100 * 64);
-    try testing.expectEqual(@as(i32, 100 * 64), state.smooth.from_64);
-    try testing.expectEqual(@as(i32, 5000 * 64), state.smooth.to_64); // Clamped.
+    try testing.expectEqual(@as(i32, 100 * 64), state.view.smooth.from_64);
+    try testing.expectEqual(@as(i32, 5000 * 64), state.view.smooth.to_64); // Clamped.
 }
 
 test "zoom: Chrome's levels, the ends hold, C-0 resets; the layout scale and line height follow" {
     var state = stateTest();
     state.scale = 1.25;
     state.setScrollMax(10_000);
-    state.scroll_64 = 1000 * 64;
+    state.view.scroll_64 = 1000 * 64;
     pressCtrl(&state, '+');
     try testing.expectEqual(@as(f32, 1.1), state.zoom);
-    try testing.expectEqual(@as(i32, 1100 * 64), state.scroll_64); // Keeps its place in the document.
+    try testing.expectEqual(@as(i32, 1100 * 64), state.view.scroll_64); // Keeps its place in the document.
     try testing.expectApproxEqAbs(@as(f32, 1.375), state.layoutScale(), 1e-6);
     for (0..20) |_| pressCtrl(&state, '+');
     try testing.expectEqual(@as(f32, 3), state.zoom);
@@ -993,7 +1051,7 @@ test "{ } [[ ]] become a request the app resolves on the shown layout" {
     state.setScrollMax(100);
     state.navigateTo(40 * 64);
     try testing.expectEqual(@as(?navigate.Request, null), state.navigate_request);
-    try testing.expectEqual(@as(i32, 40 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 40 * 64), state.view.scroll_64);
     for ("[[") |char| typeChar(&state, char);
     try testing.expectEqual(@as(?navigate.Request, .{ .stops = .headings, .count = -1 }), state.navigate_request);
 }
@@ -1006,7 +1064,7 @@ test "caret keys queue for the app in order; a full queue drops and reports" {
     const expected = [_]FrameState.CaretEvent{ .enter, .{ .move = .{ .motion = .down, .count = 3 } }, .{ .view = .center }, .leave };
     try testing.expectEqualSlices(FrameState.CaretEvent, &expected, state.caretEvents());
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
-    try testing.expectEqual(@as(i32, 0), state.scroll_64); // `j` moved the caret, not the view.
+    try testing.expectEqual(@as(i32, 0), state.view.scroll_64); // `j` moved the caret, not the view.
     state.caret_events_len = 0;
     typeChar(&state, 'v');
     for (0..FrameState.caret_events_max) |_| typeChar(&state, 'l');
@@ -1063,7 +1121,7 @@ test "search: typing asks for incremental steps from where the line opened; Esc 
     state.searchTo(2000 * 64); // The app moved to the first match.
     try testing.expect(state.search_request == null);
     press(&state, sdl.keycode.escape, false);
-    try testing.expectEqual(@as(i32, 300 * 64), state.scroll_64);
+    try testing.expectEqual(@as(i32, 300 * 64), state.view.scroll_64);
     try testing.expectEqual(FrameState.SearchRequest.cancel, state.search_request.?);
     try testing.expectEqual(@as(u32, 0), state.search.last_len); // Nothing was entered.
     try testing.expectEqualStrings("", state.searchPattern());
@@ -1116,17 +1174,17 @@ test "search: `/` typed mid-animation lands the animation on its target, which E
     var state = stateTest();
     state.setScrollMax(5000);
     pressCtrl(&state, 'd'); // Half a page, animated.
-    try testing.expect(state.smooth.active);
-    const target_64 = state.smooth.to_64;
+    try testing.expect(state.view.smooth.active);
+    const target_64 = state.view.smooth.to_64;
     state.tick(std.time.ns_per_s); // The first frame starts the animation's clock.
     state.tick(std.time.ns_per_s + 10 * std.time.ns_per_ms); // Part of the way.
-    try testing.expect(state.scroll_64 < target_64);
+    try testing.expect(state.view.scroll_64 < target_64);
     typeChar(&state, '/');
-    try testing.expect(!state.smooth.active);
-    try testing.expectEqual(target_64, state.scroll_64);
+    try testing.expect(!state.view.smooth.active);
+    try testing.expectEqual(target_64, state.view.scroll_64);
     try testing.expectEqual(target_64, state.search.origin_64);
     press(&state, sdl.keycode.escape, false);
-    try testing.expectEqual(target_64, state.scroll_64);
+    try testing.expectEqual(target_64, state.view.scroll_64);
 }
 
 test "h-scroll mode: l h move 40 css px, $ glides to the end, j does nothing, Esc leaves with the offset kept" {
@@ -1135,11 +1193,11 @@ test "h-scroll mode: l h move 40 css px, $ glides to the end, j does nothing, Es
     // What the app does when a hint picks a wide container (clip 3, 200 px of range).
     typeChar(&state, 'f');
     state.hint_events_len = 0;
-    _ = state.hscroll.focus(3, 200 * 64);
+    _ = state.view.hscroll.focus(3, 200 * 64);
     state.vim.enter(.hscroll);
     state.dirty = false;
     typeChar(&state, 'l');
-    try testing.expectEqual(@as(i32, 50 * 64), state.hscroll.entries()[0].offset_64); // 40 css px at 1.25×
+    try testing.expectEqual(@as(i32, 50 * 64), state.view.hscroll.entries()[0].offset_64); // 40 css px at 1.25×
     try testing.expect(state.wantsFrame());
     typeChar(&state, 'h');
     typeChar(&state, 'h'); // At the start already: no frame.
@@ -1151,12 +1209,40 @@ test "h-scroll mode: l h move 40 css px, $ glides to the end, j does nothing, Es
     const ms = std.time.ns_per_ms;
     state.tick(1_000 * ms);
     state.tick(1_000 * ms + state.smooth_scroll_ns);
-    try testing.expectEqual(@as(i32, 200 * 64), state.hscroll.entries()[0].offset_64);
+    try testing.expectEqual(@as(i32, 200 * 64), state.view.hscroll.entries()[0].offset_64);
     typeChar(&state, 'j'); // Not an h-scroll key: the page stays.
-    try testing.expectEqual(@as(i32, 0), state.scroll_64);
+    try testing.expectEqual(@as(i32, 0), state.view.scroll_64);
     press(&state, sdl.keycode.escape, false);
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
-    try testing.expectEqual(@as(?u32, null), state.hscroll.focusedClip());
-    try testing.expectEqual(@as(u32, 1), state.hscroll.len); // Still scrolled: its thumb stays.
+    try testing.expectEqual(@as(?u32, null), state.view.hscroll.focusedClip());
+    try testing.expectEqual(@as(u32, 1), state.view.hscroll.len); // Still scrolled: its thumb stays.
     try testing.expect(state.status_dirty);
+}
+
+test "buffer commands wait for the app with their argument copied; :bn :bp in one batch add up" {
+    var state = stateTest();
+    typeLine(&state, ":e docs/my notes.md");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.BufferRequest, .edit), state.buffer_request);
+    try testing.expectEqualStrings("docs/my notes.md", state.bufferArgument());
+    state.buffer_request = null;
+    typeLine(&state, ":b 3");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.BufferRequest, .{ .number = 3 }), state.buffer_request);
+    state.buffer_request = null;
+    typeLine(&state, ":b READ");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.BufferRequest, .name), state.buffer_request);
+    try testing.expectEqualStrings("READ", state.bufferArgument());
+    state.buffer_request = null;
+    for ([_][]const u8{ ":bn", ":bn", ":bp", ":bn" }) |line| {
+        typeLine(&state, line);
+        press(&state, sdl.keycode.enter, false);
+    }
+    try testing.expectEqual(@as(?FrameState.BufferRequest, .{ .step = 2 }), state.buffer_request);
+    state.buffer_request = null;
+    typeLine(&state, ":ls");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.BufferRequest, .list), state.buffer_request);
+    try testing.expectEqual(@as(?CommandError, null), state.command_error);
 }

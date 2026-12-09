@@ -4,7 +4,7 @@
 //! shapes them (`layout.status`) and draws them (`render.status_draw`).
 //!
 //! The left part, newest first, as Vim's command row: the open `:`/`/` line (its end kept in
-//! view), else a hint's note (it lasts until the next key), a command's error, the mode message
+//! view), else a hint's note (it lasts until the next key), a buffer command's message, a command's error, the mode message
 //! (`-- VISUAL --`, `-- VISUAL LINE --`, `-- H-SCROLL --`), else the last search's note. Errors
 //! (`E486`, a refused command) are painted as Vim's `ErrorMsg`. The right part: the document's
 //! path (`~` for the home directory), `[deleted]` / `[layout failed]`, then Vim's ruler position.
@@ -20,6 +20,7 @@ const text = @import("text");
 const vim = @import("vim");
 const search_mod = @import("search.zig");
 const hints_mod = @import("hints.zig");
+const docs = @import("docs.zig");
 pub const CommandError = @import("frame_state.zig").CommandError;
 /// The machine `compose` reads (for tools that compose without the vim module).
 pub const Machine = vim.machine.Machine;
@@ -82,6 +83,10 @@ pub const Sources = struct {
     pattern: []const u8 = "",
     hint: hints_mod.Note = .{},
     command: ?CommandError = null,
+    /// A buffer command's message or the document table's (M4 task 5b).
+    buffer: ?*const docs.Message = null,
+    /// `:ls`'s rows are over the page: the left part is Vim's hit-enter prompt.
+    listing: bool = false,
     path: []const u8 = "",
     /// The user's home directory: a path inside it is shown from `~`.
     home: ?[]const u8 = null,
@@ -111,6 +116,7 @@ pub const Content = struct {
 // Sized for the longest of each (`compose` asserts it never cuts).
 comptime {
     assert(layout.status.left_bytes_max >= 1 + limits.command_line_bytes_max);
+    assert(layout.status.left_bytes_max >= docs.Message.bytes_max);
     assert(layout.status.left_bytes_max >= hints_mod.Note.bytes_max and layout.status.left_bytes_max >= search_mod.Note.bytes_max);
     assert(layout.status.right_bytes_max >= limits.ipc_path_bytes_max + " [deleted] [layout failed]  100%".len);
 }
@@ -132,7 +138,15 @@ fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Wr
         content.left_tail = true;
         return out.print("{c}{s}", .{ prompt, machine.lineText() });
     }
+    if (sources.listing) {
+        content.left_paint = style.status.prompt_text;
+        return out.writeAll("Press any key to continue");
+    }
     if (sources.hint.kind != .none) return sources.hint.write(out);
+    if (sources.buffer) |message| {
+        if (message.isError()) content.left_paint = style.status.error_text;
+        return message.write(out);
+    }
     if (sources.command) |err| {
         content.left_paint = style.status.error_text;
         return out.writeAll(commandMessage(err));
@@ -232,6 +246,141 @@ pub const Line = struct {
         return hasher.final();
     }
 };
+
+/// One `:ls` row's facts (`composeListing`).
+pub const ListingEntry = struct {
+    number: u32,
+    /// The window's view shows it (`%a`); the one shown before (`#`).
+    current: bool,
+    alternate: bool,
+    path: []const u8,
+    /// The source line at the top of where its view stands (Vim's cursor line).
+    line: u32,
+};
+
+/// A name longer than this is cut at its start, with Vim's `<`.
+const listing_name_bytes_max = 200;
+const listing_row_bytes_max = 3 + 7 + listing_name_bytes_max + 4 + 40 + "line ".len + 10;
+
+comptime {
+    assert(layout.status.listing_bytes_max >= ":ls".len + limits.docs_max * (1 + listing_row_bytes_max));
+}
+
+/// Vim's `:ls` (`buflist_list`), the user's choice of look (ADR-058): the command typed, then per
+/// buffer `{n:3}{u}{%#}{ah}{ro}{+} "name"` padded to column 40 and `line N`. mdr has no unlisted,
+/// read-only-flagged or modified buffers, so those columns are blank; every listed buffer is
+/// loaded, so it's `a` (in the window) or `h` (hidden). Names are shown from `~` as the status
+/// line's path; control characters become `?` (a row is a line).
+pub fn composeListing(out: *std.Io.Writer, entries: []const ListingEntry, home: ?[]const u8) std.Io.Writer.Error!void {
+    try out.writeAll(":ls");
+    for (entries) |entry| {
+        try out.writeByte('\n');
+        var row_buffer: [listing_row_bytes_max]u8 = undefined;
+        var row: std.Io.Writer = .fixed(&row_buffer);
+        const flag: u8 = if (entry.current) '%' else if (entry.alternate) '#' else ' ';
+        const active: u8 = if (entry.current) 'a' else 'h';
+        row.print("{d:>3} {c}{c}   \"", .{ entry.number, flag, active }) catch unreachable; // Sized for it.
+        writeName(&row, entry.path, home);
+        row.writeByte('"') catch unreachable;
+        // Vim's column 40, counted in characters, at least one space.
+        const width = std.unicode.utf8CountCodepoints(row.buffered()) catch row.buffered().len;
+        for (0..if (width < 40) 40 - width else 1) |_| row.writeByte(' ') catch unreachable;
+        row.print("line {d}", .{entry.line}) catch unreachable;
+        try out.writeAll(row.buffered());
+    }
+}
+
+fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {
+    const dir = home orelse "";
+    const inside_home = dir.len > 1 and std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/';
+    const tail = if (inside_home) path[dir.len..] else path;
+    var shown = tail;
+    var prefix: []const u8 = if (inside_home) "~" else "";
+    if (prefix.len + shown.len > listing_name_bytes_max) {
+        var from = shown.len - (listing_name_bytes_max - 1);
+        while (from < shown.len and shown[from] & 0xC0 == 0x80) from += 1;
+        shown = shown[from..];
+        prefix = "<";
+    }
+    row.writeAll(prefix) catch unreachable; // `listing_row_bytes_max` holds the longest.
+    for (shown) |byte| row.writeByte(if (byte < 0x20 or byte == 0x7F) '?' else byte) catch unreachable;
+}
+
+/// `:ls`'s rows shaped (`layout.status.layoutListing`), kept until the text, width or scale change.
+pub const Listing = struct {
+    buffers: lines.Buffers,
+    text_buffer: [layout.status.listing_bytes_max]u8 = undefined,
+    text_len: u32 = 0,
+    laid: ?layout.status.Listing = null,
+    key: u64 = 0,
+    failed_key: ?u64 = null,
+
+    /// Startup: the rows' shaping buffers (a few MiB of address space, touched as rows are shaped).
+    pub fn init(listing: *Listing, gpa: std.mem.Allocator) error{OutOfMemory}!void {
+        listing.* = .{ .buffers = try .init(gpa, layout.status.listing_bytes_max, 2 * layout.status.listing_bytes_max) };
+    }
+
+    pub fn deinit(listing: *Listing, gpa: std.mem.Allocator) void {
+        listing.buffers.deinit(gpa);
+        listing.* = undefined;
+    }
+
+    /// Composes the rows for `entries` (shaped by the next `update`).
+    pub fn set(listing: *Listing, entries: []const ListingEntry, home: ?[]const u8) void {
+        var out: std.Io.Writer = .fixed(&listing.text_buffer);
+        composeListing(&out, entries, home) catch unreachable; // Sized for `docs_max` rows (comptime above).
+        listing.text_len = @intCast(out.buffered().len);
+    }
+
+    pub fn update(listing: *Listing, pipeline: lines.Pipeline, width_px: u32, scale: f32) ?*const layout.status.Listing {
+        assert(width_px > 0 and scale > 0 and listing.text_len > 0);
+        const bytes = listing.text_buffer[0..listing.text_len];
+        var hasher: std.hash.Wyhash = .init(1);
+        hasher.update(bytes);
+        hasher.update(std.mem.asBytes(&width_px));
+        hasher.update(std.mem.asBytes(&scale));
+        const key = hasher.final();
+        if (listing.laid != null and listing.key == key) return &listing.laid.?;
+        if (listing.failed_key == key) return null;
+        listing.laid = layout.status.layoutListing(pipeline, &listing.buffers, bytes, width_px, scale) catch |err| {
+            log.err(":ls couldn't be shaped ({t}): not drawn", .{err});
+            listing.laid = null;
+            listing.failed_key = key;
+            return null;
+        };
+        listing.key = key;
+        listing.failed_key = null;
+        return &listing.laid.?;
+    }
+};
+
+test "composeListing: Vim's columns, flags, ~ and cut names, one row per buffer" {
+    var buffer: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    var long: [300]u8 = undefined;
+    @memset(&long, 'n');
+    long[0] = '/';
+    try composeListing(&out, &.{
+        .{ .number = 1, .current = true, .alternate = false, .path = "/home/u/README.md", .line = 1 },
+        .{ .number = 2, .current = false, .alternate = true, .path = "/p/docs/DESIGN.md", .line = 737 },
+        .{ .number = 13, .current = false, .alternate = false, .path = "/p/a\nb.md", .line = 12 },
+        .{ .number = 14, .current = false, .alternate = false, .path = &long, .line = 3 },
+    }, "/home/u");
+    var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
+    try testing.expectEqualStrings(":ls", rows.next().?);
+    const expected = [_][]const u8{ "  1 %a   \"~/README.md\"", "  2 #h   \"/p/docs/DESIGN.md\"", " 13  h   \"/p/a?b.md\"" };
+    const lines_shown = [_][]const u8{ "line 1", "line 737", "line 12" };
+    for (expected, lines_shown) |start, end| {
+        const row = rows.next().?;
+        try testing.expect(std.mem.startsWith(u8, row, start));
+        try testing.expect(std.mem.endsWith(u8, row, end));
+        try testing.expectEqual(@as(?usize, 40), std.mem.indexOf(u8, row, "line ")); // Vim's column 40.
+    }
+    const cut = rows.next().?;
+    try testing.expect(std.mem.startsWith(u8, cut, " 14  h   \"<nnn"));
+    try testing.expect(std.mem.endsWith(u8, cut, "\" line 3"));
+    try testing.expectEqual(null, rows.next());
+}
 
 const testing = std.testing;
 

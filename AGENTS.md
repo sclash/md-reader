@@ -30,7 +30,7 @@ IPC server with `--daemon`, the Neovim plugin with buffer streaming and cursor s
 live benchmarks (ADR-038–043), incremental reparse and the enforced edit-to-photon row (ADR-044–045), the per-frame raster deadline (ADR-046) and
 raster jobs on the workers with prefetch (ADR-047–048) are done; M3 is closed (review, ADR-049).
 M4 in progress: the vim machine, normal mode, search, hint and h-scroll modes, caret and visual mode with `y`/`Y`
-(ADR-050–056) and the status line (task 5a, ADR-057) are done; task 5b (Doc/View split, buffers) is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+(ADR-050–056), the status line (task 5a, ADR-057) and the document table with buffers (task 5b, ADR-058) are done; task 5c (tabs) is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |

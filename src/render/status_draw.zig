@@ -43,3 +43,31 @@ pub fn draw(target: text_draw.Target, status: *const Status, top_px: i32, colors
     try list.setClip(null);
     return skipped;
 }
+
+/// `:ls`'s rows (`layout.status.Listing`) above the status line, whose top is `bottom_px`: the
+/// status line's background and top rule, a row per line. Rows that would start above the
+/// window aren't drawn (the oldest buffers; Vim would page them).
+pub fn drawListing(target: text_draw.Target, listing: *const layout.status.Listing, bottom_px: i32, rule_px: i32, colors: []const draw_list.Rgba8) text_draw.Error!u32 {
+    assert(bottom_px >= 0 and listing.rows() > 0);
+    const list = target.list;
+    try list.setClip(null);
+    const shown_rows: u32 = @intCast(@min(@as(i32, @intCast(listing.rows())), @divFloor(bottom_px, listing.row_height_px)));
+    if (shown_rows == 0) return 0;
+    const top_px = bottom_px - @as(i32, @intCast(shown_rows)) * listing.row_height_px;
+    const width_px: f32 = @floatFromInt(listing.width_px);
+    try list.rect(0, @floatFromInt(top_px), width_px, @floatFromInt(bottom_px - top_px), colors[@intFromEnum(style.status.background)], .{});
+    try list.rect(0, @floatFromInt(top_px), width_px, @floatFromInt(rule_px), colors[@intFromEnum(style.status.rule)], .{});
+    var row = target;
+    row.viewport_height_px = bottom_px;
+    row.x_min_px = 0;
+    row.x_max_px = listing.width_px;
+    var skipped: u32 = 0;
+    const first = listing.rows() - shown_rows;
+    for (first..listing.rows(), 0..) |line, slot| {
+        var one = listing.paragraph;
+        one.lines = one.lines[line..][0..1];
+        const row_top_64 = (top_px + @as(i32, @intCast(slot)) * listing.row_height_px) * 64 + listing.text_top_64;
+        skipped += try text_draw.drawParagraph(row, one, listing.x_64, row_top_64 - listing.lineOffset64(@intCast(line)), colors, .{});
+    }
+    return skipped;
+}
