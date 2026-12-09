@@ -48,6 +48,7 @@ const layout_hints = @import("layout").hints;
 pub const prefetch_mod = @import("prefetch.zig");
 const Prefetch = prefetch_mod.Prefetch;
 const windows_mod = @import("windows.zig");
+const routing = @import("routing.zig");
 pub const edit_trace = @import("edit_trace.zig");
 const watcher_mod = @import("watcher.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
@@ -396,9 +397,12 @@ fn sameSearch(a: *const FrameState.Search, b: *const FrameState.Search) bool {
     return a.direction == b.direction and a.highlight == b.highlight and std.mem.eql(u8, a.lastPattern(), b.lastPattern());
 }
 
-/// `:win [path]` from window `origin` (`Session.requestWindow`): the path resolved, or empty.
+/// `:win [path]` from window `origin` (`Session.requestWindow`): the path resolved, or empty. Or
+/// an OPEN asking for a new window (`Session.onRequest`): its document, already opened, and
+/// `origin` the window it shows in if no window can be opened.
 const WindowRequest = struct {
     origin: document_view.Lane,
+    open_doc: ?DocId = null,
     path_buffer: [limits.ipc_path_bytes_max]u8 = undefined,
     path_len: u32 = 0,
 
@@ -660,11 +664,29 @@ const Session = struct {
         view.scroll_64 = cursor_sync.keepVisible(&generation.document, &generation.doc, generation.source, line, shown.page.padding_64, view.scroll_64, view_height_64);
     }
 
-    /// The window an OPEN or FOCUS goes to: the last focused one (until M4 task 5d-2b routes
-    /// them as `:drop` does, §17 `open_routing`).
-    fn routedWindow(session: *Session) *Window {
-        const lane = session.slots.lastFocused().?; // The loop runs while a window is open.
-        return &session.windows[lane];
+    /// Where an OPEN or FOCUS goes (`routing.zig`, §17 `open_routing`: Vim's `:drop`), from what
+    /// every open window's tabs show. 2 KiB of document ids on the stack, ≤ 16 × 64 compared.
+    fn route(session: *const Session, open: routing.Open) routing.Route {
+        var docs_buffer: [windows_mod.slots_max][limits.tabs_per_window_max]DocId = undefined;
+        var tabs: [windows_mod.slots_max]routing.WindowTabs = undefined;
+        var slots = session.slots.iterator();
+        while (slots.next()) |lane| {
+            const win = &session.windows[lane];
+            const window_tabs = &win.state.tabs;
+            for (0..window_tabs.len) |index| docs_buffer[lane][index] = window_tabs.viewAt(&win.state.view, @intCast(index)).doc;
+            tabs[lane] = .{ .docs = docs_buffer[lane][0..window_tabs.len], .active = window_tabs.active, .pending = win.pending_show, .mapped = win.mapped };
+        }
+        return routing.route(&session.slots, &tabs, open);
+    }
+
+    /// The window of a routed tab, that tab made active, mapped if it is hidden (a daemon's) and
+    /// raised if the request asked.
+    fn routedTab(session: *Session, tab: routing.Tab, raise: bool) *Window {
+        const win = &session.windows[tab.slot];
+        session.gotoTab(win, tab.index);
+        win.wake.show = true;
+        if (raise) win.wake.raise = true;
+        return win;
     }
 
     /// One request from another process (policy, ADR-041, ADR-042 and ADR-058). An OPEN shows its
@@ -683,9 +705,8 @@ const Session = struct {
             const target = session.slot(id);
             switch (request.kind) {
                 .focus => {
-                    const win = session.routedWindow();
-                    session.showWhenLoaded(win, id);
-                    win.wake.raise = true;
+                    const routed = session.route(.{ .doc = id, .focus = true });
+                    session.showWhenLoaded(session.routedTab(routed.target.tab, routed.raise), id);
                 },
                 .buffer => session.onBuffer(id, request),
                 .cursor => {
@@ -707,10 +728,16 @@ const Session = struct {
             }
             return;
         }
-        if (request.flags.new_window) log.info("an OPEN asking for a new window comes with M4 task 5d-2b: {s} opens in the last focused one", .{path});
-        const win = session.routedWindow();
-        win.wake.show = true;
-        if (request.flags.focus) win.wake.raise = true;
+        var routed = session.route(.{ .doc = found, .focus = request.flags.focus, .new_window = request.flags.new_window });
+        if (routed.target == .new_window and session.window_request != null) {
+            log.info("{s}: a second window asked for in one batch, it shows in an open one", .{path});
+            routed = session.route(.{ .doc = found, .focus = request.flags.focus });
+        }
+        // The new window is opened by the loop (it needs the GPU); its notes go to the last focused.
+        const win = switch (routed.target) {
+            .tab => |tab| session.routedTab(tab, routed.raise),
+            .new_window => &session.windows[session.slots.lastFocused().?],
+        };
         const id = found orelse session.openDoc(win, path) orelse return;
         const target = session.slot(id);
         target.opened_at = std.Io.Timestamp.now(session.io, .awake);
@@ -718,7 +745,10 @@ const Session = struct {
         // nvim OPENs on every BufEnter: while its buffer streams, the buffer stays the source (a
         // reload from disk would drop unsaved edits).
         if (target.buffer == null) session.requestReload(id);
-        session.showWhenLoaded(win, id);
+        switch (routed.target) {
+            .tab => session.showWhenLoaded(win, id),
+            .new_window => session.window_request = .{ .origin = win.lane, .open_doc = id },
+        }
     }
 
     /// A BUFFER of document `id`: its text wins from now on (DESIGN §8). The same text again (nvim
@@ -1848,41 +1878,65 @@ const Session = struct {
 
     /// `:win [path]` (`requestWindow`): a new OS window showing the document where the asking
     /// window's view stands (§17 `win_no_path`), then the path in it as `:e` would. What fails is
-    /// logged and said on the asking window's status line; nothing else changes.
+    /// logged and said on the asking window's status line; nothing else changes. An OPEN's window
+    /// (`open_doc`) draws nothing until its document is shown (`awaiting_open`, as the daemon's
+    /// first window); if it can't be opened, the document shows in `origin` instead.
     fn openWindowFor(session: *Session, display: Display, request: *const WindowRequest) void {
         const begin = std.Io.Timestamp.now(session.io, .awake);
         if (!session.slots.isOpen(request.origin)) return log.info(":win: its window closed in the same batch of events", .{});
         const origin = &session.windows[request.origin];
-        const failed: docs.Message = .withText(.cannot_open_window, 0, "");
-        const window = sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height, .shown) catch {
-            return origin.setBufferNote(failed); // SDL's reason is logged.
+        const win = session.createWindowFrom(display, origin) orelse {
+            origin.setBufferNote(.withText(.cannot_open_window, 0, ""));
+            if (request.open_doc) |id| {
+                origin.wake.show = true;
+                session.showWhenLoaded(origin, id);
+            }
+            return;
         };
+        session.convertArrived(win, origin.lane);
+        if (request.open_doc) |id| {
+            win.awaiting_open = true;
+            session.showWhenLoaded(win, id);
+        } else if (request.path_len > 0) _ = session.showPath(win, request.path()); // A full table says so there.
+        log.info("window {d} opened in {d:.2} ms ({d} open)", .{ win.lane, Phases.milliseconds(begin, std.Io.Timestamp.now(session.io, .awake)), session.slots.count() });
+    }
+
+    /// A new mapped window showing the document where `origin`'s view stands; null: SDL or the
+    /// GPU refused it (logged).
+    fn createWindowFrom(session: *Session, display: Display, origin: *Window) ?*Window {
+        const window = sdl.Window.create(title_default, sdl.Window.size_default.width, sdl.Window.size_default.height, .shown) catch return null;
         const swapchain = display.gpu.claimWindow(window) catch {
             window.destroy();
-            return origin.setBufferNote(failed);
+            return null;
         };
         if (swapchain.format != display.format) {
             log.err("the new window's swapchain format {d} isn't the shared pipeline's {d}", .{ @intFromEnum(swapchain.format), @intFromEnum(display.format) });
             display.gpu.releaseWindow(swapchain);
             window.destroy();
-            return origin.setBufferNote(failed);
+            return null;
         }
         var copy: View = .{ .doc = origin.state.view.doc, .scroll_64 = origin.state.scrollSettled(), .hscroll = origin.state.view.hscroll };
         copy.hscroll.focused = null;
-        const win = session.openWindow(window, swapchain, copy, true) catch {
+        return session.openWindow(window, swapchain, copy, true) catch {
             display.gpu.releaseWindow(swapchain);
             window.destroy();
-            return origin.setBufferNote(failed);
+            return null;
         };
-        session.convertArrived(win, origin.lane);
-        if (request.path_len > 0) _ = session.showPath(win, request.path()); // A full table says so there.
-        log.info("window {d} opened in {d:.2} ms ({d} open)", .{ win.lane, Phases.milliseconds(begin, std.Io.Timestamp.now(session.io, .awake)), session.slots.count() });
+    }
+
+    fn openRequestedWindow(session: *Session, display: Display) void {
+        if (session.window_request) |*request| {
+            session.openWindowFor(display, request);
+            session.window_request = null;
+        }
     }
 
     /// Closes the windows whose `FrameState.close` is set (close button, `q` on the last tab).
-    /// False: the last window was among them, and the process ends (until M4 task 5d-2b, where a
-    /// daemon hides it instead, §17 `last_window`).
-    fn closeRequested(session: *Session, display: Display) bool {
+    /// False: the last window was among them in an instance started by `mdr file.md`, and the
+    /// process ends. A daemon (`daemon`) keeps the last focused of them, hidden (§17
+    /// `last_window`): its tabs and documents stay loaded, the socket serves, and the next OPEN
+    /// maps it again, without claiming a window and swapchain anew (5–10 ms).
+    fn closeRequested(session: *Session, display: Display, daemon: bool) bool {
         var closing: [limits.windows_max]document_view.Lane = undefined;
         var count: usize = 0;
         var open = session.slots.iterator();
@@ -1892,12 +1946,32 @@ const Session = struct {
             count += 1;
         }
         if (count == 0) return true;
+        var kept: ?document_view.Lane = null;
         if (count == session.slots.count()) {
-            log.info("the last window closed: ending the process", .{});
-            return false;
+            if (!daemon) {
+                log.info("the last window closed: ending the process", .{});
+                return false;
+            }
+            kept = session.slots.lastFocused().?;
         }
-        for (closing[0..count]) |lane| session.closeWindow(display, &session.windows[lane]);
+        for (closing[0..count]) |lane| {
+            if (lane != kept) session.closeWindow(display, &session.windows[lane]);
+        }
+        if (kept) |lane| session.hideWindow(&session.windows[lane]);
+        assert(session.slots.count() >= 1);
         return true;
+    }
+
+    /// A daemon's last window, unmapped (`closeRequested`): modes end, an animation lands, and
+    /// nothing is drawn into it until an OPEN maps it (`Wake.show`).
+    fn hideWindow(session: *Session, win: *Window) void {
+        assert(session.slots.count() == 1 and session.slots.isOpen(win.lane));
+        win.leaveView();
+        win.state.close = false;
+        win.awaiting_open = false;
+        if (win.mapped) win.state.window.hide();
+        win.mapped = false;
+        log.info("the last window closed: hidden, the daemon keeps serving", .{});
     }
 
     /// Destroys a window and frees its slot: its view's place is kept (Vim's last position), and
@@ -2327,12 +2401,10 @@ fn runWindow(
         while (open.next()) |lane| session.runCommands(&session.windows[lane], options.home);
         session.shareSearchAndMode();
         if (session.quit_requested) return;
-        if (session.window_request) |*request| {
-            session.openWindowFor(display, request);
-            session.window_request = null;
-        }
-        if (!session.closeRequested(display)) return; // The last window closed.
+        session.openRequestedWindow(display); // `:win`
+        if (!session.closeRequested(display, options.path == null)) return; // The last window closed.
         if (woken) session.onWake();
+        session.openRequestedWindow(display); // An OPEN asking for a new window.
         open = session.slots.iterator();
         while (open.next()) |lane| session.afterEvents(&session.windows[lane], woken);
     }
@@ -2574,6 +2646,7 @@ test {
     _ = @import("cursor_sync.zig");
     _ = @import("status.zig");
     _ = @import("tabs.zig");
+    _ = @import("routing.zig");
     _ = @import("tab_bar.zig");
     _ = edit_trace;
     _ = watcher_mod;

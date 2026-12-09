@@ -162,6 +162,12 @@ pub const Window = struct {
         if (!c.SDL_ShowWindow(handleOf(window))) logError("SDL_ShowWindow");
     }
 
+    /// Unmaps a window, keeping it and its swapchain (`show` maps it again). Best effort: a
+    /// failure is logged, and the window stays on screen.
+    pub fn hide(window: Window) void {
+        if (!c.SDL_HideWindow(handleOf(window))) logError("SDL_HideWindow");
+    }
+
     /// Asks the compositor to bring the window forward and focus it. Wayland compositors may
     /// only mark it urgent instead (focus-stealing prevention): that is their policy, not an error.
     pub fn raise(window: Window) void {
