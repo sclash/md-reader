@@ -1551,6 +1551,11 @@ const Session = struct {
             .follow => |follow| session.followLink(win, follow.href, follow.new_tab),
             .open_uri => |href| session.openUri(win, href),
             .open_file => |href| session.openFile(win, href),
+            .image_broken => |status| win.setHintNote(.{ .kind = switch (status) {
+                .missing => .image_missing,
+                .undecodable => .image_undecodable,
+                .pending, .ready => unreachable,
+            } }),
         }
     }
 

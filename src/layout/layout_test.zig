@@ -107,7 +107,7 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
     if (std.mem.eql(u8, want, got)) return true;
     const want_w = std.mem.lastIndexOf(u8, want, " w=") orelse return false;
     const got_w = std.mem.lastIndexOf(u8, got, " w=") orelse return false;
-    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji ", "input ", "svg " };
+    const inline_tags = [_][]const u8{ "line ", "a ", "code ", "del ", "sup ", "g-emoji ", "input ", "svg ", "img " };
     for (inline_tags) |inline_tag| {
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, want, " "), inline_tag)) break;
     } else return false;
@@ -245,6 +245,118 @@ test "containers past the nesting limit are laid out flat" {
     // the last level still has its box; only its subtree is flat.
     const indent_64 = limits.layout_nesting_max * 20 * 64;
     try testing.expectEqual(@as(i32, indent_64), document.texts[0].x_64);
+}
+
+test "images: a reserved box, a label, a broken border and hint targets (M5 task 1b)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("a ![logo](assets/logo.png) b\n\n![gone](gone.png)\n\n![todo](later.png)\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const entries = [_]layout.images.Entry{
+        .{ .status = .ready, .intrinsic = .{ .width_css_px = 120, .height_css_px = 60 } },
+        .{ .status = .missing, .intrinsic = .{ .width_css_px = 40, .height_css_px = 20 } },
+        .{}, // pending: no size
+    };
+    document.images = .{ .entries = &entries, .generation = 1 };
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+
+    // Three image fragments, in document order, one per image.
+    var seen: u32 = 0;
+    for (document.fragments[0..document.counts.fragments]) |fragment| {
+        if (fragment.kind != .image) continue;
+        seen += 1;
+        try testing.expectEqual(@as(u32, 0x2000_0000 | (seen - 1)), fragment.key);
+        try testing.expect(fragment.width_64 > 0 and fragment.height_64 > 0);
+    }
+    try testing.expectEqual(@as(u32, 3), seen);
+    // The first two boxes come from the table; the third hugs its label.
+    const intrinsic = for (document.fragments[0..document.counts.fragments]) |fragment| {
+        if (fragment.kind == .image and fragment.key == 0x2000_0000) break fragment;
+    } else unreachable;
+    try testing.expectEqual(@as(i32, 120 * 64), intrinsic.width_64);
+    try testing.expectEqual(@as(i32, 60 * 64), intrinsic.height_64);
+
+    // One placeholder rect per image, and the broken one has the danger border.
+    var rects: u32 = 0;
+    var dangerous: u32 = 0;
+    for (document.rects[0..document.counts.rects]) |rect| {
+        if (rect.fill != .bg_muted) continue;
+        rects += 1;
+        if (rect.border_paint == .border_danger_emphasis) dangerous += 1;
+        try testing.expectEqual(@as(i32, 64), rect.border_64); // 1 px
+        try testing.expectEqual(@as(i32, 6 * 64), rect.radius_64);
+    }
+    try testing.expectEqual(@as(u32, 3), rects);
+    try testing.expectEqual(@as(u32, 1), dangerous);
+
+    // Each label is a marker (search and yank skip it) with the alt text, source and reason.
+    var labels: u32 = 0;
+    var saw_missing = false;
+    for (0..document.counts.texts) |index| {
+        if (!document.texts[index].marker) continue;
+        labels += 1;
+        const bytes = document.textBytes(@intCast(index));
+        if (std.mem.indexOf(u8, bytes, "logo") != null) try testing.expect(std.mem.indexOf(u8, bytes, "assets/logo.png") != null);
+        if (std.mem.indexOf(u8, bytes, "gone") != null) {
+            try testing.expect(std.mem.indexOf(u8, bytes, "missing") != null);
+            saw_missing = true;
+        }
+    }
+    try testing.expectEqual(@as(u32, 3), labels);
+    try testing.expect(saw_missing);
+
+    // Hints see each image once; the broken one carries its reason to the status line.
+    var targets: [16]layout.hints.Target = undefined;
+    const collected = layout.hints.collect(&document, &parsed.doc, .{ .top_64 = 0, .bottom_64 = 100_000 }, &targets);
+    var image_targets: u32 = 0;
+    var missing_target: ?layout.hints.Target = null;
+    for (targets[0..collected.count]) |target| {
+        if (target.kind != .image) continue;
+        image_targets += 1;
+        if (target.index == 1) missing_target = target;
+    }
+    try testing.expectEqual(@as(u32, 3), image_targets);
+    try testing.expectEqual(layout.images.Status.missing, missing_target.?.image_status);
+}
+
+test "images: memo reuse rebases an image's table index (a new image above)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const page: layout.Page = .init(900, 1);
+    const entries = [_]layout.images.Entry{ .{}, .{} };
+    const table: layout.images.Table = .{ .entries = &entries, .generation = 1 };
+    var before: Parsed = undefined;
+    try before.init("![logo](a.png)\n\nrest\n");
+    defer before.deinit();
+    var previous: layout.Document = try .init(&before.doc);
+    defer previous.deinit();
+    previous.images = table;
+    try previous.layout(&before.doc, f.pipeline(), page.content_width_64, 1);
+    var after: Parsed = undefined;
+    try after.init("![top](t.png)\n\n![logo](a.png)\n\nrest\n");
+    defer after.deinit();
+    var fresh: layout.Document = try .init(&after.doc);
+    defer fresh.deinit();
+    fresh.images = table;
+    try fresh.layout(&after.doc, f.pipeline(), page.content_width_64, 1);
+    var reused: layout.Document = try .init(&after.doc);
+    defer reused.deinit();
+    reused.images = table;
+    try reused.layoutReusing(&after.doc, f.pipeline(), page.content_width_64, 1, &previous);
+    try testing.expect(reused.memo_hits > 0); // The logo block was reused, not laid out again.
+    try expectSameLayout(&fresh, &reused);
+    // The reused logo block's fragment now names image 1, not the index it had when laid out.
+    var renamed = false;
+    for (reused.fragments[0..reused.counts.fragments]) |fragment| {
+        if (fragment.kind == .image and fragment.key == (layout.inline_text.Info.image_key_bit | 1)) renamed = true;
+    }
+    try testing.expect(renamed);
 }
 
 test "m2-tables: column widths, collapsed borders, alignment, overflow and short rows match Chromium's at 1×, 1.25× and 2×" {

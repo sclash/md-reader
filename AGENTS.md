@@ -36,7 +36,9 @@ the daemon's last window (task 5d-2b, ADR-062), links 6a/6b (ADR-063–064) and 
 (2026-12-09): the manual exit checklist was verified live (3 tabs, 2 windows, links both ways, a 259 B paragraph
 yank pasted through `wl-paste`, search wrap-around, and the theme cycle dark→dark→light→dark). M5 is in progress:
 task 1 is split 1a/1b/1c (the user's choice); 1a (`src/image/decode.zig` over the pinned stb_image and
-`src/image/cache.zig`, 13 tests) is done, 1b (reserved boxes and placeholders) is next.
+`src/image/cache.zig`, 13 tests) and 1b (ADR-066: `src/layout/images.zig` size table, atomic reserved boxes,
+measured label placeholders, broken border, image hint targets, the `m5-images` fixture and 6 goldens) are done;
+1c (texture upload, the image draw kind, decode jobs for local files and `data:` URLs) is next.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

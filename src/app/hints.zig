@@ -138,6 +138,8 @@ pub const Effect = union(enum) {
     /// Open the local file `href` names with the desktop's handler, if it isn't runnable
     /// (§17 `local_files`).
     open_file: []const u8,
+    /// A missing or undecodable image: say why on the status line (§17 `image_broken`).
+    image_broken: layout.images.Status,
 };
 
 /// What `action` on `target` does.
@@ -153,6 +155,18 @@ pub fn decide(action: Action, target: Target, doc: *const ir.Doc) Effect {
         .backlink => switch (action) {
             .yank => .{ .copy_footnote_href = .{ .footnote = target.index, .back = true, .number = target.number } },
             .activate, .new_tab => .{ .jump_reference = .{ .footnote = target.index, .number = target.number } },
+        },
+        .image => image: {
+            const image = doc.images.get(target.index);
+            const href = doc.linkHref(image.src);
+            if (action == .yank) break :image .{ .copy = href };
+            if (target.image_status == .missing or target.image_status == .undecodable) {
+                break :image .{ .image_broken = target.image_status };
+            }
+            break :image switch (doc.links.items(.kind)[image.src]) {
+                .external => .{ .open_uri = href },
+                .anchor, .local_md, .local_file => .{ .open_file = href },
+            };
         },
         .link => link: {
             const href = doc.linkHref(target.index);
@@ -202,7 +216,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full, image_missing, image_undecodable };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -265,6 +279,8 @@ pub const Note = struct {
             .no_headings => try out.writeAll("no headings to outline"),
             .outline_changed => try out.writeAll("outline closed: the layout changed"),
             .outline_filter_full => try out.writeAll("outline filter is full: that key was dropped"),
+            .image_missing => try out.writeAll("image not shown: missing"),
+            .image_undecodable => try out.writeAll("image not shown: undecodable"),
         }
     }
 };

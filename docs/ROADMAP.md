@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M5 task 1b: layout reserves an image's box (from `width`/`height` when the HTML subset gives them, else the intrinsic size once `image/decode.zig` reports it) and draws the placeholder / broken-image box (§17 `image_placeholder`, `image_broken`). Then 1c: texture upload, the image draw kind, and decode jobs on the workers for local files and `data:` URLs. 1a is done (stb_image + `image/decode.zig` + `image/cache.zig`, 13 tests). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
+**Next up:** M5 task 1c: texture upload and the image draw kind in the quad shader, then decode jobs on the workers for local files and `data:` URLs (remote fetch is task 3). 1a is done (stb_image + `image/decode.zig` + `image/cache.zig`, 13 tests); 1b is done (`layout/images.zig` size table, atomic reserved boxes, measured label placeholders, broken border and image hint targets; the `m5-images` fixture, 6 goldens). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -564,8 +564,15 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
         past `image_pixels_max`; a 2× hard cap; fuzz-threshold bytes) and `src/image/cache.zig` (fixed-slot
         weighted LRU, zero allocation after init; the texture cache reuses it in 1c). 13 image tests;
         `zig build test --summary all` 77/77 steps, size unchanged (not linked into `mdr` yet).
-  - [ ] 1b: layout reserves the box from `width`/`height` or the intrinsic size and draws the
-        placeholder / broken-image box (§17 `image_placeholder`, `image_broken`).
+  - [x] 1b: `layout/images.zig` resolves the box from `width`/`height`, the intrinsic size or a
+        label measured at layout (no arbitrary default; `max-width: 100%` keeps the ratio), and an
+        unknown image becomes a real atomic box. `fragments.zig` draws the §17 placeholder
+        (`bg_muted`, 1 px border, 6 px radius) and its `img` fragment; `document.zig` centres the
+        alt/source/reason label, a marker text clipped to the box. Broken boxes take
+        `border_danger_emphasis`; image hint targets carry the reason to the status line. The
+        `m5-images` fixture and 6 goldens (1×, 1.25×, 2× × light/dark) were probed (fill, border,
+        fg-default alt, fg-muted source). ADR-066; `zig build test` 77/77 steps, `zig build golden`
+        72/72.
   - [ ] 1c: texture upload and the image draw kind, then decode jobs on the workers for local files
         and `data:` URLs (remote fetch is task 3).
 - [ ] **SVG spike** → write ADR-013 (lunasvg built with `zig c++` vs plutosvg; shields.io badge corpus must render

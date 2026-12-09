@@ -16,6 +16,7 @@ const fonts = @import("fonts");
 const style = @import("style");
 const units = @import("units.zig");
 const decoration = @import("decoration.zig");
+const images = @import("images.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
@@ -147,6 +148,9 @@ pub const Info = struct {
     g_emoji: bool = false,
     /// A task checkbox (`input.task-list-item-checkbox`): the span is its atomic inline.
     checkbox: ?Checkbox = null,
+    /// An image (M5 task 1b): its atomic box (or, when the label couldn't be measured, the alt
+    /// text in the flow). `fragments.zig` draws the placeholder, its border and its fragment.
+    image: ?Image = null,
 
     pub const Checkbox = struct {
         checked: bool,
@@ -156,10 +160,20 @@ pub const Info = struct {
         size_64: i32,
     };
 
+    pub const Image = struct {
+        /// Into `ir.Doc.images` (and the size table).
+        index: u32,
+        /// The reserved box; null: the alt text is the image's span in the flow.
+        box: ?images.Box,
+        status: images.Status,
+    };
+
     /// Footnote references key their `a` apart from links (`Run.link` indexes footnote defs).
     pub const footnote_key_bit: u32 = 1 << 31;
     /// A footnote's back-links key theirs by number (1, 2, …).
     pub const backlink_key_bit: u32 = 1 << 30;
+    /// An image's fragment keys its image index apart from links (M5 task 1b).
+    pub const image_key_bit: u32 = 1 << 29;
 };
 
 /// A footnote's back-link (cmark-gfm's `a.data-footnote-backref`): the arrow, plain text that
@@ -188,10 +202,24 @@ pub const Assembled = struct {
     infos: []const Info,
 };
 
-/// What `assemble` needs besides the IR: the units and the fonts the inline boxes are made of.
+/// What `assemble` needs besides the IR: the units and the fonts the inline boxes are made of,
+/// plus the image sizes and label scratch (M5 task 1b).
 pub const Fonts = struct {
     faces: *text.FaceTable,
     positioning: lines.Positioning,
+    /// Images by `ir.Doc.images` index; empty: every image is pending and its box hugs its label.
+    images: images.Table = .{},
+    /// The width `max-width: 100%` caps an image at; 0 while measuring a table's intrinsic size.
+    image_width_64: i32 = 0,
+    /// The scratch an unmeasured image's label is shaped with to size its placeholder. Null: the
+    /// alt text stays in the flow (the fallback when there is no room to measure).
+    label: ?Label = null,
+
+    pub const Label = struct {
+        text: []u8,
+        buffers: *lines.Buffers,
+        pipeline: lines.Pipeline,
+    };
 };
 
 /// Builds `block`'s text from its runs and one span per change of font, size, paint or element.
@@ -214,7 +242,7 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
         const run = doc.runs.get(index);
         const start = collapse.len;
         switch (run.kind) {
-            .text, .emoji, .image, .math_inline, .html_inline => { // html_inline: as text until M5
+            .text, .emoji, .math_inline, .html_inline => { // html_inline: as text until M5
                 var bytes = doc.str(run.text_start, run.text_len);
                 if (s.preformatted) {
                     // A code block's final line feed ends its last line; it doesn't open another.
@@ -224,6 +252,33 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
                 } else if (run.style.code) {
                     collapse.raw(scratch.text, bytes); // `white-space: break-spaces`
                 } else collapse.append(scratch.text, bytes);
+            },
+            // An image (M5 task 1b): an atomic inline box from the size table, or a placeholder
+            // measured from its label. `fragments.zig` paints the box and `document.zig` the label.
+            .image => {
+                const image_index = doc.imageIndex(@intCast(index));
+                const entry = f.images.get(image_index);
+                const box = images.resolve(entry, f.image_width_64, u.scale) orelse labelImageBox(doc, run, image_index, entry.status, u, f);
+                if (box) |resolved| {
+                    collapse.raw(scratch.text, lines.Span.atomic_text);
+                    var styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+                    styled.span.box = imageStrut(resolved);
+                    styled.span.atomic_advance_64 = resolved.width_64;
+                    styled.info.image = .{ .index = image_index, .box = resolved, .status = entry.status };
+                    scratch.spans[span_count] = styled.span;
+                    scratch.infos[span_count] = styled.info;
+                    span_count += 1;
+                } else {
+                    // No scratch to measure the label with: the alt text stays the image's span.
+                    collapse.append(scratch.text, doc.str(run.text_start, run.text_len));
+                    if (collapse.len == start) continue;
+                    var styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+                    styled.info.image = .{ .index = image_index, .box = null, .status = entry.status };
+                    scratch.spans[span_count] = styled.span;
+                    scratch.infos[span_count] = styled.info;
+                    span_count += 1;
+                }
+                continue;
             },
             .soft_break => collapse.append(scratch.text, " "),
             .hard_break => collapse.hardBreak(scratch.text),
@@ -313,6 +368,87 @@ fn supSpan(s: Style, u: units.Units, f: Fonts, end: u32, key: u32) Styled {
     styled.span.offset_64 = -u.em(style.metrics.script.sup_raise_em, size_css_px);
     styled.span.paint_top_64 = styled.span.box.?.area.ascent_64; // a layer: a box fragment
     return styled;
+}
+
+/// An image's label: the alt text (`fg_default`), its source (`fg_muted`) and, for a broken
+/// image, the reason (`fg_danger`), as up to three spans of one text with line feeds between.
+pub const LabelText = struct {
+    bytes: []const u8,
+    spans: [3]lines.Span,
+    count: u8,
+};
+
+/// Builds `image_index`'s label into `out`; null when `out` is too small for it (the caller keeps
+/// the alt text in the flow instead). `u` gives the label's font sizes at the display scale.
+pub fn buildImageLabel(doc: *const ir.Doc, run: ir.Run, image_index: u32, status: images.Status, out: []u8, u: units.Units) ?LabelText {
+    const alt = doc.str(run.text_start, run.text_len);
+    // Alt text, two line feeds, the source at most, the reason at most.
+    if (out.len < alt.len + 2 + images.source_bytes_max + 2 + "undecodable".len) return null;
+    var collapse: Collapse = .{};
+    var label: LabelText = .{ .bytes = &.{}, .spans = undefined, .count = 0 };
+    collapse.append(out, alt);
+    if (collapse.len > 0) {
+        label.spans[label.count] = labelSpan(collapse.len, u, style.metrics.body.size_px, .fg_default);
+        label.count += 1;
+    }
+    const image = doc.images.get(image_index);
+    const href = doc.linkHref(image.src);
+    if (href.len > 0) {
+        collapse.hardBreak(out);
+        var source_buffer: [images.source_bytes_max]u8 = undefined;
+        collapse.raw(out, images.displaySource(href, &source_buffer));
+        label.spans[label.count] = labelSpan(collapse.len, u, style.metrics.footnotes.size_px, .fg_muted);
+        label.count += 1;
+    }
+    if (images.reason(status)) |reason| {
+        collapse.hardBreak(out);
+        collapse.raw(out, reason);
+        label.spans[label.count] = labelSpan(collapse.len, u, style.metrics.footnotes.size_px, .fg_danger);
+        label.count += 1;
+    }
+    label.bytes = out[0..collapse.len];
+    return label;
+}
+
+fn labelSpan(end: u32, u: units.Units, size_css_px: f32, paint: Paint) lines.Span {
+    return .{
+        .end = end,
+        .format = .{ .family = .body, .style = .regular },
+        .size_64 = u.glyphSize(size_css_px),
+        .tag = @intFromEnum(paint),
+    };
+}
+
+/// The placeholder box of an image whose size isn't known: the label's own size plus padding, at
+/// most the content width. Null when it can't be measured (no scratch, or no label).
+fn labelImageBox(doc: *const ir.Doc, run: ir.Run, image_index: u32, status: images.Status, u: units.Units, f: Fonts) ?images.Box {
+    const label = f.label orelse return null;
+    const built = buildImageLabel(doc, run, image_index, status, label.text, u) orelse return null;
+    if (built.bytes.len == 0) return null;
+    const s: Style = .{ .font_css_px = style.metrics.body.size_px, .line_height = style.metrics.body.line_height, .family = .body, .paint = .fg_default };
+    const label_strut = strut(f.faces, s, u, f.positioning);
+    const paragraph = lines.layout(label.pipeline, label.buffers, built.bytes, built.spans[0..built.count], labelWrap(f.image_width_64, u), label_strut, f.positioning) catch return null;
+    var width_64: i32 = 0;
+    for (paragraph.lines) |line| width_64 = @max(width_64, lines.lineInlineSize(paragraph, line));
+    const padding_64 = u.length(style.metrics.image_placeholder.padding_px);
+    var box_width_64 = width_64 + 2 * padding_64;
+    if (f.image_width_64 > 0) box_width_64 = @min(box_width_64, f.image_width_64);
+    return .{
+        .width_64 = @max(box_width_64, 1),
+        .height_64 = @max(paragraph.height_64 + 2 * padding_64, 1),
+    };
+}
+
+/// The width a label wraps at inside its box (the content width less its padding), or effectively
+/// none while measuring a table's intrinsic size.
+fn labelWrap(image_width_64: i32, u: units.Units) i32 {
+    const inner_64 = image_width_64 - 2 * u.length(style.metrics.image_placeholder.padding_px);
+    return if (image_width_64 > 0 and inner_64 >= 64) inner_64 else @divTrunc(std.math.maxInt(i32), 2);
+}
+
+/// A replaced inline's box: its bottom edge on the baseline, as Blink places an `img`.
+fn imageStrut(box: images.Box) lines.Strut {
+    return .{ .line_height_64 = box.height_64, .baseline_64 = box.height_64, .area = .{ .ascent_64 = box.height_64, .descent_64 = 0 } };
 }
 
 /// A run's span: its font, size and paint, and the inline box of its element (DESIGN §6).

@@ -159,6 +159,15 @@ pub const footnotes = struct {
     pub const bullet_list_margin_top_px = 16;
 };
 
+/// The placeholder and broken-image box (§17 `image_placeholder`, `image_broken`; M5 task 1b):
+/// `bg_muted` (canvas-subtle), a 1 px border, a 6 px radius and 6 px of padding around the label.
+/// The broken box's border is `border_danger_emphasis`.
+pub const image_placeholder = struct {
+    pub const padding_px = 6;
+    pub const radius_px = 6;
+    pub const border_px = 1;
+};
+
 /// `fg_accent`.
 pub const link = struct {
     /// GitHub.com underlines Markdown links (ADR-025); the pin doesn't.

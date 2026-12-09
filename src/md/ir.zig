@@ -312,11 +312,16 @@ pub const Doc = struct {
 
     /// The source link (into `links`) of image run `run_index`: binary search of `images`.
     pub fn imageSrc(self: *const Doc, run_index: u32) u32 {
+        return self.images.items(.src)[self.imageIndex(run_index)];
+    }
+
+    /// The index of image run `run_index` in `images` (its size table index).
+    pub fn imageIndex(self: *const Doc, run_index: u32) u32 {
         assert(self.runs.items(.kind)[run_index] == .image);
         const runs = self.images.items(.run);
         const at = std.sort.lowerBound(u32, runs, run_index, orderU32);
         assert(at < runs.len and runs[at] == run_index); // every image run has its entry
-        return self.images.items(.src)[at];
+        return @intCast(at);
     }
 
     pub fn linkHref(self: *const Doc, link_index: u32) []const u8 {

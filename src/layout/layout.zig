@@ -7,6 +7,7 @@ pub const document = @import("document.zig");
 pub const fragments = @import("fragments.zig");
 pub const decoration = @import("decoration.zig");
 pub const marker = @import("marker.zig");
+pub const images = @import("images.zig");
 pub const Document = document.Document;
 pub const Page = @import("page.zig").Page;
 pub const dump = @import("dump.zig");
@@ -25,6 +26,7 @@ test {
     _ = fragments;
     _ = decoration;
     _ = marker;
+    _ = images;
     _ = @import("page.zig");
     _ = @import("table.zig");
     _ = dump;

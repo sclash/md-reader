@@ -6,7 +6,7 @@
 //!                              span's font, rounded ascent + descent), from its first visible
 //!                              glyph to the end of its last (padding excluded)
 //!     code y= h= x= w=         an inline element's fragment on a line (sup, a, del, code,
-//!                              g-emoji), as `getClientRects` gives it, in document order
+//!                              g-emoji, input, img), as `getClientRects` gives it, in order
 //! Tags are the HTML elements GitHub renders the blocks as (stand-ins keep their eventual tags).
 //! A tight list item's paragraph has no element (cmark writes its text straight into the `li`), so
 //! its lines and fragments print as the item's. List markers are pseudo-elements: not dumped.
@@ -67,6 +67,7 @@ fn fragmentTag(kind: @import("fragments.zig").Kind) []const u8 {
         .g_emoji => "g-emoji",
         .checkbox => "input",
         .svg => "svg",
+        .image => "img",
     };
 }
 

@@ -30,6 +30,7 @@ const style = @import("style");
 const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
 const fragments = @import("fragments.zig");
+const images = @import("images.zig");
 const marker = @import("marker.zig");
 const hints = @import("hints.zig");
 const table = @import("table.zig");
@@ -203,11 +204,12 @@ pub const Laid = struct {
     height_64: i32,
     from: Counts,
     to: Counts,
-    /// The IR's link and run counts before this block (`ir.TopMark`) when it was laid out: its
-    /// fragments' keys hold IR link and run indices (`Fragment.key`), which a copy into a
-    /// document edited above it moves by the difference, as it moves `Box.block`.
+    /// The IR's link, run and image counts before this block (`ir.TopMark`) when it was laid
+    /// out: its fragments' keys hold IR link, run or image indices (`Fragment.key`), which a copy
+    /// into a document edited above it moves by the difference, as it moves `Box.block`.
     links_base: u32 = 0,
     runs_base: u32 = 0,
+    images_base: u32 = 0,
 };
 
 /// How much of each layout array is used: the document's running totals, and the marks a block's
@@ -282,6 +284,14 @@ pub const Document = struct {
     ir_blocks: usize = 0,
     inline_scratch: inline_.Scratch,
     lines_scratch: lines.Buffers,
+    /// The label of an image placeholder (M5 task 1b): alt text, source, reason. `inline.assemble`
+    /// measures it and `layoutInline` lays it out; `Sizes.longest` bounds it.
+    label_text: []u8 = &.{},
+    /// The image sizes of the last layout; the app fills it (M5 tasks 1c and 3).
+    images: images.Table = .{},
+    /// `images.generation` at the last layout: a layout reuses another's blocks only at the same
+    /// value, so a finished decode re-lays out the blocks that show the image.
+    image_generation: u32 = 0,
     boxes: []Box,
     rects: []Rect,
     texts: []Text,
@@ -344,10 +354,12 @@ pub const Document = struct {
     /// not ≈ 900 fresh ones (≈ 1.6 ms of page faults per edit on 200 KB, ADR-045). Else a new
     /// reservation. Every array is carved again: nothing of the previous layout survives.
     pub fn reinit(document: *Document, doc: *const ir.Doc) InitError!void {
+        const image_table = document.images;
         const sizes: Sizes = .of(doc);
         if (!document.reinitKeeps(doc)) {
             document.deinit();
             document.* = try .init(doc);
+            document.images = image_table;
             return;
         }
         var arena = document.arena;
@@ -357,6 +369,7 @@ pub const Document = struct {
             document.* = undefined;
             return err;
         };
+        document.images = image_table;
     }
 
     /// Whether `reinit(doc)` keeps the arena (`doc` fits its reservation).
@@ -378,6 +391,7 @@ pub const Document = struct {
                 .infos = allocator.alloc(inline_.Info, sizes.longest) catch return error.ArenaCapacity,
             },
             .lines_scratch = lines.Buffers.init(allocator, sizes.longest, sizes.paragraphGlyphsMax()) catch return error.ArenaCapacity,
+            .label_text = allocator.alloc(u8, sizes.longest) catch return error.ArenaCapacity,
             .boxes = allocator.alloc(Box, sizes.boxesMax()) catch return error.ArenaCapacity,
             .rects = allocator.alloc(Rect, sizes.rectsMax()) catch return error.ArenaCapacity,
             .texts = allocator.alloc(Text, sizes.texts) catch return error.ArenaCapacity,
@@ -437,6 +451,7 @@ pub const Document = struct {
         document.scale = scale;
         document.width_64 = width_64;
         document.memo_hits = 0;
+        document.image_generation = document.images.generation;
         @memset(document.memo_slots, 0);
         defer document.too_wide_count = document.counts.too_wide;
         if (builtin.is_test and document.test_failures > 0) {
@@ -448,7 +463,7 @@ pub const Document = struct {
             error.ParagraphTooTall => return error.DocumentTooTall, // One 11 px line: never, at any scale.
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
-        const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale) p else null) else null;
+        const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale and p.image_generation == document.image_generation) p else null) else null;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
             .document = document,
@@ -479,7 +494,7 @@ pub const Document = struct {
             } else {
                 const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
                 document.linkTextBoxes(mark.boxes, document.counts.boxes);
-                laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts, .links_base = top_mark.links, .runs_base = top_mark.runs };
+                laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts, .links_base = top_mark.links, .runs_base = top_mark.runs, .images_base = top_mark.images };
             }
             if (top_64 + laid.height_64 > ctx.height_max_64) {
                 document.counts = mark;
@@ -583,7 +598,7 @@ pub const Document = struct {
         for (rects) |*rect| {
             if (rect.clip != Text.no_clip) rect.clip +%= clip_shift;
         }
-        rebaseKeys(fragments_copied, top_mark.links -% old.links_base, top_mark.runs -% old.runs_base);
+        rebaseKeys(fragments_copied, top_mark.links -% old.links_base, top_mark.runs -% old.runs_base, top_mark.images -% old.images_base);
         for (texts) |*t| {
             t.glyph_start +%= start.glyphs -% old.from.glyphs;
             t.glyph_end +%= start.glyphs -% old.from.glyphs;
@@ -599,16 +614,20 @@ pub const Document = struct {
             if (t.clip != Text.no_clip) t.clip +%= clip_shift;
         }
         document.counts = end;
-        return .{ .block = block, .key = old.key, .top_64 = 0, .height_64 = old.height_64, .from = start, .to = end, .links_base = top_mark.links, .runs_base = top_mark.runs };
+        return .{ .block = block, .key = old.key, .top_64 = 0, .height_64 = old.height_64, .from = start, .to = end, .links_base = top_mark.links, .runs_base = top_mark.runs, .images_base = top_mark.images };
     }
 
-    /// Moves copied fragments' keys by where the block's links and runs now start in the IR: a
-    /// link's key is its IR link, a footnote reference's its IR run; a back-link's is its number.
-    fn rebaseKeys(copied: []Fragment, link_shift: u32, run_shift: u32) void {
+    /// Moves copied fragments' keys by where the block's links, runs and images now start in the
+    /// IR: a link's key is its IR link, a footnote reference's its IR run, an image's its index in
+    /// `Doc.images`; a back-link's is its number and doesn't move.
+    fn rebaseKeys(copied: []Fragment, link_shift: u32, run_shift: u32, image_shift: u32) void {
         const footnote_bit = inline_.Info.footnote_key_bit;
+        const image_bit = inline_.Info.image_key_bit;
         for (copied) |*fragment| {
             if (fragment.key == ir.none or fragment.key & inline_.Info.backlink_key_bit != 0) continue;
-            if (fragment.key & footnote_bit != 0) {
+            if (fragment.key & image_bit != 0) {
+                fragment.key = image_bit | ((fragment.key & ~image_bit) +% image_shift);
+            } else if (fragment.key & footnote_bit != 0) {
                 fragment.key = footnote_bit | ((fragment.key & ~footnote_bit) +% run_shift);
                 assert(fragment.key & inline_.Info.backlink_key_bit == 0);
             } else fragment.key +%= link_shift;
@@ -862,7 +881,13 @@ const Context = struct {
     /// back-links after it; returns its height (0 without text).
     fn layoutInline(ctx: *Context, block: ir.Block, x_64: i32, y_64: i32, width_64: i32, s: inline_.Style, backlinks: u32) Document.LayoutError!i32 {
         const document = ctx.document;
-        const fonts_in: inline_.Fonts = .{ .faces = ctx.pipeline.faces, .positioning = ctx.positioning };
+        const fonts_in: inline_.Fonts = .{
+            .faces = ctx.pipeline.faces,
+            .positioning = ctx.positioning,
+            .images = document.images,
+            .image_width_64 = width_64,
+            .label = .{ .text = document.label_text, .buffers = &document.lines_scratch, .pipeline = ctx.pipeline },
+        };
         const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, fonts_in, document.inline_scratch, backlinks);
         if (assembled.text.len == 0) return 0;
         const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
@@ -887,7 +912,47 @@ const Context = struct {
         });
         t.fragment_end = counts.fragments;
         document.pushText(t);
+        try ctx.placeImageLabels(assembled, counts.texts - 1, x_64, y_64);
         return laid_out.height_64;
+    }
+
+    /// Draws each image's label inside its reserved box (M5 task 1b): a marker text (search and
+    /// yank skip it), centred and clipped to the box, over the placeholder rect `fragments.emit`
+    /// pushed. Works on the stored text, so laying each label out can reuse `lines_scratch`.
+    fn placeImageLabels(ctx: *Context, assembled: inline_.Assembled, text_index: u32, x_64: i32, y_64: i32) Document.LayoutError!void {
+        const document = ctx.document;
+        const counts = &document.counts;
+        const paragraph = document.paragraph(text_index);
+        const label_style: inline_.Style = .{ .font_css_px = style.metrics.body.size_px, .line_height = style.metrics.body.line_height, .family = .body, .paint = .fg_default };
+        const label_strut = inline_.strut(ctx.pipeline.faces, label_style, ctx.units, ctx.positioning);
+        const padding_64 = ctx.units.length(style.metrics.image_placeholder.padding_px);
+        for (paragraph.lines) |line| {
+            for (paragraph.runs[line.run_start..line.run_end]) |run| {
+                const info = assembled.infos[run.span];
+                const img = info.image orelse continue;
+                const box = img.box orelse continue;
+                const ir_run = ctx.doc.images.items(.run)[img.index];
+                const built = inline_.buildImageLabel(ctx.doc, ctx.doc.runs.get(ir_run), img.index, img.status, document.label_text, ctx.units) orelse continue;
+                if (built.bytes.len == 0) continue;
+                const inner_64 = @max(box.width_64 - 2 * padding_64, 1);
+                const laid = lines.layout(ctx.pipeline, &document.lines_scratch, built.bytes, built.spans[0..built.count], inner_64, label_strut, ctx.positioning) catch |err| switch (err) {
+                    error.ParagraphTooTall => return error.DocumentTooTall,
+                    error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+                };
+                lines.alignLines(&document.lines_scratch, laid, inner_64, .center);
+                const left_64 = x_64 + run.x_64;
+                const top_64 = y_64 + line.baseline_64 + assembled.spans[run.span].shift_64 - box.height_64;
+                const offset_64 = if (laid.height_64 < box.height_64) @divTrunc(box.height_64 - laid.height_64, 2) else 0;
+                assert(counts.clips < document.clips.len); // `Sizes.clips` counts the images.
+                const clip_index = counts.clips;
+                document.clips[clip_index] = .{ .x_64 = left_64, .y_64 = top_64, .width_64 = box.width_64, .height_64 = box.height_64, .scroll_width_64 = box.width_64 };
+                counts.clips += 1;
+                var label = try ctx.storeText(laid, built.bytes, left_64 + padding_64, top_64 + offset_64);
+                label.marker = true;
+                label.clip = clip_index;
+                document.pushText(label);
+            }
+        }
     }
 
     /// Copies a laid-out paragraph into the document's arrays, as a text at (x, y) with no
@@ -1157,7 +1222,13 @@ const Context = struct {
     /// and unbounded. 0 without text.
     fn measureInline(ctx: *Context, block: ir.Block, s: inline_.Style) Document.LayoutError!Intrinsic {
         const document = ctx.document;
-        const fonts_in: inline_.Fonts = .{ .faces = ctx.pipeline.faces, .positioning = ctx.positioning };
+        const fonts_in: inline_.Fonts = .{
+            .faces = ctx.pipeline.faces,
+            .positioning = ctx.positioning,
+            .images = document.images,
+            .image_width_64 = 0,
+            .label = .{ .text = document.label_text, .buffers = &document.lines_scratch, .pipeline = ctx.pipeline },
+        };
         const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, fonts_in, document.inline_scratch, 0);
         if (assembled.text.len == 0) return .{ .min_64 = 0, .max_64 = 0 };
         const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
@@ -1693,7 +1764,7 @@ const Sizes = struct {
     columns: u32,
     /// Text fragments: one per block at most (a leaf's lines, an item's marker, an alert's
     /// title), plus a footnote's back-link line when its last child isn't a paragraph (the
-    /// footnote also has its marker).
+    /// footnote also has its marker), plus one label per image.
     texts: u32,
 
     fn of(doc: *const ir.Doc) Sizes {
@@ -1731,6 +1802,19 @@ const Sizes = struct {
             sizes.bytes += bytes - own_backlinks;
             sizes.longest = @max(sizes.longest, bytes);
             sizes.decorated += inline_.decoratedBytesMax(doc, block);
+            // Each image: a label text (alt text, source and reason copied into `chars`), a clip,
+            // and an atomic span or a label-shaped box (its fragment and placeholder rect).
+            const kinds = doc.runs.items(.kind)[block.run_start..][0..block.run_len];
+            const lens = doc.runs.items(.text_len)[block.run_start..][0..block.run_len];
+            const label_extra: u32 = 2 + images.source_bytes_max + 2 + "undecodable".len;
+            for (kinds, lens) |kind, len| {
+                if (kind != .image) continue;
+                sizes.bytes += len + label_extra;
+                sizes.longest = @max(sizes.longest, len + label_extra);
+                sizes.decorated += len + label_extra;
+                sizes.texts += 1;
+                sizes.clips += 1;
+            }
         }
         return sizes;
     }
@@ -1776,7 +1860,7 @@ const Sizes = struct {
     fn reserveBytes(sizes: Sizes) usize {
         const longest: usize = sizes.longest;
         const paragraph_glyphs: usize = sizes.paragraphGlyphsMax();
-        const scratch = longest * (1 + @sizeOf(lines.Span) + @sizeOf(inline_.Info) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
+        const scratch = longest * (2 + @sizeOf(lines.Span) + @sizeOf(inline_.Info) + 1 + @sizeOf(text.unibreak.LineBreak) + @sizeOf(text.itemize.Word) + @sizeOf(lines.Piece) + @sizeOf(lines.Run)) +
             paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
         const per_block = @as(usize, @intCast(sizes.bytes)) + @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +

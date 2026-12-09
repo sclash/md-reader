@@ -25,6 +25,7 @@ const fonts = @import("fonts");
 const style = @import("style");
 const document_zig = @import("document.zig");
 const inline_ = @import("inline.zig");
+const images = @import("images.zig");
 const units = @import("units.zig");
 
 const assert = std.debug.assert;
@@ -33,7 +34,7 @@ const lines = text.lines;
 const Document = document_zig.Document;
 const Info = inline_.Info;
 
-pub const Kind = enum(u8) { link, footnote_ref, backlink, code, scroll };
+pub const Kind = enum(u8) { link, footnote_ref, backlink, code, scroll, image };
 
 pub const Target = struct {
     kind: Kind,
@@ -50,6 +51,8 @@ pub const Target = struct {
     x_64: i32,
     y_64: i32,
     right: bool = false,
+    /// image: what the size table knows (a broken image says why when its hint is used).
+    image_status: images.Status = .ready,
 };
 
 /// The viewport in the document's content coordinates: [top_64, bottom_64), with the scroll
@@ -135,7 +138,11 @@ const Collector = struct {
             } else false;
             if (seen) continue;
             var target: Target = .{ .kind = .link, .index = fragment.key, .text = b.text, .x_64 = x_64, .y_64 = y_64 };
-            if (fragment.key & Info.footnote_key_bit != 0) {
+            if (fragment.key & Info.image_key_bit != 0) {
+                target.kind = .image;
+                target.index = fragment.key & ~Info.image_key_bit;
+                target.image_status = c.document.images.get(target.index).status;
+            } else if (fragment.key & Info.footnote_key_bit != 0) {
                 target.kind = .footnote_ref;
                 target.index = fragment.key & ~Info.footnote_key_bit;
             } else if (fragment.key & Info.backlink_key_bit != 0) {
@@ -165,6 +172,7 @@ fn keyOf(target: Target) u32 {
         .link => target.index,
         .footnote_ref => target.index | Info.footnote_key_bit,
         .backlink => target.number | Info.backlink_key_bit,
+        .image => target.index | Info.image_key_bit,
         .code, .scroll => ir.none,
     };
 }

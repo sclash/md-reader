@@ -15,6 +15,7 @@ const text = @import("text");
 const style = @import("style");
 const document_zig = @import("document.zig");
 const inline_ = @import("inline.zig");
+const images = @import("images.zig");
 const decoration = @import("decoration.zig");
 
 const assert = std.debug.assert;
@@ -24,8 +25,8 @@ const Paint = style.theme.Paint;
 const Rect = document_zig.Rect;
 
 /// Element kinds, in the order Chrome lists nested ones (outer first) for the same start.
-/// `svg`: an alert's octicon (document.zig emits it, not `emit`).
-pub const Kind = enum(u8) { sup, link, strike, code, g_emoji, checkbox, svg };
+/// `svg`: an alert's octicon (document.zig emits it, not `emit`). `image`: M5's replaced box.
+pub const Kind = enum(u8) { sup, link, strike, code, g_emoji, checkbox, svg, image };
 
 /// One element's box on one line, relative to its top-level block.
 pub const Fragment = struct {
@@ -113,12 +114,14 @@ fn has(ctx: Context, kind: Kind, run: lines.Run) bool {
     const info = ctx.infos[run.span];
     return switch (kind) {
         .sup => info.sup,
-        .link => info.link != ir.none,
+        // An image's enclosing link is its own box: one target, not a zero-width `a` fragment too.
+        .link => info.link != ir.none and info.image == null,
         .strike => info.strike,
         .code => info.code,
         .g_emoji => info.g_emoji,
         .checkbox => info.checkbox != null,
         .svg => false, // an alert's icon: document.zig's, never a run's
+        .image => info.image != null,
     };
 }
 
@@ -127,7 +130,7 @@ fn sameElement(ctx: Context, kind: Kind, a: lines.Run, b: lines.Run) bool {
     const a_info = ctx.infos[a.span];
     const b_info = ctx.infos[b.span];
     return switch (kind) {
-        .code, .g_emoji, .checkbox => a.span == b.span,
+        .code, .g_emoji, .checkbox, .image => a.span == b.span,
         // A footnote reference is three spans (`[`, label, `]`) with one key.
         .sup, .link => a_info.link != ir.none and a_info.link == b_info.link,
         .strike => a_info.strike and b_info.strike,
@@ -149,7 +152,7 @@ fn elementStart(ctx: Context, kind: Kind, index: u32, starts: *ElementStarts) u3
     const known = starts.span[k];
     var start = index;
     const result = switch (kind) {
-        .code, .g_emoji, .checkbox => index,
+        .code, .g_emoji, .checkbox, .image => index,
         .svg => unreachable,
         // A footnote reference's `sup` holds its `a`; a back-link's `a` holds its `sup` (`↩²`).
         .sup => while (start > 0 and ctx.infos[start - 1].sup and ctx.infos[start - 1].link == ctx.infos[index].link) {
@@ -177,6 +180,7 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
     const span = ctx.spans[first.span];
     const info = ctx.infos[first.span];
     if (kind == .checkbox) return checkbox(span, info.checkbox.?, first, x_64, baseline_64, out);
+    if (kind == .image) return image(ctx, info.image.?, first, last, x_64, baseline_64, out);
     const left_64 = x_64 + first.x_64 - first.inset_start_64;
     const right_64 = x_64 + last.x_64 + last.width_64 + last.inset_end_64;
     assert(right_64 >= left_64);
@@ -193,7 +197,7 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
         else
             .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
         .strike => .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
-        .checkbox, .svg => unreachable,
+        .checkbox, .svg, .image => unreachable,
     };
     if (out.fragment_count.* == out.fragments.len) return error.TooManyGlyphs;
     out.fragments[out.fragment_count.*] = .{
@@ -244,6 +248,68 @@ fn checkbox(span: lines.Span, box: inline_.Info.Checkbox, run: lines.Run, x_64: 
 
 fn areaHeight(area: lines.ContentArea) i32 {
     return area.ascent_64 + area.descent_64;
+}
+
+/// An image's placeholder (M5 task 1b; §17 `image_placeholder`, `image_broken`): its reserved box
+/// and the bordered `img` fragment. With no resolved box (the alt text is the run), the box hugs
+/// the run's text plus padding. The broken border is `border_danger_emphasis`.
+fn image(ctx: Context, img: inline_.Info.Image, first: lines.Run, last: lines.Run, x_64: i32, baseline_64: i32, out: Out) Error!void {
+    const padding_64 = scalePx(ctx.scale, style.metrics.image_placeholder.padding_px);
+    const border_64 = scaleBorder(ctx.scale, style.metrics.image_placeholder.border_px);
+    const radius_64 = scalePx(ctx.scale, style.metrics.image_placeholder.radius_px);
+    var left_64: i32 = undefined;
+    var top_64: i32 = undefined;
+    var width_64: i32 = undefined;
+    var height_64: i32 = undefined;
+    if (img.box) |box| {
+        left_64 = x_64 + first.x_64;
+        top_64 = baseline_64 + ctx.spans[first.span].shift_64 - box.height_64;
+        width_64 = box.width_64;
+        height_64 = box.height_64;
+    } else {
+        // The fallback (no label scratch): the image's span is its alt text.
+        left_64 = x_64 + first.x_64 - padding_64;
+        const right_64 = x_64 + last.x_64 + last.width_64 + padding_64;
+        top_64 = baseline_64 - ctx.strut.area.ascent_64 - padding_64;
+        width_64 = @max(right_64 - left_64, 1);
+        height_64 = areaHeight(ctx.strut.area) + 2 * padding_64;
+    }
+    if (out.fragment_count.* == out.fragments.len) return error.TooManyGlyphs;
+    // An image inside a link is that link's target (its box is the `a`'s client rect); a
+    // standalone one targets its own source.
+    const link = ctx.infos[first.span].link;
+    out.fragments[out.fragment_count.*] = .{
+        .kind = .image,
+        .element = first.span,
+        .key = if (link != ir.none) link else inline_.Info.image_key_bit | img.index,
+        .x_64 = left_64,
+        .y_64 = top_64,
+        .width_64 = width_64,
+        .height_64 = height_64,
+    };
+    out.fragment_count.* += 1;
+    _ = try push(out, .{
+        .x_64 = left_64,
+        .y_64 = top_64,
+        .width_64 = width_64,
+        .height_64 = height_64,
+        .fill = .bg_muted,
+        .radius_64 = radius_64,
+        .border_64 = border_64,
+        .border_paint = if (images.broken(img.status)) .border_danger_emphasis else .border_default,
+    });
+}
+
+/// A CSS length in physical 1/64 px at `scale`, truncated as `units.length` does.
+fn scalePx(scale: f32, css_px: f32) i32 {
+    return @intFromFloat(@floor(css_px * scale * 64));
+}
+
+/// A border width: whole device pixels, at least one for a non-zero width (`units.border`).
+fn scaleBorder(scale: f32, css_px: f32) i32 {
+    if (css_px == 0) return 0;
+    const device_px = @max(@floor(css_px * scale), 1);
+    return @as(i32, @intFromFloat(device_px)) * 64;
 }
 
 /// The decorating box a line belongs to: a link's `a` (underline), a `del` (line-through), or
