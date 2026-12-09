@@ -202,7 +202,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -260,6 +260,11 @@ pub const Note = struct {
             .caret_lost => try out.writeAll("caret mode closed: no text left"),
             .yanked_source => try out.print("yanked {d} source line{s}", .{ note.count, if (note.count == 1) "" else "s" }),
             .selection_too_large => try out.writeAll("not yanked: the selection is over the clipboard limit"),
+            .mark_not_set => try out.print("E20: mark {s} not set (in this document)", .{note.text()}),
+            .no_marks => try out.writeAll("no marks set in this view"),
+            .no_headings => try out.writeAll("no headings to outline"),
+            .outline_changed => try out.writeAll("outline closed: the layout changed"),
+            .outline_filter_full => try out.writeAll("outline filter is full: that key was dropped"),
         }
     }
 };

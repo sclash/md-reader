@@ -15,6 +15,16 @@ pub const tabs_per_window_max: u32 = 64;
 /// A view's jumplist (Vim's JUMPLISTSIZE): 32 B an entry, 3.2 KB a view; a full list drops its
 /// oldest entry (Vim's way, not an error).
 pub const jumplist_entries_max: u32 = 100;
+/// A view's lowercase marks (`m{a-z}` / `'{a-z}`): Vim's 26.
+/// M4 task 7: a mark is `{doc, scroll_anchor.Anchor}`; `:marks` lists them (ADR-065).
+pub const marks_max: u32 = 26;
+/// `gO` collects at most the first this many headings of a document (one row each; more is a
+/// status-line note, never silent growth).
+pub const outline_entries_max: u32 = 128;
+/// `gO` composes at most this many filtered rows (the rows fit `layout.status.listing_bytes_max`).
+pub const outline_rows_max: u32 = 128;
+/// One heading's text kept for fuzzy matching and the overlay, cut with "…" past this.
+pub const outline_text_bytes_max: u32 = 96;
 /// Layouts one document keeps at once (ADR-060): a lane per window that shows it, each at that
 /// window's width and scale. A lane reserves its layout arena when first laid out, not before.
 pub const layout_lanes_max: u32 = windows_max;

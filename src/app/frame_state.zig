@@ -48,6 +48,37 @@ pub const View = struct {
     /// Where its jumps left from (M4 task 6a, §17 `jumplist`): kept when the view shows another
     /// document (a link, `:e`, `:b`), copied into a tab split off it (Vim's `:tab split`).
     jumps: Jumps = .{},
+    /// Its lowercase marks (`m{a-z}` / `'{a-z}`, M4 task 7): one per letter, with the document
+    /// they were set in. Per view, as DESIGN §9's object model says; a mark in another document
+    /// is not jumped to (Vim's buffer-local lowercase marks).
+    marks: Marks = .{},
+};
+
+/// Where a lowercase mark points: the document and a place in it, anchored like a jump.
+pub const Mark = struct { doc: docs.DocId, anchor: scroll_anchor.Anchor };
+
+pub const Marks = struct {
+    entries: [limits.marks_max]?Mark = @splat(null),
+
+    /// `letter` is 'a'…'z' (the machine only emits those).
+    pub fn letterIndex(letter: u8) u5 {
+        assert(letter >= 'a' and letter <= 'z');
+        return @intCast(letter - 'a');
+    }
+
+    pub fn set(marks: *Marks, letter: u8, mark: Mark) void {
+        marks.entries[letterIndex(letter)] = mark;
+    }
+
+    pub fn get(marks: *const Marks, letter: u8) ?Mark {
+        return marks.entries[letterIndex(letter)];
+    }
+
+    pub fn count(marks: *const Marks) u32 {
+        var used: u32 = 0;
+        for (marks.entries) |entry| used += @intFromBool(entry != null);
+        return used;
+    }
 };
 
 /// A jumplist entry: a document and a place in it, as scroll anchoring keeps one (a block and the
@@ -113,6 +144,10 @@ pub const FrameState = struct {
     jump_marks_len: u8 = 0,
     /// `C-o` (−count) and `C-i` (+count) typed since the app last resolved them; they add up.
     jump_steps: i32 = 0,
+    /// `m{a-z}` and `'{a-z}` in the order typed (M4 task 7): the app resolves each against the
+    /// shown layout (`Session.resolveMarks`), then empties this.
+    mark_events: [mark_events_max]MarkEvent = undefined,
+    mark_events_len: u8 = 0,
     /// `/ ? n N`: the last pattern and the highlights' state (DESIGN §9, ADR-052).
     search: Search = .{},
     /// A search step waiting for the app, which resolves it against the shown layout (`search`).
@@ -125,6 +160,10 @@ pub const FrameState = struct {
     /// (`app/hints.zig`), then empties this. A key past the queue is dropped and reported.
     hint_events: [hint_events_max]HintEvent = undefined,
     hint_events_len: u8 = 0,
+    /// `gO` and its keys (M4 task 7): the app builds the heading rows and resolves each against
+    /// the shown layout (`app/outline.zig`), then empties this.
+    outline_events: [outline_events_max]OutlineEvent = undefined,
+    outline_events_len: u8 = 0,
     /// Key commands run so far: a note in the title (a hint's result) lasts until the next one,
     /// as Vim's messages do.
     keys_run: u32 = 0,
@@ -156,6 +195,8 @@ pub const FrameState = struct {
         step: i32,
         /// `:ls`.
         list,
+        /// `:marks`: the view's set marks in the same message rows (M4 task 7).
+        list_marks,
         /// `:tabnew [path]`: a tab after the current one, showing the path (the argument) or, with
         /// none, the same document.
         tab_new,
@@ -227,6 +268,29 @@ pub const FrameState = struct {
     /// A label is ≤ 3 keys (`vim.hint_labels.label_bytes_max`): `f`, 3 keys and a spare.
     pub const hint_events_max = 8;
 
+    pub const OutlineEvent = union(enum) {
+        open,
+        key: u21,
+        backspace,
+        step: i32,
+        choose,
+        close,
+    };
+    pub const outline_events_max = 16;
+
+    pub fn outlineEvents(state: *const FrameState) []const OutlineEvent {
+        return state.outline_events[0..state.outline_events_len];
+    }
+
+    fn pushOutline(state: *FrameState, event: OutlineEvent) void {
+        if (state.outline_events_len == outline_events_max) {
+            state.command_error = error.OutlineKeysDropped;
+            return;
+        }
+        state.outline_events[state.outline_events_len] = event;
+        state.outline_events_len += 1;
+    }
+
     pub const CaretEvent = union(enum) {
         enter,
         move: struct { motion: vim.machine.Motion, count: u32 },
@@ -244,6 +308,23 @@ pub const FrameState = struct {
     pub const caret_events_max = 16;
     /// As `caret_events_max`: `gg`/`G` held is ≤ 2 jumps a frame.
     pub const jump_marks_max = 16;
+    /// `ma mb` arrives far slower than a frame; 8 holds a burst.
+    pub const mark_events_max = 8;
+
+    pub const MarkEvent = union(enum) { set: u8, jump: u8 };
+
+    pub fn markEvents(state: *const FrameState) []const MarkEvent {
+        return state.mark_events[0..state.mark_events_len];
+    }
+
+    fn pushMark(state: *FrameState, event: MarkEvent) void {
+        if (state.mark_events_len == mark_events_max) {
+            state.command_error = error.MarkKeysDropped;
+            return;
+        }
+        state.mark_events[state.mark_events_len] = event;
+        state.mark_events_len += 1;
+    }
 
     pub fn jumpMarks(state: *const FrameState) []const i32 {
         return state.jump_marks[0..state.jump_marks_len];
@@ -534,6 +615,17 @@ pub const FrameState = struct {
                 state.jumpTo(@intCast(@divTrunc(@as(i64, state.view.scroll_max_64) * percent, 100)));
             },
             .theme_cycle => state.setMode(nextMode(state.mode)),
+            .mark_set => |letter| state.pushMark(.{ .set = letter }),
+            .mark_jump => |letter| state.pushMark(.{ .jump = letter }),
+            .outline => state.pushOutline(.open),
+            .outline_key => |char| state.pushOutline(.{ .key = char }),
+            .outline_backspace => state.pushOutline(.backspace),
+            .outline_step => |steps| state.pushOutline(.{ .step = steps }),
+            .outline_choose => state.pushOutline(.choose),
+            .outline_close => state.pushOutline(.close),
+            // `<details>` parsing arrives with M5's HTML subset (ROADMAP M5): say so instead of
+            // toggling raw HTML text.
+            .details_toggle => state.command_error = error.DetailsDeferred,
             .command_line_open, .command_line_update, .command_line_cancel => state.status_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
             .ex_error => |err| {
@@ -558,6 +650,7 @@ pub const FrameState = struct {
                     .buffer_next => state.requestView(.{ .step = 1 }, ""),
                     .buffer_previous => state.requestView(.{ .step = -1 }, ""),
                     .list_buffers => state.requestView(.list, ""),
+                    .list_marks => state.requestView(.list_marks, ""),
                     .tab_new => |path| state.requestView(.tab_new, path orelse ""),
                     .quit => state.requestView(.{ .close = 1 }, ""),
                     .window_new => |path| state.requestView(.window_new, path orelse ""),
@@ -720,6 +813,12 @@ pub const CommandError = vim.cmdline.ParseError || error{
     HintKeysDropped,
     /// More jumps arrived in one batch than `FrameState.jump_marks_max`: the rest left no mark.
     JumpMarksDropped,
+    /// More `m`/`'` keys arrived in one batch than `FrameState.mark_events_max`.
+    MarkKeysDropped,
+    /// More `gO` keys arrived in one batch than `FrameState.outline_events_max`.
+    OutlineKeysDropped,
+    /// `za` before M5 parses `<details>`/`<summary>` (ROADMAP M5).
+    DetailsDeferred,
 };
 
 /// An SDL key press as the vim machine sees it: the typed character (layout-correct), the keys
@@ -1233,6 +1332,35 @@ test "hint mode queues its commands in order for the app; a full queue drops and
     for (0..4) |_| typeChar(&state, 'a');
     try testing.expectEqual(@as(?CommandError, error.HintKeysDropped), state.command_error);
     try testing.expectEqual(@as(u8, FrameState.hint_events_max), state.hint_events_len);
+}
+
+test "gO queues its keys; marks queue sets and jumps; za says M5" {
+    var state = stateTest();
+    typeChar(&state, 'm');
+    typeChar(&state, 'a');
+    typeChar(&state, '\'');
+    typeChar(&state, 'b');
+    const marks = [_]FrameState.MarkEvent{ .{ .set = 'a' }, .{ .jump = 'b' } };
+    try testing.expectEqualSlices(FrameState.MarkEvent, &marks, state.markEvents());
+    state.mark_events_len = 0;
+    typeChar(&state, 'g');
+    typeChar(&state, 'O');
+    try testing.expectEqual(vim.machine.Mode.outline, state.vim.mode);
+    typeChar(&state, 'a');
+    pressCtrl(&state, 'n');
+    press(&state, sdl.keycode.enter, false);
+    const outline = [_]FrameState.OutlineEvent{ .open, .{ .key = 'a' }, .{ .step = 1 }, .choose };
+    try testing.expectEqualSlices(FrameState.OutlineEvent, &outline, state.outlineEvents());
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+    state.outline_events_len = 0;
+    typeChar(&state, 'g');
+    typeChar(&state, 'O');
+    press(&state, sdl.keycode.escape, false);
+    try testing.expectEqualSlices(FrameState.OutlineEvent, &[_]FrameState.OutlineEvent{ .open, .close }, state.outlineEvents());
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+    typeChar(&state, 'z');
+    typeChar(&state, 'a');
+    try testing.expectEqual(@as(?CommandError, error.DetailsDeferred), state.command_error);
 }
 
 test "`/` echoes in the title like `:`; a known command without an executor yet is reported" {

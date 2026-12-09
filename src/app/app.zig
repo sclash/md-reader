@@ -43,6 +43,7 @@ const layout_tab_bar = @import("layout").tab_bar;
 pub const status_mod = @import("status.zig");
 const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
+const outline_mod = @import("outline.zig");
 const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
 const layout_hints = @import("layout").hints;
@@ -295,6 +296,10 @@ const Window = struct {
     /// Hint mode's targets and labels on the shown layout (M4 task 3a), and the status line's note.
     hints: hints_mod.Hints = .{},
     hint_note: hints_mod.Note = .{},
+    /// `gO`'s outline of the shown document (M4 task 7): the heading rows and the filter.
+    outline: outline_mod.Outline = .{},
+    /// The outline's rows must be composed into `listing` again (the filter changed).
+    outline_rows_dirty: bool = false,
     /// `FrameState.keys_run` when `hint_note` was set: the next key clears it (Vim's messages).
     hint_note_keys: u32 = 0,
     /// The visual selection this window last put on the primary selection (`publishPrimary`).
@@ -337,6 +342,7 @@ const Window = struct {
     /// caret, visual and h-scroll mode end (they belong to the layout left), an animation lands.
     fn leaveView(win: *Window) void {
         win.hints.close();
+        win.outline.close();
         switch (win.state.vim.mode) {
             .hint, .caret, .visual_char, .visual_line, .hscroll => win.state.vim.enter(.normal),
             else => {},
@@ -1042,6 +1048,7 @@ const Session = struct {
                 if (to) |id| session.switchTo(win, id) else win.setBufferNote(.withText(.no_buffers, 0, ""));
             },
             .list => session.openListing(win, home),
+            .list_marks => session.openMarks(win),
             .tab_new => session.newTab(win, argument, home),
             .tab_goto => |n| session.gotoTab(win, tabs_mod.gotoIndex(n, win.state.tabs.len)),
             .tab_step => |steps| session.gotoTab(win, tabs_mod.stepIndex(win.state.tabs.active, win.state.tabs.len, steps)),
@@ -1109,6 +1116,38 @@ const Session = struct {
         win.state.status_dirty = true;
     }
 
+    /// `:marks` (M4 task 7, the user's choice of look): the view's marks as Vim's rows, over the
+    /// page until the next key (the same `:ls` overlay). A mark in another document shows its
+    /// path (its source line would be another file's).
+    fn openMarks(session: *Session, win: *Window) void {
+        var entries: [limits.marks_max]status_mod.MarkEntry = undefined;
+        var count: usize = 0;
+        for (0..limits.marks_max) |index| {
+            const mark = win.state.view.marks.entries[index] orelse continue;
+            if (!session.table.buffers.isUsed(mark.doc)) continue;
+            const generation = session.content(mark.doc).shownConst();
+            const line = if (generation.filled) lineOf(generation.doc.line_starts.items, mark.anchor.src_start) else 1;
+            var text: []const u8 = session.table.buffers.path(mark.doc);
+            if (mark.doc == win.state.view.doc and generation.filled) {
+                const starts = generation.doc.line_starts.items;
+                const start = starts[line - 1];
+                const end = if (line < starts.len) starts[line] else generation.doc.source.len;
+                const snippet = std.mem.trim(u8, generation.doc.source[start..end], " \t\r");
+                if (snippet.len > 0) text = snippet;
+            }
+            entries[count] = .{ .letter = @intCast('a' + index), .line = line, .text = text };
+            count += 1;
+        }
+        if (count == 0) return win.setHintNote(.{ .kind = .no_marks });
+        var out: std.Io.Writer = .fixed(&win.listing.text_buffer);
+        status_mod.composeMarks(&out, entries[0..count]) catch unreachable; // Sized for `marks_max` rows.
+        win.listing.setComposed(out.buffered().len);
+        win.listing_open = true;
+        win.listing_keys = win.state.keys_run;
+        win.state.status_dirty = true;
+        log.debug(":marks: {d} mark(s)", .{count});
+    }
+
     /// The source line of the block at the top of a view at `scroll_64` (`:ls`'s `line N`); 1 when
     /// the document isn't laid out.
     fn topLine(session: *Session, id: DocId, lane: document_view.Lane, scroll_64: i32) u32 {
@@ -1120,8 +1159,18 @@ const Session = struct {
         return lineOf(generation.doc.line_starts.items, anchor.src_start);
     }
 
-    /// `:ls`'s rows for the next frame, shaped for the window (null: closed, or not shaped).
+    /// The overlay rows for the next frame (null: none, or not shaped): `gO`'s outline while it is
+    /// open, else `:ls`'s or `:marks`' rows while one is shown.
     fn listingRows(session: *Session, win: *Window) ?*const layout_status.Listing {
+        if (win.outline.isOpen()) {
+            if (win.outline_rows_dirty) {
+                var out: std.Io.Writer = .fixed(&win.listing.text_buffer);
+                win.outline.compose(&out) catch unreachable; // ≤ `outline_entries_max` rows.
+                win.listing.setComposed(out.buffered().len);
+                win.outline_rows_dirty = false;
+            }
+            return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
+        }
         if (!win.listing_open) return null;
         return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
     }
@@ -1213,6 +1262,7 @@ const Session = struct {
             .command = win.command_note,
             .buffer = if (win.buffer_note) |*note| note else null,
             .listing = win.listing_open,
+            .outline_filter = if (win.outline.isOpen()) win.outline.filterText() else null,
             .path = session.docPath(id),
             .home = home,
             .flags = .{ .gone = session.slot(id).gone, .layout_failed = session.content(id).layout_error != null },
@@ -1693,6 +1743,120 @@ const Session = struct {
             if (win.state.vim.mode == .hscroll) win.state.vim.enter(.normal);
             win.setHintNote(.{ .kind = .hscroll_closed });
         }
+    }
+
+    /// `m{a-z}` and `'{a-z}` of the last batch of keys (M4 task 7), against the shown layout: a
+    /// set keeps the viewport's landing place as an anchor; a jump lands it on the next frame
+    /// (`pending_jump`), after putting where it left from on the jumplist (Vim's).
+    fn resolveMarks(session: *Session, win: *Window) void {
+        const state = &win.state;
+        for (state.markEvents()) |event| switch (event) {
+            .set => |letter| {
+                state.view.marks.set(letter, .{ .doc = state.view.doc, .anchor = session.jumpAt(win, state.landing64()).anchor });
+                log.debug("mark {c} set in document {d}", .{ letter, state.view.doc });
+            },
+            .jump => |letter| {
+                const mark = state.view.marks.get(letter) orelse {
+                    const name = [1]u8{letter};
+                    win.setHintNote(.withText(.mark_not_set, &name));
+                    continue;
+                };
+                if (mark.doc != state.view.doc) {
+                    const name = [1]u8{letter};
+                    win.setHintNote(.withText(.mark_not_set, &name));
+                    continue;
+                }
+                session.markJump(win);
+                win.pending_jump = .{ .doc = mark.doc, .to = .{ .anchor = mark.anchor } };
+                state.dirty = true;
+                log.debug("mark {c} jump queued", .{letter});
+            },
+        };
+        state.mark_events_len = 0;
+    }
+
+    /// `gO` of the last batch of keys (M4 task 7): open the outline on the shown layout, filter
+    /// it, step it, or land Enter on the selected heading. Its positions belong to the layout it
+    /// opened on, so a new layout closes it with a note (as hint mode does).
+    fn resolveOutline(session: *Session, win: *Window) void {
+        const state = &win.state;
+        if (win.outline.isOpen() and win.outline.layout_serial != session.viewIn(win).layout_serial) {
+            win.outline.close();
+            if (state.vim.mode == .outline) state.vim.enter(.normal);
+            win.setHintNote(.{ .kind = .outline_changed });
+            state.dirty = true;
+        }
+        for (state.outlineEvents()) |event| switch (event) {
+            .open => session.openOutline(win),
+            .key => |char| if (win.outline.isOpen()) {
+                if (!win.outline.feedChar(char)) win.setHintNote(.{ .kind = .outline_filter_full });
+                win.outline_rows_dirty = true;
+                state.dirty = true;
+                state.status_dirty = true;
+            },
+            .backspace => if (win.outline.isOpen()) {
+                win.outline.backspace();
+                win.outline_rows_dirty = true;
+                state.dirty = true;
+                state.status_dirty = true;
+            },
+            .step => |steps| if (win.outline.isOpen()) {
+                win.outline.step(steps);
+                state.dirty = true;
+            },
+            .choose => {
+                if (!win.outline.isOpen()) continue;
+                const block = win.outline.chosen();
+                win.outline.close();
+                state.dirty = true;
+                state.status_dirty = true;
+                if (block) |target| session.outlineJump(win, target) else win.setHintNote(.{ .kind = .no_headings });
+            },
+            .close => {
+                win.outline.close();
+                state.dirty = true;
+                state.status_dirty = true;
+            },
+        };
+        state.outline_events_len = 0;
+    }
+
+    /// `gO`'s first event: copies the shown document's headings and opens the overlay. None means
+    /// the key did nothing and the mode goes back to normal (there is nothing to show).
+    fn openOutline(session: *Session, win: *Window) void {
+        const state = &win.state;
+        const view = session.viewIn(win);
+        if (view.laid_width_px == 0) {
+            state.vim.enter(.normal);
+            return win.setHintNote(.{ .kind = .no_headings });
+        }
+        const generation = view.shownConst();
+        if (win.outline.open(state.view.doc, &generation.doc, view.layout_serial) == 0) {
+            state.vim.enter(.normal);
+            return win.setHintNote(.{ .kind = .no_headings });
+        }
+        win.listing_open = false; // One overlay at a time; the outline has its own rows.
+        win.outline_rows_dirty = true;
+        state.dirty = true;
+        state.status_dirty = true;
+        log.debug("gO: {d} headings", .{win.outline.count});
+    }
+
+    /// Enter on an outline row: a jump to the heading's top in the shown layout. A heading the
+    /// layout left out (the height limit) is said so, never a wrong place.
+    fn outlineJump(session: *Session, win: *Window, block: u32) void {
+        const view = session.viewIn(win);
+        if (view.laid_width_px == 0) return win.setHintNote(.{ .kind = .not_laid_out });
+        const document = &view.shownConst().document;
+        for (document.laid[0..document.laid_count], 0..) |laid, index| {
+            if (laid.block != block) continue;
+            session.markJump(win);
+            win.state.landJump(view.page.padding_64 + document.laid[index].top_64);
+            win.state.dirty = true;
+            log.debug("gO: jumped to block {d} at {d}", .{ block, document.laid[index].top_64 });
+            return;
+        }
+        win.setHintNote(.{ .kind = .not_laid_out });
     }
 
     /// The jump marks and `C-o`/`C-i` of the last batch of keys (`FrameState`), against the shown
@@ -2263,6 +2427,8 @@ const Session = struct {
     /// A window's queued commands, run against the layout it shows (its lane).
     fn runCommands(session: *Session, win: *Window, home: ?[]const u8) void {
         const state = &win.state;
+        session.resolveMarks(win);
+        session.resolveOutline(win);
         session.resolveJumps(win);
         if (state.navigate_request) |request| {
             if (session.navigateTarget(win, request)) |scroll_64| {
@@ -2372,6 +2538,9 @@ const Session = struct {
             .highlights = session.highlights(win),
             .hints = session.hintOverlay(win),
             .listing = session.listingRows(win),
+            .listing_highlight = win.outline.selectedRow(),
+            .listing_anchor = win.outline.selectedRow(),
+            .listing_fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
             .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
             // Composed after everything above changed the frame's state, so it says what's drawn.
             .status = session.statusRow(win, options.home),
@@ -2627,6 +2796,7 @@ fn runWindow(
         }
         var woken = false;
         var quit = false;
+        const allocations = session.counting.count; // Input handling allocates nothing (M4 exit).
         if (!catching_up) {
             if (wait_ms) |timeout_ms| {
                 // Animating: the next frame one refresh from now (a mailbox swapchain doesn't wait
@@ -2638,6 +2808,7 @@ fn runWindow(
         if (quit) return log.info("asked to quit: closing every window", .{});
         open = session.slots.iterator();
         while (open.next()) |lane| session.runCommands(&session.windows[lane], options.home);
+        assert(session.counting.count == allocations);
         session.shareSearchAndMode();
         if (session.quit_requested) return;
         session.openRequestedWindow(display); // `:win`

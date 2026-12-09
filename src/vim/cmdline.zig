@@ -30,6 +30,8 @@ pub const Command = union(enum) {
     buffer_previous,
     /// `:ls`, `:buffers`, `:files`.
     list_buffers,
+    /// `:marks`: the view's set marks (`layout` rows, M4 task 7).
+    list_marks,
     /// `:q`, `:quit`, `:close` (and `!`): close this view; the last one closes the window.
     quit,
     /// `:qa`, `:qall`, `:quitall` (and `!`): exit mdr.
@@ -76,12 +78,13 @@ pub fn parse(line: []const u8) ParseError!Command {
         .window_new => .{ .window_new = optional },
         .buffer => .{ .buffer = try bufferOf(optional orelse return error.ArgumentRequired) },
         .set => .{ .set = try optionOf(optional orelse return error.UnknownOption) },
-        .buffer_next, .buffer_previous, .list_buffers, .quit, .quit_all => if (optional != null)
+        .buffer_next, .buffer_previous, .list_buffers, .list_marks, .quit, .quit_all => if (optional != null)
             error.TrailingCharacters
         else switch (verb) {
             .buffer_next => .buffer_next,
             .buffer_previous => .buffer_previous,
             .list_buffers => .list_buffers,
+            .list_marks => .list_marks,
             .quit => .quit,
             .quit_all => .quit_all,
             else => unreachable, // The outer prong.
@@ -89,7 +92,7 @@ pub fn parse(line: []const u8) ParseError!Command {
     };
 }
 
-const Verb = enum { edit, reload, tab_new, window_new, buffer, buffer_next, buffer_previous, list_buffers, quit, quit_all, set };
+const Verb = enum { edit, reload, tab_new, window_new, buffer, buffer_next, buffer_previous, list_buffers, list_marks, quit, quit_all, set };
 
 /// Every spelling, Vim's abbreviations included. A trailing `!` is accepted where Vim accepts it
 /// and means nothing more here (mdr never has unsaved changes to force past).
@@ -100,6 +103,7 @@ const spellings = [_]struct { []const u8, Verb }{
     .{ "bn", .buffer_next },  .{ "bnext", .buffer_next },  .{ "bp", .buffer_previous },
     .{ "bN", .buffer_previous }, .{ "bprevious", .buffer_previous }, .{ "bNext", .buffer_previous },
     .{ "ls", .list_buffers }, .{ "buffers", .list_buffers }, .{ "files", .list_buffers },
+    .{ "marks", .list_marks },
     .{ "q", .quit },          .{ "quit", .quit },          .{ "close", .quit },
     .{ "qa", .quit_all },     .{ "qall", .quit_all },      .{ "quitall", .quit_all },
     .{ "se", .set },          .{ "set", .set },
@@ -114,7 +118,7 @@ fn verbOf(name: []const u8) ?Verb {
         // Vim takes `!` on these only; `:set!` or `:ls!` mean something else there.
         const bang_ok = switch (verb) {
             .edit, .tab_new, .buffer, .buffer_next, .buffer_previous, .quit, .quit_all => true,
-            .reload, .window_new, .list_buffers, .set => false,
+            .reload, .window_new, .list_buffers, .list_marks, .set => false,
         };
         return if (banged and !bang_ok) null else verb;
     }
@@ -218,6 +222,8 @@ test "tabs, windows and buffers" {
     for ([_][]const u8{ "bn", "bnext", "bn!" }) |line| try expectParse(.buffer_next, line);
     for ([_][]const u8{ "bp", "bN", "bprevious", "bNext" }) |line| try expectParse(.buffer_previous, line);
     for ([_][]const u8{ "ls", "buffers", "files" }) |line| try expectParse(.list_buffers, line);
+    try expectParse(.list_marks, "marks");
+    try testing.expectError(error.TrailingCharacters, parse("marks a"));
     for ([_][]const u8{ "q", "quit", "q!", "close" }) |line| try expectParse(.quit, line);
     for ([_][]const u8{ "qa", "qall", "quitall", "qa!" }) |line| try expectParse(.quit_all, line);
 }

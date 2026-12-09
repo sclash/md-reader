@@ -46,8 +46,10 @@ pub fn draw(target: text_draw.Target, status: *const Status, top_px: i32, colors
 
 /// `:ls`'s rows (`layout.status.Listing`) above the status line, whose top is `bottom_px`: the
 /// status line's background and top rule, a row per line. Rows that would start above the
-/// window aren't drawn (the oldest buffers; Vim would page them).
-pub fn drawListing(target: text_draw.Target, listing: *const layout.status.Listing, bottom_px: i32, rule_px: i32, colors: []const draw_list.Rgba8) text_draw.Error!u32 {
+/// window aren't drawn (the oldest buffers; Vim would page them). `anchor` keeps that row in
+/// view (the outline's selection); `highlight` paints that row's background in `fill` (Vim's
+/// `Visual` grey).
+pub fn drawListing(target: text_draw.Target, listing: *const layout.status.Listing, bottom_px: i32, rule_px: i32, colors: []const draw_list.Rgba8, highlight: ?u32, anchor: ?u32, fill: draw_list.Rgba8) text_draw.Error!u32 {
     assert(bottom_px >= 0 and listing.rows() > 0);
     const list = target.list;
     try list.setClip(null);
@@ -61,12 +63,18 @@ pub fn drawListing(target: text_draw.Target, listing: *const layout.status.Listi
     row.viewport_height_px = bottom_px;
     row.x_min_px = 0;
     row.x_max_px = listing.width_px;
+    // The rows shown: the last `shown_rows` unless the anchor asks for another run.
+    const limit = listing.rows() - shown_rows;
+    const first = if (anchor) |selected| @min(selected -| shown_rows / 2, limit) else limit;
+    if (highlight) |selected| if (selected >= first and selected < first + shown_rows) {
+        const y_px = top_px + @as(i32, @intCast(selected - first)) * listing.row_height_px;
+        try list.rect(0, @floatFromInt(y_px), width_px, @floatFromInt(listing.row_height_px), fill, .{});
+    };
     var skipped: u32 = 0;
-    const first = listing.rows() - shown_rows;
-    for (first..listing.rows(), 0..) |line, slot| {
+    for (first..first + shown_rows) |line| {
         var one = listing.paragraph;
         one.lines = one.lines[line..][0..1];
-        const row_top_64 = (top_px + @as(i32, @intCast(slot)) * listing.row_height_px) * 64 + listing.text_top_64;
+        const row_top_64 = (top_px + @as(i32, @intCast(line - first)) * listing.row_height_px) * 64 + listing.text_top_64;
         skipped += try text_draw.drawParagraph(row, one, listing.x_64, row_top_64 - listing.lineOffset64(@intCast(line)), colors, .{});
     }
     return skipped;

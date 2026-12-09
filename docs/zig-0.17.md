@@ -524,5 +524,8 @@ const sdl: Translator = .init(translate_c, .{
   whitespace on one side, but not the other" (M4 task 5c). Fill an array in a loop (`wide[2 * i ..][0..2].* = "é".*`)
   or use `@splat` for one repeated element. `++` (concatenation of comptime arrays) still compiles.
 
+- **[compiled]** `@splat(null)` fills a fixed array of optionals (`[26]?Mark = @splat(null)`, M4 task 7); `std.mem.trim(u8, slice, " \t\r")` and `std.ascii.toLower(byte)` are as before.
+- **[compiled]** A range over a small integer field needs widening: `for (0..@as(usize, entry.level) - 1)` (a `u8` upper bound doesn't coerce when the range would be empty; same narrowing trap as `@min`, above).
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

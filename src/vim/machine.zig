@@ -47,6 +47,9 @@ pub const Mode = enum {
     command_line,
     /// Typing after `/` or `?`.
     search,
+    /// `gO`: a filter over the document's headings (M4 task 7). Typing narrows it, `C-n`/`C-p`
+    /// (and `C-j`/`C-k`) move, Enter jumps, Esc closes.
+    outline,
 };
 
 pub const Motion = enum {
@@ -97,7 +100,13 @@ pub const Command = union(enum) {
     tab_goto: u32,
     /// `{n}gT`: n tabs back.
     tab_previous: u32,
+    /// `gO`: open the outline overlay (M4 task 7).
     outline,
+    outline_key: u21,
+    outline_backspace,
+    outline_step: i32,
+    outline_choose,
+    outline_close,
     jump_back: u32,
     jump_forward: u32,
     mark_set: u8,
@@ -175,6 +184,7 @@ pub const Machine = struct {
             .pan => machine.feedPan(key),
             .hscroll => machine.feedHscroll(key),
             .command_line, .search => machine.feedLine(key),
+            .outline => machine.feedOutline(key),
         };
         assert(machine.count <= limits.vim_count_max);
         assert(machine.pending == .none or machine.mode == .normal or machine.isCaretLike());
@@ -202,7 +212,7 @@ pub const Machine = struct {
         assert(switch (mode) {
             .normal => true,
             .pan, .hscroll => machine.mode == .hint,
-            .caret, .visual_char, .visual_line, .hint, .command_line, .search => false,
+            .caret, .visual_char, .visual_line, .hint, .command_line, .search, .outline => false,
         });
         machine.mode = mode;
         machine.count = 0;
@@ -238,8 +248,10 @@ pub const Machine = struct {
         if (key.named == .escape) return if (pending == .none and count == 0) .clear_highlights else null;
         if (pending != .none) {
             const command = normalSecond(pending, count, key) orelse return null;
-            // `yf` is the one sequence that changes mode.
-            return if (command == .hint_open) machine.openHint(command.hint_open) else command;
+            // `yf` and `gO` are the sequences that change mode.
+            if (command == .hint_open) return machine.openHint(command.hint_open);
+            if (command == .outline) return machine.switchTo(.outline, .outline);
+            return command;
         }
         const n: i32 = @intCast(@max(count, 1));
         if (key.ctrl) return normalCtrl(key.char, n);
@@ -384,6 +396,24 @@ pub const Machine = struct {
         if (key.named == .backspace) return .hint_backspace;
         if (key.ctrl or key.named != .none) return null;
         return .{ .hint_key = key.char };
+    }
+
+    /// `gO`'s overlay: typing narrows the filter, `C-n`/`C-j` and `C-p`/`C-k` move the selection,
+    /// Enter jumps, Esc closes (M4 task 7).
+    fn feedOutline(machine: *Machine, key: Key) ?Command {
+        switch (key.named) {
+            .escape => return machine.switchTo(.normal, .outline_close),
+            .backspace => return .outline_backspace,
+            .enter => return machine.switchTo(.normal, .outline_choose),
+            else => {},
+        }
+        if (key.ctrl) return switch (key.char) {
+            'n', 'j' => .{ .outline_step = 1 },
+            'p', 'k' => .{ .outline_step = -1 },
+            else => null,
+        };
+        if (key.named != .none) return null;
+        return .{ .outline_key = key.char };
     }
 
     fn feedPan(machine: *Machine, key: Key) ?Command {
@@ -598,7 +628,8 @@ test "normal mode: the viewport keys of DESIGN §9" {
         .{ .keys = "nN", .expected = &.{ .{ .search_next = 1 }, .{ .search_next = -1 } } },
         .{ .keys = "gt3gt2gT", .expected = &.{ .tab_next, .{ .tab_goto = 3 }, .{ .tab_previous = 2 } } },
         .{ .keys = "g<Shift>T", .expected = &.{.{ .tab_previous = 1 }} }, // Shift between the keys.
-        .{ .keys = "gO", .expected = &.{.outline} },
+        .{ .keys = "gO", .expected = &.{.outline}, .to = .outline },
+        .{ .keys = "<Esc>", .from = .outline, .expected = &.{.outline_close}, .to = .normal },
         .{ .keys = "<C-o>2<C-i>", .expected = &.{ .{ .jump_back = 1 }, .{ .jump_forward = 2 } } },
         .{ .keys = "ma'a", .expected = &.{ .{ .mark_set = 'a' }, .{ .mark_jump = 'a' } } },
         .{ .keys = "mA'1", .expected = &.{} }, // Only a–z name a mark.
@@ -610,6 +641,18 @@ test "normal mode: the viewport keys of DESIGN §9" {
         .{ .keys = "<Space>t", .expected = &.{.theme_cycle} },
         .{ .keys = "<Space>x<Space>t", .expected = &.{.theme_cycle} }, // An unbound leader key cancels.
         .{ .keys = "<Space><Space>t", .expected = &.{} }, // The cancelling key is swallowed, as in Vim.
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test "gO: typing filters, C-n/C-p move, Enter chooses, Esc closes" {
+    const rows = [_]Row{
+        .{ .keys = "abc", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .{ .outline_key = 'b' }, .{ .outline_key = 'c' } } },
+        .{ .keys = "<BS>", .from = .outline, .expected = &.{.outline_backspace} },
+        .{ .keys = "<C-n><C-j><C-p><C-k>", .from = .outline, .expected = &.{ .{ .outline_step = 1 }, .{ .outline_step = 1 }, .{ .outline_step = -1 }, .{ .outline_step = -1 } } },
+        .{ .keys = "<CR>", .from = .outline, .expected = &.{.outline_choose}, .to = .normal },
+        .{ .keys = "<Esc>", .from = .outline, .expected = &.{.outline_close}, .to = .normal },
+        .{ .keys = "<Tab>", .from = .outline, .expected = &.{} },
     };
     for (rows) |row| try runRow(row);
 }

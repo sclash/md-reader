@@ -150,6 +150,11 @@ pub const Viewport = struct {
     status: ?*const layout.status.Status = null,
     /// `:ls`'s rows, over the page above the status line (M4 task 5b): drawn only with `status`.
     listing: ?*const layout.status.Listing = null,
+    /// The outline's selected row in `listing` (M4 task 7): its background is `listing_fill`.
+    listing_highlight: ?u32 = null,
+    /// The row `listing` scrolls to keep in view (the outline's selection); null: its last rows.
+    listing_anchor: ?u32 = null,
+    listing_fill: render.draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     /// The tab bar (M4 task 5c), drawn last above the document's area (`top_px` tall); null: one
     /// tab (or a headless render), and `top_px` is 0.
     tab_bar: ?*const layout.tab_bar.TabBar = null,
@@ -838,7 +843,7 @@ pub const DocumentView = struct {
         };
         // Last, opaque: the message rows and the status row cover whatever of the page reaches under them.
         if (viewport.status) |status| if (viewport.listing) |listing| {
-            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, bottom_px, status.rule_px, &colors) catch blk: {
+            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, bottom_px, status.rule_px, &colors, viewport.listing_highlight, viewport.listing_anchor, viewport.listing_fill) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
                 shortfall.instances_full = !shortfall.segments_full;
                 break :blk 0;

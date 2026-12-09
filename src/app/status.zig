@@ -87,6 +87,8 @@ pub const Sources = struct {
     buffer: ?*const docs.Message = null,
     /// `:ls`'s rows are over the page: the left part is Vim's hit-enter prompt.
     listing: bool = false,
+    /// `gO` is open: its typed filter (null: closed). Shown in place of the mode message.
+    outline_filter: ?[]const u8 = null,
     path: []const u8 = "",
     /// The user's home directory: a path inside it is shown from `~`.
     home: ?[]const u8 = null,
@@ -142,6 +144,10 @@ fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Wr
         content.left_paint = style.status.prompt_text;
         return out.writeAll("Press any key to continue");
     }
+    if (sources.outline_filter) |filter| {
+        content.left_paint = style.status.prompt_text;
+        return out.print("-- OUTLINE -- {s}", .{filter});
+    }
     if (sources.hint.kind != .none) return sources.hint.write(out);
     if (sources.buffer) |message| {
         if (message.isError()) content.left_paint = style.status.error_text;
@@ -192,6 +198,9 @@ fn commandMessage(err: CommandError) []const u8 {
         error.NoPreviousPattern => "E35: No previous regular expression",
         error.HintKeysDropped => "keys came faster than frames: some were dropped",
         error.JumpMarksDropped => "jumps came faster than frames: some left no jumplist entry",
+        error.MarkKeysDropped => "marks came faster than frames: some were dropped",
+        error.OutlineKeysDropped => "outline keys came faster than frames: some were dropped",
+        error.DetailsDeferred => "not yet: <details> parsing arrives with M5's HTML subset",
     };
 }
 
@@ -293,8 +302,38 @@ pub fn composeListing(out: *std.Io.Writer, entries: []const ListingEntry, home: 
     }
 }
 
-fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {
-    const dir = home orelse "";
+/// One `:marks` row's facts (M4 task 7): Vim's `{letter} {line} {text}`.
+pub const MarkEntry = struct {
+    letter: u8,
+    /// The source line the mark's anchor block starts on, 1-based.
+    line: u32,
+    /// The source line's text, or the document's path when it isn't the shown one. Control
+    /// characters become `?`.
+    text: []const u8,
+};
+
+/// Vim's `:marks` (`marks.c`), the user's choice of look: the command typed, then one row per
+/// mark, `{letter} {line:>5} {text}`. A mark in another document shows that document's path.
+/// The text is cut to `mark_text_bytes_max` on a UTF-8 boundary.
+pub fn composeMarks(out: *std.Io.Writer, entries: []const MarkEntry) std.Io.Writer.Error!void {
+    try out.writeAll(":marks");
+    if (entries.len == 0) return out.writeAll("\n  no marks");
+    for (entries) |entry| {
+        try out.writeAll("\n ");
+        try out.writeByte(entry.letter);
+        try out.print(" {d:>5}  ", .{entry.line});
+        var shown = entry.text[0..@min(entry.text.len, mark_text_bytes_max)];
+        while (shown.len < entry.text.len and shown.len > 0 and entry.text[shown.len] & 0xC0 == 0x80) {
+            shown = entry.text[0 .. shown.len - 1];
+        }
+        for (shown) |byte| try out.writeByte(if (byte < 0x20 or byte == 0x7F) '?' else byte);
+        if (shown.len < entry.text.len) try out.writeAll("…");
+    }
+}
+
+const mark_text_bytes_max = 80;
+
+fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {    const dir = home orelse "";
     const inside_home = dir.len > 1 and std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/';
     const tail = if (inside_home) path[dir.len..] else path;
     var shown = tail;
@@ -333,6 +372,13 @@ pub const Listing = struct {
         var out: std.Io.Writer = .fixed(&listing.text_buffer);
         composeListing(&out, entries, home) catch unreachable; // Sized for `docs_max` rows (comptime above).
         listing.text_len = @intCast(out.buffered().len);
+    }
+
+    /// The rows were composed into `text_buffer` itself (`:marks`, `gO` write there directly);
+    /// keeps `len` of it. The next `update` shapes them.
+    pub fn setComposed(listing: *Listing, len: usize) void {
+        assert(len > 0 and len <= listing.text_buffer.len);
+        listing.text_len = @intCast(len);
     }
 
     pub fn update(listing: *Listing, pipeline: lines.Pipeline, width_px: u32, scale: f32) ?*const layout.status.Listing {
@@ -383,6 +429,33 @@ test "composeListing: Vim's columns, flags, ~ and cut names, one row per buffer"
     try testing.expect(std.mem.startsWith(u8, cut, " 14  h   \"<nnn"));
     try testing.expect(std.mem.endsWith(u8, cut, "\" line 3"));
     try testing.expectEqual(null, rows.next());
+}
+
+test "composeMarks: letter, line, text; control characters; a cut row" {
+    var buffer: [1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    var long: [200]u8 = undefined;
+    @memset(&long, 'x');
+    long[90] = 0xC3; // "é" across the cut.
+    long[91] = 0xA9;
+    try composeMarks(&out, &.{
+        .{ .letter = 'a', .line = 12, .text = "## A heading" },
+        .{ .letter = 'b', .line = 340, .text = "/p/a\nb.md" },
+        .{ .letter = 'c', .line = 5, .text = &long },
+    });
+    var rows = std.mem.splitScalar(u8, out.buffered(), '\n');
+    try testing.expectEqualStrings(":marks", rows.next().?);
+    try testing.expectEqualStrings(" a    12  ## A heading", rows.next().?);
+    try testing.expectEqualStrings(" b   340  /p/a?b.md", rows.next().?);
+    const cut = rows.next().?;
+    try testing.expect(std.mem.startsWith(u8, cut, " c     5  "));
+    try testing.expect(std.mem.endsWith(u8, cut, "…"));
+    try testing.expect(std.unicode.utf8ValidateSlice(cut)); // Never cut inside a character.
+    try testing.expectEqual(null, rows.next());
+    var empty: [64]u8 = undefined;
+    var empty_out: std.Io.Writer = .fixed(&empty);
+    try composeMarks(&empty_out, &.{});
+    try testing.expectEqualStrings(":marks\n  no marks", empty_out.buffered());
 }
 
 const testing = std.testing;
