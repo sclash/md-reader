@@ -83,6 +83,10 @@
 
         FONTCONFIG_FILE = fontsConf;
         MDR_GRAMMAR_DIR = grammars;
+        # SVG text (ADR-013): lunasvg gets a pinned DejaVu Sans (shields.io names it, and it has ☕).
+        # Kept out of fontsConf so the text stack's fallback chain, and therefore the goldens, do not
+        # change; the SVG renderer registers this file explicitly.
+        MDR_SVG_FONT = "${pkgs.dejavu_fonts}/share/fonts/truetype/DejaVuSans.ttf";
         # Software Vulkan for headless tests. `zig build golden` sets VK_DRIVER_FILES to this for its
         # own runs only, so `zig build run` still uses the real GPU driver from /run/opengl-driver.
         MDR_LAVAPIPE_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";
@@ -100,7 +104,7 @@
         # Reference-render tools (dev-only, heavy: pulls in a headless Chromium). Used from M8 on.
         refs = pkgs.mkShell {
           inputsFrom = [ devShell ];
-          inherit (devShell) FONTCONFIG_FILE MDR_GRAMMAR_DIR MDR_LAVAPIPE_ICD VK_LAYER_PATH LD_LIBRARY_PATH;
+          inherit (devShell) FONTCONFIG_FILE MDR_GRAMMAR_DIR MDR_LAVAPIPE_ICD MDR_SVG_FONT VK_LAYER_PATH LD_LIBRARY_PATH;
           packages = [ pkgs.mermaid-cli ];
         };
       };

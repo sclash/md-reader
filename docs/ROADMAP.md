@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M5 task 2: the SVG spike (lunasvg built with `zig c++` vs plutosvg; write ADR-013), then task 3's remote fetch. M5 task 1 is done: 1a (`image/decode.zig`, `image/cache.zig`), 1b (`layout/images.zig`, atomic boxes, placeholders) and 1c (the image draw kind, the shared texture LRU with deferred release, local/`file:`/base64 `data:` decode jobs, per-generation image plans, ADR-067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
+**Next up:** M5 task 3: remote fetch (`std.http.Client`, CA bundle, caps, timeouts, disk cache) and `:set remoteimages`. The task 2 SVG spike is done: ADR-013 picks vendored lunasvg 3.5.0 built with `zig c++` over plutosvg 0.0.8, which has no `<text>`; the 9-badge corpus is `tests/fixtures/svg/`, and SVG decode integration is the follow-up note under task 2. M5 task 1 is done: 1a (`image/decode.zig`, `image/cache.zig`), 1b (`layout/images.zig`, atomic boxes, placeholders) and 1c (the image draw kind, the shared texture LRU with deferred release, local/`file:`/base64 `data:` decode jobs, per-generation image plans, ADR-067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -581,8 +581,17 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
         quadrants) and an 8×8 data URL; pixel-probed at 1×/1.25×/2× in light/dark and live on
         Hyprland; 6 goldens updated, 72 pass. ADR-067; `zig build test` 455/455, bench budgets
         unchanged, ReleaseSmall 1 378 840 B.
-- [ ] **SVG spike** → write ADR-013 (lunasvg built with `zig c++` vs plutosvg; shields.io badge corpus must render
-      its text).
+- [x] **SVG spike** → ADR-013: **lunasvg 3.5.0** (vendored, built with `zig c++`) over plutosvg 0.0.8.
+      *Done (2026-12-09): plutosvg's element table has no `<text>`/`<tspan>`/`<style>` (no text
+      handler: 0 white pixels on the five flat-colour badges); lunasvg renders all 9 badges, intrinsic
+      sizes exact, flat fills
+      within 1/255 of Chromium, text-only 2.8–4.8 % diff at 4× (9.1–11.8 % at 1×; `stars` 11.3/22.3
+      because its nested SVG icon is blank). +616 KB stripped (≈ 2.0 MB projected), ≈ 25 s cold build;
+      its font/glyph caches are mutexed. Guards found by fuzzing: 50 000 nested `<g>` segfaults and
+      `<use>` chains are exponential (depth 12 ≈ 2.8 s), while plutosvg hangs on a self-`<use>`.
+      Corpus: `tests/fixtures/svg/`. Integration follow-up: the tarball + C shim, the pre-scan caps
+      (4 MiB, depth 256, 65 536 elements, 16 Ki text chars, `<use>` depth 8), `MDR_SVG_FONT`
+      registration before workers, and the `feGaussianBlur`/nested-icon differences in §18.*
 - [ ] Remote fetch (std.http.Client, CA bundle, caps, timeouts, disk cache), `:set remoteimages`.
 - [ ] HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary` — which enables `za`,
       ADR-065 — `p/div align`, `kbd`, `sup/sub`, `br`, HTML tables). Fuzz it. Layout for `kbd` (11 px mono, 4 px padding, 1 px border + inset shadow,

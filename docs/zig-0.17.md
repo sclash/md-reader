@@ -417,6 +417,14 @@ const sdl: Translator = .init(translate_c, .{
   `mod.addIncludePath(dep.path(""))`, `b.addLibrary(.{ .name, .root_module = mod, .linkage = .static })`,
   then translate the header with `Translator.addIncludePath(dep.path(""))` + `.linkLibrary(lib)`. The macros
   must match, or the translated declarations disagree with the implementation.
+- **[compiled]** translate-c is **C only**: a C++ library needs a pure-C shim header (what the Translator
+  reads) plus a `.cpp` implementation. Build the implementation as a static library whose module has
+  `link_libcpp = true`; the Zig module and executable that use it also set `link_libcpp = true`, which
+  links Zig's bundled libc++/libc++abi — never a system libstdc++. Verified end to end with a
+  `std::string` shim (M5 task 2, `zig build` + `zig-out/bin/proof`). C++ sources need
+  `-std=c++17`; lunasvg builds with `-fno-exceptions -fno-rtti` (≈ 15 KB smaller stripped). Third-party
+  C that uses POSIX limits needs `-std=gnu11`: strict `-std=c11` hides `PATH_MAX` from `<limits.h>`
+  (lunasvg's bundled plutovg copy fails that way).
 - **[compiled]** `std.math.cast(c_int, len) orelse return error.DecodeFailed` (an error literal cannot be the
   `orelse` payload); `std.math.mul(u64, a, b) catch return error.TooManyPixels`.
 - **[compiled]** A `[*c]u8` from a C call slices with `raw[0..n]`; a `?[*c]u8` return

@@ -38,7 +38,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 010 | tree-sitter runtime vendored, grammars loaded at runtime | tiny binary, any language | **documented lazy-init exception**: a grammar loads on the first block of its language |
 | 011 | Remote images fetched by default | badges and screenshots look like GitHub | bounded pool, caps, disk cache, `:set remoteimages=off` |
 | 012 | Bounded arenas on reserved virtual memory | static-allocation discipline with variable document sizes | address space reserved at startup, physical pages committed on touch, hard cap |
-| 013 | SVG renderer: **TBD in M5** (lunasvg built with `zig c++` vs plutosvg) | shields.io badges contain `<text>` | never link nixpkgs' libstdc++ `lunasvg` into our libc++ binary |
+| 013 | **SVG rendering: vendored lunasvg 3.5.0, built with `zig c++`** (M5 task 2, settles the TBD) | plutosvg 0.0.8 cannot draw a shield: its element table has no `<text>`, `<tspan>` or `<style>`, so it renders the five flat-colour badges' fills with 0 white text pixels. lunasvg 3.5.0 renders all 9 badges in `tests/fixtures/svg/`: intrinsic sizes exact, flat fills within 1/255 of Chromium, and (with the blurred shadow copies removed on both sides) text differs from Chromium 158 headless in 2.8–4.8 % of pixels at 4× and 9.1–11.8 % at 1×, max channel delta 35–64. `stars` is 11.3 %/22.3 % because its nested `data:image/svg+xml` icon is blank. lunasvg is MIT (the bundled plutovg rasteriser is FreeType-derived, FTL.TXT included), C++17, mutex-locks its font/glyph caches, and costs 616 KB stripped over a C++ stub (lunasvg + bundled plutovg + Zig's static libc++; projected ≈ 2.0 MB of the 3 MB budget); plutosvg is 202 KB but cannot render text. Cold build ≈ 25 s vs 9 s | Vendor the 3.5.0 tarball (`N-V-__8AALTnFAB93VPkBtGKCE69YdGkTIrugOr7GYqsTi4U`); build with `zig c++ -std=c++17 -fno-exceptions -fno-rtti`, `LUNASVG_BUILD_STATIC`, `LUNASVG_DISABLE_LOAD_SYSTEM_FONTS` and Zig's libc++ (`link_libcpp`), never nixpkgs' libstdc++ build. translate-c is C-only: `src/c/lunasvg_shim.{h,cpp}` will be the C ABI and the only C++ file; `src/image/svg.zig` will own it. Register the SVG face once at init, before workers start: `MDR_SVG_FONT` (the dev shell pins DejaVu Sans outside the text stack's fontconfig set), else fontconfig's DejaVu Sans, else the body face. Guards (ADR-013 pre-scan): ≤ 4 MiB encoded, XML depth ≤ 256, elements ≤ 65 536, text ≤ 16 Ki characters (the glyph cache has no eviction), `<use>` chain depth ≤ 8 or a cycle, and render area ≤ `image_pixels_max` (lunasvg allocates w×h×4 itself). Known differences (§18): filters are unsupported (shields' `filter="url(#blur)"` shadow copies will be dropped in the pre-pass), nested `data:image/svg+xml` icons stay blank (pre-inline follow-up), colour emoji need a monochrome face |
 | 014 | Greedy line breaking (like browsers), not Knuth–Plass | match GitHub's look, cheaper | — |
 | 015 | Each subsystem is a **named Zig module** with explicit imports in `build.zig` (M0) | the compiler enforces the dependency direction: data plane can't import `app`, and only `platform` (or the one wrapper module) can import a `c_*` translate-c module | one test binary per module root (each module's tests compile against only its own imports). Adding a subsystem means adding a module + its imports + a test root in `build.zig` |
 | 016 | At startup, **narrow the Vulkan loader to the boot GPU's drivers** (`VK_LOADER_DRIVERS_SELECT` from `/sys/class/drm/card*/device/{boot_vga,vendor}`) unless the user set `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` or `VK_LOADER_DRIVERS_SELECT` (M0) | NixOS's Mesa installs 13 Vulkan drivers, and the loader scans all of them on each of the ~10 loader calls inside `SDL_CreateGPUDevice`: 83–92 ms against 27–35 ms with Intel's two (i5-1035G1, ReleaseFast, 5 runs). That alone broke the 100 ms cold-start budget | `platform/vulkan_drivers.zig`, runs before `SDL_Init` (setenv is not thread-safe). Reading sysfs costs 0.07–0.17 ms. If no device can be created with the narrowed set, mdr retries once with every driver. Hybrid laptops get the boot (integrated) GPU, which is what a reader wants |
@@ -975,6 +975,26 @@ image keeps the generation number, so the memo still reuses blocks. `platform/im
 caches GPU textures (`gpu_texture_bytes`) and retires evicted ones for three frames (ADR-067).
 The placeholder stays until a texture exists; `missing`/`undecodable` keep the danger border and
 reason. Remote `http(s)` sources stay pending until task 3.
+**M5 task 2 (SVG spike, ADR-013):** the winner is vendored **lunasvg 3.5.0**, built with `zig c++`
+and Zig's libc++, over plutosvg 0.0.8 whose element table has no `<text>`/`<tspan>`/`<style>` and
+which therefore renders the badges' fills but no text (0 white pixels on the five flat-colour
+badges). The spike built both with `zig cc`/`zig c++` at `-O2`/`-Os`, rendered `tests/fixtures/svg/`
+at 1× and 4×, and compared with Chromium 158 headless on the same pinned DejaVu Sans: lunasvg's
+intrinsic sizes are exact, its flat fills within 1/255, and with the shadow copies removed on both
+sides its text differs from Chromium in 2.8–4.8 % of pixels at 4× (9.1–11.8 % at 1×; the residue is
+glyph rasterisation/hinting; the `stars` badge is 11.3 %/22.3 % because its nested icon is missing). Full badges differ more (22–32 % at 1×) because `feGaussianBlur` is
+unsupported and the two shadow `<text>` copies draw sharp; the integration pre-pass will drop
+elements carrying an unrenderable `filter`, which measured closer to Chromium. Size: +616 KB
+stripped over a C++ stub (lunasvg + plutovg + libc++; projected ≈ 2.0 MB of the 3 MB budget), cold
+build ≈ 25 s. plutosvg is smaller (202 KB) but cannot render a badge. Integration (a follow-up): the
+tarball in `build.zig.zon`, `src/c/lunasvg_shim.{h,cpp}` (C ABI; translate-c cannot import C++),
+`src/image/svg.zig`, font registration (`MDR_SVG_FONT`, pinned DejaVu Sans) before workers start,
+and ADR-013's pre-scan caps (4 MiB
+encoded, depth 256, 65 536 elements, 16 Ki text characters, `<use>` depth 8, render area ≤
+`image_pixels_max`). Fault model measured: 546 truncation/bit-flip cases, 0 crashes; 50 000 nested
+`<g>` segfaults (hence the depth cap); `<use>` chains expand exponentially (depth 12 ≈ 2.8 s),
+while a self-referential `<use>` hangs plutosvg. SVG is still a placeholder in the app until
+integration.
 **Remote fetch:** `std.http.Client` with the system CA bundle (`Certificate.Bundle.rescan`), 4 fetch workers,
 10 s timeout, ≤ 5 redirects, ≤ `image_encoded_bytes_max`. Disk cache at
 `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>`, capped at 512 MiB with LRU by mtime (ETag revalidation later).
@@ -1144,10 +1164,16 @@ Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they a
   `Doc.images`. Since M5 task 1b (ADR-066) an image with a reserved box is an atomic placeholder (U+FFFC) and its
   alt/source/reason are a marker label: the alt text is drawn but is not in `y` or search. An image with no known
   size is measured from the same label, so its alt text is not in the flow either.
-- Since M5 task 1c (ADR-067) local, `file:` and base64 `data:` images draw; SVG (task 2), remote `http(s)`
-  images (task 3), WebP/AVIF and EXIF orientation still don't, and a local file changing on disk doesn't
-  invalidate its decoded bitmap until M5's image watcher. A reserved image's alt text still isn't part of
-  selection or `y`.
+- Since M5 task 1c (ADR-067) local, `file:` and base64 `data:` images draw; SVG rendering (ADR-013,
+  integration pending), remote `http(s)` images (task 3), WebP/AVIF and EXIF orientation still don't,
+  and a local file changing on disk doesn't invalidate its decoded bitmap until M5's image watcher. A
+  reserved image's alt text still isn't part of selection or `y`.
+- SVG (ADR-013, M5 task 2): filters are unsupported (`feGaussianBlur`), so the integration pre-pass
+  will drop elements with a `filter` attribute: a shields.io badge loses its soft shadow rather than
+  drawing a sharp ghost.
+  Nested `data:image/svg+xml` `<image>` icons are not decoded (the `stars` badge's icon is blank);
+  raster data URLs work. Colour emoji in SVG text need a monochrome face. An SVG past ADR-013's
+  pre-scan caps will be refused with a reason.
 
 Passes (M2 task 3):
 - GitHub's custom image emoji (`:octocat:`, `:shipit:`, …) stay literal text (not in gemoji's JSON).

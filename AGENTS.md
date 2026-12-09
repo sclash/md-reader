@@ -41,7 +41,9 @@ placeholders, broken border, image hint targets, the `m5-images` fixture and 6 g
 (ADR-067: `Kind.image` in the quad shader, `src/platform/image_textures.zig` with a shared texture
 LRU and three-frame deferred release, `src/image/source.zig` + `src/image/jobs.zig` for local files
 and base64 `data:` URLs, per-generation image plans, headless synchronous decode). Task 2 (the SVG
-spike) is next; remote fetch is task 3.
+spike) is done (ADR-013: vendored lunasvg 3.5.0, built with `zig c++`, over plutosvg 0.0.8, which has
+no `<text>`; the 9-badge corpus is `tests/fixtures/svg/`; SVG decode integration is the follow-up).
+Remote fetch is task 3.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -55,7 +57,7 @@ spike) is next; remote fetch is task 3.
 | Math | own Zig TeX engine using the OpenType MATH table via `hb_ot_math_*` |
 | Diagrams | own Zig Mermaid parsers (flowchart, sequence, pie, class, state, ER, gantt) + Zig port of dagre layout |
 | Code highlight | vendored tree-sitter runtime; grammars `.so` + `highlights.scm` **loaded at runtime** |
-| Images | vendored `stb_image`; SVG via vendored lunasvg (built with `zig c++`) or plutosvg (M5 spike) |
+| Images | vendored `stb_image`; SVG via vendored lunasvg 3.5.0 built with `zig c++` (ADR-013) |
 | Remote images | fetched by default (bounded pool, disk cache), `:set remoteimages=off` |
 | Live update | inotify watcher + Unix socket IPC (`$XDG_RUNTIME_DIR/mdr.sock`) + Neovim Lua plugin |
 | Process model | single instance; `mdr file.md` hands the file to the running instance |
