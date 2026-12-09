@@ -1,0 +1,25 @@
+Footnotes
+A sentence with a footnote1 and a named one2. A second reference to the first1 gives it two back-links.
+
+A footnote with two paragraphs3 and one that ends with a code block4.
+
+A footnote with a bullet list5.
+
+Footnotes
+The first footnote. ↩ ↩2
+
+A named footnote with code, a link and enough text to wrap onto a second line at this width. ↩
+
+The first paragraph of a long footnote.
+
+Its second paragraph, indented under the definition. ↩
+
+A footnote with a code block:
+
+code in a footnote
+↩
+A footnote with a list:
+
+first item
+second item with more words
+ ↩

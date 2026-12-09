@@ -13,6 +13,8 @@ pub const dump = @import("dump.zig");
 pub const search = @import("search.zig");
 pub const hints = @import("hints.zig");
 pub const caret = @import("caret.zig");
+pub const selection = @import("selection.zig");
+pub const yank = @import("yank.zig");
 
 test {
     _ = units;
@@ -27,5 +29,7 @@ test {
     _ = search;
     _ = hints;
     _ = caret;
+    _ = selection;
+    _ = yank;
     _ = @import("layout_test.zig");
 }

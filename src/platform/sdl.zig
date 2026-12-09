@@ -61,6 +61,14 @@ pub fn setClipboard(text: [:0]const u8) error{Clipboard}!void {
     }
 }
 
+/// Puts `text` on the primary selection only (visual mode's live selection, DESIGN §9).
+pub fn setPrimarySelection(text: [:0]const u8) error{Clipboard}!void {
+    if (!c.SDL_SetPrimarySelectionText(text.ptr)) {
+        logError("SDL_SetPrimarySelectionText");
+        return error.Clipboard;
+    }
+}
+
 /// Starts SDL's video (and event) subsystem. Call once, from the main thread, before anything else.
 pub fn init() error{SdlInit}!void {
     // The identifier becomes the Wayland app_id, which Hyprland window rules match on.

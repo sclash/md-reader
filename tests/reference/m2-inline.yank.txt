@@ -1,0 +1,16 @@
+Inline code in a heading
+Inline code in a paragraph, two  spaces kept, and a long run of inline code that has to wrap: the quick brown fox jumps over the lazy dog while the inline code keeps going and going on.
+
+A link, an autolink https://example.com/path and a bold link, then code in text and code in a link and italic code.
+
+Strikethrough text and a strike with code inside it.
+
+A footnote reference1 and another one2 in the middle of a sentence.
+
+Emoji: ⚠️ 😄 ⚠️ 😄 ✈️ and 👍 in text.
+
+Heading with a link and strike
+Footnotes
+The first footnote. ↩
+
+A named footnote. ↩

@@ -10,6 +10,9 @@
 //! - In a container scrolled sideways (a wide table, a code block) the container scrolls by the
 //!   least that shows the cell, plus a margin (`HScroll.reveal`).
 //! - `j`/`k` keep the screen x they started from (Vim's curswant); `$` wants the line's end.
+//! - Visual mode (M4 task 4b) keeps a second position, the anchor, where `v`/`V` started; the
+//!   caret is the other end. `o` swaps them. A yank leaves visual mode with the caret on the
+//!   selection's earlier end (Vim's). Both ends are carried and resynced alike.
 //! - A new version (`carry`) maps it as h-scroll maps offsets: the same memo key gives the same text
 //!   and byte; else the block at its source start, the same text ordinal, the byte clamped and
 //!   snapped to a stop. A relayout of the same version (a resize, a zoom) keeps text and byte
@@ -23,6 +26,7 @@ const scroll_anchor = @import("scroll_anchor.zig");
 
 const assert = std.debug.assert;
 const caret = layout.caret;
+const selection = layout.selection;
 const Document = layout.Document;
 pub const Pos = caret.Pos;
 
@@ -38,6 +42,9 @@ pub const Caret = struct {
     layout_serial: u32 = 0,
     /// `carry` or `resync` found no place for it: the app leaves the mode, says so, and clears this.
     lost: bool = false,
+    /// Visual mode's other end; null outside visual mode.
+    anchor: ?Pos = null,
+    visual: selection.Kind = .char,
 
     /// `v`: the first visible line's first non-blank in content y `top_64..bottom_64`. Returns
     /// whether a caret was placed.
@@ -48,6 +55,40 @@ pub const Caret = struct {
 
     pub fn leave(c: *Caret) void {
         c.* = .{};
+    }
+
+    /// `v`/`V`: starts visual mode at the caret, or switches the kind of a running one (Vim keeps
+    /// the anchor when `V` follows `v`).
+    pub fn startVisual(c: *Caret, kind: selection.Kind) void {
+        assert(c.pos != null);
+        if (c.anchor == null) c.anchor = c.pos;
+        c.visual = kind;
+    }
+
+    pub fn endVisual(c: *Caret) void {
+        c.anchor = null;
+    }
+
+    /// `o`: the caret goes to the anchor's end, the anchor to where the caret was.
+    pub fn swapEnds(c: *Caret) void {
+        const anchor = c.anchor orelse return;
+        c.anchor = c.pos;
+        c.pos = anchor;
+        c.want_x_64 = null;
+    }
+
+    /// The selected range in visual mode, else null.
+    pub fn range(c: *const Caret, doc: *const md.ir.Doc, document: *const Document) ?selection.Range {
+        const anchor = c.anchor orelse return null;
+        return selection.range(doc, document, anchor, c.pos.?, c.visual);
+    }
+
+    /// After a yank: visual mode ends with the caret on the selection's earlier end (Vim's).
+    pub fn endVisualAtStart(c: *Caret) void {
+        const anchor = c.anchor orelse return;
+        if (selection.before(anchor, c.pos.?)) c.pos = anchor;
+        c.anchor = null;
+        c.want_x_64 = null;
     }
 
     /// One caret motion, `count` times. Returns whether the caret moved.
@@ -97,6 +138,8 @@ pub const Caret = struct {
         c.layout_serial = layout_serial;
         c.want_x_64 = null;
         c.pos = carried(pos, old, old_doc, new, new_doc);
+        // The anchor follows its own text; with none left, the selection shrinks to the caret.
+        if (c.anchor) |anchor| c.anchor = carried(anchor, old, old_doc, new, new_doc) orelse c.pos;
         c.lost = c.pos == null;
         return c.pos != null;
     }
@@ -107,6 +150,7 @@ pub const Caret = struct {
         c.layout_serial = layout_serial;
         c.want_x_64 = null;
         c.pos = caret.snap(document, pos) orelse caret.documentEdge(document, true);
+        if (c.anchor) |anchor| c.anchor = caret.snap(document, anchor) orelse c.pos;
         c.lost = c.pos == null;
         return c.pos != null;
     }
@@ -204,4 +248,24 @@ test "reveal: scrolls a container by the least plus a margin, adds and drops its
     try testing.expectEqual(@as(usize, 0), hscroll.entries().len);
     try testing.expect(hscroll.reveal(7, 495 * 64, 500 * 64, 100 * 64, 400 * 64, 10 * 64)); // clamped
     try testing.expectEqual(@as(i32, 400 * 64), hscroll.entries()[0].offset_64);
+}
+
+test "visual: v keeps its anchor when V follows, o swaps the ends, a yank lands on the earlier end" {
+    var c: Caret = .{ .pos = .{ .text = 3, .byte = 5 } };
+    c.startVisual(.char);
+    try testing.expectEqual(Pos{ .text = 3, .byte = 5 }, c.anchor.?);
+    c.pos = .{ .text = 1, .byte = 2 }; // moved back past the anchor
+    c.startVisual(.line); // `V` after `v`: same anchor, now linewise
+    try testing.expectEqual(Pos{ .text = 3, .byte = 5 }, c.anchor.?);
+    try testing.expectEqual(selection.Kind.line, c.visual);
+    c.swapEnds();
+    try testing.expectEqual(Pos{ .text = 3, .byte = 5 }, c.pos.?);
+    try testing.expectEqual(Pos{ .text = 1, .byte = 2 }, c.anchor.?);
+    c.endVisualAtStart();
+    try testing.expectEqual(Pos{ .text = 1, .byte = 2 }, c.pos.?);
+    try testing.expectEqual(@as(?Pos, null), c.anchor);
+    c.startVisual(.char);
+    c.endVisual();
+    try testing.expectEqual(@as(?Pos, null), c.anchor);
+    try testing.expectEqual(Pos{ .text = 1, .byte = 2 }, c.pos.?); // Esc keeps the caret where it is.
 }

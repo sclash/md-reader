@@ -183,6 +183,9 @@ pub const Text = struct {
     /// it, and from M4 task 4 so does yanking (DESIGN §6 "Text positions").
     char_start: u32 = 0,
     char_end: u32 = 0,
+    /// The box whose text it is (`Box.text` points back): which IR block it renders, as a copy
+    /// needs it (M4 task 4b). `ir.none` for a marker, which no box owns.
+    box: u32 = ir.none,
 
     pub const no_clip: u32 = ir.none;
 };
@@ -475,6 +478,7 @@ pub const Document = struct {
                 laid = try document.copyLaid(reuse.?, reuse.?.laid[index], child, doc.subtreeEnd(child), top_mark);
             } else {
                 const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
+                document.linkTextBoxes(mark.boxes, document.counts.boxes);
                 laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts, .links_base = top_mark.links, .runs_base = top_mark.runs };
             }
             if (top_64 + laid.height_64 > ctx.height_max_64) {
@@ -492,6 +496,16 @@ pub const Document = struct {
         if (end_64 > ctx.height_max_64) return error.DocumentTooTall;
         document.height_64 = @intCast(end_64);
         assert(document.laid_count == topLevelCount(doc));
+    }
+
+    /// Points each text a box owns back at it (`Text.box`); markers keep `ir.none`.
+    fn linkTextBoxes(document: *Document, box_start: u32, box_end: u32) void {
+        for (box_start..box_end) |index| {
+            const owned = document.boxes[index].text;
+            if (owned == ir.none) continue;
+            assert(owned < document.counts.texts and !document.texts[owned].marker);
+            document.texts[owned].box = @intCast(index);
+        }
     }
 
     /// Appends a laid top-level block and files it under its key.
@@ -581,6 +595,7 @@ pub const Document = struct {
             t.fragment_end +%= start.fragments -% old.from.fragments;
             t.char_start +%= start.chars -% old.from.chars;
             t.char_end +%= start.chars -% old.from.chars;
+            if (t.box != ir.none) t.box +%= start.boxes -% old.from.boxes;
             if (t.clip != Text.no_clip) t.clip +%= clip_shift;
         }
         document.counts = end;

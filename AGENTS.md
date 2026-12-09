@@ -28,7 +28,9 @@ theme switching (`:set bg=`), the spec structure tests and the side-by-side pixe
 M3 in progress: workers + coalescing scheduler, inotify watcher, layout memo + scroll anchoring, and the single-instance
 IPC server with `--daemon`, the Neovim plugin with buffer streaming and cursor sync, and per-version tracing with the
 live benchmarks (ADR-038–043), incremental reparse and the enforced edit-to-photon row (ADR-044–045), the per-frame raster deadline (ADR-046) and
-raster jobs on the workers with prefetch (ADR-047–048) are done; M3 is closed (review, ADR-049). M4 is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
+raster jobs on the workers with prefetch (ADR-047–048) are done; M3 is closed (review, ADR-049).
+M4 in progress: the vim machine, normal mode, search, hint and h-scroll modes, caret and visual mode with `y`/`Y`
+(ADR-050–056) are done; task 5 (docs, views, tabs, windows) is next. **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
 | Area | Decision |
@@ -96,6 +98,7 @@ zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes +
 zig build gh-compare [-- --scale 1.25 --theme dark --rows 100-300 m2-lists]   # pixel review vs Chromium on GitHub's HTML → zig-out/compare/ (dev-only)
 zig build nvim-test                  # editors/nvim plugin, headless nvim against the real IPC server (dev-only)
 tools/chrome-boxes.sh --width 1125 --scale 1.25 file.md      # Chromium's boxes for GitHub's HTML (inside nix develop)
+tools/chrome-yank.sh file.md > tests/reference/name.yank.txt  # what Chromium copies of it all, `y`'s reference (inside nix develop)
 tools/gen-ascii-breaks.sh > src/text/ascii_breaks.zig   # regenerate Chrome's ASCII line-break table (dev-only, needs chromium)
 zig run tools/gen_unicode_word.zig -- $U/UnicodeData.txt $U/DerivedCoreProperties.txt > src/md/unicode_word.zig   # slug tables; U = unicode-character-database share/unicode (see the tool header)
 zig-out/bin/mdr --render-png out.png --width 900 [--scale 1.25] file.md   # headless render (Vulkan via lavapipe ok)

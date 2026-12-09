@@ -485,5 +485,8 @@ const sdl: Translator = .init(translate_c, .{
 - **[compiled]** `std.Io.Duration.fromNanoseconds(x: i96) Duration` (std/Io.zig:1093; also `fromMicroseconds(i64)`),
   for `io.sleep(.fromNanoseconds(ns), .awake)` until a deadline (`tools/bench_frame.zig`, the 60 Hz rows).
 
+- **[compiled]** `std.mem.lastIndexOfScalar(comptime T, slice, value) ?usize` and `std.mem.indexOfScalarPos(T, slice,
+  start, value) ?usize`: a span widened to whole lines (`layout/yank.zig` `wholeLines`, M4 task 4b).
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

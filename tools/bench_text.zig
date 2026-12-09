@@ -166,6 +166,12 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
             keys, @as(f64, @floatFromInt(caret_ns)) / 1e3 / @as(f64, @floatFromInt(@max(keys, 1))),
         }));
     }
+    // M4 task 4b (ADR-056): `y` over the whole README, as a select-all yank or the primary
+    // selection's rebuild after a visual key runs it (estimate: 50–100 µs).
+    const yank: Yank = .{ .document = shown, .doc = &view.shown().doc, .out = try arena.alloc(u8, limits.clipboard_bytes_max) };
+    const yank_ns = try median(io, &yank);
+    const yanked = try yank.run();
+    try row(out, "yank: the whole README's text (1×)", ms(yank_ns), "ms", try note(arena, "{d} bytes, {d:.2} ns/byte", .{ yanked, perByte(yank_ns, @intCast(yanked)) }));
     var spaces: Spaces = try .init(arena, &system);
     const spaces_ns = try median(io, &spaces);
     try row(out, "layout, 64 000 hanging spaces in one line", ms(spaces_ns), "ms", "linear since the M1 review (quadratic: 2 s)");
@@ -216,6 +222,19 @@ const Caret = struct {
             keys += 1;
         }
         return .{ .keys = keys, .at_end = caret.nextText(c.document, pos.text, true) == null };
+    }
+};
+
+const Yank = struct {
+    document: *const layout.Document,
+    doc: *const md.ir.Doc,
+    out: []u8,
+
+    /// The bytes `y` copies with every text selected.
+    fn run(y: *const Yank) layout.yank.Error!usize {
+        const last = y.document.counts.texts - 1;
+        const all: layout.selection.Range = .{ .start = .{ .text = 0, .byte = 0 }, .end = .{ .text = last, .byte = @intCast(y.document.textBytes(last).len) } };
+        return (try layout.yank.renderedText(y.doc, y.document, all, y.out)).len;
     }
 };
 

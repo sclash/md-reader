@@ -120,6 +120,11 @@ pub const find_match = hex(0xffff00);
 pub const find_current = hex(0xff9632);
 pub const find_text = hex(0x000000);
 
+/// Visual mode's selection (DESIGN §17 `caret_look`, the user's choice, M4 task 4a): Neovim's
+/// default `Visual` group (read from `nvim --clean`), the text keeping its own colour.
+pub const visual_light = hex(0x9b9ea4);
+pub const visual_dark = hex(0x4f5258);
+
 pub const light: Tokens = .{
     .bg_attention_muted = hex(0xfff8c5),
     .bg_default = hex(0xffffff),

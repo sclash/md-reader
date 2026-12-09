@@ -88,6 +88,10 @@ pub const Span = struct {
     /// width, negative margins included (so it may be negative), and `box` places it vertically.
     /// It isn't text: a line's text extent and content area leave it out.
     atomic_advance_64: ?i32 = null,
+    /// CSS generated content (`::before`/`::after`, e.g. GitHub's brackets around a footnote
+    /// number): drawn, but not the document's text, so a copy leaves it out (Chrome's
+    /// `selection.toString()` does). Its runs say so (`Run.generated`).
+    generated: bool = false,
 
     pub const atomic_text = "\u{FFFC}";
 };
@@ -166,6 +170,8 @@ pub const Run = struct {
     /// Its face is a system fallback for its span (`FontSet.inStack`): Chrome draws it at whole
     /// pixels (no subpixel bins), as it advances it (ADR-033).
     fallback: bool,
+    /// Its span is generated content (`Span.generated`): a copy skips its glyphs' bytes.
+    generated: bool,
     /// Its span: an index into the spans `layout` was given.
     span: u32,
     /// Its text on the line, from the line's left edge: the pen before its first glyph to the pen
@@ -674,6 +680,7 @@ fn cutRuns(buffers: *Buffers, pieces: []const Piece, spans: []const Span, piece:
             .tag = current.tag,
             .face = current.face,
             .fallback = current.fallback,
+            .generated = span.generated,
             .span = current.span,
             .x_64 = 0,
             .width_64 = 0,

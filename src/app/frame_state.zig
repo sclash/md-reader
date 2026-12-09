@@ -116,7 +116,14 @@ pub const FrameState = struct {
         move: struct { motion: vim.machine.Motion, count: u32 },
         view: vim.machine.CaretView,
         leave,
+        /// Visual mode (M4 task 4b): start or switch kind, back to caret mode, `o`, `y`/`Y`.
+        visual: vim.machine.VisualKind,
+        visual_leave,
+        swap_ends,
+        yank: Yank,
     };
+    /// `y`: the rendered text; `Y`: the Markdown source lines (DESIGN §17).
+    pub const Yank = enum { text, source };
     /// A key repeat at 40 Hz brings ≤ 2 keys a frame; 16 leaves room for a stalled frame.
     pub const caret_events_max = 16;
 
@@ -379,11 +386,11 @@ pub const FrameState = struct {
             .caret_move => |move| state.pushCaret(.{ .move = .{ .motion = move.motion, .count = move.count } }),
             .caret_view => |where| state.pushCaret(.{ .view = where }),
             .caret_leave => state.pushCaret(.leave),
-            .visual_enter => { // M4 task 4b; Esc is the machine's own way back to caret mode.
-                const back = state.vim.feed(.{ .named = .escape });
-                assert(back != null and back.? == .visual_leave);
-                state.command_error = error.NotYetImplemented;
-            },
+            .visual_enter => |kind| state.pushCaret(.{ .visual = kind }),
+            .visual_leave => state.pushCaret(.visual_leave),
+            .visual_swap_ends => state.pushCaret(.swap_ends),
+            .yank_text => state.pushCaret(.{ .yank = .text }),
+            .yank_source => state.pushCaret(.{ .yank = .source }),
             .hscroll => |direction| {
                 const step_64 = 64 * @as(i32, @intFromFloat(@round(hscroll_mod.step_css_px * state.layoutScale())));
                 if (state.hscroll.stepBy(direction *| step_64)) state.dirty = true;
@@ -988,11 +995,14 @@ test "caret keys queue for the app in order; a full queue drops and reports" {
     typeChar(&state, 'v');
     for (0..FrameState.caret_events_max) |_| typeChar(&state, 'l');
     try testing.expectEqual(@as(?CommandError, error.CaretKeysDropped), state.command_error);
-    // Visual mode is task 4b's: it says so and stays in caret mode.
+    // Visual mode's keys queue in order too; `y` leaves it for caret mode.
     state.command_error = null;
-    typeChar(&state, 'V');
-    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
+    state.caret_events_len = 0;
+    for ("vVoy") |char| typeChar(&state, char);
+    const visual = [_]FrameState.CaretEvent{ .{ .visual = .char }, .{ .visual = .line }, .swap_ends, .{ .yank = .text } };
+    try testing.expectEqualSlices(FrameState.CaretEvent, &visual, state.caretEvents());
     try testing.expectEqual(vim.machine.Mode.caret, state.vim.mode);
+    try testing.expectEqual(@as(?CommandError, null), state.command_error);
 }
 
 test "hint mode queues its commands in order for the app; a full queue drops and reports" {

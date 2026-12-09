@@ -653,3 +653,81 @@ test "caret: w b e W cross texts; j k go to the line below, the cell below, an e
     // `w` from "code" crosses the empty line (a blank) to "end".
     try testing.expectEqualStrings("end", under(&document, caret.word(&document, code, .next, false, 1))[0..3]);
 }
+
+test "y: selecting all of each fixture copies what Chromium copies (tests/reference/*.yank.txt)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const names = .{ "m2-blocks", "m2-inline", "m2-decorations", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables", "m1-mixed-scripts", "m2-fallback" };
+    var out: [8 * 1024]u8 = undefined;
+    inline for (names) |name| {
+        var parsed: Parsed = undefined;
+        var document = try layOut(&f, &parsed, @embedFile(name ++ ".md"), 900, 1);
+        defer parsed.deinit();
+        defer document.deinit();
+        const last: u32 = document.counts.texts - 1;
+        const all: layout.selection.Range = .{
+            .start = .{ .text = 0, .byte = 0 },
+            .end = .{ .text = last, .byte = @intCast(document.textBytes(last).len) },
+        };
+        const copied = try layout.yank.renderedText(&parsed.doc, &document, all, &out);
+        testing.expectEqualStrings(@embedFile(name ++ ".yank.txt"), copied) catch |err| {
+            std.debug.print("fixture {s}\n", .{name});
+            return err;
+        };
+    }
+}
+
+test "visual ranges: charwise is inclusive, linewise takes whole rendered lines, Y whole source lines" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, caret_source ++ "\n\nA note[^n] here.\n\n[^n]: Its text.\n", 400, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    const selection = layout.selection;
+    const yank = layout.yank;
+    var out: [1024]u8 = undefined;
+    // Charwise: both ends' clusters, whichever end comes first.
+    const world = caretAt(&document, "Hello", 6);
+    const d = caretAt(&document, "Hello", 10);
+    try testing.expectEqualStrings("world", try yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, d, world, .char), &out));
+    // Linewise: the wrapped paragraph's first rendered line, without the space it hangs.
+    const first_line = try yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, d, d, .line), &out);
+    try testing.expect(std.mem.startsWith(u8, first_line, "Hello world, this is"));
+    try testing.expect(first_line[first_line.len - 1] != ' ');
+    const line_two = layout.caret.vertical(&document, d, 0, true, &.{}).?;
+    try testing.expectEqual(d.text, line_two.text);
+    const both = try yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, line_two, world, .line), &out);
+    try testing.expectEqualStrings("Hello world, this is a paragraph long enough to wrap onto a second line in a narrow window.", both);
+    // From a header cell into the next row: a row break, then a tab between cells; no tab first.
+    const head_b = caretAt(&document, "head b", 0);
+    const x = caretAt(&document, "x", 0);
+    try testing.expectEqualStrings(
+        "head b\none two three four five six seven eight nine ten eleven twelve thirteen\tx",
+        try yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, head_b, x, .char), &out),
+    );
+    // Linewise in a table: the row's cells share the screen line, so `V` takes the whole row.
+    try testing.expectEqualStrings(
+        "one two three four five six seven eight nine ten eleven twelve thirteen\tx",
+        try yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, x, x, .line), &out),
+    );
+    // A footnote number's brackets are drawn, not copied; crossing into the footnotes copies
+    // GitHub's hidden heading.
+    const note = caretAt(&document, "A note", 0);
+    const its = caretAt(&document, "Its text", 2);
+    try testing.expectEqualStrings("A note1 here.\n\nFootnotes\nIts", try yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, note, its, .char), &out));
+    // Y: whole source lines of the leaf blocks touched, from the first to the last.
+    try testing.expectEqualStrings(
+        "Hello world, this is a paragraph long enough to wrap onto a second line in a narrow window.",
+        yank.sourceSpan(&parsed.doc, &document, selection.range(&parsed.doc, &document, world, d, .char)),
+    );
+    try testing.expectEqualStrings(
+        "| head a | head b |\n| ------ | ------ |\n| one two three four five six seven eight nine ten eleven twelve thirteen | x |",
+        yank.sourceSpan(&parsed.doc, &document, selection.range(&parsed.doc, &document, x, caretAt(&document, "head a", 0), .char)),
+    );
+    // A buffer too small: an error, never a cut copy.
+    var tiny: [4]u8 = undefined;
+    try testing.expectError(error.YankTooLarge, yank.renderedText(&parsed.doc, &document, selection.range(&parsed.doc, &document, world, d, .line), &tiny));
+}

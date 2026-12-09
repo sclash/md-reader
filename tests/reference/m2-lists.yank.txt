@@ -1,0 +1,78 @@
+Lists
+A tight bullet list right after a paragraph:
+
+one
+two, an item long enough to wrap onto a second line in the window this fixture is measured in, so the second line starts at the item's content edge, not under the bullet
+an item with code on its first line only, long enough to wrap onto a second line that has none, so its two line boxes differ in height
+three
+nested: a circle
+twice nested: a square
+three times: still a square
+back to a circle
+four
+A loose bullet list:
+
+first paragraph of a loose item
+
+its second paragraph
+
+another loose item
+
+a new list, because the bullet character changed
+one
+two
+three
+Starting at nine, so the markers grow a digit:
+
+nine
+ten
+eleven
+Nested ordered lists switch to roman, then to alpha:
+
+first
+roman one
+roman two
+alpha one
+alpha two
+roman three
+second
+a bullet inside an ordered list
+ordered inside both: alpha
+past roman's range: decimal
+a bullet
+ordered inside a bullet: roman
+starts at zero
+a parenthesis delimiter starts a new list
+a marker wider than the indent
+A loose ordered list, whose innermost list starts at 26:
+
+one
+
+roman one
+
+alpha z
+alpha aa
+Task lists:
+
+ unchecked
+ checked
+ a task item long enough to wrap onto a second line in the window this fixture is measured in, so we see where its second line starts
+ a nested task
+a plain nested bullet
+a plain item between tasks
+ an ordered task
+ a loose task
+
+ another loose task
+
+Items holding other blocks:
+
+a heading in an item
+a small heading: the marker's taller ascent pushes it down
+a quote in an item
+
+a code block in an item
+the item above is empty
+a list as the first thing in an item
+a list in a quote
+its second item

@@ -188,7 +188,7 @@ pub fn footnoteHref(doc: *const ir.Doc, footnote: u32, back: bool, number: u32, 
 pub const Note = struct {
     kind: Kind = .none,
     action: Action = .activate,
-    /// open: targets labelled; copied_code: lines; too_large: bytes.
+    /// open: targets labelled; copied_code, yanked_source: lines; too_large: bytes.
     count: u32 = 0,
     complete: bool = true,
     /// copied: the href; no_anchor: the `#` fragment. Cut at `text_bytes_max` with "…".
@@ -196,7 +196,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, not_yet_link, not_yet_tab, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -248,6 +248,8 @@ pub const Note = struct {
             .hscroll_closed => try out.writeAll("h-scroll closed: its block changed or fits now"),
             .no_caret => try out.writeAll("no text on screen for the caret"),
             .caret_lost => try out.writeAll("caret mode closed: no text left"),
+            .yanked_source => try out.print("yanked {d} source line{s}", .{ note.count, if (note.count == 1) "" else "s" }),
+            .selection_too_large => try out.writeAll("not yanked: the selection is over the clipboard limit"),
         }
     }
 };

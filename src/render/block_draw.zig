@@ -37,7 +37,12 @@ pub const Highlights = struct {
     /// Caret mode's cursor (DESIGN §17 `caret_look`: Vim's block, Neovim's `Cursor guifg=bg
     /// guibg=fg`): its cell filled in the text colour, its glyphs in the canvas colour.
     caret: ?Caret = null,
+    /// Visual mode's selection (§17 `caret_look`: Neovim's `Visual` grey): a rect per line under
+    /// the selected text, which keeps its colour. Over search matches, as Vim draws it.
+    selection: ?Selection = null,
 };
+
+pub const Selection = struct { range: layout.selection.Range, fill: draw_list.Rgba8 };
 
 /// The cursor on text `text`: its cell (`layout.caret.cell`) and the cluster its glyphs share.
 pub const Caret = struct { text: u32, cell: layout.caret.Cell, cluster: u32 };
@@ -157,16 +162,22 @@ fn drawMatches(target: text_draw.Target, paragraph: text.lines.Paragraph, matche
     for (matches) |match| {
         assert(match.start < match.end);
         const fill = if (highlights.current != null and std.meta.eql(highlights.current.?, match)) highlights.current_fill else highlights.match;
-        var segments: layout.search.Segments = .init(paragraph, match.start, match.end);
-        while (segments.next()) |segment| {
-            const y0 = roundDiv64(top_64 + segment.top_64);
-            const y1 = roundDiv64(top_64 + segment.bottom_64);
-            if (y1 <= 0 or y0 >= target.viewport_height_px) continue;
-            const x0 = roundDiv64(x_64 + segment.x0_64);
-            const x1 = roundDiv64(x_64 + segment.x1_64);
-            if (x1 <= x0 or y1 <= y0 or x1 < target.x_min_px or x0 > target.x_max_px) continue;
-            try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{});
-        }
+        try drawBytes(target, paragraph, match.start, match.end, x_64, top_64, fill);
+    }
+}
+
+/// A rect per line under the paragraph's bytes `start..end` (a match, a selection), with its
+/// top-left at (`x_64`, `top_64`), its edges rounded to pixels as Chrome snaps a marker's rect.
+fn drawBytes(target: text_draw.Target, paragraph: text.lines.Paragraph, start: u32, end: u32, x_64: i32, top_64: i32, fill: draw_list.Rgba8) Error!void {
+    var segments: layout.search.Segments = .init(paragraph, start, end);
+    while (segments.next()) |segment| {
+        const y0 = roundDiv64(top_64 + segment.top_64);
+        const y1 = roundDiv64(top_64 + segment.bottom_64);
+        if (y1 <= 0 or y0 >= target.viewport_height_px) continue;
+        const x0 = roundDiv64(x_64 + segment.x0_64);
+        const x1 = roundDiv64(x_64 + segment.x1_64);
+        if (x1 <= x0 or y1 <= y0 or x1 < target.x_min_px or x0 > target.x_max_px) continue;
+        try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{});
     }
 }
 
@@ -265,6 +276,11 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             const matches = layout.search.ofTexts(highlights.matches, @intCast(text_index), @intCast(text_index + 1));
             const x_64 = origin_x_64 - layout.document.ClipScroll.offsetOf(scrolls.entries, t.clip) + t.x_64;
             try drawMatches(text_target, paragraph, matches, x_64, top_64 + t.y_64, highlights);
+            if (highlights.selection) |selection| if (!t.marker) {
+                if (layout.selection.bytesOf(document, selection.range, @intCast(text_index))) |bytes| {
+                    try drawBytes(text_target, paragraph, bytes.start, bytes.end, x_64, top_64 + t.y_64, selection.fill);
+                }
+            };
             var marked: text_draw.Marked = .{ .matches = matches, .color = highlights.text };
             if (highlights.caret) |caret| if (caret.text == text_index) {
                 try drawCaret(text_target, caret.cell, x_64, top_64 + t.y_64, colors[@intFromEnum(style.theme.Paint.fg_default)]);

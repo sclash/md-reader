@@ -27,6 +27,9 @@ const search_mod = @import("search.zig");
 /// The layout's search (`Session.layout` is a method: the module needs a name of its own here).
 const layout_search = @import("layout").search;
 const layout_caret = @import("layout").caret;
+const layout_selection = @import("layout").selection;
+const layout_yank = @import("layout").yank;
+const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
 const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
@@ -204,6 +207,9 @@ const warm_up_markdown =
 ;
 
 /// Everything one document needs, created at startup (M1: one document, one window).
+/// What `publishPrimary` last published: a changed end, kind or layout publishes again.
+const Published = struct { anchor: caret_mod.Pos, pos: caret_mod.Pos, kind: layout_selection.Kind, layout_serial: u32 };
+
 const Session = struct {
     counting: *core.CountingAllocator,
     /// The shown document's path (UI thread). An OPEN from another `mdr` replaces it (until M4's
@@ -273,6 +279,8 @@ const Session = struct {
     /// + 1 reserved at startup, touched only as far as a yank fills it.
     clipboard_arena: core.BoundedArena = undefined,
     clipboard: []u8 = &.{},
+    /// The visual selection last put on the primary selection (`publishPrimary`); null: none.
+    primary_published: ?Published = null,
 
     const StreamedBuffer = struct {
         slot: incoming.SlotId,
@@ -642,6 +650,10 @@ const Session = struct {
             assert(state.caret.layout_serial == session.view.layout_serial); // `syncCaret` ran.
             const document = &session.view.shownConst().document;
             result.caret = .{ .text = pos.text, .cell = layout_caret.cell(document, pos), .cluster = pos.byte };
+            if (state.caret.range(&session.view.shownConst().doc, document)) |range| result.selection = .{
+                .range = range,
+                .fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
+            };
         }
         return result;
     }
@@ -849,9 +861,27 @@ const Session = struct {
                 },
                 .move => |move| {
                     _ = state.caret.move(document, move.motion, move.count, state.hscroll.entries());
-                    const span = layout_caret.lineSpan(document, state.caret.pos.?);
-                    state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scrollSettled(), height_64, state.scroll_max_64));
-                    _ = caret_mod.reveal(&state.hscroll, document, state.caret.pos.?, view.laid_scale);
+                    session.followCaret(state, document);
+                },
+                .visual => |kind| {
+                    state.caret.startVisual(switch (kind) {
+                        .char => .char,
+                        .line => .line,
+                    });
+                    state.title_dirty = true;
+                },
+                .visual_leave => {
+                    state.caret.endVisual();
+                    state.title_dirty = true;
+                },
+                .swap_ends => {
+                    state.caret.swapEnds();
+                    session.followCaret(state, document);
+                },
+                .yank => |what| {
+                    session.yankSelection(state, document, what);
+                    state.caret.endVisualAtStart();
+                    session.followCaret(state, document);
                 },
                 .view => |where| {
                     const span = layout_caret.lineSpan(document, state.caret.pos.?);
@@ -860,6 +890,57 @@ const Session = struct {
                 .leave => unreachable, // Handled above.
             }
         }
+    }
+
+    /// The view (down and sideways) follows the caret after it moved (`caret.zig`: Vim's way).
+    fn followCaret(session: *Session, state: *FrameState, document: *const LayoutDocument) void {
+        const pos = state.caret.pos.?;
+        const padding_64 = session.view.page.padding_64;
+        const span = layout_caret.lineSpan(document, pos);
+        state.caretTo(caret_mod.follow(span.top_64 + padding_64, span.bottom_64 + padding_64, state.scrollSettled(), viewHeight64(state), state.scroll_max_64));
+        _ = caret_mod.reveal(&state.hscroll, document, pos, session.view.laid_scale);
+    }
+
+    /// `y`/`Y` in visual mode (DESIGN §17): the selection's rendered text or its source lines to
+    /// the clipboard and the primary selection; the title says how many lines, or why not.
+    fn yankSelection(session: *Session, state: *FrameState, document: *const LayoutDocument, what: FrameState.Yank) void {
+        const doc = &session.view.shownConst().doc;
+        const r = state.caret.range(doc, document) orelse return; // The machine sends `y` only in visual mode.
+        const bytes: []const u8 = switch (what) {
+            .text => layout_yank.renderedText(doc, document, r, session.clipboard[0..limits.clipboard_bytes_max]) catch {
+                session.setHintNote(state, .{ .kind = .selection_too_large });
+                return;
+            },
+            .source => layout_yank.sourceSpan(doc, document, r),
+        };
+        if (!session.copyToClipboard(state, bytes)) return;
+        session.primary_published = null; // The clipboard's copy went to primary as well.
+        const lines: u32 = @intCast(std.mem.countScalar(u8, bytes, '\n') + 1);
+        session.setHintNote(state, .{ .kind = if (what == .text) .copied_code else .yanked_source, .count = lines });
+    }
+
+    /// Visual mode's selection becomes the primary selection as it changes (DESIGN §9, §17: the
+    /// user's choice, X11's way: middle click pastes what is selected), at most once a frame.
+    /// Its rendered text is built in the clipboard staging; SDL copies it (its internal malloc).
+    fn publishPrimary(session: *Session, state: *const FrameState) void {
+        const view = &session.view;
+        const caret = &state.caret;
+        const anchor = caret.anchor orelse {
+            session.primary_published = null;
+            return;
+        };
+        if (view.laid_width_px == 0 or caret.layout_serial != view.layout_serial) return; // `syncCaret` first.
+        const key: Published = .{ .anchor = anchor, .pos = caret.pos.?, .kind = caret.visual, .layout_serial = view.layout_serial };
+        if (session.primary_published) |published| if (std.meta.eql(published, key)) return;
+        session.primary_published = key;
+        const shown = view.shownConst();
+        const r = caret.range(&shown.doc, &shown.document).?;
+        const bytes = layout_yank.renderedText(&shown.doc, &shown.document, r, session.clipboard[0..limits.clipboard_bytes_max]) catch {
+            log.warn("primary selection: the selection is over the clipboard limit", .{});
+            return;
+        };
+        session.clipboard[bytes.len] = 0;
+        sdl.setPrimarySelection(session.clipboard[0..bytes.len :0]) catch log.warn("primary selection: SDL refused it", .{});
     }
 
     /// Before a frame: offsets made on another layout (a resize or a zoom laid the same document
@@ -900,7 +981,8 @@ const Session = struct {
             session.setHintNote(state, .{ .kind = .too_large, .count = @intCast(bytes.len) });
             return false;
         }
-        @memcpy(session.clipboard[0..bytes.len], bytes);
+        // `y` builds its text in the staging itself.
+        if (bytes.ptr != session.clipboard.ptr) @memcpy(session.clipboard[0..bytes.len], bytes);
         session.clipboard[bytes.len] = 0;
         sdl.setClipboard(session.clipboard[0..bytes.len :0]) catch {
             session.setHintNote(state, .{ .kind = .clipboard_failed });
@@ -1341,6 +1423,7 @@ fn runWindow(
         if (state.search_request) |request| session.resolveSearch(&state, request);
         session.resolveHints(&state);
         session.resolveCaret(&state);
+        session.publishPrimary(&state);
         // Esc in normal mode hid the highlights: the note about them goes too.
         if (!state.search.highlight and state.vim.mode != .search and session.search_note != .none) {
             session.search_note = .none;
@@ -1441,6 +1524,8 @@ fn showTitle(window: sdl.Window, machine: *const vim.machine.Machine, notes: Tit
         std.mem.printSentinel(&title, "{s}{s} — {s}", .{ title_default, note, searched }, 0) catch unreachable
     else if (machine.mode == .hscroll)
         std.mem.printSentinel(&title, "{s}{s} — -- H-SCROLL -- h l 0 $, Esc leaves", .{ title_default, note }, 0) catch unreachable
+    else if (machine.mode == .visual_char or machine.mode == .visual_line) // Vim's mode messages.
+        std.mem.printSentinel(&title, "{s}{s} — -- VISUAL{s} --", .{ title_default, note, if (machine.mode == .visual_line) " LINE" else "" }, 0) catch unreachable
     else
         std.mem.printSentinel(&title, "{s}{s}", .{ title_default, note }, 0) catch unreachable;
     window.setTitle(shown);

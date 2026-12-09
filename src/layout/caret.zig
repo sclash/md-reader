@@ -325,6 +325,24 @@ pub fn cell(document: *const Document, pos: Pos) Cell {
     return .{ .x0_64 = x0_64, .x1_64 = x1_64, .top_64 = l.area_top_64, .bottom_64 = l.area_bottom_64, .line = at.place.line };
 }
 
+/// The byte after `pos`'s cluster: the next cluster's first byte in glyph order, else the text's
+/// end (left to right only, as the motions). A visual selection takes the caret's cluster whole.
+pub fn clusterEnd(document: *const Document, pos: Pos) u32 {
+    const at = placeOf(document, pos);
+    const glyphs = at.f.paragraph.glyphs;
+    const cluster = glyphs[at.place.glyph].cluster;
+    for (glyphs[at.place.glyph + 1 ..]) |glyph| {
+        if (glyph.cluster > cluster) return glyph.cluster;
+    }
+    return @intCast(at.f.bytes.len);
+}
+
+/// The first byte of `pos`'s rendered line (`V` widens a selection to whole lines).
+pub fn lineStart(document: *const Document, pos: Pos) u32 {
+    const at = placeOf(document, pos);
+    return at.f.line(at.place.line).byte_start;
+}
+
 /// `pos`'s line box, from the document's content top (where the view must show it).
 pub fn lineSpan(document: *const Document, pos: Pos) Span {
     const at = placeOf(document, pos);

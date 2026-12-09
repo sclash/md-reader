@@ -231,11 +231,12 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
             // sized on its own), so three spans.
             .footnote_ref => {
                 const parts = [3][]const u8{ "[", doc.str(run.text_start, run.text_len), "]" };
-                for (parts) |part| {
+                for (parts, 0..) |part, part_index| {
                     const part_start = collapse.len;
                     collapse.append(scratch.text, part);
                     if (collapse.len == part_start) continue;
-                    const styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+                    var styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+                    styled.span.generated = part_index != 1; // the brackets: drawn, not copied
                     scratch.spans[span_count] = styled.span;
                     scratch.infos[span_count] = styled.info;
                     span_count += 1;
@@ -417,7 +418,7 @@ fn fontStyle(bold: bool, italic: bool) fonts.Style {
 /// Spans merge only when nothing tells them apart: the same font, size and paint, inside the
 /// same elements, and neither has a box of its own (each code span or emoji is one element).
 fn sameLook(a: lines.Span, a_info: Info, b: lines.Span, b_info: Info) bool {
-    const plain = a.box == null and b.box == null and !a.preserve_spaces and !b.preserve_spaces;
+    const plain = a.box == null and b.box == null and !a.preserve_spaces and !b.preserve_spaces and a.generated == b.generated;
     return plain and std.meta.eql(a.format, b.format) and a.size_64 == b.size_64 and a.tag == b.tag and std.meta.eql(a_info, b_info);
 }
 
