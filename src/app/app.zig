@@ -54,6 +54,8 @@ const windows_mod = @import("windows.zig");
 const routing = @import("routing.zig");
 pub const edit_trace = @import("edit_trace.zig");
 const watcher_mod = @import("watcher.zig");
+const images_mod = @import("images.zig");
+const image_jobs_mod = @import("image_jobs.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
 pub const ipc = @import("ipc.zig");
 pub const incoming = @import("incoming.zig");
@@ -149,6 +151,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         startup.run();
         defer startup.deinit();
         try startup.result;
+        session.gpu = gpu;
         try runHeadless(io, gpu, &session, theme.resolve(options.theme_mode, null), render_png);
     } else {
         try sdl.init();
@@ -194,6 +197,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         worker.join();
         phases.mark("worker wait");
         try startup.result;
+        session.gpu = gpu;
         startup.notePhases(&phases);
         // After the first frame's work: the workers serve reloads, the watcher saves, IPC opens.
         try session.startLive(io, options.instance);
@@ -353,7 +357,6 @@ const Window = struct {
         view.hscroll.focused = null;
     }
 
-
     fn setBufferNote(win: *Window, message: docs.Message) void {
         win.buffer_note = message;
         win.buffer_note_keys = win.state.keys_run;
@@ -382,7 +385,6 @@ const Window = struct {
         }
         win.state.command_error = null;
     }
-
 
     fn setHintNote(win: *Window, note: hints_mod.Note) void {
         win.hint_note = note;
@@ -467,6 +469,20 @@ const Session = struct {
     /// number and no path: `docs.Buffers` sees a free slot, kept off `claim` while it's shown).
     table: *Table,
     list: render.DrawList,
+    /// Decoded images shared by every document (M5 task 1c), and the image textures' owner once
+    /// the GPU exists (before that, headless planning still works).
+    images: images_mod.Store = undefined,
+    gpu: ?Gpu = null,
+    /// Image decode jobs on the workers now; `limits.image_jobs_max` caps them.
+    image_jobs_out: u32 = 0,
+    /// The frame being built: per-image texture slots, the frame's textures and uploads, and
+    /// the image indices its viewport shows. Reused every frame; no allocation.
+    frame_slots: [limits.document_images_max]?u16 = @splat(null),
+    frame_textures: [limits.document_images_max]*platform.gpu.Texture = undefined,
+    frame_uploads: [limits.document_images_max]platform.gpu.ImageUpload = undefined,
+    visible_images: [limits.document_images_max]u32 = undefined,
+    /// `buildFrame` created a texture: draw once more so the next layout drops the placeholder.
+    frame_images_changed: bool = false,
     scheduler: Scheduler = .{},
     /// Started by `startLive` in window mode; headless renders parse once, at startup.
     workers: Workers = undefined,
@@ -512,6 +528,7 @@ const Session = struct {
             return error.DocumentOpen;
         };
         const gpa = counting.allocator();
+        session.images = images_mod.Store.init();
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
@@ -547,6 +564,9 @@ const Session = struct {
                 error.ArenaCapacity, error.ArenaReserveFailed, error.DocumentTooComplex, error.OutOfMemory => error.OutOfMemory,
             };
         };
+        // The first version's image table (M5 task 1c): workers aren't running yet, so plan only
+        // resolves sources and reuses cached bitmaps; `startLive` submits the misses.
+        if (path) |given| _ = session.images.plan(first.shown(), null, given);
         session.list = try render.DrawList.init(gpa);
         errdefer session.list.deinit(gpa);
         // Startup allocation: every window's parts (≈ 131 KiB a slot, the search matches' arena
@@ -577,6 +597,7 @@ const Session = struct {
         session.list.deinit(gpa);
         for (&session.table.docs) |*doc| doc.deinit();
         gpa.destroy(session.table);
+        session.images.deinit();
         session.text.deinit();
         session.* = undefined;
     }
@@ -609,6 +630,7 @@ const Session = struct {
         defer parse_arena.deinit();
         const empty = session.content(0);
         empty.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
+        _ = session.images.plan(empty.back(), null, "");
         _ = empty.showNext(&session.text, 0) catch return error.DocumentLayout;
     }
 
@@ -629,6 +651,8 @@ const Session = struct {
         };
         session.workers_running = true;
         log.debug("{d} workers", .{session.workers.count});
+        // The startup document's images: planned in `init`, decoded now that workers exist.
+        session.fillImageJobs();
         if (instance) |serving| {
             if (session.server.start(io, serving, waker)) {
                 session.server_running = true;
@@ -685,6 +709,7 @@ const Session = struct {
         }
         if (session.watcher_running) session.watcher.drain(session);
         session.drainResults();
+        session.drainImageResults();
         // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn again
         // (ones that came back undone or found the page full are met again by it); a complete
         // frame doesn't change when prefetched glyphs arrive.
@@ -850,7 +875,13 @@ const Session = struct {
             for (shown.state.tabs.parkedConst()) |parked| for (parked) |tab| pinned.set(tab.doc);
             if (shown.pending_show) |pending| pinned.set(pending);
         }
-        for (0..limits.docs_max) |id| if (session.scheduler.inFlight(@intCast(id))) pinned.set(id);
+        for (0..limits.docs_max) |id| {
+            const doc_id: DocId = @intCast(id);
+            if (session.scheduler.inFlight(doc_id)) pinned.set(doc_id);
+            // Image jobs read their generation's IR: neither generation may be reset under them.
+            const doc_view = &session.slot(doc_id).content;
+            if (doc_view.shownConst().image_jobs + doc_view.back().image_jobs > 0) pinned.set(doc_id);
+        }
         const buffers = &session.table.buffers;
         // A free slot may still hold the daemon's empty document, shown: pinned too.
         const claimed = buffers.claim(path, pinned) orelse {
@@ -927,7 +958,6 @@ const Session = struct {
         place.hscroll.focused = null;
         session.slot(view.doc).place = place;
     }
-
 
     /// The window's view shows something else now (`leaveView` ran): the search's current match
     /// and the published selection were the old one's.
@@ -1299,7 +1329,6 @@ const Session = struct {
         return .{ .gone = shown.gone, .layout_failed = shown.content.layout_error != null, .search = win.search_note, .hint = win.hint_note, .buffer = win.buffer_note };
     }
 
-
     /// The watcher's verdict on one event for one document (`Watcher.drain`).
     pub fn onAction(session: *Session, id: watcher_mod.DocId, action: watcher_mod.Action) void {
         // Unwatched when its slot was released, but the watcher's ring may still hold its events.
@@ -1619,7 +1648,6 @@ const Session = struct {
             win.leaveCaretMode(.caret_lost);
         }
     }
-
 
     /// Runs caret mode's queued commands against the layout on screen (`caret.zig`): places,
     /// moves and leaves the caret, and scrolls (down and sideways) to keep it in view.
@@ -2061,15 +2089,131 @@ const Session = struct {
         assert(session.workers_running);
         if (!session.table.buffers.isUsed(id)) return; // The daemon's empty document has no file.
         const target = session.slot(id);
+        // A parse job empties the back generation before reading it. Its image jobs may still be
+        // reading that generation's IR (the old front after a swap): wait for their results. The
+        // scheduler's pending flag isn't enough, because no job is in flight in that case.
+        if (!session.scheduler.inFlight(id) and target.content.back().image_jobs > 0) {
+            target.reload_blocked = true;
+            log.debug("{s}: a reload waits for {d} image job(s) of the retired version", .{ session.docPath(id), target.content.back().image_jobs });
+            return;
+        }
         if (target.pending_stamp == null) target.pending_stamp = .{ .origin = .file, .received_ns = core.trace.nowNs(session.io) };
         const epoch = session.scheduler.request(id) orelse return;
         session.launch(id, epoch);
+    }
+
+    /// Submits image decode jobs for the shown versions' plans while the fixed job slots last.
+    /// Called after a plan, after results, and once the workers start. The plans' cursors make a
+    /// second call cheap; `limits.image_jobs_max` is the hard cap.
+    fn fillImageJobs(session: *Session) void {
+        if (!session.workers_running) return;
+        while (session.image_jobs_out < limits.image_jobs_max) {
+            var submitted = false;
+            var id: u32 = 0;
+            while (id < limits.docs_max) : (id += 1) {
+                const doc_id: DocId = @intCast(id);
+                const generation = session.content(doc_id).shown();
+                if (!generation.filled) continue;
+                const job = session.images.nextJob(generation) orelse continue;
+                var with_doc = job;
+                with_doc.doc = doc_id;
+                session.workers.submitImage(with_doc);
+                session.image_jobs_out += 1;
+                submitted = true;
+                break;
+            }
+            if (!submitted) break;
+        }
+    }
+
+    /// Takes every finished image job: caches its bitmap, updates the version's table when the
+    /// plan is still current, and redraws the windows that show it. A reload that waited for a
+    /// retired version's jobs starts when its last one comes back.
+    fn drainImageResults(session: *Session) void {
+        if (!session.workers_running) return;
+        while (session.workers.popImageResult()) |result| {
+            assert(session.image_jobs_out > 0);
+            session.image_jobs_out -= 1;
+            if (result.outcome == .out_of_memory) log.warn("out of memory decoding an image of {s}: the placeholder stays", .{session.docPath(result.doc)});
+            const changed = session.images.apply(result);
+            const id = result.doc;
+            if (!session.table.buffers.isUsed(id)) continue; // The daemon's unnamed empty slot.
+            if (changed) {
+                var open = session.slots.iterator();
+                while (open.next()) |lane| {
+                    const win = &session.windows[lane];
+                    if (win.state.view.doc == id) win.wake.redraw = true;
+                }
+            }
+            const target = session.slot(id);
+            if (target.content.back().image_jobs == 0) {
+                if (target.deferred_epoch) |epoch| {
+                    target.deferred_epoch = null;
+                    target.reload_blocked = false;
+                    session.launch(id, epoch);
+                } else if (target.reload_blocked) {
+                    target.reload_blocked = false;
+                    session.requestReload(id);
+                }
+            }
+        }
+        session.fillImageJobs();
+    }
+
+    /// Collects the image indices whose fragments meet the viewport and maps them to textures
+    /// (M5 task 1c). Fills the shared per-frame arrays; no allocation. A newly created texture
+    /// returns `viewport.image_uploads`, which the frame's copy pass fills before it draws.
+    fn prepareFrameImages(session: *Session, id: DocId, lane: document_view.Lane, viewport: document_view.Viewport, out: *document_view.Viewport) void {
+        const gpu = session.gpu orelse return;
+        const view = session.content(id);
+        view.selectLane(lane);
+        const generation = view.shown();
+        const count = generation.image_plan.count;
+        if (count == 0) return;
+        for (session.frame_slots[0..count]) |*slot_ptr| slot_ptr.* = null;
+        const document = &generation.document;
+        const origin_y_64 = @as(i32, @intCast(viewport.top_px)) * 64 + view.page.padding_64 - viewport.scroll_64;
+        const bottom_64 = @as(i32, @intCast(viewport.top_px + viewport.size.height_px)) * 64;
+        const margin_64: i32 = 64 * 64;
+        var visible_count: u32 = 0;
+        var index = document.firstBelow(-origin_y_64 - margin_64);
+        while (index < document.laid_count) : (index += 1) {
+            const laid = document.laid[index];
+            const top_64 = origin_y_64 + laid.top_64;
+            if (top_64 >= bottom_64 + margin_64) break;
+            for (document.fragments[laid.from.fragments..laid.to.fragments]) |fragment| {
+                if (fragment.kind != .image or fragment.image >= count) continue;
+                const y_64 = top_64 + fragment.y_64;
+                if (y_64 + fragment.height_64 <= 0 or y_64 >= bottom_64) continue;
+                var seen = false;
+                for (session.visible_images[0..visible_count]) |previous| if (previous == fragment.image) {
+                    seen = true;
+                    break;
+                };
+                if (seen) continue;
+                assert(visible_count < limits.document_images_max);
+                session.visible_images[visible_count] = fragment.image;
+                visible_count += 1;
+            }
+        }
+        var frame: images_mod.FrameTextures = .{
+            .slots = session.frame_slots[0..count],
+            .textures = &session.frame_textures,
+            .uploads = &session.frame_uploads,
+        };
+        if (session.images.prepare(generation, gpu.imageTextures(), session.visible_images[0..visible_count], frame.slots, &frame)) {
+            session.frame_images_changed = true;
+        }
+        out.images = .{ .slots = frame.slots };
+        out.image_textures = frame.textures[0..frame.texture_count];
+        out.image_uploads = frame.uploads[0..frame.upload_count];
     }
 
     fn launch(session: *Session, id: DocId, epoch: u32) void {
         assert(session.scheduler.inFlight(id));
         const target = session.slot(id);
         target.launched_epoch = epoch;
+        target.reload_blocked = false;
         // The path can't change under the job: a slot with a job in flight is never claimed.
         const path = session.table.buffers.path(id);
         // A newer buffer wins over the disk (and folds a disk event pending with it: the buffer
@@ -2078,9 +2222,7 @@ const Session = struct {
         const source: workers_mod.Source = if (target.buffer) |buffer| if (target.buffer_dirty)
             .{ .buffer = .{ .incoming = session.server.buffers(), .slot = buffer.slot, .serial = buffer.serial } }
         else
-            .{ .file = .{ .path = path, .unchanged_hash = buffer.hash } }
-        else
-            .{ .file = .{ .path = path } };
+            .{ .file = .{ .path = path, .unchanged_hash = buffer.hash } } else .{ .file = .{ .path = path } };
         target.buffer_dirty = false;
         target.job_buffer = if (source == .buffer) target.buffer else null;
         // A follow-up nothing asked for since (a CLOSE lost to a full ring) is stamped now.
@@ -2140,6 +2282,11 @@ const Session = struct {
                 for (follows.scrolls[0..follows.len], follows.lanes[0..follows.len], scrolls[0..follows.len]) |from, from_lane, *to| {
                     to.* = .{ .lane = from_lane, .scroll_64 = if (first) 0 else from.* };
                 }
+                // The new version's image table before its layout: a cached bitmap reserves its
+                // box at once; a miss stays a measured placeholder until its job comes back.
+                // The shown version's plan keeps unchanged images drawable and its generation
+                // number, so the layout memo still reuses blocks around a text edit.
+                _ = session.images.plan(view.back(), view.shown(), session.docPath(id));
                 if (view.showNextAll(&session.text, scrolls[0..follows.len])) |_| {
                     for (follows.scrolls[0..follows.len], follows.hscrolls[0..follows.len], scrolls[0..follows.len]) |scroll_64, hscroll, scroll| {
                         scroll_64.* = scroll.scroll_64;
@@ -2161,12 +2308,20 @@ const Session = struct {
                 } else |err| {
                     log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(id), err });
                 }
+                session.fillImageJobs();
             }
             if (target.gone and fileIsBack(.{ .from_file = target.job_buffer == null, .read = result.err == null, .epoch = result.epoch, .gone_epoch = target.gone_epoch })) {
                 log.info("{s} is back", .{session.docPath(id)});
                 target.gone = false;
             }
-            if (completion.launch) |epoch| session.launch(id, epoch);
+            if (completion.launch) |epoch| {
+                // The follow-up targets the generation this swap retired. Its image jobs may still
+                // be reading that IR; hold the reserved epoch until they finish.
+                if (target.content.back().image_jobs > 0) {
+                    target.deferred_epoch = epoch;
+                    target.reload_blocked = true;
+                } else session.launch(id, epoch);
+            }
             var open = session.slots.iterator();
             while (open.next()) |index| {
                 const win = &session.windows[index];
@@ -2313,7 +2468,7 @@ const Session = struct {
             return null;
         };
         if (swapchain.format != display.format) {
-            log.err("the new window's swapchain format {d} isn't the shared pipeline's {d}", .{ @intFromEnum(swapchain.format), @intFromEnum(display.format) });
+            log.err("the new window's swapchain format {d} isn't the shared pipeline's {d}", .{ @backingInt(swapchain.format), @backingInt(display.format) });
             display.gpu.releaseWindow(swapchain);
             window.destroy();
             return null;
@@ -2565,7 +2720,9 @@ const Session = struct {
         // unless the page is full of this screen's glyphs (more frames wouldn't add any). Glyphs
         // left to the workers redraw on their wake instead (M3 task 7b).
         win.catching_up = win.shortfall.glyphs_deferred > 0 and win.shortfall.glyphs_skipped == 0;
-        state.dirty = win.catching_up;
+        // A texture created this frame makes the layout stale: draw again so it drops the
+        // placeholder (the image is already drawn over it this frame).
+        state.dirty = win.catching_up or session.frame_images_changed;
         session.prefetchAround(win, viewport);
         session.notePresented(win);
         session.finishStamp(shown, &present, options.trace);
@@ -2585,10 +2742,14 @@ const Session = struct {
         view.selectLane(lane);
         const footprint: document_view.Footprint = .of(&session.text, view);
         var shortfall: document_view.Shortfall = .{};
-        const frame = view.buildFrame(&session.text, &session.list, viewport, &shortfall);
+        session.frame_images_changed = false;
+        var prepared = viewport;
+        session.prepareFrameImages(id, lane, viewport, &prepared);
+        const frame = view.buildFrame(&session.text, &session.list, prepared, &shortfall);
         session.sendMisses(&shortfall);
         assert(session.counting.count == allocations);
         assert(std.meta.eql(document_view.Footprint.of(&session.text, view), footprint));
+        session.fillImageJobs(); // `prepare` may have queued a bitmap whose caches were evicted.
         if (shortfall.glyphs_skipped > 0) log.warn("the glyph atlas is full: {d} glyphs of this frame are not drawn", .{shortfall.glyphs_skipped});
         if (shortfall.instances_full) log.warn("the draw list is full ({d} quads): the rest of this frame is not drawn", .{limits.draw_instances_max});
         if (shortfall.segments_full) log.warn("the draw list has no clip segment left ({d}, one per code block or table in view): the rest of this frame is not drawn", .{limits.draw_segments_max});
@@ -2774,12 +2935,9 @@ fn runWindow(
     defer session.closeEveryWindow(display);
     log.debug("vulkan drivers {f}, video {s}, gpu {s}, present {t}, {d}x{d} px, scale {d}, {t}", .{
         NarrowingFormat{ .narrowing = narrowing }, sdl.videoDriver(),
-        gpu.driverName(),
-        swapchain.present_mode,
-        first.state.size.width_px,
-        first.state.size.height_px,
-        first.state.scale,
-        first.state.scheme,
+        gpu.driverName(),                          swapchain.present_mode,
+        first.state.size.width_px,                 first.state.size.height_px,
+        first.state.scale,                         first.state.scheme,
     });
     while (true) {
         var open = session.slots.iterator();
@@ -2924,6 +3082,9 @@ fn showTitle(window: sdl.Window, path: []const u8) void {
 fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, render_png: RenderPng) Error!void {
     const width_px = render_png.widthPhysicalPx();
     assert(width_px > 0 and width_px <= limits.render_png_width_px_max); // checkRenderSize
+    // Headless has no worker threads: decode the document's images here, before the layout whose
+    // reserved boxes they size (M5 task 1c).
+    session.images.decodeSync(io, session.content(0).shown());
     const height_px = try session.layout(0, 0, width_px, render_png.scale);
     if (height_px > limits.render_png_height_px_max) {
         log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
@@ -3069,4 +3230,6 @@ test {
     _ = watcher_mod;
     _ = document_view;
     _ = docs;
+    _ = images_mod;
+    _ = image_jobs_mod;
 }

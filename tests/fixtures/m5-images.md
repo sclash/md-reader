@@ -6,6 +6,6 @@ A block image with a long alt text: ![A screenshot of the settings page, before 
 
 A missing image: ![Missing badge](missing.png)
 
-A data URL: ![Dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lG+0WQAAAABJRU5ErkJggg==)
+A data URL: ![Dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAYAAADED76LAAAAE0lEQVR42mP4z/D/Pz7MMDIUAACD5r9Bs5aRCgAAAABJRU5ErkJggg==)
 
 A linked image: [![Build](badges/build.svg)](https://example.com/build)

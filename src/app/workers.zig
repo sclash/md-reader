@@ -28,6 +28,8 @@ const incoming_mod = @import("incoming.zig");
 const edit_trace = @import("edit_trace.zig");
 const text = @import("text");
 const glyph_jobs = text.glyph_jobs;
+const image = @import("image");
+const image_jobs = @import("image_jobs.zig");
 
 const Generation = document_view.Generation;
 const assert = std.debug.assert;
@@ -89,6 +91,10 @@ pub const Workers = struct {
     waker: platform.sdl.Waker,
     jobs: core.ring.MpmcRing(Job, limits.job_ring_capacity),
     results: core.ring.MpscRing(Result, limits.result_ring_capacity),
+    /// Image decodes (M5 task 1c): lower priority than parses, one job per image. The app keeps
+    /// at most `limits.image_jobs_max` on the ring, so a push never fails.
+    image_jobs: core.ring.MpmcRing(image_jobs.Job, limits.image_jobs_max),
+    image_done: core.ring.MpscRing(image_jobs.Result, limits.image_jobs_max),
     /// Futex word: bumped on every submit (and on stop). An idle worker sleeps while it is
     /// unchanged since before its last look at the job ring, so no wake can be lost.
     posted: std.atomic.Value(u32) align(std.atomic.cache_line),
@@ -121,6 +127,8 @@ pub const Workers = struct {
             .waker = waker,
             .jobs = undefined,
             .results = undefined,
+            .image_jobs = undefined,
+            .image_done = undefined,
             .posted = .init(0),
             .stopping = .init(false),
             .parse_arenas = undefined,
@@ -141,6 +149,8 @@ pub const Workers = struct {
         for (&workers.free, 0..) |*free, index| free.* = @intCast(index);
         workers.jobs.init();
         workers.results.init();
+        workers.image_jobs.init();
+        workers.image_done.init();
         workers.raster_jobs.init();
         workers.prefetch_jobs.init();
         workers.raster_done.init();
@@ -173,6 +183,12 @@ pub const Workers = struct {
             arena.deinit();
             rasterizer.deinit();
         }
+        // Image bitmaps the UI never popped (shutdown): free them with the allocator the worker
+        // decoded them with.
+        while (workers.image_done.pop()) |result| {
+            var outcome = result.outcome;
+            image.jobs.deinitOutcome(&outcome, std.heap.smp_allocator);
+        }
         workers.count = 0;
         workers.batch_arena.deinit();
     }
@@ -190,6 +206,21 @@ pub const Workers = struct {
     /// UI thread: the next finished job, or null.
     pub fn popResult(workers: *Workers) ?Result {
         return workers.results.pop();
+    }
+
+    /// UI thread: one image decode. The app keeps `limits.image_jobs_max` in flight, so the ring
+    /// has room.
+    pub fn submitImage(workers: *Workers, job: image_jobs.Job) void {
+        assert(workers.count > 0);
+        const pushed = workers.image_jobs.push(job);
+        assert(pushed);
+        _ = workers.posted.fetchAdd(1, .release);
+        workers.io.futexWake(u32, &workers.posted.raw, 1);
+    }
+
+    /// UI thread: the next finished image decode, or null.
+    pub fn popImageResult(workers: *Workers) ?image_jobs.Result {
+        return workers.image_done.pop();
     }
 
     pub const Sender = enum {
@@ -258,7 +289,11 @@ pub const Workers = struct {
             while (true) {
                 if (workers.jobs.pop()) |job| {
                     workers.run(job, parse_arena);
-                } else if (workers.raster_jobs.pop() orelse workers.prefetch_jobs.pop()) |batch| {
+                } else if (workers.raster_jobs.pop()) |batch| {
+                    workers.rasterBatch(index, batch, parse_arena);
+                } else if (workers.image_jobs.pop()) |job| {
+                    workers.runImage(job, parse_arena);
+                } else if (workers.prefetch_jobs.pop()) |batch| {
                     workers.rasterBatch(index, batch, parse_arena);
                 } else break;
             }
@@ -276,6 +311,24 @@ pub const Workers = struct {
             workers.rasterizers[index].rasterize(batch, @intCast(i));
         }
         const pushed = workers.raster_done.push(batch_index); // The ring holds the whole pool.
+        assert(pushed);
+        workers.waker.wake();
+    }
+
+    /// One image decode (M5 task 1c): a parse that arrived first never waits behind it. The
+    /// decoded bitmap travels on the result ring; the UI puts it in the decoded-image LRU.
+    fn runImage(workers: *Workers, job: image_jobs.Job, parse_arena: *core.BoundedArena) void {
+        while (workers.jobs.pop()) |parse_job| workers.run(parse_job, parse_arena);
+        const outcome = image.jobs.run(workers.io, std.heap.smp_allocator, job.source);
+        const result: image_jobs.Result = .{
+            .doc = job.doc,
+            .index = job.index,
+            .plan = job.plan,
+            .key = job.key,
+            .target = job.target,
+            .outcome = outcome,
+        };
+        const pushed = workers.image_done.push(result); // ≤ `limits.image_jobs_max`: room.
         assert(pushed);
         workers.waker.wake();
     }

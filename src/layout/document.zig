@@ -104,14 +104,14 @@ pub const Shape = enum(u8) {
     icon_stop,
 
     pub fn icon(of: text.octicons.Icon) Shape {
-        return @enumFromInt(@intFromEnum(Shape.icon_info) + @intFromEnum(of));
+        return @fromBackingInt(@intCast(@backingInt(Shape.icon_info) + @backingInt(of)));
     }
 
     /// The octicon this shape draws, if it is one.
     pub fn octicon(shape: Shape) ?text.octicons.Icon {
-        const index = @intFromEnum(shape);
-        if (index < @intFromEnum(Shape.icon_info)) return null;
-        return @enumFromInt(index - @intFromEnum(Shape.icon_info));
+        const index = @backingInt(shape);
+        if (index < @backingInt(Shape.icon_info)) return null;
+        return @fromBackingInt(@intCast(index - @backingInt(Shape.icon_info)));
     }
 };
 
@@ -599,6 +599,9 @@ pub const Document = struct {
             if (rect.clip != Text.no_clip) rect.clip +%= clip_shift;
         }
         rebaseKeys(fragments_copied, top_mark.links -% old.links_base, top_mark.runs -% old.runs_base, top_mark.images -% old.images_base);
+        for (fragments_copied) |*fragment| {
+            if (fragment.clip != Text.no_clip) fragment.clip +%= clip_shift;
+        }
         for (texts) |*t| {
             t.glyph_start +%= start.glyphs -% old.from.glyphs;
             t.glyph_end +%= start.glyphs -% old.from.glyphs;
@@ -624,6 +627,7 @@ pub const Document = struct {
         const footnote_bit = inline_.Info.footnote_key_bit;
         const image_bit = inline_.Info.image_key_bit;
         for (copied) |*fragment| {
+            if (fragment.image != ir.none) fragment.image +%= image_shift;
             if (fragment.key == ir.none or fragment.key & inline_.Info.backlink_key_bit != 0) continue;
             if (fragment.key & image_bit != 0) {
                 fragment.key = image_bit | ((fragment.key & ~image_bit) +% image_shift);
@@ -930,6 +934,7 @@ const Context = struct {
             for (paragraph.runs[line.run_start..line.run_end]) |run| {
                 const info = assembled.infos[run.span];
                 const img = info.image orelse continue;
+                if (img.drawable) continue; // The image itself covers the box.
                 const box = img.box orelse continue;
                 const ir_run = ctx.doc.images.items(.run)[img.index];
                 const built = inline_.buildImageLabel(ctx.doc, ctx.doc.runs.get(ir_run), img.index, img.status, document.label_text, ctx.units) orelse continue;
@@ -1002,7 +1007,7 @@ const Context = struct {
         const document = ctx.document;
         const counts = &document.counts;
         const u = ctx.units;
-        const kind: ir.AlertKind = @enumFromInt(ctx.doc.blocks.items(.attr)[alert]);
+        const kind: ir.AlertKind = @fromBackingInt(@intCast(ctx.doc.blocks.items(.attr)[alert]));
         const paint = alertTitlePaint(kind);
         const font_css_px: f32 = metrics.body.size_px;
         // The strut's metrics are the regular instance's: a variable font's instances share them.
@@ -1013,7 +1018,7 @@ const Context = struct {
             .end = @intCast(label.len),
             .format = .{ .family = .body, .style = .medium },
             .size_64 = u.glyphSize(font_css_px),
-            .tag = @intFromEnum(paint),
+            .tag = @backingInt(paint),
         }};
         const laid_out = lines.layout(ctx.pipeline, &document.lines_scratch, label, &spans, unbounded_width_64, strut, ctx.positioning) catch |err| switch (err) {
             error.ParagraphTooTall => return error.DocumentTooTall,
@@ -1185,7 +1190,11 @@ const Context = struct {
         const clip_index = counts.clips;
         document.clips[clip_index] = .{ .x_64 = x_64, .y_64 = y, .width_64 = sized.box_64, .height_64 = height_64, .scroll_width_64 = @max(sized.box_64, grid_width_64 + 2 * half_64) };
         counts.clips += 1;
-        for (document.texts[mark.texts..counts.texts]) |*t| t.clip = clip_index;
+        for (document.texts[mark.texts..counts.texts]) |*t| {
+            t.clip = clip_index;
+            // An image in a cell is clipped with the text it is inline in (M5 task 1c).
+            for (document.fragments[t.fragment_start..t.fragment_end]) |*fragment| fragment.clip = clip_index;
+        }
         for (document.rects[mark.rects..counts.rects]) |*rect| rect.clip = clip_index;
         return height_64;
     }
@@ -1291,7 +1300,7 @@ const Context = struct {
             .end = @intCast(label.len),
             .format = .{ .family = .body, .style = .regular },
             .size_64 = ctx.units.glyphSize(inherited.font_css_px),
-            .tag = @intFromEnum(inherited.paint),
+            .tag = @backingInt(inherited.paint),
             .preserve_spaces = true,
         }};
         const laid_out = lines.layout(ctx.pipeline, &ctx.document.lines_scratch, label, &spans, unbounded_width_64, strut, ctx.positioning) catch |err| switch (err) {
@@ -1421,6 +1430,7 @@ const Context = struct {
         for (document.texts[text_start..counts.texts]) |*t| {
             assert(t.clip == Text.no_clip);
             t.clip = counts.clips;
+            for (document.fragments[t.fragment_start..t.fragment_end]) |*fragment| fragment.clip = counts.clips;
             for (document.lines[t.line_start..t.line_end]) |line| {
                 const right_64 = t.x_64 - box.x_64 + line.x_64 + line.width_64 + s.padding_right_64;
                 clip.scroll_width_64 = @max(clip.scroll_width_64, right_64);
@@ -1514,7 +1524,7 @@ const Context = struct {
                 .padding_left_64 = u.length(metrics.alert.padding_x_px),
                 .padding_right_64 = u.length(metrics.alert.padding_x_px),
                 .border_left_64 = u.border(metrics.alert.border_left_em * font),
-                .border_paint = alertPaint(@enumFromInt(block.attr)),
+                .border_paint = alertPaint(@fromBackingInt(@intCast(block.attr))),
                 .zero_child_edges = true,
                 .inherited = inherited,
             },

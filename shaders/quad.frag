@@ -7,6 +7,7 @@ const uint kind_mask_glyph = 1u;
 const uint kind_color_glyph = 2u;
 const uint kind_gradient = 3u;
 const uint kind_shadow = 4u;
+const uint kind_image = 5u;
 
 layout(location = 0) in vec2 in_local_px;
 layout(location = 1) in vec2 in_texel;
@@ -19,6 +20,7 @@ layout(location = 6) flat in uint in_corners;
 // SDL_GPU's SPIR-V convention: fragment samplers live in set 2.
 layout(set = 2, binding = 0) uniform sampler2D mask_atlas;   // R8 coverage
 layout(set = 2, binding = 1) uniform sampler2D color_atlas;  // premultiplied, sRGB-encoded RGBA8
+layout(set = 2, binding = 2) uniform sampler2D image_texture; // straight alpha, sRGB-encoded RGBA8
 
 layout(location = 0) out vec4 out_color;
 
@@ -90,6 +92,10 @@ void main() {
         out_color = gradient();
     } else if (kind == kind_shadow) {
         out_color = shadow();
+    } else if (kind == kind_image) {
+        // The decoded bitmap stores straight alpha; the blend wants premultiplied encoded values.
+        vec4 texel = texture(image_texture, in_texel);
+        out_color = vec4(texel.rgb * texel.a, texel.a);
     } else {
         out_color = rect();
     }

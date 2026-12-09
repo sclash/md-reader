@@ -6,6 +6,8 @@ const std = @import("std");
 
 pub const decode = @import("decode.zig");
 pub const cache = @import("cache.zig");
+pub const source = @import("source.zig");
+pub const jobs = @import("jobs.zig");
 
 test {
     std.testing.refAllDecls(@This());

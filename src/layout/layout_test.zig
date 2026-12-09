@@ -324,6 +324,89 @@ test "images: a reserved box, a label, a broken border and hint targets (M5 task
     try testing.expectEqual(layout.images.Status.missing, missing_target.?.image_status);
 }
 
+test "images: a drawable entry leaves no placeholder and no label (M5 task 1c)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("![logo](assets/logo.png)\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const entries = [_]layout.images.Entry{
+        .{ .status = .ready, .intrinsic = .{ .width_css_px = 120, .height_css_px = 60 }, .drawable = true },
+    };
+    document.images = .{ .entries = &entries, .generation = 1 };
+    try document.layout(&parsed.doc, f.pipeline(), 100_000 * 64, 1);
+    // The fragment still carries the image index for the renderer's texture slot.
+    var image_fragments: u32 = 0;
+    for (document.fragments[0..document.counts.fragments]) |fragment| {
+        if (fragment.kind != .image) continue;
+        image_fragments += 1;
+        try testing.expectEqual(@as(u32, 0), fragment.image);
+    }
+    try testing.expectEqual(@as(u32, 1), image_fragments);
+    // The texture covers the box: no grey placeholder, no centred alt/source label.
+    for (document.rects[0..document.counts.rects]) |rect| try testing.expect(rect.fill != .bg_muted);
+    for (0..document.counts.texts) |index| try testing.expect(!document.texts[index].marker);
+}
+
+test "images: a new image generation stops memo reuse (M5 task 1c)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("![logo](assets/logo.png)\n\nrest\n");
+    defer parsed.deinit();
+    const old_entries = [_]layout.images.Entry{
+        .{ .status = .ready, .intrinsic = .{ .width_css_px = 120, .height_css_px = 60 } },
+    };
+    var previous: layout.Document = try .init(&parsed.doc);
+    defer previous.deinit();
+    previous.images = .{ .entries = &old_entries, .generation = 1 };
+    try previous.layout(&parsed.doc, f.pipeline(), 100_000 * 64, 1);
+    const new_entries = [_]layout.images.Entry{
+        .{ .status = .ready, .intrinsic = .{ .width_css_px = 60, .height_css_px = 30 } },
+    };
+    var fresh: layout.Document = try .init(&parsed.doc);
+    defer fresh.deinit();
+    fresh.images = .{ .entries = &new_entries, .generation = 2 };
+    try fresh.layout(&parsed.doc, f.pipeline(), 100_000 * 64, 1);
+    var reused: layout.Document = try .init(&parsed.doc);
+    defer reused.deinit();
+    reused.images = .{ .entries = &new_entries, .generation = 2 };
+    try reused.layoutReusing(&parsed.doc, f.pipeline(), 100_000 * 64, 1, &previous);
+    try testing.expectEqual(@as(u32, 0), reused.memo_hits); // The image box changed: nothing reused.
+    try expectSameLayout(&fresh, &reused);
+    const fragment = for (fresh.fragments[0..fresh.counts.fragments]) |candidate| {
+        if (candidate.kind == .image) break candidate;
+    } else unreachable;
+    try testing.expectEqual(@as(i32, 60 * 64), fragment.width_64);
+    try testing.expectEqual(@as(i32, 30 * 64), fragment.height_64);
+}
+
+test "images: an image in a table cell carries the table's scroll clip (M5 task 1c)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("| a |\n|---|\n| ![x](x.png) |\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const entries = [_]layout.images.Entry{
+        .{ .status = .ready, .intrinsic = .{ .width_css_px = 20, .height_css_px = 20 } },
+    };
+    document.images = .{ .entries = &entries, .generation = 1 };
+    try document.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+    const fragment = for (document.fragments[0..document.counts.fragments]) |candidate| {
+        if (candidate.kind == .image) break candidate;
+    } else unreachable;
+    try testing.expect(fragment.clip != layout.document.Text.no_clip);
+    const clip = document.clips[fragment.clip];
+    try testing.expect(clip.width_64 > 0 and clip.height_64 > 0);
+}
+
 test "images: memo reuse rebases an image's table index (a new image above)" {
     var f: Fixture = undefined;
     try f.init();
@@ -354,7 +437,10 @@ test "images: memo reuse rebases an image's table index (a new image above)" {
     // The reused logo block's fragment now names image 1, not the index it had when laid out.
     var renamed = false;
     for (reused.fragments[0..reused.counts.fragments]) |fragment| {
-        if (fragment.kind == .image and fragment.key == (layout.inline_text.Info.image_key_bit | 1)) renamed = true;
+        if (fragment.kind == .image and fragment.key == (layout.inline_text.Info.image_key_bit | 1)) {
+            renamed = true;
+            try testing.expectEqual(@as(u32, 1), fragment.image); // The renderer's table index moved too.
+        }
     }
     try testing.expect(renamed);
 }

@@ -251,6 +251,12 @@ pub const Doc = struct {
     shown_stamp: ?edit_trace.Stamp = null,
     /// Where the window's view stood when it left this document (none while it shows it).
     place: Place = .{},
+    /// A reload arrived while the back generation's image jobs still read its IR: launch it when
+    /// they finish (`app/images.zig`, M5 task 1c). M3's scheduler has no such wait.
+    reload_blocked: bool = false,
+    /// The scheduler already reserved this follow-up epoch while the previous result was being
+    /// shown; it waits for the retired generation's image jobs before clearing it.
+    deferred_epoch: ?u32 = null,
 
     /// Reserves the document's generations, in place; nothing is loaded.
     pub fn init(doc: *Doc) document_view.DocumentView.InitError!void {

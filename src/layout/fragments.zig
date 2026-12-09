@@ -36,10 +36,16 @@ pub const Fragment = struct {
     /// `sup`, `a`: the link key its spans share (`inline_.Info.link`: an IR link, a footnote
     /// reference or a back-link): what a hint on it activates (M4 task 3). Else `ir.none`.
     key: u32 = ir.none,
+    /// An image's index in `ir.Doc.images` (its size-table index), else `ir.none`. The renderer
+    /// maps it to a texture slot (M5 task 1c).
+    image: u32 = ir.none,
     x_64: i32,
     y_64: i32,
     width_64: i32,
     height_64: i32,
+    /// The scroll container clipping this box (`Document.clips`), or `ir.none` (an image inside a
+    /// table). Set by the table/code clipping passes in `document.zig`.
+    clip: u32 = ir.none,
 };
 
 /// The paragraph's text style, as the decorating boxes and backgrounds need it.
@@ -105,7 +111,7 @@ pub fn emit(ctx: Context, paragraph: lines.Paragraph, x_64: i32, y_64: i32, out:
 
 fn before(_: void, a: Fragment, b: Fragment) bool {
     if (a.element != b.element) return a.element < b.element;
-    if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+    if (a.kind != b.kind) return @backingInt(a.kind) < @backingInt(b.kind);
     if (a.y_64 != b.y_64) return a.y_64 < b.y_64;
     return a.x_64 < b.x_64;
 }
@@ -148,7 +154,7 @@ const ElementStarts = struct {
 
 /// The span where the element of `kind` around span `index` starts.
 fn elementStart(ctx: Context, kind: Kind, index: u32, starts: *ElementStarts) u32 {
-    const k = @intFromEnum(kind);
+    const k = @backingInt(kind);
     const known = starts.span[k];
     var start = index;
     const result = switch (kind) {
@@ -282,12 +288,15 @@ fn image(ctx: Context, img: inline_.Info.Image, first: lines.Run, last: lines.Ru
         .kind = .image,
         .element = first.span,
         .key = if (link != ir.none) link else inline_.Info.image_key_bit | img.index,
+        .image = img.index,
         .x_64 = left_64,
         .y_64 = top_64,
         .width_64 = width_64,
         .height_64 = height_64,
     };
     out.fragment_count.* += 1;
+    // A texture is ready: the renderer draws the image over the box, no placeholder underneath.
+    if (img.drawable) return;
     _ = try push(out, .{
         .x_64 = left_64,
         .y_64 = top_64,
@@ -344,7 +353,7 @@ fn decorate(ctx: Context, decorator: Decorator, run: lines.Run, at: Placement, p
         .fill = switch (decorator) {
             .link => .fg_accent,
             .del => if (info.strike_in_link) .fg_accent else ctx.paint,
-            .code => @enumFromInt(span.tag), // the code's colour (a link's, inside one)
+            .code => @fromBackingInt(@intCast(span.tag)), // the code's colour (a link's, inside one)
         },
     };
     switch (kind) {

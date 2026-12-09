@@ -426,6 +426,27 @@ const sdl: Translator = .init(translate_c, .{
   `@splat(null)` initialises `[N]?T`.
 - **[compiled]** `std.Random.DefaultPrng.init(seed).random()` has `.bytes(buf)` and `.uintLessThan(T, n)`;
   a seeded loop plus `std.testing.fuzz` is the repo's fuzz pattern (`image/decode.zig`).
+- **[compiled]** SDL_GPU image textures (M5 1c, `platform/image_textures.zig`, `quad.zig`;
+  SDL 3.4.20 `SDL_gpu.h`): `SDL_CreateGPUTexture(device, &SDL_GPUTextureCreateInfo{ .type =
+  SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, .usage =
+  SDL_GPU_TEXTUREUSAGE_SAMPLER, .width, .height, .layer_count_or_depth = 1, .num_levels = 1,
+  .sample_count = c.SDL_GPU_SAMPLECOUNT_1 })` returns `?*SDL_GPUTexture`. Upload in a copy pass with
+  `SDL_UploadToGPUTexture(copy_pass, &SDL_GPUTextureTransferInfo{ .transfer_buffer, .offset,
+  .pixels_per_row, .rows_per_layer }, &SDL_GPUTextureRegion{ .texture, .x, .y, .w, .h, .d = 1 },
+  false)`; `pixels_per_row` is the row stride *in the transfer buffer*, so a wide image is tiled by
+  columns with a packed slice. `SDL_CreateGPUSampler` takes `.min_filter`/`.mag_filter`
+  (`SDL_GPU_FILTER_LINEAR` for images, `_NEAREST` for atlases), `.mipmap_mode`, and
+  `.address_mode_u/v/w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE`. Bind with
+  `SDL_BindGPUFragmentSamplers(pass, first_slot, &[N]SDL_GPUTextureSamplerBinding{.{ .texture,
+  .sampler }}, N)`; a sampler the shader declares must be bound even on a branch that doesn't sample
+  it. `SDL_ReleaseGPUTexture` frees "as soon as it is safe", but we retire textures for
+  `limits.image_texture_grace_frames` frames ourselves (SDL's default is 2 in flight) and
+  `SDL_WaitForGPUIdle` before the device goes.
+- **[compiled]** `std.base64.standard.decoderWithIgnore(" \t\r\n")` returns a
+  `Base64DecoderWithIgnore`; `.calcSizeUpperBound(source_len)` accounts for ignored whitespace and
+  `.decode(dest, source) !usize` returns `error.InvalidCharacter`/`InvalidPadding`/`NoSpaceLeft`.
+  `std.heap.smp_allocator` is a shared, thread-safe allocator (used for decoded bitmaps, which
+  workers allocate and the UI frees); `std.fs.path.dirname` returns `?[]const u8`.
 
 ## Build system (0.17)
 - **[notes]** `zig build` runs `build.zig` in a separate *configurer*; a separate *maker* runs the graph.

@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M5 task 1c: texture upload and the image draw kind in the quad shader, then decode jobs on the workers for local files and `data:` URLs (remote fetch is task 3). 1a is done (stb_image + `image/decode.zig` + `image/cache.zig`, 13 tests); 1b is done (`layout/images.zig` size table, atomic reserved boxes, measured label placeholders, broken border and image hint targets; the `m5-images` fixture, 6 goldens). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
+**Next up:** M5 task 2: the SVG spike (lunasvg built with `zig c++` vs plutosvg; write ADR-013), then task 3's remote fetch. M5 task 1 is done: 1a (`image/decode.zig`, `image/cache.zig`), 1b (`layout/images.zig`, atomic boxes, placeholders) and 1c (the image draw kind, the shared texture LRU with deferred release, local/`file:`/base64 `data:` decode jobs, per-generation image plans, ADR-067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -573,8 +573,14 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
         `m5-images` fixture and 6 goldens (1×, 1.25×, 2× × light/dark) were probed (fill, border,
         fg-default alt, fg-muted source). ADR-066; `zig build test` 77/77 steps, `zig build golden`
         72/72.
-  - [ ] 1c: texture upload and the image draw kind, then decode jobs on the workers for local files
-        and `data:` URLs (remote fetch is task 3).
+  - [x] 1c: `Kind.image` in the quad shader (RGBA8, linear sampler, per-image draw), the shared
+        texture LRU with a three-frame deferred release and a 16 MiB tiled upload buffer;
+        `image/source.zig` (local/`file:`/base64 `data:` resolution, keys), `image/jobs.zig` (read
+        and decode on the workers, 64 jobs, parse priority), per-generation plans with lifetimes
+        and memo-preserving generations. `m5-images` now carries a real 16×16 PNG (all four
+        quadrants) and an 8×8 data URL; pixel-probed at 1×/1.25×/2× in light/dark and live on
+        Hyprland; 6 goldens updated, 72 pass. ADR-067; `zig build test` 455/455, bench budgets
+        unchanged, ReleaseSmall 1 378 840 B.
 - [ ] **SVG spike** → write ADR-013 (lunasvg built with `zig c++` vs plutosvg; shields.io badge corpus must render
       its text).
 - [ ] Remote fetch (std.http.Client, CA bundle, caps, timeouts, disk cache), `:set remoteimages`.

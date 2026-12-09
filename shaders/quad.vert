@@ -4,7 +4,7 @@
 // Drawn as a 4-vertex triangle strip per instance; the corner comes from gl_VertexIndex.
 
 layout(location = 0) in vec4 in_rect_px;       // x, y (top-left), width, height in physical px
-layout(location = 1) in uvec4 in_texel;        // atlas x, y, width, height in texels
+layout(location = 1) in uvec4 in_texel;        // atlas x, y, width, height in texels; an image: slot, -, 1, 1
 layout(location = 2) in vec4 in_color;         // sRGB-encoded, straight alpha (UBYTE4_NORM)
 layout(location = 3) in vec4 in_border_color;  // sRGB-encoded, straight alpha
 layout(location = 4) in vec2 in_shape_px;      // corner radius, border width
@@ -42,6 +42,7 @@ void main() {
     vec2 ndc = position_px / frame.viewport_px * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out_local_px = corner * extent_px - pad_px;
+    // Glyphs sample 1:1 at their atlas rectangle; an image's unit extent gives UV 0..1.
     out_texel = vec2(in_texel.xy) + corner * vec2(in_texel.zw);
     out_color = premultiply(in_color);
     out_border_color = premultiply(in_border_color);

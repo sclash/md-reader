@@ -7,6 +7,7 @@ const std = @import("std");
 const limits = @import("limits");
 const core = @import("core");
 const fonts = @import("fonts");
+const image = @import("image");
 const md = @import("md");
 const text = @import("text");
 const layout = @import("layout");
@@ -83,7 +84,7 @@ pub const TextSystem = struct {
 
     fn takeDirty(system: *TextSystem, which: text.glyph_cache.Page) gpu.Page {
         const page = system.glyphs.page(which);
-        const index = @intFromEnum(which);
+        const index = @backingInt(which);
         const rects = page.takeDirty(&system.dirty_atlas[index]);
         for (rects, system.dirty_gpu[index][0..rects.len]) |from, *to| {
             to.* = .{ .x = from.x, .y = from.y, .width = from.width, .height = from.height };
@@ -145,6 +146,11 @@ pub const Viewport = struct {
     /// Wide tables and code scrolled sideways, and their thumbs (M4 task 3b): the app's
     /// `hscroll.HScroll` entries.
     scrolls: render.block_draw.Scrolls = .{},
+    /// Image textures ready for this frame (M5 task 1c): the per-image slots, the frame's textures
+    /// and the uploads its copy pass performs. Empty: placeholders only.
+    images: render.block_draw.Images = .{},
+    image_textures: []const *gpu.Texture = &.{},
+    image_uploads: []const gpu.ImageUpload = &.{},
     /// The status line (M4 task 5a), drawn last below the document's area (`size`); null: none
     /// (headless renders, prefetch passes).
     status: ?*const layout.status.Status = null,
@@ -189,6 +195,19 @@ const dirty_rects_max = limits.atlas_dirty_rects_max;
 /// UI thread swaps them. Each arena is reset, not unmapped, between loads: re-parsing while the
 /// user types touches pages that are already there.
 pub const Generation = struct {
+    pub const ImagePlan = struct {
+        entries: [limits.document_images_max]layout.images.Entry = @splat(.{}),
+        keys: [limits.document_images_max]u64 = @splat(0),
+        kinds: [limits.document_images_max]image.source.Kind = @splat(.invalid),
+        count: u32 = 0,
+        /// The image `app/images.zig` submits next (its job cursor).
+        next: u32 = 0,
+        /// A serial for this plan; a job result from another plan is stale.
+        plan: u32 = 0,
+        /// The document directory local sources resolve against (a slice of the table's path).
+        dir: []const u8 = &.{},
+    };
+
     source_arena: core.BoundedArena,
     ir_arena: core.BoundedArena,
     strings: core.BoundedArena,
@@ -203,6 +222,16 @@ pub const Generation = struct {
     /// filling it never races a swap.
     document: layout.Document = undefined,
     parked: [lanes_max]layout.Document = undefined,
+    /// The image sizes/statuses of this version (M5 task 1c): the app fills it from the IR; every
+    /// lane's layout document points at the same entries and copies this table's generation.
+    images: layout.images.Table = .{},
+    /// Image decode jobs reading this version's IR (UI thread only). A version with jobs is never
+    /// cleared: a parse waits until this reaches 0.
+    image_jobs: u32 = 0,
+    /// This version's image sources and statuses (M5 task 1c), filled by `app/images.zig` when
+    /// the version is about to be shown. One per generation, so planning a back version never
+    /// changes what the shown one is drawing.
+    image_plan: ImagePlan = .{},
     lane: Lane = 0,
     /// Lanes whose arena exists (kept across versions with its touched pages, ADR-045) and lanes
     /// whose arrays are carved for this generation's IR (`sizeLane`; `clear` forgets them).
@@ -330,6 +359,7 @@ pub const Generation = struct {
         } else {
             document.* = try .init(&generation.doc);
         }
+        document.images = generation.images;
         generation.made.set(lane);
         generation.sized.set(lane);
     }
@@ -367,6 +397,8 @@ pub const Generation = struct {
         generation.filled = false;
         generation.sized = .empty;
         generation.source = &.{};
+        generation.images = .{}; // The next version's app plan sets them again.
+        generation.image_plan = .{};
         const arenas = [_]*core.BoundedArena{ &generation.strings, &generation.ir_arena, &generation.source_arena };
         for (arenas) |arena| arena.reset(if (retain == .used) arena.usedBytes() else 0);
     }
@@ -471,6 +503,9 @@ pub const DocumentView = struct {
     /// take another document (the document table's eviction, ADR-058). No job may be in flight:
     /// its target is the back generation.
     pub fn reset(view: *DocumentView) void {
+        // A document with image jobs is pinned by the table (`app.Session.openDoc`): a worker may
+        // still be reading either generation's IR.
+        assert(view.generations[0].image_jobs == 0 and view.generations[1].image_jobs == 0);
         for (&view.generations) |*generation| generation.clearRetaining(.none);
         view.* = .{ .generations = view.generations, .front = view.front, .lane = view.lane };
         assert(!view.shown().filled and view.laid_width_px == 0);
@@ -664,6 +699,7 @@ pub const DocumentView = struct {
         assert(state.laid_width_px > 0 and current.sized.isSet(lane));
         try next.sizeLane(lane);
         const document = next.laneMut(lane);
+        document.images = next.images;
         document.layoutReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, current.laneDocument(lane)) catch |err| switch (err) {
             error.DocumentTooTall => {},
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
@@ -698,7 +734,11 @@ pub const DocumentView = struct {
         assert(view.laid_width_px == 0 or view.shownConst().sized.isSet(view.lane));
         const same = width_px == view.laid_width_px and scale == view.laid_scale;
         const failed = width_px == view.failed_width_px and scale == view.failed_scale;
-        if (!same and !failed) {
+        // A decode finished after the last layout (its texture or size arrived): lay out again at
+        // the same width and scale. `layoutUpTo` sees the new image generation and stops reusing
+        // blocks whose image boxes may have changed.
+        const images_stale = view.laid_width_px > 0 and view.shownConst().document.image_generation != view.shownConst().images.generation;
+        if ((!same and !failed) or images_stale) {
             if (view.layoutAt(system, width_px, scale)) {
                 view.layout_error = null;
                 view.failed_width_px = 0;
@@ -718,6 +758,7 @@ pub const DocumentView = struct {
     fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!void {
         const generation = view.shown();
         try generation.sizeLane(view.lane); // A lane's first layout, or its first of this version.
+        generation.laneMut(view.lane).images = generation.images;
         const page: layout.Page = .init(width_px, scale);
         generation.document.layout(&generation.doc, system.pipeline(), page.content_width_64, scale) catch |err| switch (err) {
             error.DocumentTooTall => {},
@@ -748,6 +789,8 @@ pub const DocumentView = struct {
             .instances = list.items(),
             .segments = list.finish(),
             .pages = .{ system.takeDirty(.mask), system.takeDirty(.color) },
+            .images = viewport.image_textures,
+            .image_uploads = viewport.image_uploads,
             .clear_srgba = .{ canvas.r, canvas.g, canvas.b, canvas.a },
         };
     }
@@ -784,6 +827,9 @@ pub const DocumentView = struct {
         var shifted = viewport;
         shifted.highlights = .{}; // Glyphs only: nothing of this pass is drawn.
         shifted.hints = .{};
+        shifted.images = .{};
+        shifted.image_textures = &.{};
+        shifted.image_uploads = &.{};
         shifted.status = null;
         shifted.listing = null;
         shifted.tab_bar = null;
@@ -830,7 +876,7 @@ pub const DocumentView = struct {
         const origin_y_64 = top_64 + view.page.padding_64 - viewport.scroll_64;
         const bottom_px: i32 = @intCast(viewport.top_px + viewport.size.height_px);
         const document = &view.shown().document;
-        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls) catch blk: {
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls, viewport.images) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;

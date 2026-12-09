@@ -54,6 +54,13 @@ pub const Scrolls = struct {
     thumb: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
 };
 
+/// The image textures of this frame (M5 task 1c), indexed by `ir.Doc.images` index. Null: that
+/// image has no texture yet and its placeholder (if any) stays. The slot indexes
+/// `gpu.Frame.images`.
+pub const Images = struct {
+    slots: []const ?u16 = &.{},
+};
+
 /// A disabled task checkbox as Chrome paints it (`ThemePainterDefault::ApplyZoomToRect`, then
 /// `NativeThemeBase::PaintCheckbox`): the border box, its origin and size each rounded, divided by
 /// the zoom and truncated to whole CSS px (16.25 px at 1.25× → 16 → 12 → painted 15 px wide,
@@ -70,14 +77,14 @@ fn drawCheckbox(target: text_draw.Target, box: Snapped, checked: bool, zoom: f32
     const y_px = @as(f32, @floatFromInt(box.y0)) + (unzoomed_height - side) / 2 * zoom;
     const side_px = side * zoom;
     if (!checked) {
-        try target.list.rect(x_px, y_px, side_px, side_px, colors[@intFromEnum(layout.document.Paint.control_fill)], .{
+        try target.list.rect(x_px, y_px, side_px, side_px, colors[@backingInt(layout.document.Paint.control_fill)], .{
             .radius_px = 2.5 * zoom,
             .border_px = zoom,
-            .border_color = colors[@intFromEnum(layout.document.Paint.control_border)],
+            .border_color = colors[@backingInt(layout.document.Paint.control_border)],
         });
         return 0;
     }
-    try target.list.rect(x_px, y_px, side_px, side_px, colors[@intFromEnum(layout.document.Paint.control_accent)], .{ .radius_px = 2 * zoom });
+    try target.list.rect(x_px, y_px, side_px, side_px, colors[@backingInt(layout.document.Paint.control_accent)], .{ .radius_px = 2 * zoom });
     const left_px = @floor(x_px);
     const top_px = @floor(y_px);
     const placed = target.glyphs.getShape(target.faces, .{
@@ -98,7 +105,7 @@ fn drawCheckbox(target: text_draw.Target, box: Snapped, checked: bool, zoom: f32
         .texel_y = placed.y,
         .texel_width = placed.width,
         .texel_height = placed.height,
-        .color = colors[@intFromEnum(layout.document.Paint.control_check)],
+        .color = colors[@backingInt(layout.document.Paint.control_check)],
         .kind = .mask_glyph,
     });
     return 0;
@@ -194,7 +201,7 @@ fn drawCaret(target: text_draw.Target, cell: layout.caret.Cell, x_64: i32, top_6
 /// Draws the blocks of `document` that meet the target, with the document's content box at
 /// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up),
 /// each scroll container's content moved left by its offset in `scrolls`. Returns how many glyphs a full atlas page left out.
-pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights, scrolls: Scrolls) Error!u32 {
+pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights, scrolls: Scrolls, images: Images) Error!u32 {
     assert(target.epoch >= 1);
     // Glyphs (emoji, descenders) can spill a little past their block: a block is drawn if its box
     // is within a margin of the target, and the text pass culls line by line.
@@ -212,7 +219,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
         var clip_x0: i32 = std.math.minInt(i32);
         var clip_x1: i32 = std.math.maxInt(i32);
         for (document.rects[laid.from.rects..laid.to.rects]) |rect| {
-            assert(@intFromEnum(rect.fill) < colors.len);
+            assert(@backingInt(rect.fill) < colors.len);
             if (rect.clip != rect_clip) {
                 const clip: ?draw_list.ClipRect = if (rect.clip == layout.document.Text.no_clip) null else snapClip(document.clips[rect.clip], origin_x_64, top_64);
                 try target.list.setClip(clip);
@@ -229,20 +236,20 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
             switch (rect.shape) {
-                .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), colors[@intFromEnum(rect.fill)], .{
+                .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), colors[@backingInt(rect.fill)], .{
                     .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
                     .corners = @bitCast(rect.corners),
                     .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
-                    .border_color = colors[@intFromEnum(rect.border_paint)],
+                    .border_color = colors[@backingInt(rect.border_paint)],
                 }),
                 .ring => {
                     const half_px = @as(f32, @floatFromInt(rect.border_64)) / 128;
-                    var clear = colors[@intFromEnum(rect.fill)];
+                    var clear = colors[@backingInt(rect.fill)];
                     clear.a = 0;
                     try target.list.rect(@as(f32, @floatFromInt(x0)) - half_px, @as(f32, @floatFromInt(y0)) - half_px, @as(f32, @floatFromInt(x1 - x0)) + 2 * half_px, @as(f32, @floatFromInt(y1 - y0)) + 2 * half_px, clear, .{
                         .radius_px = @as(f32, @floatFromInt(@max(x1 - x0, y1 - y0))),
                         .border_px = 2 * half_px,
-                        .border_color = colors[@intFromEnum(rect.border_paint)],
+                        .border_color = colors[@backingInt(rect.border_paint)],
                     });
                 },
                 // Blink rounds a checkbox's origin and size on their own (`ThemePainter::
@@ -258,7 +265,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                     .y0 = y0,
                     .x1 = x1,
                     .y1 = y1,
-                }, rect.shape.octicon().?, colors[@intFromEnum(rect.fill)]),
+                }, rect.shape.octicon().?, colors[@backingInt(rect.fill)]),
             }
         }
         if (rect_clip != layout.document.Text.no_clip) try target.list.setClip(null);
@@ -283,12 +290,31 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             };
             var marked: text_draw.Marked = .{ .matches = matches, .color = highlights.text };
             if (highlights.caret) |caret| if (caret.text == text_index) {
-                try drawCaret(text_target, caret.cell, x_64, top_64 + t.y_64, colors[@intFromEnum(style.theme.Paint.fg_default)]);
+                try drawCaret(text_target, caret.cell, x_64, top_64 + t.y_64, colors[@backingInt(style.theme.Paint.fg_default)]);
                 marked.caret_cluster = caret.cluster;
-                marked.caret_color = colors[@intFromEnum(style.theme.Paint.bg_default)];
+                marked.caret_color = colors[@backingInt(style.theme.Paint.bg_default)];
             };
             skipped += try text_draw.drawParagraph(text_target, paragraph, x_64, top_64 + t.y_64, colors, marked);
             if (clipped) try target.list.setClip(null);
+        }
+        // Decoded images (M5 task 1c) go over the block's text, so a placeholder and its label
+        // that a layout still carries (the texture arrived after it) are covered by the pixels.
+        for (document.fragments[laid.from.fragments..laid.to.fragments]) |fragment| {
+            if (fragment.kind != .image or fragment.image >= images.slots.len) continue;
+            const slot = images.slots[fragment.image] orelse continue;
+            const y_64 = top_64 + fragment.y_64;
+            const y0 = roundDiv64(y_64);
+            const y1 = roundDiv64(y_64 + fragment.height_64);
+            if (y1 <= 0 or y0 >= target.viewport_height_px or y1 <= y0) continue;
+            var dx_64: i32 = 0;
+            if (fragment.clip != layout.document.Text.no_clip) {
+                try target.list.setClip(snapClip(document.clips[fragment.clip], origin_x_64, top_64));
+                dx_64 = layout.document.ClipScroll.offsetOf(scrolls.entries, fragment.clip);
+            }
+            const x0 = roundDiv64(origin_x_64 - dx_64 + fragment.x_64);
+            const x1 = roundDiv64(origin_x_64 - dx_64 + fragment.x_64 + fragment.width_64);
+            if (x1 > x0) try target.list.image(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), slot);
+            if (fragment.clip != layout.document.Text.no_clip) try target.list.setClip(null);
         }
         for (scrolls.entries) |scroll| {
             if (scroll.clip < laid.from.clips or scroll.clip >= laid.to.clips) continue;

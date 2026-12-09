@@ -40,6 +40,10 @@ pub const Entry = struct {
     intrinsic: Size = .{},
     /// HTML `width`/`height` attributes, when the HTML subset (M5 task 4) gives them.
     attribute: Size = .{},
+    /// A GPU texture exists (M5 task 1c): layout leaves out the placeholder and its label. The
+    /// renderer draws the image over the reserved box. False while the header is known but the
+    /// pixels or their texture aren't ready yet.
+    drawable: bool = false,
 };
 
 /// The sizes of a document's images, indexed as `ir.Doc.images` is.

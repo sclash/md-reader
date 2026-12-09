@@ -166,6 +166,8 @@ pub const Info = struct {
         /// The reserved box; null: the alt text is the image's span in the flow.
         box: ?images.Box,
         status: images.Status,
+        /// A texture exists (M5 task 1c): no placeholder and no label under the image.
+        drawable: bool = false,
     };
 
     /// Footnote references key their `a` apart from links (`Run.link` indexes footnote defs).
@@ -264,7 +266,7 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
                     var styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
                     styled.span.box = imageStrut(resolved);
                     styled.span.atomic_advance_64 = resolved.width_64;
-                    styled.info.image = .{ .index = image_index, .box = resolved, .status = entry.status };
+                    styled.info.image = .{ .index = image_index, .box = resolved, .status = entry.status, .drawable = entry.drawable };
                     scratch.spans[span_count] = styled.span;
                     scratch.infos[span_count] = styled.info;
                     span_count += 1;
@@ -273,7 +275,7 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
                     collapse.append(scratch.text, doc.str(run.text_start, run.text_len));
                     if (collapse.len == start) continue;
                     var styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
-                    styled.info.image = .{ .index = image_index, .box = null, .status = entry.status };
+                    styled.info.image = .{ .index = image_index, .box = null, .status = entry.status, .drawable = entry.drawable };
                     scratch.spans[span_count] = styled.span;
                     scratch.infos[span_count] = styled.info;
                     span_count += 1;
@@ -353,7 +355,7 @@ fn plainSpan(s: Style, u: units.Units, paint: Paint, end: u32, info: Info) Style
         .end = end,
         .format = .{ .family = s.family, .style = fontStyle(s.bold, false) },
         .size_64 = u.glyphSize(s.font_css_px),
-        .tag = @intFromEnum(paint),
+        .tag = @backingInt(paint),
     }, .info = info };
 }
 
@@ -415,7 +417,7 @@ fn labelSpan(end: u32, u: units.Units, size_css_px: f32, paint: Paint) lines.Spa
         .end = end,
         .format = .{ .family = .body, .style = .regular },
         .size_64 = u.glyphSize(size_css_px),
-        .tag = @intFromEnum(paint),
+        .tag = @backingInt(paint),
     };
 }
 
@@ -462,7 +464,7 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         .end = end,
         .format = .{ .family = if (bits.kbd) .mono else s.family, .style = font_style },
         .size_64 = u.glyphSize(s.font_css_px),
-        .tag = @intFromEnum(paint),
+        .tag = @backingInt(paint),
     };
     var info: Info = .{ .strike = bits.strike, .strike_in_link = bits.strike_in_link, .link = if (bits.link) run.link else ir.none };
     if (s.preformatted) {
@@ -536,7 +538,7 @@ fn checkboxSpan(s: Style, u: units.Units, f: Fonts, end: u32) lines.Span {
         .end = end,
         .format = .{ .family = s.family, .style = .regular },
         .size_64 = u.glyphSize(s.font_css_px),
-        .tag = @intFromEnum(s.paint),
+        .tag = @backingInt(s.paint),
         .box = .{
             .line_height_64 = margin_box_height_64,
             .baseline_64 = margin_box_height_64,

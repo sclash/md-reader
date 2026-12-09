@@ -198,6 +198,26 @@ pub const image_pixels_max: u64 = 64_000_000;
 /// a cache. A 256 MiB budget averages 512 KiB an image; a 4K screenshot (8 MB) still leaves room
 /// for ~30 neighbours, and a full table evicts its least recently used entry (M5 task 1a).
 pub const image_cache_entries_max: u32 = 512;
+/// Images one document resolves and decodes (M5 task 1c). Past it the rest stay pending
+/// placeholders and the app logs one warning: a limit is never silent. 1 024 entries × ≈ 24 B a
+/// document (64 slots reserve ≈ 1.5 MiB in all); a README gallery is far below it.
+pub const document_images_max: u32 = 1024;
+/// Image decode jobs the workers hold at once (M5 task 1c): 64 jobs × ≈ 64 B = 4 KiB of metadata.
+/// The app fills free slots as results come back, so a 1 000-image document can't grow a queue.
+pub const image_jobs_max: u32 = 64;
+/// Bytes of one image upload tile (`platform/quad.zig`): a 16 MiB transfer buffer is mapped with
+/// `cycle = true` and holds one tile, so a 64 MP image is uploaded in a handful of copy calls
+/// without reserving its 256 MiB a second time. Host-visible memory is touched as far as used.
+pub const image_upload_bytes: u32 = 16 * MiB;
+/// Frames a released image texture is kept before `SDL_ReleaseGPUTexture`: SDL's default is two
+/// frames in flight, so the third frame after the retire can no longer sample it. A frame may
+/// still be recording when a cache eviction retires a texture it has already collected.
+pub const image_texture_grace_frames: u32 = 3;
+/// Deferred texture releases held at once: a power of two above three frames of worst-case churn
+/// (a 1 024-image view creating one texture each, plus the 512 entries a put can evict, times the
+/// 3-frame grace = 4 608). When full anyway, the manager waits for the GPU and releases
+/// everything (the explicit shed policy: a stall, never unbounded growth). 8 192 × 16 B = 128 KiB.
+pub const image_texture_releases_max: u32 = 8192;
 
 // Layout.
 /// A laid-out document's height (and a paragraph's), in physical px. Positions are i32 in 1/64 px:
@@ -261,6 +281,11 @@ comptime {
     std.debug.assert(image_cache_bytes >= image_pixels_max * 4);
     std.debug.assert(gpu_texture_bytes >= image_pixels_max * 4);
     std.debug.assert(image_cache_entries_max >= 1);
+    // Image job and release rings/tables: fixed capacities, and job slots travel on a ring.
+    std.debug.assert(std.math.isPowerOfTwo(image_jobs_max));
+    std.debug.assert(document_images_max <= std.math.maxInt(u16));
+    std.debug.assert(image_upload_bytes >= 4 and image_upload_bytes % 4 == 0);
+    std.debug.assert(image_texture_releases_max >= image_cache_entries_max);
     // A height in range, in 1/64 px, is at most half the i32 range.
     std.debug.assert(@as(u64, layout_height_px_max) * 64 <= (std.math.maxInt(i32) + 1) / 2);
     std.debug.assert(display_scale_min > 0 and display_scale_min < 1 and display_scale_max >= 2);

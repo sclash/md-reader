@@ -35,10 +35,13 @@ the tab bar (task 5c, ADR-059), layout lanes (task 5d-1, ADR-060), OS windows (t
 the daemon's last window (task 5d-2b, ADR-062), links 6a/6b (ADR-063–064) and task 7 (ADR-065). M4 is closed
 (2026-12-09): the manual exit checklist was verified live (3 tabs, 2 windows, links both ways, a 259 B paragraph
 yank pasted through `wl-paste`, search wrap-around, and the theme cycle dark→dark→light→dark). M5 is in progress:
-task 1 is split 1a/1b/1c (the user's choice); 1a (`src/image/decode.zig` over the pinned stb_image and
-`src/image/cache.zig`, 13 tests) and 1b (ADR-066: `src/layout/images.zig` size table, atomic reserved boxes,
-measured label placeholders, broken border, image hint targets, the `m5-images` fixture and 6 goldens) are done;
-1c (texture upload, the image draw kind, decode jobs for local files and `data:` URLs) is next.
+task 1 is done: 1a (`src/image/decode.zig` over the pinned stb_image and `src/image/cache.zig`,
+23 tests), 1b (ADR-066: `src/layout/images.zig` size table, atomic reserved boxes, measured label
+placeholders, broken border, image hint targets, the `m5-images` fixture and 6 goldens) and 1c
+(ADR-067: `Kind.image` in the quad shader, `src/platform/image_textures.zig` with a shared texture
+LRU and three-frame deferred release, `src/image/source.zig` + `src/image/jobs.zig` for local files
+and base64 `data:` URLs, per-generation image plans, headless synchronous decode). Task 2 (the SVG
+spike) is next; remote fetch is task 3.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

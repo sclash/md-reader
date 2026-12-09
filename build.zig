@@ -373,6 +373,7 @@ fn createModules(
             .{ .name = "core", .module = core },
             .{ .name = "c_sdl", .module = c_sdl },
             .{ .name = "render", .module = render },
+            .{ .name = "image", .module = image },
         },
     });
     // SPIR-V embedded with `@embedFile("<name>")`: each anonymous import's root is a generated .spv.
@@ -394,6 +395,7 @@ fn createModules(
             .{ .name = "text", .module = text },
             .{ .name = "layout", .module = layout },
             .{ .name = "vim", .module = vim },
+            .{ .name = "image", .module = image },
         },
     });
     const main = b.createModule(.{
@@ -560,17 +562,17 @@ fn vendoredCmark(
     mod.addCSourceFiles(.{
         .root = dep.path(""),
         .files = &.{
-            "src/cmark.c",               "src/node.c",            "src/iterator.c",
-            "src/blocks.c",              "src/inlines.c",         "src/scanners.c",
-            "src/utf8.c",                "src/buffer.c",          "src/references.c",
-            "src/footnotes.c",           "src/map.c",             "src/render.c",
-            "src/man.c",                 "src/xml.c",             "src/html.c",
-            "src/commonmark.c",          "src/plaintext.c",       "src/latex.c",
-            "src/houdini_href_e.c",      "src/houdini_html_e.c",  "src/houdini_html_u.c",
-            "src/cmark_ctype.c",         "src/arena.c",           "src/linked_list.c",
-            "src/syntax_extension.c",    "src/registry.c",        "src/plugin.c",
-            "extensions/core-extensions.c", "extensions/table.c", "extensions/strikethrough.c",
-            "extensions/autolink.c",     "extensions/tagfilter.c", "extensions/ext_scanners.c",
+            "src/cmark.c",                  "src/node.c",             "src/iterator.c",
+            "src/blocks.c",                 "src/inlines.c",          "src/scanners.c",
+            "src/utf8.c",                   "src/buffer.c",           "src/references.c",
+            "src/footnotes.c",              "src/map.c",              "src/render.c",
+            "src/man.c",                    "src/xml.c",              "src/html.c",
+            "src/commonmark.c",             "src/plaintext.c",        "src/latex.c",
+            "src/houdini_href_e.c",         "src/houdini_html_e.c",   "src/houdini_html_u.c",
+            "src/cmark_ctype.c",            "src/arena.c",            "src/linked_list.c",
+            "src/syntax_extension.c",       "src/registry.c",         "src/plugin.c",
+            "extensions/core-extensions.c", "extensions/table.c",     "extensions/strikethrough.c",
+            "extensions/autolink.c",        "extensions/tagfilter.c", "extensions/ext_scanners.c",
             "extensions/tasklist.c",
         },
         .flags = &.{ "-std=c99", "-DCMARK_GFM_STATIC_DEFINE", "-DCMARK_GFM_EXTENSIONS_STATIC_DEFINE" },
@@ -627,7 +629,7 @@ fn vendoredStb(
     mod.addCSourceFiles(.{
         .root = b.path("src/c"),
         .files = &.{"stb_image_impl.c"},
-        .flags = &.{ "-std=c99" },
+        .flags = &.{"-std=c99"},
     });
     return .{
         .lib = b.addLibrary(.{ .name = "stb_image", .root_module = mod, .linkage = .static }),

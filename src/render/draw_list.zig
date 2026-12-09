@@ -30,6 +30,10 @@ pub const Kind = enum(u32) {
     /// A blurred rounded box (CSS `box-shadow`): the quad is the shape grown by `border_px`, the
     /// blur radius, on every side; the Gaussian's sigma is half of it, as CSS defines blur.
     shadow = 4,
+    /// A decoded image, sampled from the frame's image texture for `texel_x` (M5 task 1c). The
+    /// atlas fields are repurposed: `texel_x` is the slot in `gpu.Frame.images`, and the shader
+    /// turns the quad's corner into UV 0..1 (`texel_width`/`texel_height` are 1).
+    image = 5,
 };
 
 /// An sRGB-encoded colour with straight alpha (same bytes as `style.theme.Rgba8`).
@@ -169,6 +173,24 @@ pub const DrawList = struct {
     }
 
     /// A filled rectangle, optionally rounded and bordered (the border is drawn inside the edge).
+    /// A decoded image's quad, `slot` indexing the frame's image textures (`gpu.Frame.images`).
+    /// The image is drawn over its reserved box, after the block's text, so a placeholder and its
+    /// label can still be under it while a layout catches up.
+    pub fn image(list: *DrawList, x_px: f32, y_px: f32, width_px: f32, height_px: f32, slot: u16) Error!void {
+        assert(x_px >= 0 and y_px >= 0 and width_px >= 0 and height_px >= 0);
+        try list.push(.{
+            .x_px = x_px,
+            .y_px = y_px,
+            .width_px = width_px,
+            .height_px = height_px,
+            .texel_x = slot,
+            .texel_width = 1,
+            .texel_height = 1,
+            .color = .{ .r = 255, .g = 255, .b = 255 }, // Unused: the image texture replaces it.
+            .kind = .image,
+        });
+    }
+
     pub fn rect(list: *DrawList, x_px: f32, y_px: f32, width_px: f32, height_px: f32, fill: Rgba8, options: RectOptions) Error!void {
         assert(options.radius_px >= 0 and options.border_px >= 0);
         try list.push(.{
@@ -209,6 +231,18 @@ test "DrawList: pushes up to its capacity, then refuses and counts" {
     list.reset();
     try std.testing.expectEqual(@as(usize, 0), list.items().len);
     try std.testing.expectEqual(@as(u32, 0), list.dropped);
+}
+
+test "DrawList: an image instance carries its texture slot and unit atlas extent" {
+    var backing: [1]Instance = undefined;
+    var segments: [1]Segment = undefined;
+    var list: DrawList = .{ .instances = &backing, .segments = &segments };
+    try list.image(1, 2, 30, 20, 7);
+    try std.testing.expectEqual(Kind.image, list.items()[0].kind);
+    try std.testing.expectEqual(@as(u16, 7), list.items()[0].texel_x);
+    try std.testing.expectEqual(@as(u16, 1), list.items()[0].texel_width);
+    try std.testing.expectEqual(@as(u16, 1), list.items()[0].texel_height);
+    try std.testing.expectEqual(@as(f32, 30), list.items()[0].width_px);
 }
 
 test "DrawList: clips split the instances into segments, empty ones left out" {

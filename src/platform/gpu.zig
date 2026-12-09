@@ -10,18 +10,21 @@ const std = @import("std");
 const c = @import("c_sdl");
 const sdl = @import("sdl.zig");
 const quad = @import("quad.zig");
+const image_textures = @import("image_textures.zig");
 
 const Window = sdl.Window;
 pub const QuadRenderer = quad.QuadRenderer;
 pub const Frame = quad.Frame;
 pub const Page = quad.Page;
 pub const Rect = quad.Rect;
+pub const ImageUpload = quad.ImageUpload;
+pub const ImageTextures = image_textures.ImageTextures;
 
 /// GPU objects as they leave this file: opaque Zig types, so no `c_sdl` type is visible outside
 /// the platform module. Only this file turns them back into SDL pointers (`sdlDevice`, …).
 pub const Device = quad.Device;
-pub const Texture = opaque {};
-pub const TransferBuffer = opaque {};
+pub const Texture = quad.Texture;
+pub const TransferBuffer = quad.TransferBuffer;
 
 pub const PresentMode = enum { vsync, mailbox };
 
@@ -102,6 +105,9 @@ pub const Swapchain = struct {
 
 pub const Gpu = struct {
     device: *Device,
+    /// The process's image texture LRU (M5 task 1c): one GPU, one cache, every window's renderer
+    /// samples it. Lives as long as the device.
+    textures: *ImageTextures,
 
     /// Creates the Vulkan device. `debug_mode` turns on SDL's checks and, if `VK_LAYER_PATH`
     /// provides them, the Vulkan validation layers.
@@ -110,13 +116,24 @@ pub const Gpu = struct {
             sdl.logError("SDL_CreateGPUDevice");
             return error.GpuDevice;
         };
-        const gpu: Gpu = .{ .device = @ptrCast(device) };
+        const textures = std.heap.smp_allocator.create(ImageTextures) catch {
+            c.SDL_DestroyGPUDevice(device);
+            return error.GpuDevice;
+        };
+        textures.* = .init(device);
+        const gpu: Gpu = .{ .device = @ptrCast(device), .textures = textures };
         std.debug.assert(std.mem.eql(u8, gpu.driverName(), "vulkan")); // The only driver we asked for.
         return gpu;
     }
 
     pub fn destroy(gpu: Gpu) void {
+        gpu.textures.deinit();
+        std.heap.smp_allocator.destroy(gpu.textures);
         c.SDL_DestroyGPUDevice(gpu.sdlDevice());
+    }
+
+    pub fn imageTextures(gpu: Gpu) *ImageTextures {
+        return gpu.textures;
     }
 
     pub fn driverName(gpu: Gpu) []const u8 {
@@ -143,7 +160,7 @@ pub const Gpu = struct {
         return .{
             .window = window,
             .present_mode = if (mailbox) .mailbox else .vsync,
-            .format = @enumFromInt(c.SDL_GetGPUSwapchainTextureFormat(gpu.sdlDevice(), handle)),
+            .format = @fromBackingInt(@intCast(c.SDL_GetGPUSwapchainTextureFormat(gpu.sdlDevice(), handle))),
         };
     }
 
@@ -158,7 +175,7 @@ pub const Gpu = struct {
 
     /// The quad pipeline for offscreen targets (`createOffscreen`).
     pub fn createOffscreenRenderer(gpu: Gpu) error{GpuPipeline}!QuadRenderer {
-        return QuadRenderer.create(gpu.device, @enumFromInt(Offscreen.format));
+        return QuadRenderer.create(gpu.device, @fromBackingInt(@intCast(Offscreen.format)));
     }
 
     /// Draws `frame` into the window and presents it. Blocks until a swapchain image is free,
@@ -168,6 +185,7 @@ pub const Gpu = struct {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
         };
+        gpu.textures.beginFrame();
         var texture: ?*c.SDL_GPUTexture = null;
         var width_px: u32 = 0;
         var height_px: u32 = 0;
@@ -270,6 +288,7 @@ pub const Gpu = struct {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
         };
+        gpu.textures.beginFrame();
         // No swapchain texture is involved, so cancelling on failure is allowed.
         renderer.record(@ptrCast(command_buffer), @ptrCast(offscreen.sdlTexture()), offscreen.size, frame) catch |err| {
             _ = c.SDL_CancelGPUCommandBuffer(command_buffer);
@@ -314,6 +333,7 @@ pub const Gpu = struct {
             sdl.logError("SDL_AcquireGPUCommandBuffer");
             return error.GpuFrame;
         };
+        gpu.textures.beginFrame();
         renderer.record(@ptrCast(command_buffer), @ptrCast(offscreen.sdlTexture()), offscreen.size, frame) catch |err| {
             _ = c.SDL_CancelGPUCommandBuffer(command_buffer);
             return err;
