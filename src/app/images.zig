@@ -1,13 +1,15 @@
-//! Image statuses, decode job flow and frame textures (DESIGN §6/§7/§14; M5 task 1c). The
-//! control plane's side: `plan` resolves each IR image against the document's directory, reuses
-//! cached bitmaps, and fills `Generation.image_plan`; `nextJob` hands one source at a time to the
-//! workers; `apply` stores a result and bumps the layout generation; `prepare` maps the visible
-//! entries to GPU textures and the uploads their first frame needs.
+//! Image statuses, decode job flow and frame textures (DESIGN §6/§7/§14; M5 tasks 1c/3). The
+//! control plane's side: `plan` resolves each IR image against the document's directory or URL,
+//! reuses cached bitmaps, and fills `Generation.image_plan`; `nextJob` hands one source at a time
+//! to the workers; `apply` stores a result and bumps the layout generation; `prepare` maps the
+//! visible entries to GPU textures and the uploads their first frame needs; `setRemoteEnabled`
+//! re-resolves remote entries for `:set remoteimages`.
 //!
-//! Lifetimes: a job's source slices point into its target generation's IR. `Generation.image_jobs`
-//! counts them, and `app.Session.requestReload` doesn't launch a parse into a generation with
-//! jobs. A plan's serial makes a result stale when a newer version was planned meanwhile; its
-//! bitmap is still cached (keyed by source), but it never touches the new plan's entries.
+//! Lifetimes: a job's source slices point into its target generation's IR, and a remote job's
+//! fetcher points into this store. `Generation.image_jobs` counts them, and
+//! `app.Session.requestReload` doesn't launch a parse into a generation with jobs. A plan's serial
+//! makes a result stale when a newer version was planned meanwhile; its bitmap is still cached
+//! (keyed by source), but it never touches the new plan's entries.
 //!
 //! Back-of-envelope: a plan reads one href and hashes it per image (≈ 0.1 µs); the decoded cache
 //! lookup is a linear scan of 512 stamps (≈ 0.2 µs) per image per version, not per frame. The
@@ -27,17 +29,24 @@ const assert = std.debug.assert;
 const log = std.log.scoped(.images);
 const Generation = document_view.Generation;
 
-/// The process's decoded bitmaps, shared by every document. A bitmap is allocated by the worker
-/// with `std.heap.smp_allocator` (image decoding is AGENTS.md's flagged allocation exception) and
-/// freed here when the LRU evicts it.
+/// The process's decoded bitmaps, shared by every document, and the remote fetcher (one HTTP
+/// client and disk cache for the process). A bitmap is allocated by the worker with
+/// `std.heap.smp_allocator` (image decoding is AGENTS.md's flagged allocation exception) and freed
+/// here when the LRU evicts it.
 pub const Store = struct {
     decoded: image.cache.Cache(image.decode.Bitmap, limits.image_cache_entries_max),
+    remote: image.remote.Fetcher,
 
-    pub fn init() Store {
-        return .{ .decoded = .init(std.heap.smp_allocator, limits.image_cache_bytes) };
+    /// `cache_dir`: where remote images are cached on disk (null disables only the disk cache).
+    pub fn init(io: std.Io, cache_dir: ?[]const u8) Store {
+        return .{
+            .decoded = .init(std.heap.smp_allocator, limits.image_cache_bytes),
+            .remote = .init(io, cache_dir),
+        };
     }
 
     pub fn deinit(store: *Store) void {
+        store.remote.deinit();
         store.decoded.deinit();
     }
 
@@ -60,13 +69,28 @@ pub const Store = struct {
         for (0..count) |index_usize| {
             const index: u32 = @intCast(index_usize);
             const href = ir.linkHref(ir.images.items(.src)[index]);
-            const kind = image.source.kind(href);
+            var kind = image.source.kind(href);
+            // A remote URL that doesn't parse (a raw space, no host) is not fetchable: mark it
+            // broken now rather than queueing a job that can only fail.
+            if (kind == .remote and !image.source.validRemote(href)) kind = .invalid;
             const key = image.source.key(dir, href);
             const same_source = if (prior) |shown| index < shown.count and shown.keys[index] == key else false;
             const prior_entry = if (same_source) prior.?.entries[index] else layout.images.Entry{};
             var entry: layout.images.Entry = .{};
             entry.status = switch (kind) {
-                .remote => .pending,
+                .remote => blk: {
+                    // With remote images off the placeholder shows the alt text and host; a
+                    // bitmap cached before the switch is not drawn either (DESIGN §17).
+                    if (!store.remote.isEnabled()) break :blk .pending;
+                    if (store.decoded.get(key)) |bitmap| {
+                        entry.intrinsic = .{
+                            .width_css_px = @floatFromInt(bitmap.width),
+                            .height_css_px = @floatFromInt(bitmap.height),
+                        };
+                        break :blk .ready;
+                    }
+                    break :blk .pending;
+                },
                 .invalid => .undecodable,
                 .local, .data => blk: {
                     if (store.decoded.get(key)) |bitmap| {
@@ -101,7 +125,6 @@ pub const Store = struct {
     /// The next image `target` should decode, or null when its plan is exhausted. Takes one job
     /// slot: the caller submits it and increments `target.image_jobs` (done here).
     pub fn nextJob(store: *Store, target: *Generation) ?image_jobs.Job {
-        _ = store;
         const image_plan = &target.image_plan;
         if (image_plan.count == 0) return null;
         while (image_plan.next < image_plan.count) {
@@ -109,11 +132,13 @@ pub const Store = struct {
             image_plan.next += 1;
             if (image_plan.entries[index].status != .pending) continue;
             const kind = image_plan.kinds[index];
-            if (kind != .local and kind != .data) continue;
+            if (kind == .remote and !store.remote.isEnabled()) continue;
+            if (kind != .local and kind != .data and kind != .remote) continue;
             const href = target.doc.linkHref(target.doc.images.items(.src)[index]);
             const source: image.jobs.Source = switch (kind) {
                 .local => .{ .local = .{ .href = href, .dir = image_plan.dir } },
                 .data => .{ .data = href },
+                .remote => .{ .remote = .{ .href = href, .fetcher = &store.remote } },
                 else => unreachable,
             };
             target.image_jobs += 1;
@@ -147,6 +172,9 @@ pub const Store = struct {
         }
         const image_plan = &target.image_plan;
         if (image_plan.plan != result.plan or result.index >= image_plan.count) return false;
+        // `:set remoteimages=off` while this job ran: the bytes are cached above, but the plan
+        // keeps the placeholder so the off state is what the next layout measures.
+        if (image_plan.kinds[result.index] == .remote and !store.remote.isEnabled()) return false;
         const old = image_plan.entries[result.index];
         var entry = old;
         switch (result.outcome) {
@@ -172,6 +200,40 @@ pub const Store = struct {
         image_plan.entries[result.index] = entry;
         bump(target);
         return true;
+    }
+
+    /// `:set remoteimages=on|off`: flips the fetcher and re-resolves every remote entry of
+    /// `target`'s plan. Off returns the entries to the measured placeholder (the box and its
+    /// label), on reuses a cached bitmap or rewinds the cursor so `nextJob` fetches it. Returns
+    /// whether an entry the layout sees changed. One call per shown document; the plan's serial is
+    /// left alone, so in-flight local decodes still land.
+    pub fn setRemoteEnabled(store: *Store, target: *Generation, on: bool) bool {
+        store.remote.setEnabled(on);
+        const image_plan = &target.image_plan;
+        var changed = false;
+        for (0..image_plan.count) |index_usize| {
+            const index: u32 = @intCast(index_usize);
+            if (image_plan.kinds[index] != .remote) continue;
+            const entry = &image_plan.entries[index];
+            const old = entry.*;
+            entry.status = .pending;
+            entry.intrinsic = .{};
+            entry.drawable = false;
+            if (on) {
+                if (store.decoded.get(image_plan.keys[index])) |bitmap| {
+                    entry.status = .ready;
+                    entry.intrinsic = .{
+                        .width_css_px = @floatFromInt(bitmap.width),
+                        .height_css_px = @floatFromInt(bitmap.height),
+                    };
+                } else {
+                    image_plan.next = @min(image_plan.next, index);
+                }
+            }
+            if (!sameEntry(old, entry.*)) changed = true;
+        }
+        if (changed) bump(target);
+        return changed;
     }
 
     /// Decodes every pending image of `target` on this thread (headless renders have no workers).
@@ -266,7 +328,7 @@ test "images: plan, a stale result, decode, and the box the layout reserves" {
     var view: document_view.DocumentView = undefined;
     try view.initFromSource(testing.io, "![dot](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lG+0WQAAAABJRU5ErkJggg==)\n");
     defer view.deinit();
-    var store: Store = .init();
+    var store: Store = .init(testing.io, null);
     defer store.deinit();
     const generation = view.shown();
     try testing.expect(store.plan(generation, null, ""));
@@ -304,7 +366,7 @@ test "images: an unchanged image keeps its generation and drawable state across 
     var view: document_view.DocumentView = undefined;
     try view.initFromSource(testing.io, source_text);
     defer view.deinit();
-    var store: Store = .init();
+    var store: Store = .init(testing.io, null);
     defer store.deinit();
     const shown = view.shown();
     _ = store.plan(shown, null, "");
@@ -321,6 +383,32 @@ test "images: an unchanged image keeps its generation and drawable state across 
     try testing.expectEqual(shown.images.generation, view.back().images.generation);
 }
 
+test "images: remote entries queue only while enabled, and off keeps the placeholder" {
+    var system: document_view.TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: document_view.DocumentView = undefined;
+    try view.initFromSource(testing.io, "![badge](https://example.com/badge.png)\n");
+    defer view.deinit();
+    var store: Store = .init(testing.io, null);
+    defer store.deinit();
+    const generation = view.shown();
+    store.remote.setEnabled(false);
+    _ = store.plan(generation, null, "");
+    try testing.expectEqual(layout.images.Status.pending, generation.image_plan.entries[0].status);
+    try testing.expect(store.nextJob(generation) == null);
+
+    // On: the same entry is re-armed; `nextJob` produces a remote source (not run here).
+    _ = store.setRemoteEnabled(generation, true);
+    const job = store.nextJob(generation).?;
+    try testing.expect(job.source == .remote);
+    // Off again while that job is "in flight": its result must not make the entry ready.
+    _ = store.setRemoteEnabled(generation, false);
+    try testing.expect(!store.apply(.{ .doc = 0, .index = job.index, .plan = job.plan, .key = job.key, .target = generation, .outcome = .missing }));
+    try testing.expectEqual(layout.images.Status.pending, generation.image_plan.entries[0].status);
+    try testing.expectEqual(@as(u32, 0), generation.image_jobs);
+}
+
 test "images: missing and undecodable sources become broken entries" {
     var system: document_view.TextSystem = undefined;
     try system.init();
@@ -328,7 +416,7 @@ test "images: missing and undecodable sources become broken entries" {
     var view: document_view.DocumentView = undefined;
     try view.initFromSource(testing.io, "![gone](gone.png)\n\n![bad](data:image/png;base64,AAAA)\n");
     defer view.deinit();
-    var store: Store = .init();
+    var store: Store = .init(testing.io, null);
     defer store.deinit();
     const generation = view.shown();
     _ = store.plan(generation, null, "");

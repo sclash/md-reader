@@ -92,9 +92,16 @@ pub const Workers = struct {
     jobs: core.ring.MpmcRing(Job, limits.job_ring_capacity),
     results: core.ring.MpscRing(Result, limits.result_ring_capacity),
     /// Image decodes (M5 task 1c): lower priority than parses, one job per image. The app keeps
-    /// at most `limits.image_jobs_max` on the ring, so a push never fails.
+    /// at most `limits.image_jobs_max` on the ring, so a push never fails. Remote images skip this
+    /// ring for `remote_jobs`: their network wait must never hold a parse or raster worker.
     image_jobs: core.ring.MpmcRing(image_jobs.Job, limits.image_jobs_max),
     image_done: core.ring.MpscRing(image_jobs.Result, limits.image_jobs_max),
+    /// Remote fetches (M5 task 3): DESIGN §14's four fetch workers, on their own futex. They fetch
+    /// and decode, then push on the same `image_done` ring.
+    remote_jobs: core.ring.MpmcRing(image_jobs.Job, limits.image_jobs_max),
+    remote_posted: std.atomic.Value(u32) align(std.atomic.cache_line),
+    remote_threads: [limits.image_fetch_workers_max]std.Thread,
+    remote_count: u32,
     /// Futex word: bumped on every submit (and on stop). An idle worker sleeps while it is
     /// unchanged since before its last look at the job ring, so no wake can be lost.
     posted: std.atomic.Value(u32) align(std.atomic.cache_line),
@@ -117,8 +124,9 @@ pub const Workers = struct {
 
     pub const StartError = core.BoundedArena.InitError || std.Thread.SpawnError || glyph_jobs.Rasterizer.InitError;
 
-    /// Starts min(`limits.workers_max`, cores − 1) workers, at least 1, in place (the threads
-    /// point at `workers`: it must not move). cmark's extensions must be registered already.
+    /// Starts min(`limits.workers_max`, cores − 1) parse/raster workers (at least 1) and
+    /// `limits.image_fetch_workers_max` fetch workers, in place (the threads point at `workers`: it
+    /// must not move). cmark's extensions must be registered already.
     pub fn start(workers: *Workers, io: std.Io, waker: platform.sdl.Waker) StartError!void {
         const cores = std.Thread.getCpuCount() catch 2;
         const count: u32 = @intCast(std.math.clamp(cores -| 1, 1, limits.workers_max));
@@ -129,6 +137,10 @@ pub const Workers = struct {
             .results = undefined,
             .image_jobs = undefined,
             .image_done = undefined,
+            .remote_jobs = undefined,
+            .remote_posted = .init(0),
+            .remote_threads = undefined,
+            .remote_count = 0,
             .posted = .init(0),
             .stopping = .init(false),
             .parse_arenas = undefined,
@@ -151,6 +163,7 @@ pub const Workers = struct {
         workers.results.init();
         workers.image_jobs.init();
         workers.image_done.init();
+        workers.remote_jobs.init();
         workers.raster_jobs.init();
         workers.prefetch_jobs.init();
         workers.raster_done.init();
@@ -170,19 +183,30 @@ pub const Workers = struct {
             workers.count += 1;
         }
         assert(workers.count >= 1 and workers.count <= limits.workers_max);
+        // The fetch pool starts after the parse workers; `errdefer workers.stop()` joins whichever
+        // ones were spawned if a later spawn fails.
+        while (workers.remote_count < limits.image_fetch_workers_max) {
+            const index = workers.remote_count;
+            workers.remote_threads[index] = try std.Thread.spawn(.{}, fetchLoop, .{workers});
+            workers.remote_count += 1;
+        }
     }
 
-    /// Stops and joins every worker; a job in flight finishes first (a parse is milliseconds).
-    /// Results not popped yet are dropped with the rings.
+    /// Stops and joins every worker; a job in flight finishes first (a parse is milliseconds, a
+    /// remote fetch is bounded by `limits.image_fetch_timeout_ns`). Results not popped yet are
+    /// dropped with the rings.
     pub fn stop(workers: *Workers) void {
         workers.stopping.store(true, .release);
         _ = workers.posted.fetchAdd(1, .release);
         workers.io.futexWake(u32, &workers.posted.raw, std.math.maxInt(u32));
+        _ = workers.remote_posted.fetchAdd(1, .release);
+        workers.io.futexWake(u32, &workers.remote_posted.raw, std.math.maxInt(u32));
         for (workers.threads[0..workers.count], workers.parse_arenas[0..workers.count], workers.rasterizers[0..workers.count]) |thread, *arena, *rasterizer| {
             thread.join();
             arena.deinit();
             rasterizer.deinit();
         }
+        for (workers.remote_threads[0..workers.remote_count]) |thread| thread.join();
         // Image bitmaps the UI never popped (shutdown): free them with the allocator the worker
         // decoded them with.
         while (workers.image_done.pop()) |result| {
@@ -190,6 +214,7 @@ pub const Workers = struct {
             image.jobs.deinitOutcome(&outcome, std.heap.smp_allocator);
         }
         workers.count = 0;
+        workers.remote_count = 0;
         workers.batch_arena.deinit();
     }
 
@@ -208,14 +233,25 @@ pub const Workers = struct {
         return workers.results.pop();
     }
 
-    /// UI thread: one image decode. The app keeps `limits.image_jobs_max` in flight, so the ring
-    /// has room.
+    /// UI thread: one image decode or fetch. The app keeps `limits.image_jobs_max` in flight, so
+    /// the ring has room. A remote job goes to the fetch pool, whose 10 s budget must not hold a
+    /// parse or raster worker.
     pub fn submitImage(workers: *Workers, job: image_jobs.Job) void {
         assert(workers.count > 0);
-        const pushed = workers.image_jobs.push(job);
-        assert(pushed);
-        _ = workers.posted.fetchAdd(1, .release);
-        workers.io.futexWake(u32, &workers.posted.raw, 1);
+        switch (job.source) {
+            .remote => {
+                const pushed = workers.remote_jobs.push(job);
+                assert(pushed);
+                _ = workers.remote_posted.fetchAdd(1, .release);
+                workers.io.futexWake(u32, &workers.remote_posted.raw, 1);
+            },
+            .local, .data => {
+                const pushed = workers.image_jobs.push(job);
+                assert(pushed);
+                _ = workers.posted.fetchAdd(1, .release);
+                workers.io.futexWake(u32, &workers.posted.raw, 1);
+            },
+        }
     }
 
     /// UI thread: the next finished image decode, or null.
@@ -318,8 +354,28 @@ pub const Workers = struct {
     /// One image decode (M5 task 1c): a parse that arrived first never waits behind it. The
     /// decoded bitmap travels on the result ring; the UI puts it in the decoded-image LRU.
     fn runImage(workers: *Workers, job: image_jobs.Job, parse_arena: *core.BoundedArena) void {
+        assert(job.source != .remote); // Remote jobs go to `fetchLoop`.
         while (workers.jobs.pop()) |parse_job| workers.run(parse_job, parse_arena);
-        const outcome = image.jobs.run(workers.io, std.heap.smp_allocator, job.source);
+        workers.finishImage(job, image.jobs.run(workers.io, std.heap.smp_allocator, job.source));
+    }
+
+    /// The fetch pool (M5 task 3): a hung server holds one of these four threads, not a parse or
+    /// raster worker. A fetch also decodes, so its result is ready like any other image result.
+    fn fetchLoop(workers: *Workers) void {
+        while (true) {
+            // Read the word before looking at the ring, as `loop` does.
+            const seen = workers.remote_posted.load(.acquire);
+            if (workers.stopping.load(.acquire)) return;
+            while (workers.remote_jobs.pop()) |job| {
+                workers.finishImage(job, image.jobs.run(workers.io, std.heap.smp_allocator, job.source));
+                // Shutdown drops the queued fetches instead of spending up to the budget on each.
+                if (workers.stopping.load(.acquire)) return;
+            }
+            workers.io.futexWaitUncancelable(u32, &workers.remote_posted.raw, seen);
+        }
+    }
+
+    fn finishImage(workers: *Workers, job: image_jobs.Job, outcome: image.jobs.Outcome) void {
         const result: image_jobs.Result = .{
             .doc = job.doc,
             .index = job.index,

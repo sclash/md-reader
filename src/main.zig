@@ -31,6 +31,7 @@ pub fn main(init: std.process.Init) !void {
     // nvim plugin inherits it from the editor's environment as well.
     if (init.environ_map.get("MDR_TRACE")) |flag| options.trace = std.mem.eql(u8, flag, "1");
     options.home = init.environ_map.get("HOME");
+    options.cache_dir = cacheDir(arena, init.environ_map);
     // The bench and headless renders are measurements: they never talk to a running instance.
     const single_instance = options.render_png == null and !options.first_frame_and_exit;
     var absolute: [std.fs.max_path_bytes]u8 = undefined;
@@ -55,6 +56,18 @@ pub fn main(init: std.process.Init) !void {
         if (serving) instance.release();
         std.process.exit(1);
     };
+}
+
+/// `$XDG_CACHE_HOME/mdr/img` (the spec requires an absolute XDG path), else
+/// `$HOME/.cache/mdr/img`; null when neither is usable. Allocated once in the process arena.
+fn cacheDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?[]const u8 {
+    if (environ.get("XDG_CACHE_HOME")) |base| {
+        if (!std.fs.path.isAbsolute(base)) return null;
+        return std.fmt.allocPrint(arena, "{s}/mdr/img", .{base}) catch null;
+    }
+    const home = environ.get("HOME") orelse return null;
+    if (!std.fs.path.isAbsolute(home)) return null;
+    return std.fmt.allocPrint(arena, "{s}/.cache/mdr/img", .{home}) catch null;
 }
 
 /// The document's absolute path with symlinks resolved, so that an instance compares the path

@@ -271,7 +271,45 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** Percent-decoding: `std.Uri.percentDecodeInPlace(buffer: []u8) []u8` (Uri.zig:171),
   `percentDecodeBackwards(output: []u8, input: []const u8) []u8` (:147). mdr uses its own bounded
   `layout.hints.percentDecode`, which rejects malformed escapes.
-- **[src]** `std.http.Client` exists; `std.crypto.Certificate.Bundle.rescan(cb, gpa, io, now)`.
+- **[src]** `std.http.Client` (0.17.1): initialize with a struct literal, not `init`:
+  `.{ .allocator = gpa, .io = io }`; fields `allocator`, `io`, `ca_bundle`/`ca_bundle_lock`, `now`,
+  `tls_buffer_size`. `pub fn fetch(client: *Client, options: FetchOptions) FetchError!FetchResult`
+  (Client.zig:1815); `FetchOptions` (1768) has `location: .{ .url = … }`, `response_writer: ?*std.Io.Writer`,
+  `redirect_behavior`, `keep_alive`, `headers: Request.Headers`, `extra_headers`.
+  `Request.Headers.user_agent` takes `.default`/`.omit`/`.override: []const u8`;
+  `RedirectBehavior.init(n: u16)` allows n redirects. Requests are thread-safe; `deinit` asserts none is
+  active. The CA bundle is scanned lazily by `request` (`Certificate.Bundle.rescan(cb, gpa, io, now)`) on the
+  first TLS request; there is no per-operation timeout.
+- **[compiled]** A custom `std.Io.Writer` for a response body: `.buffer` must be non-empty (the HTTP body
+  reader calls `writableSliceGreedy(1)`; `defaultRebase` asserts capacity when a zero-length buffer cannot
+  grow); `drain(w, data, splat)` must consume `w.buffer[0..w.end]` and set `w.end = 0` first, then the data
+  (`data[0..len-1]`, the last slice repeated `splat` times; `defaultFlush` calls `drain(w, &.{""}, 1)`);
+  `std.http.Client.fetch` does not flush `response_writer`, so call `writer.flush()` after it.
+- **[measured]** `std.Io.Select(U).init(io, buffer: []U)`, `async(field, function, args: std.meta.ArgsTuple)`
+  where the function's return type is the field's type, `await() Cancelable!U`, `cancel() ?U` (thread-safe;
+  cancels every remaining task and returns one result; loop until null). A request task plus an
+  `io.sleep` timer and `cancel` give a total timeout: cancelling the request interrupts a blocked
+  DNS/connect/TLS/read at a cancellation point (measured: a 500 ms timer returned `error.Timeout` at
+  500.8 ms against a server that held the socket).
+- **[compiled]** `io.sleep(duration: Io.Duration, clock: Clock) Cancelable!void` (Io.zig:2603) — the duration
+  is `.{ .nanoseconds = n }`, not `Clock.Duration`; `Io.Timestamp.now(io, .awake)` is `{ .nanoseconds: i96 }`.
+- **[src]** Tests' local server: `std.Io.net.IpAddress{ .ip4 = .loopback(0) }.listen(io, .{ .mode = .stream })`
+  → `Server`; `Server.accept(io) !Stream`; the bound port is `server.socket.address.getPort()`;
+  `Stream.read(io, [][]u8)`, `Stream.writer(io, buf)` / `writer.interface.writeAll` + `flush`,
+  `Stream.close(io)`. (`IpAddress` has no `loopback`; `Ip4Address` does.)
+- **[src]** `std.Uri.parse(text) ParseError!Uri`; fields `scheme`, `host: ?Component`, `port`, `path`,
+  `query`, `fragment`; `Component.isEmpty()`. It is lenient (accepts a space in the host), so check the bytes
+  you care about (`image/source.zig` rejects `<= ' '` and `0x7F`).
+- **[src]** Files/dirs (`std.Io.Dir`, absolute or cwd-relative): `Dir.cwd().createDirPath(io, path)`,
+  `createDir(io, path, permissions)`, `writeFile(io, .{ .sub_path, .data, .flags })`,
+  `rename(old_dir, old_path, new_dir, new_path, io)`, `deleteFile(io, path)`, `openFile(io, path, .{})`,
+  `openDir(io, path, .{ .iterate = true })`, `statFile(io, path, .{})`; `Dir.iterate()` →
+  `Iterator.next(io) ?Entry`; `File.stat(io)`, `File.length(io)`, `readPositionalAll(io, []u8, offset)`,
+  `File.setTimestamps(io, .{ .modify_timestamp = .{ .new = Io.Timestamp } })`, `File.setTimestampsNow(io)`.
+  `Stat.mtime` is an `Io.Timestamp`.
+- **[src]** `std.Thread.getCurrentId()` (for a per-thread temp name); `std.ArrayList(T)` is unmanaged
+  (`.empty`, `append(allocator, item)`, `toOwnedSlice(allocator)`, `deinit(allocator)`); `@splat` replaces
+  the removed `**` repetition.
 - **[src]** Hashes: `std.hash.XxHash3`, `std.hash.Wyhash`.
 
 ## Language changes that bite

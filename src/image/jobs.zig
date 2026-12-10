@@ -1,28 +1,40 @@
-//! One image decode job (DESIGN §14; M5 task 1c): the worker side of a local path or base64
-//! `data:` URL. Pure with respect to the app: the caller passes the document directory, the
-//! worker reads and decodes, and the result owns its bitmap until the caller stores or frees it.
+//! One image decode job (DESIGN §14; M5 tasks 1c/3): the worker side of a local path, a base64
+//! `data:` URL or a remote `http(s)` URL. Pure with respect to the app: the caller passes the
+//! document directory, the worker reads/fetches and decodes, and the result owns its bitmap until
+//! the caller stores or frees it.
 //!
-//! Fault model: arbitrary bytes and hrefs are safe. A file that is missing or unreadable is
-//! `missing`; bytes that aren't an image stb accepts (or a `data:` payload that isn't base64) are
-//! `undecodable`; allocation failure is `out_of_memory`. The encoded bytes are capped at
-//! `limits.image_encoded_bytes_max` before a buffer is allocated.
+//! Fault model: arbitrary bytes and hrefs are safe. A file that is missing or unreadable, or a
+//! remote URL that can't be fetched (network, timeout, non-200), is `missing`; bytes that aren't an
+//! image stb accepts (or a `data:` payload that isn't base64) are `undecodable`; allocation failure
+//! is `out_of_memory`. The encoded bytes are capped at `limits.image_encoded_bytes_max` before a
+//! buffer is allocated, locally and on the wire.
 //!
 //! Back-of-envelope (1c): reading a 1.6 MB PNG is ≈ 0.5 ms; decoding is 5–10 ms for 1.4 MP and
 //! 200–400 ms for a 64 MP photo (the decoder's stb temporary is the flagged C exception). A job
 //! allocates the encoded bytes plus the decoded bitmap (≤ 256 MiB, the cache budget); both are
-//! freed by the caller once the bitmap is in the decoded-image LRU.
+//! freed by the caller once the bitmap is in the decoded-image LRU. A remote job adds the disk
+//! cache read (≈ 20–50 µs) or one HTTP fetch, bounded by `limits.image_fetch_timeout_ns`.
 const std = @import("std");
 const limits = @import("limits");
 const decode = @import("decode.zig");
 const source = @import("source.zig");
+const remote = @import("remote.zig");
 
 const assert = std.debug.assert;
+
+pub const Remote = struct {
+    href: []const u8,
+    /// Stays valid until the workers have stopped (the fetcher lives in the app's image store).
+    fetcher: *remote.Fetcher,
+};
 
 pub const Source = union(enum) {
     /// `href` resolved against `dir` (the document's directory) on the worker.
     local: struct { href: []const u8, dir: []const u8 },
     /// The whole `data:` URL; the worker checks it is base64 and decodes it.
     data: []const u8,
+    /// `href` fetched through the process's shared fetcher (disk cache first).
+    remote: Remote,
 };
 
 pub const Outcome = union(enum) {
@@ -33,12 +45,13 @@ pub const Outcome = union(enum) {
     out_of_memory,
 };
 
-/// Reads (or base64-decodes) and decodes an image. `allocator` owns both the temporary encoded
-/// bytes (freed here) and the returned bitmap (freed by the caller).
+/// Reads (or base64-decodes, or fetches) and decodes an image. `allocator` owns both the temporary
+/// encoded bytes (freed here) and the returned bitmap (freed by the caller).
 pub fn run(io: std.Io, allocator: std.mem.Allocator, source_in: Source) Outcome {
     return switch (source_in) {
         .local => |local| runLocal(io, allocator, local.href, local.dir),
         .data => |href| runData(allocator, href),
+        .remote => |remote_source| runRemote(allocator, remote_source),
     };
 }
 
@@ -72,6 +85,19 @@ fn runData(allocator: std.mem.Allocator, href: []const u8) Outcome {
     const len = source.decodeBase64(href, encoded) catch return .undecodable;
     if (len == 0) return .undecodable;
     return decodeOutcome(allocator, encoded[0..len]);
+}
+
+/// Fetches through the shared fetcher (disk cache first) and decodes. A URL that names no image
+/// (bad scheme, non-200, network) is `missing`; a body too large or not an image is `undecodable`.
+fn runRemote(allocator: std.mem.Allocator, remote_source: Remote) Outcome {
+    const encoded = remote_source.fetcher.fetch(allocator, remote_source.href) catch |err| switch (err) {
+        error.OutOfMemory => return .out_of_memory,
+        error.TooLarge => return .undecodable,
+        error.Disabled, error.InvalidUrl, error.HttpStatus, error.Timeout, error.Network => return .missing,
+    };
+    defer allocator.free(encoded);
+    if (encoded.len == 0) return .undecodable;
+    return decodeOutcome(allocator, encoded);
 }
 
 fn decodeOutcome(allocator: std.mem.Allocator, encoded: []const u8) Outcome {
@@ -114,6 +140,14 @@ test "a data URL decodes to a bitmap" {
     try testing.expectEqual(@as(u32, 1), bitmap.width);
     try testing.expectEqual(@as(u32, 1), bitmap.height);
     try testing.expectEqual(@as(usize, 4), bitmap.pixels.len);
+}
+
+test "a disabled fetcher marks a remote source missing without network" {
+    var fetcher = remote.Fetcher.init(testing.io, null);
+    defer fetcher.deinit();
+    fetcher.setEnabled(false);
+    const outcome = run(testing.io, testing.allocator, .{ .remote = .{ .href = "https://example.com/a.png", .fetcher = &fetcher } });
+    try testing.expectEqual(Outcome.missing, outcome);
 }
 
 test "a local file decodes relative to the document's directory" {

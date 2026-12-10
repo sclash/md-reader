@@ -1,16 +1,20 @@
-//! Where an image run's source points (DESIGN §14; M5 task 1c): a path relative to the
-//! document's directory, a `file:` URL, or a base64 `data:` URL. Remote `http(s):` sources are
-//! recognized but not fetched until M5 task 3. Pure: no I/O, no allocation.
+//! Where an image run's source points (DESIGN §14; M5 task 1c/3): a path relative to the
+//! document's directory, a `file:` URL, a base64 `data:` URL, or a remote `http(s):` URL
+//! (fetched by `remote.zig`). Pure: no I/O, no allocation.
 //!
 //! The cache key of a local source is the document's directory plus the URL as written (no
 //! filesystem normalization): the same relative path in two documents is two cache entries,
 //! which is harmless, and a source can be hashed before the file is read. A `data:` URL keys on
-//! its bytes. 64-bit collisions over ≤ 512 entries are below 1e-14, as `image/cache.zig` says.
+//! its bytes; a remote URL on its absolute form, so the same badge in two documents is one
+//! fetch and one disk-cache entry. 64-bit collisions over ≤ 512 entries are below 1e-14, as
+//! `image/cache.zig` says.
 //!
 //! Fault model: arbitrary hrefs are safe. A path too long for the caller's buffer is
 //! `error.NameTooLong`; a `file:` URL with another host, an empty path or another scheme is
-//! `error.NotLocal` (the caller marks the image undecodable or pending).
+//! `error.NotLocal`; a remote URL that doesn't parse is `error.Invalid` (the caller marks the
+//! image undecodable or pending).
 const std = @import("std");
+const limits = @import("limits");
 
 const assert = std.debug.assert;
 
@@ -19,7 +23,7 @@ pub const Kind = enum {
     local,
     /// A base64 `data:` URL.
     data,
-    /// `http:`/`https:`/`//host/...`: fetched in M5 task 3. The placeholder stays until then.
+    /// `http:`/`https:`/`//host/...`: fetched by `remote.zig` (M5 task 3).
     remote,
     /// Anything else: not an image source a reader may load.
     invalid,
@@ -74,6 +78,61 @@ pub fn decodeBase64(href: []const u8, out: []u8) error{ Invalid, NoSpaceLeft }!u
     const needed = decoder.calcSizeUpperBound(data.payload.len);
     if (needed > out.len) return error.NoSpaceLeft;
     return decoder.decode(out, data.payload) catch error.Invalid;
+}
+
+pub const RemoteError = error{
+    NameTooLong,
+    Invalid,
+};
+
+/// The absolute `http(s)` URL `href` names, written into `out`: a network-path reference
+/// (`//host/x`, which GitHub resolves against https) gets its `https:` prefix, the fragment is
+/// dropped (it is never sent), and the scheme is lowercased. Anything that doesn't parse with a
+/// host, or isn't http(s), is `error.Invalid`.
+pub fn remoteUrl(href: []const u8, out: []u8) RemoteError![]const u8 {
+    assert(out.len > 0);
+    var end = href.len;
+    if (std.mem.indexOfScalar(u8, href, '#')) |at| end = at;
+    const rest = href[0..end];
+    if (rest.len == 0) return error.Invalid;
+    var url: []u8 = undefined;
+    if (std.mem.startsWith(u8, rest, "//")) {
+        const prefix = "https:";
+        if (rest.len + prefix.len > out.len) return error.NameTooLong;
+        @memcpy(out[0..prefix.len], prefix);
+        @memcpy(out[prefix.len..][0..rest.len], rest);
+        url = out[0 .. prefix.len + rest.len];
+    } else {
+        if (kind(rest) != .remote) return error.Invalid;
+        if (rest.len > out.len) return error.NameTooLong;
+        @memcpy(out[0..rest.len], rest);
+        url = out[0..rest.len];
+    }
+    const uri = std.Uri.parse(url) catch return error.Invalid;
+    const host = uri.host orelse return error.Invalid;
+    if (host.isEmpty()) return error.Invalid;
+    // `Uri.parse` is tolerant; a raw space or control byte in a URL is never what a document
+    // meant (it must be percent-encoded), and std's HTTP request writer asserts on header bytes.
+    for (url) |c| if (c <= ' ' or c == 0x7F) return error.Invalid;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and !std.ascii.eqlIgnoreCase(uri.scheme, "https")) return error.Invalid;
+    for (url[0..uri.scheme.len]) |*c| c.* = std.ascii.toLower(c.*);
+    return url;
+}
+
+/// The cache key of a remote URL: xxh3 of its absolute form (the same function names its disk
+/// cache file, DESIGN §14). A URL that doesn't normalize keys on the text as written, so two
+/// malformed forms don't share an entry.
+pub fn remoteKey(href: []const u8) u64 {
+    var buffer: [limits.image_url_bytes_max]u8 = undefined;
+    const url = remoteUrl(href, &buffer) catch href;
+    return std.hash.XxHash3.hash(0, url);
+}
+
+/// Whether `href` is a remote URL a reader may fetch (an absolute `http(s)` URL with a host).
+pub fn validRemote(href: []const u8) bool {
+    var buffer: [limits.image_url_bytes_max]u8 = undefined;
+    _ = remoteUrl(href, &buffer) catch return false;
+    return true;
 }
 
 /// The path `href` names, relative to `dir` (the document's directory) when it isn't absolute,
@@ -131,10 +190,13 @@ pub fn directory(path: []const u8) []const u8 {
     return std.fs.path.dirname(path) orelse "";
 }
 
-/// A cache key for `href` in document directory `dir`. A data URL keys on its bytes alone, so
-/// the same inline image is decoded once for every document that carries it.
+/// A cache key for `href` in document directory `dir`. A data URL keys on its bytes alone, and a
+/// remote URL on its absolute form alone, so the same inline or remote image is decoded once for
+/// every document that carries it.
 pub fn key(dir: []const u8, href: []const u8) u64 {
-    if (kind(href) == .data) return std.hash.Wyhash.hash(0, href);
+    const source_kind = kind(href);
+    if (source_kind == .data) return std.hash.Wyhash.hash(0, href);
+    if (source_kind == .remote) return remoteKey(href);
     var hasher: std.hash.Wyhash = .init(0);
     hasher.update(dir);
     hasher.update(&[_]u8{0});
@@ -228,11 +290,35 @@ test "resolveLocal: a long path is refused, not truncated" {
     try testing.expectError(error.NameTooLong, resolveLocal("a-very-long-name.png", "/docs", &out));
 }
 
+test "remoteUrl: absolute, protocol-relative, fragment, scheme case and invalid forms" {
+    var out: [limits.image_url_bytes_max]u8 = undefined;
+    try testing.expectEqualStrings("https://example.com/a.png", try remoteUrl("https://example.com/a.png", &out));
+    try testing.expectEqualStrings("https://example.com/a.png", try remoteUrl("HTTPS://example.com/a.png", &out));
+    try testing.expectEqualStrings("https://example.com/a.png", try remoteUrl("//example.com/a.png", &out));
+    try testing.expectEqualStrings("http://example.com/a.png", try remoteUrl("http://example.com/a.png", &out));
+    try testing.expectEqualStrings("https://example.com/a.png", try remoteUrl("https://example.com/a.png#frag", &out));
+    try testing.expectEqualStrings("https://example.com/a.png?x=1", try remoteUrl("https://example.com/a.png?x=1#frag", &out));
+    try testing.expectError(error.Invalid, remoteUrl("", &out));
+    try testing.expectError(error.Invalid, remoteUrl("logo.png", &out));
+    try testing.expectError(error.Invalid, remoteUrl("ftp://example.com/a.png", &out));
+    try testing.expectError(error.Invalid, remoteUrl("https:///a.png", &out));
+    try testing.expectError(error.Invalid, remoteUrl("https://exa mple.com/a.png", &out));
+    try testing.expectError(error.Invalid, remoteUrl("#frag", &out));
+    try testing.expectError(error.Invalid, remoteUrl("//", &out));
+    var small: [16]u8 = undefined;
+    try testing.expectError(error.NameTooLong, remoteUrl("https://example.com/a.png", &small));
+}
+
 test "key: same source and directory compare equal, documents and data differ" {
     try testing.expectEqual(key("/a", "x.png"), key("/a", "x.png"));
     try testing.expect(key("/a", "x.png") != key("/b", "x.png"));
     try testing.expectEqual(key("/a", "data:image/png;base64,AAAA"), key("/b", "data:image/png;base64,AAAA"));
     try testing.expect(key("/a", "x.png") != key("/a", "y.png"));
+    // A remote image keys on its absolute URL: one fetch for every document showing it, and a
+    // protocol-relative form shares the https entry.
+    try testing.expectEqual(key("/a", "https://example.com/x.png"), key("/b", "https://example.com/x.png"));
+    try testing.expectEqual(key("/a", "//example.com/x.png"), key("/a", "https://example.com/x.png"));
+    try testing.expect(key("/a", "https://example.com/x.png") != key("/a", "https://example.com/y.png"));
 }
 
 test "arbitrary hrefs neither crash nor leak an out-of-bounds write" {
@@ -248,5 +334,7 @@ test "arbitrary hrefs neither crash nor leak an out-of-bounds write" {
         var out: [std.fs.max_path_bytes]u8 = undefined;
         _ = resolveLocal(bytes[0..len], "/docs", &out) catch {};
         _ = key("/docs", bytes[0..len]);
+        _ = remoteUrl(bytes[0..len], &out) catch {};
+        _ = remoteKey(bytes[0..len]);
     }
 }

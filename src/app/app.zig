@@ -87,6 +87,9 @@ pub const Options = struct {
     instance: ?*const ipc.Instance = null,
     /// `$HOME`: the status line shows a path inside it from `~`.
     home: ?[]const u8 = null,
+    /// `$XDG_CACHE_HOME/mdr/img` (or `$HOME/.cache/mdr/img`): the remote images' disk cache
+    /// (DESIGN §14). Null: no disk cache (the images are still fetched when remote images are on).
+    cache_dir: ?[]const u8 = null,
 };
 
 pub const RenderPng = struct {
@@ -147,7 +150,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
         // Headless has no budget: the startup job runs on this thread.
-        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .session = &session, .layout_at = null };
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .session = &session, .layout_at = null };
         startup.run();
         defer startup.deinit();
         try startup.result;
@@ -170,6 +173,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
             .io = io,
             .counting = &counting,
             .path = options.path,
+            .cache_dir = options.cache_dir,
             .session = &session,
             .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
         };
@@ -518,8 +522,9 @@ const Session = struct {
     window_request: ?WindowRequest = null,
     quit_requested: bool = false,
 
-    /// `path` null: the daemon's empty document. Either goes in slot 0.
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8) Error!void {
+    /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
+    /// images' disk cache (null disables it).
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8) Error!void {
         session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined, .windows = undefined };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
@@ -528,7 +533,7 @@ const Session = struct {
             return error.DocumentOpen;
         };
         const gpa = counting.allocator();
-        session.images = images_mod.Store.init();
+        session.images = images_mod.Store.init(io, cache_dir);
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
@@ -2102,6 +2107,32 @@ const Session = struct {
         session.launch(id, epoch);
     }
 
+    /// `:set remoteimages=on|off` (§14, §17): one switch for the process. Turning it off returns
+    /// every shown remote image to its measured placeholder and stops new fetches (one already on
+    /// the wire finishes into the decoded cache); turning it on reuses a cached bitmap or queues
+    /// the fetch again. Documents other than a window's are re-planned when they next load.
+    fn setRemoteImages(session: *Session, on: bool) void {
+        session.images.remote.setEnabled(on);
+        log.info("remote images {s}", .{if (on) "on" else "off"});
+        var redraw = false;
+        var id: u32 = 0;
+        while (id < limits.docs_max) : (id += 1) {
+            const doc_id: DocId = @intCast(id);
+            const target = session.content(doc_id).shown();
+            if (!target.filled) continue;
+            if (!session.images.setRemoteEnabled(target, on)) continue;
+            redraw = true;
+            var open = session.slots.iterator();
+            while (open.next()) |lane| {
+                const win = &session.windows[lane];
+                if (win.state.view.doc == doc_id) win.wake.redraw = true;
+            }
+        }
+        // Turning on also queues entries that were already pending placeholders (no layout
+        // change yet): `setRemoteEnabled` rewound the plan cursor for those.
+        if (on or redraw) session.fillImageJobs();
+    }
+
     /// Submits image decode jobs for the shown versions' plans while the fixed job slots last.
     /// Called after a plan, after results, and once the workers start. The plans' cursors make a
     /// second call cheap; `limits.image_jobs_max` is the hard cap.
@@ -2607,6 +2638,10 @@ const Session = struct {
         }
         if (state.reload_requested) session.requestReload(state.view.doc);
         state.reload_requested = false;
+        if (state.remote_images_request) |on| {
+            session.setRemoteImages(on);
+            state.remote_images_request = null;
+        }
         if (state.view_request) |request| session.runViewCommand(win, request, home);
         state.view_request = null;
     }
@@ -2765,6 +2800,7 @@ const Startup = struct {
     io: std.Io,
     counting: *core.CountingAllocator,
     path: ?[]const u8,
+    cache_dir: ?[]const u8 = null,
     session: *Session,
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
@@ -2785,7 +2821,7 @@ const Startup = struct {
     fn work(startup: *Startup) Error!void {
         const begin = std.Io.Timestamp.now(startup.io, .awake);
         assert(!startup.ready); // Runs once.
-        try startup.session.init(startup.io, startup.counting, startup.path);
+        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir);
         startup.ready = true;
         const set_up = std.Io.Timestamp.now(startup.io, .awake);
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);

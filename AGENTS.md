@@ -43,7 +43,12 @@ LRU and three-frame deferred release, `src/image/source.zig` + `src/image/jobs.z
 and base64 `data:` URLs, per-generation image plans, headless synchronous decode). Task 2 (the SVG
 spike) is done (ADR-013: vendored lunasvg 3.5.0, built with `zig c++`, over plutosvg 0.0.8, which has
 no `<text>`; the 9-badge corpus is `tests/fixtures/svg/`; SVG decode integration is the follow-up).
-Remote fetch is task 3.
+Task 3 (remote fetch) is done (ADR-068: one shared `std.http.Client` with the system CA bundle and a
+`std.Io.Select` request+timer watchdog for the 10 s budget, a dedicated 4-thread fetch pool so a
+hung fetch never holds a parse worker, the body capped while copying, a
+512 MiB / 16 384-file disk cache at `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` pruned by mtime, and
+`:set remoteimages=on|off`; a headless render of a remote PNG was pixel-checked and the second,
+offline render came from the cache). Task 4 (HTML) is next.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

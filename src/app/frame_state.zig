@@ -173,6 +173,9 @@ pub const FrameState = struct {
     command_error: ?CommandError = null,
     /// `:e` was entered: the app asks the scheduler to read the file again, then clears this.
     reload_requested: bool = false,
+    /// `:set remoteimages=on|off`: the app flips the process's fetcher and re-plans the shown
+    /// documents' remote entries, then clears this (`remote images` is process-wide).
+    remote_images_request: ?bool = null,
     /// `:e {path}`, `:b`, `:bn`, `:bp`, `:ls` (M4 task 5b), the tab commands (5c): the app resolves
     /// it against the document table and the tabs (`Session.runViewCommand`), then clears this. One
     /// channel, so a buffer command typed after `gt` goes to the tab `gt` went to. The argument is
@@ -639,7 +642,8 @@ pub const FrameState = struct {
                     .set => |option| switch (option) {
                         .bg => |mode| state.setMode(mode),
                         .zoom => |zoom| state.setZoom(zoom),
-                        .remote_images, .wrap => state.command_error = error.NotYetImplemented,
+                        .remote_images => |on| state.remote_images_request = on,
+                        .wrap => state.command_error = error.NotYetImplemented,
                     },
                     .reload => state.reload_requested = true,
                     .edit => |path| state.requestView(.edit, path),
@@ -1000,6 +1004,18 @@ test ":set bg=dark Enter switches the theme; the keys typed don't scroll" {
     typeLine(&state, ":set bg=system");
     press(&state, sdl.keycode.keypad_enter, false);
     try testing.expectEqual(theme.Scheme.light, state.scheme);
+}
+
+test ":set remoteimages=off Enter asks the app to flip the fetcher; on asks again" {
+    var state = stateTest();
+    typeLine(&state, ":set remoteimages=off");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?bool, false), state.remote_images_request);
+    state.remote_images_request = null;
+    typeLine(&state, ":set remoteimages=on");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?bool, true), state.remote_images_request);
+    try testing.expect(state.command_error == null);
 }
 
 test ":e Enter asks for a reload and draws nothing yet; a wake is noted and draws nothing either" {

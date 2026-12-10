@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M5 task 3: remote fetch (`std.http.Client`, CA bundle, caps, timeouts, disk cache) and `:set remoteimages`. The task 2 SVG spike is done: ADR-013 picks vendored lunasvg 3.5.0 built with `zig c++` over plutosvg 0.0.8, which has no `<text>`; the 9-badge corpus is `tests/fixtures/svg/`, and SVG decode integration is the follow-up note under task 2. M5 task 1 is done: 1a (`image/decode.zig`, `image/cache.zig`), 1b (`layout/images.zig`, atomic boxes, placeholders) and 1c (the image draw kind, the shared texture LRU with deferred release, local/`file:`/base64 `data:` decode jobs, per-generation image plans, ADR-067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
+**Next up:** M5 task 4: the HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary` — which enables `za`, ADR-065 — `p/div align`, `kbd`, `sup/sub`, `br`, HTML tables), fuzzed, and layout for `kbd` (11 px mono, 4 px padding, 1 px border + inset shadow, `vertical-align: middle`) and `sub` (75 %, 0.25em down, `line-height: 0`) on 5b's inline-box mechanism, checked against Chromium. M5 task 3 is done (ADR-068): one shared `std.http.Client` (system CA bundle, ≤ 5 redirects, `User-Agent mdr/0.0.0`), a `std.Io.Select` request+timer pair for the 10 s budget (cancelling unblocks DNS/connect/TLS/body), the body capped at `image_encoded_bytes_max` while copying, a dedicated 4-thread fetch pool (remote jobs skip the parse/raster workers), a 512 MiB / 16 384-file disk cache at `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` pruned by mtime, and `:set remoteimages=on|off` re-resolving every shown remote entry (off keeps the measured placeholder). Task 2's SVG spike is done (ADR-013, integration follow-up under task 2); task 1 is done (1a decode/cache, 1b boxes, 1c draw/textures/jobs; ADR-066/067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -592,7 +592,31 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
       Corpus: `tests/fixtures/svg/`. Integration follow-up: the tarball + C shim, the pre-scan caps
       (4 MiB, depth 256, 65 536 elements, 16 Ki text chars, `<use>` depth 8), `MDR_SVG_FONT`
       registration before workers, and the `feGaussianBlur`/nested-icon differences in §18.*
-- [ ] Remote fetch (std.http.Client, CA bundle, caps, timeouts, disk cache), `:set remoteimages`.
+- [x] Remote fetch (M5 task 3, ADR-068): one shared `std.http.Client` with the system CA bundle (scanned
+      lazily on the first HTTPS request), ≤ 5 redirects, `User-Agent mdr/0.0.0` and `Accept: image/*` only,
+      `keep_alive=false`; the request and a timer run as two `std.Io.Select` tasks, so the 10 s budget covers
+      DNS, connect, TLS, headers and body (cancelling interrupts a hung server: a 500 ms test budget returned
+      at 500.8 ms); the body is capped at `image_encoded_bytes_max` while the custom `Io.Writer` copies it
+      (a huge length or a gzip bomb is never buffered), with a 512-byte writer buffer and a flush after
+      `fetch`. `image/source.zig` normalizes `//host/x` → https, drops fragments, lowercases the scheme and
+      refuses raw spaces/control bytes; `remoteKey` = xxh3 of the absolute URL, so a badge in two documents is
+      one fetch. `image/disk_cache.zig`: `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` (fallback `$HOME/.cache`),
+      temp-file + rename, mtime touch on a hit, 512 MiB / 16 384 files with LRU-by-mtime pruning after each
+      write (one bounded scan; errors logged, the fetch still works). `images.Store` owns the fetcher;
+      `plan` reuses a cached remote bitmap only while enabled, `nextJob` queues a remote source while enabled,
+      `apply` caches a late bitmap but keeps the placeholder when off, and `:set remoteimages=on|off`
+      (a `FrameState` request → `Session.setRemoteImages`) re-resolves every shown remote entry, bumps the
+      image generation and redraws (off: pending/no intrinsic/not drawable even for a cached bitmap; on: cached
+      → ready, else the cursor rewinds and jobs are queued). Remote jobs skip the parse/raster workers
+      for a dedicated 4-thread fetch pool (`limits.image_fetch_workers_max`), so a 10 s hung fetch can't
+      starve a live edit; headless `decodeSync` fetches synchronously.
+      Tests: URL normalization/key/fuzz; a local HTTP server (200 + disk hit with the server gone, 302→200,
+      404, body cap, hang/timeout, disabled/malformed); disk put/get/prune/oversize; a disabled remote job; the
+      plan/queue/off/apply flow; `:set remoteimages` in the key machine. End to end: a headless render of a
+      remote `logo.png` drew it at exact pixels, the cache file was byte-equal, and a second render with the
+      server killed was pixel-identical. `zig build test` 80/80 steps and 469/469 tests, `zig build golden` 72/72, bench budgets
+      unchanged (cold start 56.8 ms, edit-to-photon p50 3.76 / p99 4.30 ms), ReleaseSmall 1 790 040 B
+      (1.71 MiB, 59 % of 3 MB).
 - [ ] HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary` — which enables `za`,
       ADR-065 — `p/div align`, `kbd`, `sup/sub`, `br`, HTML tables). Fuzz it. Layout for `kbd` (11 px mono, 4 px padding, 1 px border + inset shadow,
       `vertical-align: middle`) and `sub` (75 %, 0.25em down, `line-height: 0`) moved here from M2 task 5b: a span

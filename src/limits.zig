@@ -205,6 +205,26 @@ pub const document_images_max: u32 = 1024;
 /// Image decode jobs the workers hold at once (M5 task 1c): 64 jobs × ≈ 64 B = 4 KiB of metadata.
 /// The app fills free slots as results come back, so a 1 000-image document can't grow a queue.
 pub const image_jobs_max: u32 = 64;
+/// A remote image URL longer than this is refused (DESIGN §14). 8 KiB holds every badge and
+/// screenshot URL met so far, including shields.io's encoded parameters; the URL is copied once
+/// per job into a worker stack buffer.
+pub const image_url_bytes_max: u32 = 8192;
+/// The HTTP fetch budget per remote image (DESIGN §14): DNS, connect, TLS, headers and body share
+/// it. The fetch runs as two concurrent tasks (the request and a timer, `image/remote.zig`), so a
+/// server that accepts and never answers costs one worker for ten seconds, not forever.
+pub const image_fetch_timeout_ns: u64 = 10 * std.time.ns_per_s;
+/// Threads that fetch and decode remote images, separate from the parse/raster workers (DESIGN
+/// §14's four fetch workers): a hung network then ties up only these, and a live edit still gets a
+/// worker at once. Four idle threads wait on one futex, so idle CPU stays 0 %.
+pub const image_fetch_workers_max: u32 = 4;
+/// Redirects followed per remote image; a longer chain is a broken source.
+pub const image_fetch_redirects_max: u8 = 5;
+/// The remote-image disk cache (`$XDG_CACHE_HOME/mdr/img`): least-recently-used files are deleted
+/// after a fetch until the directory fits. 512 MiB holds a few hundred README screenshots.
+pub const image_disk_cache_bytes: u64 = 512 * MiB;
+/// Files the disk cache may hold; a directory of tiny files is not allowed to make pruning (one
+/// directory scan per successful fetch) unbounded. Past it the oldest files are deleted too.
+pub const image_disk_cache_files_max: u32 = 16_384;
 /// Bytes of one image upload tile (`platform/quad.zig`): a 16 MiB transfer buffer is mapped with
 /// `cycle = true` and holds one tile, so a 64 MP image is uploaded in a handful of copy calls
 /// without reserving its 256 MiB a second time. Host-visible memory is touched as far as used.
@@ -286,6 +306,13 @@ comptime {
     std.debug.assert(document_images_max <= std.math.maxInt(u16));
     std.debug.assert(image_upload_bytes >= 4 and image_upload_bytes % 4 == 0);
     std.debug.assert(image_texture_releases_max >= image_cache_entries_max);
+    // Remote images: the URL buffer holds the longest name a worker copies, the disk cache holds
+    // at least one maximum-size image, and pruning's per-file cap fits a 512 MiB budget.
+    std.debug.assert(image_url_bytes_max >= 256);
+    std.debug.assert(image_disk_cache_bytes >= image_encoded_bytes_max);
+    std.debug.assert(image_disk_cache_files_max >= 1);
+    std.debug.assert(image_fetch_redirects_max >= 1);
+    std.debug.assert(image_fetch_workers_max >= 1 and image_fetch_workers_max <= 16);
     // A height in range, in 1/64 px, is at most half the i32 range.
     std.debug.assert(@as(u64, layout_height_px_max) * 64 <= (std.math.maxInt(i32) + 1) / 2);
     std.debug.assert(display_scale_min > 0 and display_scale_min < 1 and display_scale_max >= 2);
