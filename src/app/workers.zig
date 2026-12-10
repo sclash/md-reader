@@ -380,6 +380,7 @@ pub const Workers = struct {
             .doc = job.doc,
             .index = job.index,
             .plan = job.plan,
+            .revision = job.revision,
             .key = job.key,
             .target = job.target,
             .outcome = outcome,

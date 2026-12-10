@@ -31,8 +31,9 @@ pub const Kind = enum(u32) {
     /// blur radius, on every side; the Gaussian's sigma is half of it, as CSS defines blur.
     shadow = 4,
     /// A decoded image, sampled from the frame's image texture for `texel_x` (M5 task 1c). The
-    /// atlas fields are repurposed: `texel_x` is the slot in `gpu.Frame.images`, and the shader
-    /// turns the quad's corner into UV 0..1 (`texel_width`/`texel_height` are 1).
+    /// atlas fields are repurposed: `texel_x` is the slot in `gpu.Frame.images` (the GPU binds
+    /// that texture for this instance), not a UV origin; the shader turns the quad's corner into
+    /// UV 0..1 (`texel_width`/`texel_height` are 1).
     image = 5,
 };
 

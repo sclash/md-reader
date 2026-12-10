@@ -149,13 +149,47 @@ test "incremental reparse gives the full parse's IR: fixtures and the README" {
     }
     const readme = @embedFile("nixpkgs-readme.md");
     try fuzz(0x6b6b, readme, .{ 0, readme.len }, 120, &tally);
-    // Both ways are exercised: splices, and each fallback but `strings` (measured 2026-12-06: 427
-    // spliced, 586 definitions, 317 reference, 22 cut, 418 large: small fixtures and a snippet
-    // list heavy in brackets; the bench measures real typing).
+    // Both ways are exercised: splices, and the fallbacks a fixture reaches (measured 2026-12-06:
+    // 427 spliced, 586 definitions, 317 reference, 22 cut, 418 large). `strings` is a long-splice
+    // backstop no short edit reaches; `reference` is shadowed by `html` once a document holds raw
+    // HTML (the README does), so both may be 0.
     try testing.expect(tally.spliced * 5 > total(tally));
-    for (tally.full[1..]) |count| try testing.expect(count > 0);
+    try testing.expect(tally.full[1] > 0); // html
+    try testing.expect(tally.full[2] > 0); // definitions
+    try testing.expect(tally.full[4] > 0); // cut
+    try testing.expect(tally.full[5] > 0); // large
 }
 
+test "incremental: a document with HTML still splices edits in plain text" {
+    var parse_arena: BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    var old: Version = undefined;
+    try old.init();
+    defer old.deinit();
+    var new: Version = undefined;
+    try new.init();
+    defer new.deinit();
+    var full: Version = undefined;
+    try full.init();
+    defer full.deinit();
+    const before = "Plain one.\n\n<details><summary>Fold</summary>\n\nHidden.\n\n</details>\n\nPlain two.\n";
+    const after = "Plain one changed.\n\n<details><summary>Fold</summary>\n\nHidden.\n\n</details>\n\nPlain two.\n";
+    try old.setSource(before);
+    try old.parseFull(&parse_arena);
+    try new.setSource(after);
+    const reason = try new.parseFrom(&old, &parse_arena);
+    try testing.expectEqual(@as(?incremental.Fallback, null), reason);
+    try full.setSource(after);
+    try full.parseFull(&parse_arena);
+    try expectSameIr(&full.doc, &new.doc);
+}
+
+test "incremental: the HTML fixture always matches the full parse" {
+    var tally: Tally = .{};
+    const text = @embedFile("fixture:m5-html.md");
+    try fuzz(0x6b99, text, .{ 0, text.len }, 40, &tally);
+    try testing.expect(tally.full[1] > 0);
+}
 /// Splices `after` from a full parse of `before` and compares it with a full parse of `after`.
 fn expectSplice(before: []const u8, after: []const u8) !void {
     var parse_arena: BoundedArena = try .init(limits.parse_arena_bytes);

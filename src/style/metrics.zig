@@ -86,6 +86,18 @@ pub const kbd = struct {
     pub const radius_px = 6;
 };
 
+/// `summary`: `display: list-item` with Chrome's `disclosure-closed` marker inside the content
+/// box. Measured at 1×: the text starts 16.9375 px after the summary's left edge (the marker's
+/// advance in the pinned body font; §18 records the scale-dependent rounding).
+pub const summary = struct {
+    pub const marker_em = 16.9375 / 16.0;
+    /// The drawn triangle (three bars): its box, each bar's thickness, and the inset from the
+    /// summary's left edge into the marker space.
+    pub const marker_size_px: f32 = 8;
+    pub const marker_bar_px: f32 = 2;
+    pub const marker_left_px: f32 = 5;
+};
+
 /// `sup` / `sub`: `line-height: 0`, so they never grow the line box.
 pub const script = struct {
     pub const size_em = 0.75;

@@ -26,7 +26,7 @@ const Rect = document_zig.Rect;
 
 /// Element kinds, in the order Chrome lists nested ones (outer first) for the same start.
 /// `svg`: an alert's octicon (document.zig emits it, not `emit`). `image`: M5's replaced box.
-pub const Kind = enum(u8) { sup, link, strike, code, g_emoji, checkbox, svg, image };
+pub const Kind = enum(u8) { sup, sub, link, strike, code, kbd, g_emoji, checkbox, svg, image };
 
 /// One element's box on one line, relative to its top-level block.
 pub const Fragment = struct {
@@ -120,10 +120,12 @@ fn has(ctx: Context, kind: Kind, run: lines.Run) bool {
     const info = ctx.infos[run.span];
     return switch (kind) {
         .sup => info.sup,
+        .sub => info.sub,
         // An image's enclosing link is its own box: one target, not a zero-width `a` fragment too.
         .link => info.link != ir.none and info.image == null,
         .strike => info.strike,
         .code => info.code,
+        .kbd => info.kbd,
         .g_emoji => info.g_emoji,
         .checkbox => info.checkbox != null,
         .svg => false, // an alert's icon: document.zig's, never a run's
@@ -136,9 +138,12 @@ fn sameElement(ctx: Context, kind: Kind, a: lines.Run, b: lines.Run) bool {
     const a_info = ctx.infos[a.span];
     const b_info = ctx.infos[b.span];
     return switch (kind) {
-        .code, .g_emoji, .checkbox, .image => a.span == b.span,
-        // A footnote reference is three spans (`[`, label, `]`) with one key.
-        .sup, .link => a_info.link != ir.none and a_info.link == b_info.link,
+        .code, .kbd, .g_emoji, .checkbox, .image => a.span == b.span,
+        // A footnote reference is three spans (`[`, label, `]`) with one key; a plain HTML
+        // `sup`/`sub` has no key, so adjacent spans of the same element merge.
+        .sup => if (a_info.link != ir.none or b_info.link != ir.none) a_info.link == b_info.link else a_info.sup and b_info.sup,
+        .sub => a_info.sub and b_info.sub,
+        .link => a_info.link != ir.none and a_info.link == b_info.link,
         .strike => a_info.strike and b_info.strike,
         .svg => unreachable, // `has` is false for it
     };
@@ -158,10 +163,14 @@ fn elementStart(ctx: Context, kind: Kind, index: u32, starts: *ElementStarts) u3
     const known = starts.span[k];
     var start = index;
     const result = switch (kind) {
-        .code, .g_emoji, .checkbox, .image => index,
+        .code, .kbd, .g_emoji, .checkbox, .image => index,
         .svg => unreachable,
         // A footnote reference's `sup` holds its `a`; a back-link's `a` holds its `sup` (`↩²`).
         .sup => while (start > 0 and ctx.infos[start - 1].sup and ctx.infos[start - 1].link == ctx.infos[index].link) {
+            if (start == known) break starts.start[k];
+            start -= 1;
+        } else start,
+        .sub => while (start > 0 and ctx.infos[start - 1].sub) {
             if (start == known) break starts.start[k];
             start -= 1;
         } else start,
@@ -198,10 +207,11 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
         },
         .g_emoji => .{ .top_64 = baseline_64 + span.shift_64 - span.box.?.baseline_64, .height_64 = span.box.?.line_height_64 },
         // A footnote reference's `a` is inside its `sup`: the sup's font, raised with it.
-        .sup, .link => if (info.sup)
+        .sup, .sub, .link => if (info.sup or info.sub)
             .{ .top_64 = baseline_64 + span.offset_64 - span.box.?.area.ascent_64, .height_64 = areaHeight(span.box.?.area) }
         else
             .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
+        .kbd => .{ .top_64 = baseline_64 + span.shift_64 - span.box.?.baseline_64, .height_64 = span.box.?.line_height_64 },
         .strike => .{ .top_64 = baseline_64 - ctx.strut.area.ascent_64, .height_64 = areaHeight(ctx.strut.area) },
         .checkbox, .svg, .image => unreachable,
     };
@@ -216,6 +226,30 @@ fn fragment(ctx: Context, kind: Kind, first: lines.Run, last: lines.Run, x_64: i
         .height_64 = vertical.height_64,
     };
     out.fragment_count.* += 1;
+    if (kind == .kbd) {
+        const radius_64 = scalePx(ctx.scale, style.metrics.kbd.radius_px);
+        const border_64 = scaleBorder(ctx.scale, style.metrics.kbd.border_px);
+        _ = try push(out, .{
+            .x_64 = left_64,
+            .y_64 = vertical.top_64,
+            .width_64 = right_64 - left_64,
+            .height_64 = vertical.height_64,
+            .fill = .bg_muted,
+            .radius_64 = radius_64,
+            .border_64 = border_64,
+            .border_paint = .border_neutral_muted,
+        });
+        // `box-shadow: inset 0 -1px 0`: one device px just above the bottom border, inside.
+        const shadow_64 = scalePx(ctx.scale, style.metrics.kbd.shadow_px);
+        _ = try push(out, .{
+            .x_64 = left_64 + border_64,
+            .y_64 = vertical.top_64 + vertical.height_64 - border_64 - shadow_64,
+            .width_64 = @max(right_64 - left_64 - 2 * border_64, 1),
+            .height_64 = shadow_64,
+            .fill = .border_neutral_muted,
+        });
+        return;
+    }
     if (kind != .code) return;
     // Rounded only where the element itself starts or ends (a wrapped code span is sliced).
     _ = try push(out, .{

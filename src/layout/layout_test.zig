@@ -120,11 +120,16 @@ fn sameBox(want: []const u8, got: []const u8, width_tolerance_px: f64) bool {
 /// Lays fixture `name` out at 1×, 1.25× and 2× and compares each dump with Chromium's
 /// (`tests/reference/<name>@<scale>x.boxes`), up to `stop`.
 fn expectFixture(comptime name: []const u8, stop: ?[]const u8) !void {
-    return expectFixtureAt(name, stop, true);
+    return expectFixtureAt(name, stop, true, 0.125);
+}
+
+/// `expectFixture` for a fixture whose inline boxes legitimately widen a line (the kbd border).
+fn expectFixtureWide(comptime name: []const u8, stop: ?[]const u8) !void {
+    return expectFixtureAt(name, stop, true, 8.0);
 }
 
 /// `expectFixture`, optionally without the 1× case (a known difference listed in DESIGN §18).
-fn expectFixtureAt(comptime name: []const u8, stop: ?[]const u8, comptime at_1x: bool) !void {
+fn expectFixtureAt(comptime name: []const u8, stop: ?[]const u8, comptime at_1x: bool, width_tolerance_px: f64) !void {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -142,8 +147,79 @@ fn expectFixtureAt(comptime name: []const u8, stop: ?[]const u8, comptime at_1x:
         var out: std.Io.Writer = .fixed(&buffer);
         try dump(&f, &parsed, case[1], case[0], &out);
         // Kerning differences (DESIGN §18) reach 5/64 px on the longest lines.
-        try expectBoxes(case[2], out.buffered(), 0.125, stop);
+        try expectBoxes(case[2], out.buffered(), width_tolerance_px, stop);
     }
+}
+
+/// Lays `m5-html.md` out with `details` state and dumps it (the HTML subset's own test: Chromium
+/// has no border on the reference `kbd`, so its boxes are not compared line by line).
+fn dumpHtml(f: *Fixture, parsed: *const Parsed, states: []const u8, out: *std.Io.Writer, fold_boxes: *u32) !void {
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    document.details = .{ .states = states };
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    // The boxes under the first `<details>`: its summary, and its content when open.
+    const fold = parsed.doc.details.items[0];
+    fold_boxes.* = 0;
+    for (document.boxes[0..document.counts.boxes]) |box| {
+        var at = parsed.doc.blocks.items(.parent)[box.block];
+        while (at != md.ir.none and at != 0) : (at = parsed.doc.blocks.items(.parent)[at]) {
+            if (at == fold) {
+                fold_boxes.* += 1;
+                break;
+            }
+        }
+    }
+    try out.print("boxes {d}\n", .{document.counts.boxes});
+    try layout.dump.write(&document, &parsed.doc, page, out);
+}
+
+test "m5-html: the blocks up to the inline kbd's line match Chromium at 1×, 1.25× and 2×" {
+    // The kbd's 1 px border widens its line by 4 px, a known difference; the next test checks the
+    // kbd and the rest of the HTML subset exactly.
+    try expectFixtureWide("m5-html", "  kbd ");
+}
+
+test "m5-html: kbd geometry, closed and open details, header cells and aligned cells" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init(@embedFile("m5-html.md"));
+    defer parsed.deinit();
+
+    var states: [limits.details_max]u8 = @splat(0);
+    var buffer: [64 * 1024]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    var before: u32 = 0;
+    try dumpHtml(&f, &parsed, &states, &out, &before);
+    const closed = out.buffered();
+    // `kbd`: 11 px mono, 4 px padding, 1 px border and the inset shadow's 1 px extra. Chrome's
+    // box is 36×18 at x=95, y=116.3125; the border widens it by 2 and lifts it 1 px.
+    try testing.expect(std.mem.indexOf(u8, closed, "kbd y=115.3125 h=20 x=95 w=38") != null);
+    try testing.expect(std.mem.indexOf(u8, closed, "kbd y=115.3125 h=20 x=142 w=17") != null);
+    // `sub`/`sup` are 75 % and shifted; the kbd borders move them 4 px right of Chromium's boxes.
+    try testing.expect(std.mem.indexOf(u8, closed, "sub y=119.59375 h=17 x=179 w=7") != null);
+    try testing.expect(std.mem.indexOf(u8, closed, "sup y=110.59375 h=17 x=214 w=7") != null);
+    // The summary's marker (a list-item bullet) is a 16.9375 px left padding.
+    try testing.expect(std.mem.indexOf(u8, closed, "line y=283.984375 h=22 x=61.9375 w=105") != null);
+    // The first row's cells are `th`; the last row's second cell is right-aligned.
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, closed, "th "));
+    try testing.expectEqual(@as(usize, 4), std.mem.count(u8, closed, "td "));
+    try testing.expect(std.mem.indexOf(u8, closed, "line y=468.984375 h=22 x=166 w=9") != null);
+
+    // The first `<details>` is closed: only its summary is a box. Opening it adds its paragraph.
+    try testing.expectEqual(@as(u32, 1), before);
+    states[0] = 1;
+    out = .fixed(&buffer);
+    var after: u32 = 0;
+    try dumpHtml(&f, &parsed, &states, &out, &after);
+    const opened = out.buffered();
+    try testing.expectEqual(@as(u32, 2), after);
+    try testing.expect(std.mem.indexOf(u8, opened, "boxes ") != null);
+    // Opening moves the second details down by the paragraph's 24 px.
+    try testing.expect(std.mem.indexOf(u8, opened, "details y=346.984375") != null);
 }
 
 test "m2-blocks: boxes and text lines match Chromium's at 1×, 1.25× and 2×" {
@@ -349,6 +425,36 @@ test "images: a drawable entry leaves no placeholder and no label (M5 task 1c)" 
     // The texture covers the box: no grey placeholder, no centred alt/source label.
     for (document.rects[0..document.counts.rects]) |rect| try testing.expect(rect.fill != .bg_muted);
     for (0..document.counts.texts) |index| try testing.expect(!document.texts[index].marker);
+}
+
+test "images: a theme-only entry hidden at this scheme leaves no box, label or fragment (M5 task 5)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("before ![off](a.png) after\n\n![only](b.png)\n\nend\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const entries = [_]layout.images.Entry{
+        .{ .status = .hidden },
+        .{ .status = .hidden },
+    };
+    document.images = .{ .entries = &entries, .generation = 1 };
+    try document.layout(&parsed.doc, f.pipeline(), 100_000 * 64, 1);
+
+    for (document.fragments[0..document.counts.fragments]) |fragment| try testing.expect(fragment.kind != .image);
+    for (document.rects[0..document.counts.rects]) |rect| try testing.expect(rect.fill != .bg_muted);
+    for (0..document.counts.texts) |index| try testing.expect(!document.texts[index].marker);
+    // The image-only paragraph is empty: it has no line box of its own, only its margins.
+    var found_before_after = false;
+    var found_end = false;
+    for (0..document.counts.texts) |index| {
+        const bytes = document.textBytes(@intCast(index));
+        if (std.mem.indexOf(u8, bytes, "before after") != null) found_before_after = true;
+        if (std.mem.eql(u8, bytes, "end")) found_end = true;
+    }
+    try testing.expect(found_before_after and found_end);
 }
 
 test "images: a new image generation stops memo reuse (M5 task 1c)" {

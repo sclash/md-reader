@@ -200,7 +200,8 @@ fn commandMessage(err: CommandError) []const u8 {
         error.JumpMarksDropped => "jumps came faster than frames: some left no jumplist entry",
         error.MarkKeysDropped => "marks came faster than frames: some were dropped",
         error.OutlineKeysDropped => "outline keys came faster than frames: some were dropped",
-        error.DetailsDeferred => "not yet: <details> parsing arrives with M5's HTML subset",
+        error.NoDetails => "E490: No <details> here",
+        error.DetailsLimit => "too many <details> to toggle",
     };
 }
 

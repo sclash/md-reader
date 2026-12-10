@@ -21,6 +21,7 @@ const source = @import("source.zig");
 const remote = @import("remote.zig");
 
 const assert = std.debug.assert;
+const log = std.log.scoped(.image);
 
 pub const Remote = struct {
     href: []const u8,
@@ -58,7 +59,10 @@ pub fn run(io: std.Io, allocator: std.mem.Allocator, source_in: Source) Outcome 
 fn runLocal(io: std.Io, allocator: std.mem.Allocator, href: []const u8, dir: []const u8) Outcome {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = source.resolveLocal(href, dir, &path_buffer) catch return .missing;
-    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return .missing;
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
+        log.debug("local image {s}: {t}", .{ path, err });
+        return .missing;
+    };
     defer file.close(io);
     const size_bytes = file.length(io) catch return .missing;
     if (size_bytes == 0 or size_bytes > limits.image_encoded_bytes_max) return .undecodable;
@@ -102,7 +106,10 @@ fn runRemote(allocator: std.mem.Allocator, remote_source: Remote) Outcome {
 
 fn decodeOutcome(allocator: std.mem.Allocator, encoded: []const u8) Outcome {
     const bitmap = decode.decode(allocator, encoded) catch |err| switch (err) {
-        error.Unsupported, error.DecodeFailed, error.TooManyPixels => return .undecodable,
+        error.Unsupported, error.DecodeFailed, error.TooManyPixels => {
+            log.debug("decode {d} bytes: {t}", .{ encoded.len, err });
+            return .undecodable;
+        },
         error.OutOfMemory => return .out_of_memory,
     };
     assert(bitmap.width > 0 and bitmap.height > 0);
@@ -161,6 +168,15 @@ test "a local file decodes relative to the document's directory" {
     var bitmap = outcome.decoded;
     defer bitmap.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 1), bitmap.width);
+}
+
+test "a local SVG file decodes through the job path" {
+    const outcome = run(testing.io, testing.allocator, .{ .local = .{ .href = "tests/fixtures/svg/build-passing-brightgreen.svg", .dir = "" } });
+    try testing.expect(outcome == .decoded);
+    var bitmap = outcome.decoded;
+    defer bitmap.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 88), bitmap.width);
+    try testing.expectEqual(@as(u32, 20), bitmap.height);
 }
 
 test "missing files, junk and unsupported data URLs are reported, never crash" {

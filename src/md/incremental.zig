@@ -45,6 +45,10 @@ pub const Error = bridge.Error;
 pub const Fallback = enum {
     /// The strings arena holds more than twice a full parse's strings (garbage from splices).
     strings,
+    /// The document has raw HTML, or the window does: an HTML element can nest across the
+    /// window's cut (`<details>` in one block, Markdown inside, `</details>` in another), which a
+    /// window parse can't see whole (M5 task 4).
+    html,
     /// The window touches a link reference definition (`]:`) or a footnote (`[^`), a footnote
     /// definition sits next to it, the document's definitions are incomplete (cmark may have
     /// refused a reference), or their prelude is over `prelude_bytes_max`.
@@ -79,6 +83,7 @@ pub fn reparse(io: std.Io, parse_arena: *BoundedArena, ir_arena: *BoundedArena, 
     const prefix = commonPrefix(old.source, source);
     const suffix = commonSuffix(old.source[prefix..], source[prefix..]);
     var window: Window = .init(old, source, prefix, old.source.len - suffix);
+    if (hasHtmlTag(source[window.start..window.newEnd()])) return .{ .full = .html };
     if (!old.definitions_complete) return .{ .full = .definitions };
     const prelude = try writePrelude(old, parse_arena) orelse return .{ .full = .definitions };
 
@@ -98,7 +103,7 @@ pub fn reparse(io: std.Io, parse_arena: *BoundedArena, ir_arena: *BoundedArena, 
         @memcpy(text[0..prelude.len], prelude);
         @memcpy(text[prelude.len..], window.newText());
         const tree = try cmark.parse(io, parse_arena, text);
-        var part = try bridge.buildPart(ir_arena, strings, text, tree);
+        var part = try bridge.buildPart(ir_arena, strings, text, tree, .{});
         if (part.tops.items.len > 0 and part.blocks.items(.src_start)[part.tops.items[0].block] < prelude.len) {
             return .{ .full = .definitions }; // a definition didn't read back as one (never seen)
         }
@@ -355,6 +360,20 @@ fn closedAtEnd(part: *const ir.Doc) bool {
     };
 }
 
+/// Whether `text` holds an HTML tag (`<` then a letter or `/`): the conservative test that keeps
+/// a window parse from splitting an element's nesting (M5 task 4).
+fn hasHtmlTag(text: []const u8) bool {
+    var i: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, text, i, '<')) |at| {
+        if (at + 1 < text.len) {
+            const next = text[at + 1];
+            if (std.ascii.isAlphabetic(next) or next == '/' or next == '!') return true;
+        }
+        i = at + 1;
+    }
+    return false;
+}
+
 /// After the window's parse: does its first block lack a position? Its place is then the end of
 /// the block before it, outside the window (`Block.pos_unknown`).
 fn startsUnknown(part: *const ir.Doc) bool {
@@ -435,6 +454,8 @@ fn splice(old: *const ir.Doc, part: *const ir.Doc, window: *const Window, prelud
     const gpa = ir_arena.allocator();
     var doc: ir.Doc = .{ .source = window.source, .ir_arena = ir_arena, .strings = strings };
     errdefer doc.deinit();
+    // The window itself holds no tag (that is a full parse), but the copied blocks may.
+    doc.has_html = old.has_html;
     assert(part.footnote_defs.len == 0); // `[^` sends the window to a full parse
     assert(part.blocks.len >= 1 and part.blocks.items(.kind)[0] == .document);
     const tops = old.tops.items;

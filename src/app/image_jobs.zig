@@ -12,6 +12,8 @@ pub const Job = struct {
     index: u32,
     /// The doc's image plan serial: results from an older plan are stale.
     plan: u32,
+    /// The entry's revision: results from before a watched file changed are stale too.
+    revision: u32,
     /// The source cache key (`image.source.key`).
     key: u64,
     /// The generation whose IR the source slices point into.
@@ -23,6 +25,7 @@ pub const Result = struct {
     doc: scheduler.DocId,
     index: u32,
     plan: u32,
+    revision: u32,
     key: u64,
     target: *document_view.Generation,
     outcome: image.jobs.Outcome,

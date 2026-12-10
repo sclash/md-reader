@@ -56,12 +56,27 @@ pub fn nameHash(name: []const u8) u64 {
     return std.hash.Wyhash.hash(0, name) | 1; // Never 0: that is the directory itself.
 }
 
-/// Which (directory watch, name) belongs to which document. UI thread only.
+fn containsKey(keys: []const u64, key: u64) bool {
+    for (keys) |wanted| if (wanted == key) return true;
+    return false;
+}
+
+/// What an entry watches: a document's own file, or a local image its plan uses (M5 task 5).
+pub const Kind = enum(u8) { document, image };
+
+/// Which (directory watch, name) belongs to which document or image. UI thread only.
 pub const WatchTable = struct {
     entries: [limits.watches_max]Entry = undefined,
     count: u32 = 0,
 
-    pub const Entry = struct { wd: i32, name_hash: u64, doc: DocId };
+    pub const Entry = struct {
+        wd: i32,
+        name_hash: u64,
+        doc: DocId,
+        kind: Kind = .document,
+        /// For `.image`: the source cache key the event refreshes (0 for a document).
+        key: u64 = 0,
+    };
 
     pub fn add(table: *WatchTable, entry: Entry) error{TooManyWatches}!void {
         if (table.count == limits.watches_max) return error.TooManyWatches;
@@ -74,6 +89,22 @@ pub const WatchTable = struct {
     pub fn hits(entry: Entry, event: RawEvent) bool {
         if (event.wd != entry.wd) return false;
         return event.name_hash == entry.name_hash or event.name_hash == 0;
+    }
+
+    /// Image watches of `doc` (the per-document cap keeps it at ≤ `image_watches_per_doc_max`).
+    pub fn imageCount(table: *const WatchTable, doc: DocId) u32 {
+        var count: u32 = 0;
+        for (table.entries[0..table.count]) |entry| {
+            if (entry.doc == doc and entry.kind == .image) count += 1;
+        }
+        return count;
+    }
+
+    pub fn hasImage(table: *const WatchTable, doc: DocId, key: u64) bool {
+        for (table.entries[0..table.count]) |entry| {
+            if (entry.doc == doc and entry.kind == .image and entry.key == key) return true;
+        }
+        return false;
     }
 };
 
@@ -109,6 +140,7 @@ pub const Watcher = struct {
     /// UI thread: watch `path`'s parent directory for document `doc`. A path ending in `/` or
     /// naming a directory fails here or never fires; checkDocument refuses those first.
     pub fn watch(watcher: *Watcher, doc: DocId, path: []const u8) (inotify.Error || error{ TooManyWatches, NameTooLong })!void {
+        if (watcher.table.count == limits.watches_max) return error.TooManyWatches;
         const name = std.fs.path.basename(path);
         if (name.len == 0) return error.NameTooLong;
         var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -117,39 +149,94 @@ pub const Watcher = struct {
         try watcher.table.add(.{ .wd = wd, .name_hash = nameHash(name), .doc = doc });
     }
 
-    /// UI thread: stop watching for document `doc` (it now shows another file). Its directory's
-    /// watch is removed unless another document still uses it. Events already in the ring for
-    /// it no longer match any entry.
-    pub fn unwatch(watcher: *Watcher, doc: DocId) void {
-        var removed_wd: ?i32 = null;
+    /// UI thread: watch a local image file of `doc` (M5 task 5). A duplicate key is a no-op;
+    /// past `limits.image_watches_per_doc_max` the call reports `TooManyWatches` (the app logs
+    /// it and leaves the remaining images on the placeholder until the doc is reloaded).
+    pub fn watchImage(watcher: *Watcher, doc: DocId, key: u64, path: []const u8) (inotify.Error || error{ TooManyWatches, NameTooLong })!void {
+        if (watcher.table.hasImage(doc, key)) return;
+        if (watcher.table.imageCount(doc) >= limits.image_watches_per_doc_max) return error.TooManyWatches;
+        if (watcher.table.count == limits.watches_max) return error.TooManyWatches;
+        const name = std.fs.path.basename(path);
+        if (name.len == 0) return error.NameTooLong;
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return error.NameTooLong;
+        const wd = try watcher.inotify.watchDir(dir);
+        try watcher.table.add(.{ .wd = wd, .name_hash = nameHash(name), .doc = doc, .kind = .image, .key = key });
+    }
+
+    /// UI thread: drop the image watches of `doc` whose key isn't in `wanted` (the local, visible
+    /// entries of its shown plan). The document's own watch stays. This is the diff that keeps a
+    /// live edit from re-adding every watch.
+    pub fn retainImages(watcher: *Watcher, doc: DocId, wanted: []const u64) void {
+        watcher.prune(doc, .{ .images = wanted });
+    }
+
+    const Prune = union(enum) {
+        /// The document closed or its slot now holds another file.
+        all,
+        /// Keep the document entry and the image entries whose key is in the list.
+        images: []const u64,
+    };
+
+    /// UI thread: remove matching entries; a directory watch is dropped only when no entry uses
+    /// it any more.
+    fn prune(watcher: *Watcher, doc: DocId, mode: Prune) void {
+        var removed_wds: [1 + limits.image_watches_per_doc_max]i32 = undefined;
+        var removed_count: u32 = 0;
         var kept: u32 = 0;
         for (watcher.table.entries[0..watcher.table.count]) |entry| {
-            if (entry.doc == doc) {
-                removed_wd = entry.wd;
+            const drop = switch (mode) {
+                .all => entry.doc == doc,
+                .images => |wanted| entry.doc == doc and entry.kind == .image and !containsKey(wanted, entry.key),
+            };
+            if (drop) {
+                assert(removed_count < removed_wds.len);
+                removed_wds[removed_count] = entry.wd;
+                removed_count += 1;
                 continue;
             }
             watcher.table.entries[kept] = entry;
             kept += 1;
         }
         watcher.table.count = kept;
-        const wd = removed_wd orelse return;
-        for (watcher.table.entries[0..kept]) |entry| if (entry.wd == wd) return;
-        watcher.inotify.unwatchDir(wd);
+        for (removed_wds[0..removed_count]) |wd| {
+            var used = false;
+            for (watcher.table.entries[0..kept]) |entry| if (entry.wd == wd) {
+                used = true;
+                break;
+            };
+            if (!used) watcher.inotify.unwatchDir(wd);
+        }
     }
 
-    /// UI thread: every action for every watched document since the last drain, in order.
-    /// `context.onAction(doc, action)` is called once per (event, document) hit.
+    /// UI thread: stop watching for document `doc` (it now shows another file). Its image
+    /// watches and its directory watch go too; a directory still used by another entry stays.
+    /// Events already in the ring for it no longer match any entry.
+    pub fn unwatch(watcher: *Watcher, doc: DocId) void {
+        watcher.prune(doc, .all);
+    }
+
+    /// UI thread: every action for every watched document or image since the last drain, in
+    /// order. `context.onAction(doc, action)` handles document entries and
+    /// `context.onImageAction(doc, key, action)` image entries, once per (event, entry) hit.
     pub fn drain(watcher: *Watcher, context: anytype) void {
         if (watcher.overflowed.swap(false, .acquire)) {
-            log.warn("the watcher's queue overflowed: reloading every document", .{});
-            for (watcher.table.entries[0..watcher.table.count]) |entry| context.onAction(entry.doc, .reload_all);
+            log.warn("the watcher's queue overflowed: reloading every document and image", .{});
+            for (watcher.table.entries[0..watcher.table.count]) |entry| dispatch(context, entry, .reload_all);
         }
         while (watcher.events.pop()) |event| {
             const action = classify(event.kind);
             if (action == .ignore) continue;
             for (watcher.table.entries[0..watcher.table.count]) |entry| {
-                if (action == .reload_all or WatchTable.hits(entry, event)) context.onAction(entry.doc, action);
+                if (action == .reload_all or WatchTable.hits(entry, event)) dispatch(context, entry, action);
             }
+        }
+    }
+
+    fn dispatch(context: anytype, entry: WatchTable.Entry, action: Action) void {
+        switch (entry.kind) {
+            .document => context.onAction(entry.doc, action),
+            .image => context.onImageAction(entry.doc, entry.key, action),
         }
     }
 
@@ -217,6 +304,9 @@ test "Watcher: a save in the watched directory reaches the UI as a reload, a del
             seen.actions[seen.count] = action;
             seen.count += 1;
         }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            _ = .{ seen, doc, key, action }; // No image watches in this test.
+        }
     };
     var seen: Seen = .{};
     while (seen.count < 2) {
@@ -256,10 +346,107 @@ test "Watcher: unwatch, then watch another file (an OPEN replacing the document)
             std.debug.assert(doc == 3);
             if (action == .reload) seen.reloads += 1;
         }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            _ = .{ seen, doc, key, action };
+        }
     };
     var seen: Seen = .{};
     while (seen.reloads < 1) {
         if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
     }
     try testing.expectEqual(1, seen.reloads);
+}
+
+test "Watcher: a watched image save reaches the UI as a refresh, a delete as gone (M5 task 5)" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.md", .data = "# a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.png", .data = "one" });
+    var doc_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var image_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const doc_path = try std.fmt.bufPrint(&doc_buffer, ".zig-cache/tmp/{s}/doc.md", .{tmp.sub_path});
+    const image_path = try std.fmt.bufPrint(&image_buffer, ".zig-cache/tmp/{s}/a.png", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watch(7, doc_path);
+    const key: u64 = 0x1234_5678;
+    try watcher.watchImage(7, key, image_path);
+    try watcher.watchImage(7, key, image_path); // The same key is one entry.
+    try testing.expectEqual(1, watcher.table.imageCount(7));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.png", .data = "two" });
+    try tmp.dir.deleteFile(io, "a.png");
+    const Seen = struct {
+        expected_key: u64,
+        actions: [8]Action = undefined,
+        count: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            _ = .{ seen, doc, action };
+            std.debug.assert(false); // A named image event never hits the document entry.
+        }
+        fn onImageAction(seen: *@This(), doc: DocId, event_key: u64, action: Action) void {
+            std.debug.assert(doc == 7 and event_key == seen.expected_key);
+            seen.actions[seen.count] = action;
+            seen.count += 1;
+        }
+    };
+    var seen: Seen = .{ .expected_key = key };
+    while (seen.count < 2) {
+        if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{ .reload, .gone }, seen.actions[0..seen.count]);
+}
+
+test "Watcher: retainImages drops stale keys but keeps the document and wanted images" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "doc.md", .data = "# a\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.png", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.png", .data = "b" });
+    var doc_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var a_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var b_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const doc_path = try std.fmt.bufPrint(&doc_buffer, ".zig-cache/tmp/{s}/doc.md", .{tmp.sub_path});
+    const a_path = try std.fmt.bufPrint(&a_buffer, ".zig-cache/tmp/{s}/a.png", .{tmp.sub_path});
+    const b_path = try std.fmt.bufPrint(&b_buffer, ".zig-cache/tmp/{s}/b.png", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watch(7, doc_path);
+    try watcher.watchImage(7, 1, a_path);
+    try watcher.watchImage(7, 2, b_path);
+    watcher.retainImages(7, &[_]u64{2});
+    try testing.expectEqual(2, watcher.table.count); // The document and key 2.
+    try testing.expectEqual(1, watcher.table.imageCount(7));
+    try testing.expect(watcher.table.hasImage(7, 2) and !watcher.table.hasImage(7, 1));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.png", .data = "a2" }); // No longer watched.
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.png", .data = "b2" });
+    const Seen = struct {
+        events: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            _ = .{ seen, doc, action };
+            std.debug.assert(false);
+        }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            std.debug.assert(doc == 7 and key == 2 and action == .reload);
+            seen.events += 1;
+        }
+    };
+    var seen: Seen = .{};
+    while (seen.events < 1) {
+        if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqual(1, seen.events);
 }

@@ -28,6 +28,10 @@
             .url = "https://github.com/nothings/stb/archive/6b5799bae8a1fe3792691ef4b72ae26434c3e799.tar.gz",
             .hash = "N-V-__8AAMNjVQBtQqFTqLXf4ajZ6COgMe1AG_STJHG4jkdj",
         },
+        .lunasvg = .{
+            .url = "https://github.com/sammycage/lunasvg/archive/refs/tags/v3.5.0.tar.gz",
+            .hash = "N-V-__8AALTnFAB93VPkBtGKCE69YdGkTIrugOr7GYqsTi4U",
+        },
     },
     .paths = .{
         "build.zig",

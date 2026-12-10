@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M5 task 4: the HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary` — which enables `za`, ADR-065 — `p/div align`, `kbd`, `sup/sub`, `br`, HTML tables), fuzzed, and layout for `kbd` (11 px mono, 4 px padding, 1 px border + inset shadow, `vertical-align: middle`) and `sub` (75 %, 0.25em down, `line-height: 0`) on 5b's inline-box mechanism, checked against Chromium. M5 task 3 is done (ADR-068): one shared `std.http.Client` (system CA bundle, ≤ 5 redirects, `User-Agent mdr/0.0.0`), a `std.Io.Select` request+timer pair for the 10 s budget (cancelling unblocks DNS/connect/TLS/body), the body capped at `image_encoded_bytes_max` while copying, a dedicated 4-thread fetch pool (remote jobs skip the parse/raster workers), a 512 MiB / 16 384-file disk cache at `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` pruned by mtime, and `:set remoteimages=on|off` re-resolving every shown remote entry (off keeps the measured placeholder). Task 2's SVG spike is done (ADR-013, integration follow-up under task 2); task 1 is done (1a decode/cache, 1b boxes, 1c draw/textures/jobs; ADR-066/067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
+**Next up:** M5's exit: the ~30-README corpus and the M3 budgets with images present. The SVG integration follow-up is done (ADR-071: tarball, C shim, pre-scan caps, font registration, corpus and goldens); SVG fuzzing is clean (mutated badges, 1 500 cases). Task 5 is done (ADR-070: theme-only image suffixes, the image-shader UV fix, and local-image watches). M5 task 4 is done (ADR-069: the HTML tokenizer + allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, and the `kbd`/`sup`/`sub` inline boxes). M5 task 3 is done (ADR-068): one shared `std.http.Client` (system CA bundle, ≤ 5 redirects, `User-Agent mdr/0.0.0`), a `std.Io.Select` request+timer pair for the 10 s budget (cancelling unblocks DNS/connect/TLS/body), the body capped at `image_encoded_bytes_max` while copying, a dedicated 4-thread fetch pool (remote jobs skip the parse/raster workers), a 512 MiB / 16 384-file disk cache at `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` pruned by mtime, and `:set remoteimages=on|off` re-resolving every shown remote entry (off keeps the measured placeholder). Task 2's SVG spike is done (ADR-013, integration in ADR-071); task 1 is done (1a decode/cache, 1b boxes, 1c draw/textures/jobs; ADR-066/067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -592,6 +592,16 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
       Corpus: `tests/fixtures/svg/`. Integration follow-up: the tarball + C shim, the pre-scan caps
       (4 MiB, depth 256, 65 536 elements, 16 Ki text chars, `<use>` depth 8), `MDR_SVG_FONT`
       registration before workers, and the `feGaussianBlur`/nested-icon differences in §18.*
+- [x] **SVG integration** (ADR-071): the 3.5.0 tarball in `build.zig.zon`; `src/c/lunasvg_shim.{h,cpp}`
+      (the C ABI translate-c reads and the only C++ file) over lunasvg + plutovg, built with Zig's
+      libc++ and `-fno-exceptions -fno-rtti`; `src/image/svg.zig`'s pre-scan (all `image_svg_*` caps,
+      `<use>` graph depth/cycles via memoised DFS, filtered and non-`data:` `<image>` subtrees dropped,
+      text dropped until a face is registered) and a direct render into the caller's RGBA8;
+      `decode.zig`'s `sniff` routing; `Session.init` registers `MDR_SVG_FONT` (else the body face)
+      before any worker. The 9-badge corpus decodes at exact sizes with white text pixels; a
+      fixed-seed mutation fuzz (1 500 cases) is clean; `m5-svg` fixture + 6 goldens; 90/90 goldens,
+      `zig build test` green, ReleaseSmall 2 458 880 B (81 % of 3 MB), bench cold start 71.1 ms,
+      open 2.7 ms, edit-to-photon p50 3.55 / p99 4.51 ms.
 - [x] Remote fetch (M5 task 3, ADR-068): one shared `std.http.Client` with the system CA bundle (scanned
       lazily on the first HTTPS request), ≤ 5 redirects, `User-Agent mdr/0.0.0` and `Accept: image/*` only,
       `keep_alive=false`; the request and a timer run as two `std.Io.Select` tasks, so the 10 s budget covers
@@ -617,11 +627,40 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
       server killed was pixel-identical. `zig build test` 80/80 steps and 469/469 tests, `zig build golden` 72/72, bench budgets
       unchanged (cold start 56.8 ms, edit-to-photon p50 3.76 / p99 4.30 ms), ReleaseSmall 1 790 040 B
       (1.71 MiB, 59 % of 3 MB).
-- [ ] HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary` — which enables `za`,
+- [x] HTML tokenizer + allowlist → IR (`img`, theme-aware `picture/source`, `details/summary` — which enables `za`,
       ADR-065 — `p/div align`, `kbd`, `sup/sub`, `br`, HTML tables). Fuzz it. Layout for `kbd` (11 px mono, 4 px padding, 1 px border + inset shadow,
       `vertical-align: middle`) and `sub` (75 %, 0.25em down, `line-height: 0`) moved here from M2 task 5b: a span
       style each on 5b's inline-box mechanism (ADR-027), checked against Chromium like `m2-inline.md`.
-- [ ] `#gh-dark-mode-only` / `#gh-light-mode-only`. Watch local images for changes.
+      *Done (2026-12-10, ADR-069): `src/md/html.zig` (tolerant tokenizer, entities, GitHub's allowlist,
+      `srcset`/media/size helpers, fixed-seed fuzz), the bridge walks raw HTML at block and inline level
+      with a bounded stack (details/summary, p/div align, headings, lists, code, HTML tables with
+      `thead` headers and cell align, `<picture>` sources and `img` dimensions), `Doc.details` +
+      `HtmlAttr` + image sources, and `za` toggles the `<details>` at the viewport's top through a
+      per-document state. `kbd`/`sup`/`sub` use ADR-027's spans; `kbd`'s `vertical-align: middle`
+      matches Chrome's line height (26 px at 1×), the 1 px border is the only width difference from
+      its reference. The `m5-html` fixture, 6 goldens (theme-aware `<picture>` pixel-probed) and a
+      layout test; Chrome boxes checked by hand; incremental reparse falls back to a full parse for
+      any document with HTML and still matches the full parse.*
+- [x] `#gh-dark-mode-only` / `#gh-light-mode-only`. Watch local images for changes.
+      *Done (2026-12-10, ADR-070): `image/source.zig` recognizes GitHub's markers only as case-sensitive URL
+      suffixes and treats `#` as a fragment in `data:` URLs; `images.plan` marks the other scheme's entries
+      `.hidden`, layout drops the run (an image-only paragraph keeps only its margins) and it is never decoded or
+      watched. `planImagesAt` re-plans the shown generation as its own previous, so a changed source or hidden bit
+      bumps `images.generation` and the memo re-measures. Found while probing: `texel_x` (the per-instance texture
+      slot) was also the UV origin, so every image after the first sampled its right edge (uniform-colour test
+      images had hidden it); the vertex shader now maps image quads to UV 0..1. Local watches: watcher entries are
+      document or image `{doc, key}`, `watchImage`/`retainImages` diff the shown plan's local visible images (32 per
+      doc), and `onImageAction` drops the decoded bitmap and GPU texture, bumps a per-entry revision (rejecting an
+      in-flight old decode and keeping its pixels out of the cache) and makes a removed file `missing`; the next
+      wake re-decodes. The `m5-theme-images`
+      fixture has 6 goldens (three forms in Markdown and raw HTML, a 16×16 logo and an 8×8 dot); pixel probes:
+      dark 3× four logo quadrants (192/243/675 px per colour at 1×/1.25×/2×), light 3× dots (192/300/768), no
+      cross-theme colour. A real-Hyprland `--daemon` check (`video wayland`) captured the 16×16 logo, overwrote the
+      file, and captured the 8×8 magenta dot at (55,684)–(62,691) plus the watcher refresh line; an offscreen run
+      reproduced it. New source/plan/layout/watcher/store/refresh tests; `zig build test` 80/80 steps,
+      `zig build golden` 84/84, old `m5-images`/`m5-html` bytes unchanged; bench budgets hold (cold
+      start 64.3 ms, open 2.6 ms, edit-to-photon p50 3.70 / p99 11.68 ms, 0 frame allocations); ReleaseSmall
+      1 831 960 B (1.75 MiB, 61 % of 3 MB).*
 
 **Exit:** a corpus of ~30 real READMEs renders with no missing supported content · fuzzing is clean · M3 budgets
 still hold with images present.

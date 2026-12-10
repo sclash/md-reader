@@ -42,8 +42,13 @@ void main() {
     vec2 ndc = position_px / frame.viewport_px * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
     out_local_px = corner * extent_px - pad_px;
-    // Glyphs sample 1:1 at their atlas rectangle; an image's unit extent gives UV 0..1.
-    out_texel = vec2(in_texel.xy) + corner * vec2(in_texel.zw);
+    // Glyphs sample 1:1 at their atlas rectangle; an image's unit extent gives UV 0..1. An
+    // image's `texel_x` is only the slot of its per-instance texture binding (`quad.zig`), not
+    // a UV origin: adding it would make every image after the first sample the right edge.
+    const uint kind_image = 5u;
+    out_texel = (in_kind == kind_image)
+        ? corner * vec2(in_texel.zw)
+        : vec2(in_texel.xy) + corner * vec2(in_texel.zw);
     out_color = premultiply(in_color);
     out_border_color = premultiply(in_border_color);
     out_size_shape_px = vec4(in_rect_px.zw, in_shape_px);

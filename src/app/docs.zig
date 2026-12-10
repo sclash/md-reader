@@ -211,6 +211,22 @@ pub const Place = struct {
     /// The layout lane `scroll_64` was measured in (the window that left it, ADR-060): shown in
     /// another window, it converts through a scroll anchor while that lane keeps its layout.
     lane: document_view.Lane = 0,
+    /// `<details>` toggles (M5 task 4), one byte per `ir.Doc.details` entry (1 open, 2 closed,
+    /// 0 the element's `open`). Kept with the document, as a browser's DOM state is: every view
+    /// and lane of it sees the same fold.
+    details: DetailsState = .{},
+};
+
+pub const DetailsState = struct {
+    states: [limits.details_max]u8 = @splat(0),
+    serial: u32 = 0,
+
+    pub fn toggle(state: *DetailsState, ordinal: u32, open: bool) void {
+        assert(ordinal < limits.details_max);
+        state.states[ordinal] = if (open) 1 else 2;
+        state.serial +%= 1;
+        if (state.serial == 0) state.serial = 1;
+    }
 };
 
 /// The text an nvim client streams for a document (DESIGN §8 "Source of truth").
@@ -429,6 +445,16 @@ test "step goes by number order and wraps, both ways (:bn :bp)" {
     defer testing.allocator.destroy(lone);
     const only = lone.claim("/x", .empty).?.id;
     try testing.expectEqual(only, lone.step(only, 1));
+}
+
+test "details: a toggle sets its ordinal and bumps the serial (the layout's memo key)" {
+    var state: DetailsState = .{};
+    state.toggle(3, true);
+    try testing.expectEqual(@as(u8, 1), state.states[3]);
+    try testing.expectEqual(@as(u32, 1), state.serial);
+    state.toggle(3, false);
+    try testing.expectEqual(@as(u8, 2), state.states[3]);
+    try testing.expectEqual(@as(u32, 2), state.serial);
 }
 
 test "match: whole name, then file-name prefix, then path suffix, then substring; ambiguity is E93's" {

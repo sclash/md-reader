@@ -1,0 +1,16 @@
+The HTML subset
+Inline: Ctrl+C, H2O, x2, bold, italic, gone, new, a < b and a line
+break.
+
+ centred text after an image
+
+right-aligned div
+Closed details
+Open details
+This paragraph is visible.
+
+Name	Value
+alpha	1
+beta	2
+
+Unknown tags keep their text.

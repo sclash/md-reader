@@ -24,6 +24,36 @@ pub fn run(doc: *ir.Doc) Error!void {
     try slugs(doc);
 }
 
+/// The raw-HTML tree's invariants the layout relies on (M5 task 4): every `details` block is
+/// listed once, in document order (`Doc.details`, a view's toggles index it), and a container's
+/// source span reaches its last child (a `<details>`'s memo key must cover the Markdown inside
+/// it, not just its opening tag).
+pub fn structureHtml(doc: *ir.Doc) Error!void {
+    const gpa = doc.ir_arena.allocator();
+    const blocks = doc.blocks.slice();
+    const source_len: u32 = @intCast(doc.source.len);
+    // Reverse pre-order: every child is after its parent, so one pass gives each container the
+    // largest end below it.
+    var i = blocks.len;
+    while (i > 0) {
+        i -= 1;
+        const children_end = blk: {
+            var end = blocks.items(.src_end)[i];
+            var child = blocks.items(.first_child)[i];
+            while (child != none) : (child = blocks.items(.next_sibling)[child]) {
+                end = @max(end, blocks.items(.src_end)[child]);
+            }
+            break :blk end;
+        };
+        blocks.items(.src_end)[i] = @min(children_end, source_len);
+    }
+    doc.details.clearRetainingCapacity();
+    for (blocks.items(.kind), 0..) |kind, index| {
+        if (kind != .details) continue;
+        try doc.details.append(gpa, @intCast(index));
+    }
+}
+
 /// `> [!NOTE]` + content → `alert`. Rules measured on GitHub (gh api markdown, 2026-12-01):
 /// top-level blockquotes only (one inside a list item stays a quote); the marker is the whole
 /// first line, unstyled, any case; something must follow it: either more lines in the same

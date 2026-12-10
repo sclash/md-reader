@@ -48,7 +48,15 @@ Task 3 (remote fetch) is done (ADR-068: one shared `std.http.Client` with the sy
 hung fetch never holds a parse worker, the body capped while copying, a
 512 MiB / 16 384-file disk cache at `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` pruned by mtime, and
 `:set remoteimages=on|off`; a headless render of a remote PNG was pixel-checked and the second,
-offline render came from the cache). Task 4 (HTML) is next.
+offline render came from the cache). Task 4 (HTML) is done (ADR-069: `src/md/html.zig`'s tolerant
+tokenizer and GitHub allowlist, raw HTML walked into the IR as details/summary, p/div align, HTML
+tables, inline styles and theme-aware `picture/source`, `Doc.details` with `za`'s per-document
+toggle, one Chromium-matched `kbd`/`sup`/`sub` span style, the `m5-html` fixture with 6 goldens,
+and a fixed incremental-reparse regression for HTML elsewhere). Task 5 is done (ADR-070:
+`#gh-dark-mode-only` / `#gh-light-mode-only`, the image-shader UV fix, and local-image watches).
+The SVG integration follow-up is done (ADR-071: the lunasvg tarball + C shim, the bounded
+pre-scan, `MDR_SVG_FONT` registration, the 9-badge corpus and `m5-svg` goldens). M5's exit (the
+real-README corpus and budgets with images) is next.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

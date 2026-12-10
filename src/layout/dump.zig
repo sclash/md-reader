@@ -61,9 +61,11 @@ pub fn write(document: *const Document, doc: *const ir.Doc, page: Page, out: *st
 fn fragmentTag(kind: @import("fragments.zig").Kind) []const u8 {
     return switch (kind) {
         .sup => "sup",
+        .sub => "sub",
         .link => "a",
         .strike => "del",
         .code => "code",
+        .kbd => "kbd",
         .g_emoji => "g-emoji",
         .checkbox => "input",
         .svg => "svg",
@@ -89,9 +91,10 @@ fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {
         .code => "pre",
         .table => "table",
         .row => "tr",
-        // The first row is the header (GitHub's `thead`).
-        .cell => if (doc.blocks.items(.first_child)[doc.blocks.items(.parent)[block.parent]] == block.parent) "th" else "td",
+        // A header row (`thead`, or a GFM table's first row).
+        .cell => if (doc.blocks.items(.attr)[block.parent] != ir.none) "th" else "td",
         .alert, .html, .math, .diagram, .image_block => "div",
+        .html_div => "div",
         .footnotes => "section",
         .details => "details",
         .summary => "summary",

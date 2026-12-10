@@ -183,7 +183,9 @@ notes · **[unverified]** inferred, so check it before relying on it.
   checking allocator), `BufferFirstAllocator` (was `StackFallbackAllocator`), `page_allocator`,
   `smp_allocator`. `DebugAllocator` still present but **[notes]** deprecated → use `SafeAllocator`.
 - **[src]** `std.ArrayList` is the *unmanaged* one (`ArrayListUnmanaged = ArrayList`); pass the
-  allocator to each call. `std.MultiArrayList` exists (use it for SoA IR).
+  allocator to each call. `std.MultiArrayList` exists (use it for SoA IR). There is no
+  `list.writer(allocator)` in 0.17 (a test build failed on it): format into a stack buffer with
+  `std.fmt.bufPrint` and `appendSlice`, or use `std.Io.Writer` explicitly.
 - **[src]** `std.posix.mmap(ptr: ?[*]align(page_size_min) u8, length, prot: PROT, flags: MAP, fd, offset: u64)
   MMapError![]align(page_size_min) u8`. `PROT` and `MAP` are packed structs of bools:
   `.{ .READ = true, .WRITE = true }`, `.{ .TYPE = .PRIVATE, .ANONYMOUS = true, .NORESERVE = true }`.
@@ -459,10 +461,15 @@ const sdl: Translator = .init(translate_c, .{
   reads) plus a `.cpp` implementation. Build the implementation as a static library whose module has
   `link_libcpp = true`; the Zig module and executable that use it also set `link_libcpp = true`, which
   links Zig's bundled libc++/libc++abi — never a system libstdc++. Verified end to end with a
-  `std::string` shim (M5 task 2, `zig build` + `zig-out/bin/proof`). C++ sources need
-  `-std=c++17`; lunasvg builds with `-fno-exceptions -fno-rtti` (≈ 15 KB smaller stripped). Third-party
-  C that uses POSIX limits needs `-std=gnu11`: strict `-std=c11` hides `PATH_MAX` from `<limits.h>`
-  (lunasvg's bundled plutovg copy fails that way).
+  `std::string` shim (M5 task 2, `zig build` + `zig-out/bin/proof`) and with lunasvg 3.5.0
+  (`src/c/lunasvg_shim.{h,cpp}`, `build.zig`'s `vendoredLunasvg`): the header needs
+  `#ifdef __cplusplus extern "C" { … }` guards, or a `.cpp` definition with `extern "C"` is rejected
+  as "different language linkage". C++ sources need `-std=c++17`; lunasvg builds with
+  `-fno-exceptions -fno-rtti` (≈ 15 KB smaller stripped). Third-party C that uses POSIX limits needs
+  `-D_GNU_SOURCE`: strict `-std=c11` hides `PATH_MAX` from `<limits.h>` (lunasvg's bundled plutovg copy
+  fails that way). `zig fetch --save=<name> <tarball>` needs the `=<name>` when the package has no
+  `build.zig.zon` (plain `--save` fails with "unable to determine name"); the tarball is source-only, so
+  `b.dependency("<name>", .{})` exposes its tree and the build compiles the sources itself.
 - **[compiled]** `std.math.cast(c_int, len) orelse return error.DecodeFailed` (an error literal cannot be the
   `orelse` payload); `std.math.mul(u64, a, b) catch return error.TooManyPixels`.
 - **[compiled]** A `[*c]u8` from a C call slices with `raw[0..n]`; a `?[*c]u8` return

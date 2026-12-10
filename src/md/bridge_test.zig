@@ -205,6 +205,58 @@ test "bridge: an image in a link keeps both (a README badge); a nested image add
     try testing.expectEqual(none, d.runs.items(.link)[nested.run]);
 }
 
+test "bridge: HTML subset builds details, picture sources, align and table header cells" {
+    var td: TestDoc = undefined;
+    try td.init(
+        \\<p align="center"><img src="a.png" width="16" height="9" alt="logo"></p>
+        \\
+        \\<details><summary>Closed</summary>
+        \\
+        \\hidden
+        \\
+        \\</details>
+        \\<details open><summary>Open</summary>
+        \\
+        \\shown
+        \\
+        \\</details>
+        \\<table><thead><tr><th align="right">H</th></tr></thead>
+        \\<tbody><tr><td>c</td></tr></tbody></table>
+        \\<picture><source media="(prefers-color-scheme: dark)" srcset="dark.png 1x">
+        \\<img src="fallback.png" alt="theme"></picture>
+    );
+    defer td.deinit();
+    const d = &td.doc;
+    // `details` lists both folds in document order; the `open` attribute is the block's attr.
+    try testing.expectEqualSlices(u32, &.{ 2, 5 }, d.details.items);
+    try testing.expectEqual(@as(u32, 0), d.blocks.items(.attr)[2]);
+    try testing.expectEqual(@as(u32, 1), d.blocks.items(.attr)[5]);
+    // The first image's size comes from the HTML attributes; its source is the fallback.
+    const div = d.blocks.get(1);
+    try testing.expectEqual(ir.BlockKind.html_div, div.kind);
+    try testing.expectEqual(ir.HtmlAttr.Align.center, d.html_attrs.get(div.attr).text_align);
+    const logo = d.images.get(0);
+    try testing.expectEqual(@as(u16, 16), logo.width_px);
+    try testing.expectEqual(@as(u16, 9), logo.height_px);
+    try testing.expectEqualStrings("a.png", d.imageHref(0, false));
+    // The `<picture>`'s dark source is chosen in dark mode; light falls back to `<img src>`.
+    const theme = d.images.get(1);
+    try testing.expectEqual(@as(u16, 1), theme.sources_len);
+    try testing.expectEqualStrings("dark.png", d.imageHref(1, true));
+    try testing.expectEqualStrings("fallback.png", d.imageHref(1, false));
+    // A `thead` row marks its cells as headers; `align=right` is the cell's text align.
+    var header = false;
+    var right = false;
+    for (d.blocks.items(.kind), 0..) |kind, index| {
+        if (kind != .cell) continue;
+        const attr = d.blocks.items(.attr)[index];
+        if (attr != none and d.html_attrs.get(attr).text_align == .end) right = true;
+        if (d.blocks.items(.parent)[index] != none and d.blocks.items(.kind)[d.blocks.items(.parent)[index]] == .row and
+            d.blocks.items(.attr)[d.blocks.items(.parent)[index]] == 1) header = true;
+    }
+    try testing.expect(right and header);
+}
+
 test "bridge: soft and hard breaks" {
     var td: TestDoc = undefined;
     try td.init("a\nb\\\nc\n");

@@ -122,8 +122,8 @@ pub fn decoratedBytesMax(doc: *const ir.Doc, block: ir.Block) u32 {
 
 fn decorated(run: ir.Run) bool {
     const bits = run.style;
-    return bits.code or bits.link or bits.strike or bits.g_emoji or run.kind == .footnote_ref or
-        run.kind == .checkbox_unchecked or run.kind == .checkbox_checked;
+    return bits.code or bits.link or bits.strike or bits.g_emoji or bits.kbd or bits.sup or bits.sub or
+        run.kind == .footnote_ref or run.kind == .checkbox_unchecked or run.kind == .checkbox_checked;
 }
 
 /// What a span's text is inside, for the boxes and lines drawn around it (`fragments.zig`).
@@ -144,6 +144,10 @@ pub const Info = struct {
     code_line: ?decoration.Kind = null,
     /// A footnote reference: a `sup` holding an `a`.
     sup: bool = false,
+    /// An HTML `<sub>` (M5 task 4): like `sup`, lowered .25em.
+    sub: bool = false,
+    /// An HTML `<kbd>`: a bordered inline-block (M5 task 4).
+    kbd: bool = false,
     /// A VS16 emoji (`g-emoji`): an inline-block, so no decoration reaches into it.
     g_emoji: bool = false,
     /// A task checkbox (`input.task-list-item-checkbox`): the span is its atomic inline.
@@ -257,9 +261,12 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
             },
             // An image (M5 task 1b): an atomic inline box from the size table, or a placeholder
             // measured from its label. `fragments.zig` paints the box and `document.zig` the label.
+            // A theme-only image hidden at this scheme is `display: none` (M5 task 5): no span, so
+            // an image-only paragraph has no text and no line box.
             .image => {
                 const image_index = doc.imageIndex(@intCast(index));
                 const entry = f.images.get(image_index);
+                if (entry.status == .hidden) continue;
                 const box = images.resolve(entry, f.image_width_64, u.scale) orelse labelImageBox(doc, run, image_index, entry.status, u, f);
                 if (box) |resolved| {
                     collapse.raw(scratch.text, lines.Span.atomic_text);
@@ -471,7 +478,37 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         span.preserve_spaces = true;
         span.tab_size = style.metrics.code_block.tab_size;
     }
-    if (bits.code) {
+    if (bits.kbd and !s.preformatted) {
+        // `kbd`: an inline-block, 11 px mono, `line-height: 10px`, 4 px padding, a 1 px border and
+        // a 1 px inset bottom shadow, `vertical-align: middle` (M5 task 4; metrics §6).
+        const size_css_px: f32 = @floatFromInt(style.metrics.kbd.size_px);
+        span.format = .{ .family = .mono, .style = .regular };
+        span.size_64 = u.glyphSize(size_css_px);
+        const font = f.faces.font(fonts.FontSet.primaryId(.mono, .regular));
+        const font_64 = u.fontSize(size_css_px);
+        const line_height_64 = u.length(@floatFromInt(style.metrics.kbd.line_height_px));
+        const inner: lines.Strut = .init(font, font_64, line_height_64, f.positioning);
+        const edge_64 = u.length(@floatFromInt(style.metrics.kbd.padding_px)) + u.border(style.metrics.kbd.border_px);
+        span.box = .{
+            .line_height_64 = inner.line_height_64 + 2 * edge_64,
+            .baseline_64 = edge_64 + inner.baseline_64,
+            .area = .{
+                .ascent_64 = edge_64 + inner.baseline_64,
+                .descent_64 = edge_64 + inner.line_height_64 - inner.baseline_64,
+            },
+        };
+        span.inset_start_64 = edge_64;
+        span.inset_end_64 = edge_64;
+        const box_height_64 = span.box.?.line_height_64;
+        const parent_font = f.faces.font(fonts.FontSet.primaryId(s.family, font_style));
+        const x_height_px = @as(f32, @floatFromInt(parent_font.xHeight())) * @as(f32, @floatFromInt(u.fontSize(s.font_css_px))) / 64 / @as(f32, @floatFromInt(parent_font.upem));
+        const half_x_height_64: i32 = @intFromFloat(@round(x_height_px / 2 * 64));
+        // `vertical-align: middle`: the box's centre at the parent baseline minus half its
+        // x-height (screen y), so the shift is `baseline_in_box - height/2 - x-height/2`.
+        span.shift_64 = span.box.?.baseline_64 - @divTrunc(box_height_64, 2) - half_x_height_64;
+        span.paint_top_64 = span.box.?.area.ascent_64;
+        info.kbd = true;
+    } else if (bits.code) {
         // `code`: monospace, its own line box (the inherited line-height ratio), padded.
         const size_css_px = s.font_css_px * s.code_em;
         span.format.family = .mono;
@@ -502,6 +539,21 @@ fn spanOf(run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, end: 
         assert(run_index & Info.footnote_key_bit == 0);
         info.sup = true;
         info.link = Info.footnote_key_bit | run_index;
+    } else if (bits.sup or bits.sub) {
+        // HTML `<sup>`/`<sub>` (M5 task 4): 75 %, `line-height: 0`, raised .5em or lowered .25em;
+        // never grows the line box.
+        const size_css_px = s.font_css_px * style.metrics.script.size_em;
+        span.size_64 = u.glyphSize(size_css_px);
+        const font = f.faces.font(fonts.FontSet.primaryId(s.family, font_style));
+        span.box = .init(font, u.fontSize(size_css_px), 0, f.positioning);
+        if (bits.sup) {
+            span.offset_64 = -u.em(style.metrics.script.sup_raise_em, size_css_px);
+            info.sup = true;
+        } else {
+            span.offset_64 = u.em(style.metrics.script.sub_lower_em, size_css_px);
+            info.sub = true;
+        }
+        span.paint_top_64 = span.box.?.area.ascent_64;
     } else if (bits.g_emoji) {
         // `g-emoji`: an inline-block at 1.25em, line-height 1, lowered .075em, upright and regular.
         // Its box is the emoji font's (the stock fontconfig alias of GitHub's Apple/Segoe names).

@@ -122,6 +122,12 @@ pub const ImageTextures = struct {
         return @ptrCast(value.texture);
     }
 
+    /// Drops `key` (e.g. its file changed on disk, M5 task 5). The texture is retired like an
+    /// eviction: frames already in flight may still sample it until the grace period passes.
+    pub fn remove(textures: *ImageTextures, key: u64) void {
+        textures.cache.remove(key);
+    }
+
     /// The texture for `key`, created (zero-initialized on the GPU) if missing. A texture that
     /// came back is the caller's to upload in this frame's copy pass; `get` after the upload
     /// finds it.

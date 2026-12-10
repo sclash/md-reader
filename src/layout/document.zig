@@ -278,8 +278,29 @@ const BoxStyle = struct {
     fixed_fill: Paint = .border_default,
 };
 
+/// A view's `<details>` toggles (M5 task 4): one byte per `ir.Doc.details` entry (0 = the
+/// element's own `open`, 1 = open, 2 = closed). `serial` changes with a toggle, so a layout
+/// doesn't reuse blocks laid out under another state.
+pub const Details = struct {
+    states: []const u8 = &.{},
+    serial: u32 = 0,
+
+    pub fn isOpen(details: Details, doc: *const ir.Doc, block: u32) bool {
+        if (doc.detailsOrdinal(block)) |ordinal| {
+            if (ordinal < details.states.len) switch (details.states[ordinal]) {
+                1 => return true,
+                2 => return false,
+                else => {},
+            };
+        }
+        return doc.blocks.items(.attr)[block] != 0;
+    }
+};
+
 pub const Document = struct {
     arena: core.BoundedArena,
+    /// The view's `<details>` state this layout was made with (see `Details`).
+    details: Details = .{},
     /// The IR's block count at `init`: `layout` takes that same IR (its arrays are sized for it).
     ir_blocks: usize = 0,
     inline_scratch: inline_.Scratch,
@@ -401,7 +422,7 @@ pub const Document = struct {
             .fragments = allocator.alloc(Fragment, sizes.fragmentsMax()) catch return error.ArenaCapacity,
             .clips = allocator.alloc(Clip, sizes.clips) catch return error.ArenaCapacity,
             .chars = allocator.alloc(u8, @intCast(sizes.bytes)) catch return error.ArenaCapacity,
-            .inline_rects_max = @intCast(3 * sizes.decoratedRunsMax()),
+            .inline_rects_max = @intCast(4 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
             .memo_slots = allocator.alloc(u32, std.math.ceilPowerOfTwoAssert(u32, 2 * sizes.blocks)) catch return error.ArenaCapacity,
             .column_mins = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
@@ -463,7 +484,8 @@ pub const Document = struct {
             error.ParagraphTooTall => return error.DocumentTooTall, // One 11 px line: never, at any scale.
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
-        const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale and p.image_generation == document.image_generation) p else null) else null;
+        const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale and
+            p.image_generation == document.image_generation and p.details.serial == document.details.serial) p else null) else null;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
             .document = document,
@@ -728,6 +750,11 @@ const Context = struct {
             content_64 = try ctx.layoutFlow(index, content_x_64, content_y_64, content_width_64, s, depth);
         }
         if (block.kind == .item or block.kind == .footnote_def) content_64 = try ctx.placeMarker(index, ordinal, content_x_64, content_y_64, content_64, s.inherited, content_mark);
+        // `summary` draws Chrome's disclosure marker (a right triangle closed, down open) in the
+        // 16.9375 px the list-item marker reserved, centred on its first line.
+        if (block.kind == .summary and document.counts.texts > text_before and block.parent != ir.none) {
+            ctx.summaryMarker(x_64, &document.texts[text_before], document.details.isOpen(doc, block.parent));
+        }
         const height: i64 = s.border_top_64 + s.padding_top_64 + content_64 + s.padding_bottom_64 + s.border_bottom_64;
         if (y_64 + height > ctx.height_max_64) return error.DocumentTooTall;
         const height_64: i32 = @intCast(height);
@@ -761,9 +788,12 @@ const Context = struct {
         }
         var ordinal: u32 = 0;
         var backlinks_laid = false;
+        const details_closed = doc.blocks.items(.kind)[parent] == .details and !ctx.document.details.isOpen(doc, parent);
         var child = doc.blocks.items(.first_child)[parent];
         while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
             if (skipped(doc, child)) continue;
+            // A closed `<details>` lays out only its summary (`details:not([open]) > *:not(summary)`).
+            if (details_closed and doc.blocks.items(.kind)[child] != .summary) continue;
             if (footnoteInlineBlock(doc, child)) {
                 // On a line of its own (an anonymous block: nothing collapses through it), with
                 // the footnote's back-links after it when it ends the footnote.
@@ -837,7 +867,7 @@ const Context = struct {
     fn edgeMargins(ctx: *Context, index: u32, parent: BoxStyle, first: bool, depth: u16) Margins {
         return .{
             .top_64 = ctx.edgeMargin(index, parent, first, depth, .top),
-            .bottom_64 = ctx.edgeMargin(index, parent, lastShown(ctx.doc, index), depth, .bottom),
+            .bottom_64 = ctx.edgeMargin(index, parent, lastShown(ctx.doc, index, ctx.document.details), depth, .bottom),
         };
     }
 
@@ -870,8 +900,8 @@ const Context = struct {
             };
             if (separated) return margin_64;
             const child = switch (edge) {
-                .top => firstShown(doc, block),
-                .bottom => lastChild(doc, block),
+                .top => firstShown(doc, block, ctx.document.details),
+                .bottom => lastChild(doc, block, ctx.document.details),
             };
             if (child == ir.none) return margin_64;
             container = s;
@@ -1088,19 +1118,19 @@ const Context = struct {
         @memset(mins, frame_x_64);
         @memset(maxes, frame_x_64);
         var row = doc.blocks.items(.first_child)[index];
-        var header = true;
         while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            const header = doc.blocks.items(.attr)[row] != ir.none;
             var cell = doc.blocks.items(.first_child)[row];
             var column: u32 = 0;
             while (cell != ir.none and column < columns) : ({
                 cell = doc.blocks.items(.next_sibling)[cell];
                 column += 1;
             }) {
-                const measured = try ctx.measureInline(doc.blocks.get(cell), cellStyle(inherited, header, aligns, column));
+                const cell_block = doc.blocks.get(cell);
+                const measured = try ctx.measureInline(cell_block, cellStyle(inherited, header, aligns, column, cellOverride(doc, cell_block)));
                 mins[column] = @max(mins[column], measured.min_64 + frame_x_64);
                 maxes[column] = @max(maxes[column], measured.max_64 + frame_x_64);
             }
-            header = false;
         }
         var sum_min_64: i64 = 0;
         var sum_max_64: i64 = 0;
@@ -1160,7 +1190,9 @@ const Context = struct {
                 const content_y_64 = row_y + half_64 + padding_y_64;
                 // A column of zero-width text only (`| &shy; |`) is as wide as the cell's frame;
                 // lines need a positive width, as `layoutBox` gives its blocks (≥ 1 px).
-                const content_64 = try ctx.layoutInline(doc.blocks.get(cell), cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 64), cellStyle(inherited, row_ordinal == 0, aligns, column), 0);
+                const header = doc.blocks.items(.attr)[row] != ir.none;
+                const cell_block = doc.blocks.get(cell);
+                const content_64 = try ctx.layoutInline(cell_block, cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 64), cellStyle(inherited, header, aligns, column, cellOverride(doc, cell_block)), 0);
                 cell_heights[column] = content_64 + frame_y_64;
                 row_height_64 = @max(row_height_64, cell_heights[column]);
                 document.boxes[cell_box] = .{ .block = cell, .depth = depth + 2, .x_64 = cell_x_64, .y_64 = row_y, .width_64 = column_widths[column], .height_64 = 0, .text = if (counts.texts > text_before) text_before else ir.none };
@@ -1253,6 +1285,41 @@ const Context = struct {
         }
         assert(result.min_64 <= result.max_64);
         return result;
+    }
+
+    /// The `summary` marker: three bars make a right-pointing triangle (closed) or a
+    /// down-pointing one (open). Chrome's `::marker` is ~8×8 px at 1×; bars scale with the display.
+    fn summaryMarker(ctx: *Context, x_64: i32, line_text: *const Text, open: bool) void {
+        const u = ctx.units;
+        const size_64 = u.length(metrics.summary.marker_size_px);
+        const bar_64 = u.length(metrics.summary.marker_bar_px);
+        const left_64 = x_64 + u.length(metrics.summary.marker_left_px);
+        const top_64 = line_text.y_64 + @divTrunc(line_text.height_64 - size_64, 2);
+        if (open) {
+            const widths = [_]i32{ size_64, @divTrunc(size_64 * 5, 8), bar_64 };
+            for (widths, 0..) |width_64, i| {
+                const x = left_64 + @divTrunc(size_64 - width_64, 2);
+                _ = ctx.pushRect(.{
+                    .x_64 = x,
+                    .y_64 = top_64 + @as(i32, @intCast(i)) * bar_64,
+                    .width_64 = width_64,
+                    .height_64 = bar_64,
+                    .fill = .fg_default,
+                });
+            }
+        } else {
+            const heights = [_]i32{ size_64, @divTrunc(size_64 * 5, 8), bar_64 };
+            for (heights, 0..) |height_64, i| {
+                const y = top_64 + @divTrunc(size_64 - height_64, 2);
+                _ = ctx.pushRect(.{
+                    .x_64 = left_64 + @as(i32, @intCast(i)) * bar_64,
+                    .y_64 = y,
+                    .width_64 = bar_64,
+                    .height_64 = height_64,
+                    .fill = .fg_default,
+                });
+            }
+        }
     }
 
     fn placeMarker(ctx: *Context, index: u32, ordinal: u32, content_x_64: i32, content_y_64: i64, content_64: i64, inherited: Inherited, mark: Counts) Document.LayoutError!i64 {
@@ -1570,7 +1637,42 @@ const Context = struct {
             },
             // Task 5e stand-in: rows and cells stacked.
             .table => .{ .margin_bottom_64 = paragraph_margin_64, .inherited = inherited },
-            .document, .row, .details, .summary, .math, .diagram, .image_block => .{
+            // Raw HTML's `div`/`p`/`dl` (M5 task 4): no UA margins for a div, 16 px below a p or
+            // dl; their own text is centred/right-aligned by `align`. A container with block
+            // children flows; `inline.assemble` gives its own runs a paragraph.
+            .html_div => blk: {
+                const attr = if (block.attr != ir.none) doc.html_attrs.get(block.attr) else ir.HtmlAttr{ .tag = .div };
+                var text_style = body_text;
+                text_style.text_align = switch (attr.text_align) {
+                    .start => .start,
+                    .center => .center,
+                    .end => .end,
+                    .justify => .start, // unsupported: justified text starts like normal text
+                };
+                break :blk .{
+                    .margin_top_64 = u.length(@floatFromInt(attr.margin_top_px)),
+                    .margin_bottom_64 = u.length(@floatFromInt(attr.margin_bottom_px)),
+                    .inherited = inherited,
+                    .content = if (block.run_len > 0) text_style else null,
+                };
+            },
+            // `details`: 16 px below, children flow; closed, only its summary shows (`layoutFlow`).
+            .details => .{
+                .margin_bottom_64 = paragraph_margin_64,
+                .inherited = inherited,
+                .content = if (block.run_len > 0) body_text else null,
+            },
+            // `summary` is `display: list-item` inside; the marker's space is its left padding.
+            .summary => blk: {
+                var content = body_text;
+                content.text_align = .start;
+                break :blk .{
+                    .padding_left_64 = u.em(metrics.summary.marker_em, font),
+                    .inherited = inherited,
+                    .content = content,
+                };
+            },
+            .document, .row, .math, .diagram, .image_block => .{
                 .inherited = inherited,
                 .content = if (block.run_len > 0) body_text else null,
             },
@@ -1582,21 +1684,33 @@ const Context = struct {
 /// they differ where the font isn't 16 px, in footnotes).
 /// A table cell's text: a header cell (`th`) is semibold and centred, unless its column has a GFM
 /// alignment (`aligns`: 0, 'l', 'c', 'r' per column), which every cell of the column takes.
-fn cellStyle(inherited: Inherited, header: bool, aligns: []const u8, column: u32) inline_.Style {
+fn cellStyle(inherited: Inherited, header: bool, aligns: []const u8, column: u32, override: ?ir.HtmlAttr.Align) inline_.Style {
     const column_align: u8 = if (column < aligns.len) aligns[column] else 0;
+    const text_align: lines.Align = if (override) |own| switch (own) {
+        .start => .start,
+        .center => .center,
+        .end => .end,
+        .justify => .start,
+    } else switch (column_align) {
+        'l' => .start,
+        'c' => .center,
+        'r' => .end,
+        else => if (header) .center else .start,
+    };
     return .{
         .font_css_px = inherited.font_css_px,
         .line_height = inherited.line_height,
         .family = .body,
         .bold = header,
         .paint = inherited.paint,
-        .text_align = switch (column_align) {
-            'l' => .start,
-            'c' => .center,
-            'r' => .end,
-            else => if (header) .center else .start,
-        },
+        .text_align = text_align,
     };
+}
+
+/// An HTML cell's own `align` attribute (M5 task 4), which wins over its column's.
+fn cellOverride(doc: *const ir.Doc, block: ir.Block) ?ir.HtmlAttr.Align {
+    if (block.attr == ir.none) return null;
+    return doc.html_attrs.items(.text_align)[block.attr];
 }
 
 /// A bullet list in a footnote (`.footnotes ol ul`, GitHub's CSS): an inline-block.
@@ -1663,7 +1777,7 @@ fn backlinksAfter(doc: *const ir.Doc, index: u32) u32 {
 /// (cmark-gfm writes them after that child): their count, or null.
 fn backlinkLine(doc: *const ir.Doc, index: u32) ?u32 {
     if (doc.blocks.items(.kind)[index] != .footnote_def) return null;
-    const last = lastChildRaw(doc, index);
+    const last = lastChildRaw(doc, index, .{});
     if (last != ir.none and doc.blocks.items(.kind)[last] == .paragraph) return null;
     const count = doc.footnote_defs.items(.ref_count)[doc.blocks.items(.attr)[index]];
     return if (count > 0) count else null;
@@ -1729,28 +1843,44 @@ fn skipped(doc: *const ir.Doc, index: u32) bool {
         doc.blocks.items(.kind)[block.parent] == .alert;
 }
 
-fn firstShown(doc: *const ir.Doc, parent: u32) u32 {
+fn detailsClosed(doc: *const ir.Doc, parent: u32, details: Details) bool {
+    return doc.blocks.items(.kind)[parent] == .details and !details.isOpen(doc, parent);
+}
+
+fn firstShown(doc: *const ir.Doc, parent: u32, details: Details) u32 {
+    const closed = detailsClosed(doc, parent, details);
     var child = doc.blocks.items(.first_child)[parent];
-    while (child != ir.none and skipped(doc, child)) child = doc.blocks.items(.next_sibling)[child];
-    return child;
+    while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
+        if (skipped(doc, child)) continue;
+        if (closed and doc.blocks.items(.kind)[child] != .summary) continue;
+        return child;
+    }
+    return ir.none;
 }
 
 /// The last child a parent's bottom margin may collapse with (none past a footnote's back-link
 /// line, an anonymous block without margins).
-fn lastChild(doc: *const ir.Doc, parent: u32) u32 {
+fn lastChild(doc: *const ir.Doc, parent: u32, details: Details) u32 {
     if (backlinkLine(doc, parent) != null) return ir.none;
-    const child = lastChildRaw(doc, parent);
+    const child = lastChildRaw(doc, parent, details);
     return if (child != ir.none and skipped(doc, child)) ir.none else child;
 }
 
-fn lastChildRaw(doc: *const ir.Doc, parent: u32) u32 {
+fn lastChildRaw(doc: *const ir.Doc, parent: u32, details: Details) u32 {
+    const closed = detailsClosed(doc, parent, details);
     var child = doc.blocks.items(.first_child)[parent];
     if (child == ir.none) return ir.none;
-    while (doc.blocks.items(.next_sibling)[child] != ir.none) child = doc.blocks.items(.next_sibling)[child];
-    return child;
+    var last = ir.none;
+    while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
+        if (closed and doc.blocks.items(.kind)[child] != .summary) continue;
+        last = child;
+    }
+    return last;
 }
 
-fn lastShown(doc: *const ir.Doc, index: u32) bool {
+fn lastShown(doc: *const ir.Doc, index: u32, details: Details) bool {
+    const parent = doc.blocks.items(.parent)[index];
+    if (parent != ir.none and detailsClosed(doc, parent, details)) return doc.blocks.items(.kind)[index] == .summary;
     return doc.blocks.items(.next_sibling)[index] == ir.none;
 }
 
@@ -1836,10 +1966,10 @@ const Sizes = struct {
         return @intCast(2 * sizes.decorated + limits.shape_glyphs_max);
     }
 
-    /// A decorated run is in at most 3 elements with fragments (`sup > a`; `del`, `a` and
-    /// `code` or `g-emoji`).
+    /// A decorated run is in at most 4 elements with fragments (`sup > a`, `del`, `a` and
+    /// `code`/`g-emoji`/`kbd`).
     fn fragmentsMax(sizes: Sizes) usize {
-        return 3 * sizes.decoratedRunsMax() + sizes.alerts;
+        return 4 * sizes.decoratedRunsMax() + sizes.alerts;
     }
 
     fn boxesMax(sizes: Sizes) usize {
@@ -1862,9 +1992,9 @@ const Sizes = struct {
     }
 
     /// A box draws at most a background and two borders, or one fixed fill; a decorated run at
-    /// most a code background, an underline and a strike.
+    /// most a code background, an underline, a strike and a kbd's shadow.
     fn rectsMax(sizes: Sizes) usize {
-        return 3 * @as(usize, sizes.blocks) + 3 * sizes.decoratedRunsMax();
+        return 3 * @as(usize, sizes.blocks) + 4 * sizes.decoratedRunsMax();
     }
 
     fn reserveBytes(sizes: Sizes) usize {

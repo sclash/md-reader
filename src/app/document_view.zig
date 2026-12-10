@@ -199,6 +199,9 @@ pub const Generation = struct {
         entries: [limits.document_images_max]layout.images.Entry = @splat(.{}),
         keys: [limits.document_images_max]u64 = @splat(0),
         kinds: [limits.document_images_max]image.source.Kind = @splat(.invalid),
+        /// One per image: bumped when a watched local file changes, so a decode already in
+        /// flight for the old bytes is stale even though the plan serial is unchanged.
+        revisions: [limits.document_images_max]u32 = @splat(0),
         count: u32 = 0,
         /// The image `app/images.zig` submits next (its job cursor).
         next: u32 = 0,
@@ -458,6 +461,13 @@ pub const DocumentView = struct {
     /// Every other lane's fields above (the entry for `lane` is stale). A lane with
     /// `laid_width_px == 0` has no layout: a new version doesn't lay it out.
     lanes: [lanes_max]LaneState = @splat(.{}),
+    /// The document's `<details>` toggles the next layout uses (M5 task 4).
+    details: DetailsState = .{},
+
+    pub const DetailsState = struct {
+        states: [limits.details_max]u8 = @splat(0),
+        serial: u32 = 0,
+    };
 
     /// The fields of one lane's layout (the ones above `lane`).
     pub const LaneState = struct {
@@ -672,7 +682,7 @@ pub const DocumentView = struct {
         while (lanes.next()) |index| {
             const lane: Lane = @intCast(index);
             const state = &view.lanes[lane];
-            layoutLane(system, next, current, lane, state.*) catch |err| {
+            layoutLane(system, next, current, lane, state.*, view.details) catch |err| {
                 state.layout_error = err;
                 return err;
             };
@@ -695,11 +705,12 @@ pub const DocumentView = struct {
 
     /// Lane `lane` of `next` laid out at `state`'s width and scale, copying the blocks of `current`'s
     /// layout in that lane whose memo key didn't change.
-    fn layoutLane(system: *TextSystem, next: *Generation, current: *const Generation, lane: Lane, state: LaneState) LayoutError!void {
+    fn layoutLane(system: *TextSystem, next: *Generation, current: *const Generation, lane: Lane, state: LaneState, details: DetailsState) LayoutError!void {
         assert(state.laid_width_px > 0 and current.sized.isSet(lane));
         try next.sizeLane(lane);
         const document = next.laneMut(lane);
         document.images = next.images;
+        document.details = .{ .states = details.states[0..], .serial = details.serial };
         document.layoutReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, current.laneDocument(lane)) catch |err| switch (err) {
             error.DocumentTooTall => {},
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
@@ -738,7 +749,8 @@ pub const DocumentView = struct {
         // the same width and scale. `layoutUpTo` sees the new image generation and stops reusing
         // blocks whose image boxes may have changed.
         const images_stale = view.laid_width_px > 0 and view.shownConst().document.image_generation != view.shownConst().images.generation;
-        if ((!same and !failed) or images_stale) {
+        const details_stale = view.laid_width_px > 0 and view.shownConst().document.details.serial != view.details.serial;
+        if ((!same and !failed) or images_stale or details_stale) {
             if (view.layoutAt(system, width_px, scale)) {
                 view.layout_error = null;
                 view.failed_width_px = 0;
@@ -759,6 +771,7 @@ pub const DocumentView = struct {
         const generation = view.shown();
         try generation.sizeLane(view.lane); // A lane's first layout, or its first of this version.
         generation.laneMut(view.lane).images = generation.images;
+        generation.laneMut(view.lane).details = .{ .states = view.details.states[0..], .serial = view.details.serial };
         const page: layout.Page = .init(width_px, scale);
         generation.document.layout(&generation.doc, system.pipeline(), page.content_width_64, scale) catch |err| switch (err) {
             error.DocumentTooTall => {},

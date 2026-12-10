@@ -9,6 +9,7 @@
 const std = @import("std");
 const core = @import("core");
 const limits = @import("limits");
+const html = @import("html.zig");
 
 const BoundedArena = core.BoundedArena;
 const assert = std.debug.assert;
@@ -37,6 +38,8 @@ pub const BlockKind = enum(u8) {
     html,
     details, // M5
     summary, // M5
+    /// A `<div>`/`<dl>` around HTML content (M5 task 4): no margins of its own, children flow.
+    html_div,
     footnote_def,
     image_block, // M5
     /// GitHub's `section.footnotes` (M2 task 5d): the bridge wraps the footnote definitions in it,
@@ -151,8 +154,36 @@ pub const Link = struct {
 pub const Image = struct {
     /// The image run (`RunKind.image`); the table is sorted by it (walk order).
     run: u32,
-    /// Index into `links`: the image's source URL and title.
+    /// Index into `links`: the image's fallback source URL and title (the `<img src>` of a
+    /// `<picture>`, or the Markdown image's own).
     src: u32,
+    /// `<picture><source>` candidates, checked before `src` by theme (M5 task 4).
+    sources_start: u32 = 0,
+    sources_len: u16 = 0,
+    /// HTML `width`/`height` attributes in CSS px (0: absent). They win over the intrinsic size.
+    width_px: u16 = 0,
+    height_px: u16 = 0,
+};
+
+/// One `<picture>` candidate: a link (its `srcset`/`src`) and the media that selects it.
+pub const ImageSource = struct {
+    /// Index into `links`.
+    src: u32,
+    media: html.Media = .any,
+};
+
+/// HTML presentation attributes the layout needs (M5 task 4). Only blocks created from raw HTML
+/// carry one; Markdown blocks have `attr == none`.
+pub const HtmlAttr = struct {
+    /// The element the block came from, for the debug printer and the dump.
+    tag: html.Element = .div,
+    /// The `align` attribute of `p`/`div`/`td`/`th`: CSS `text-align`.
+    text_align: Align = .start,
+    /// The UA block margins (`p`, `dl`: 0 top, 16 bottom; `div`: none).
+    margin_top_px: u16 = 0,
+    margin_bottom_px: u16 = 0,
+
+    pub const Align = enum(u2) { start, center, end, justify };
 };
 
 pub const Heading = struct {
@@ -213,6 +244,8 @@ pub const TopMark = struct {
     runs: u32,
     links: u32,
     images: u32,
+    image_sources: u32,
+    html_attrs: u32,
     headings: u32,
     lists: u32,
     codes: u32,
@@ -228,6 +261,16 @@ pub const Doc = struct {
     links: std.MultiArrayList(Link) = .{},
     /// One per image run; each adds a link, so `limits.ir_links_max` caps it too.
     images: std.MultiArrayList(Image) = .{},
+    /// `<picture>` candidates, in document order; each `Image` owns `sources_start..+sources_len`.
+    image_sources: std.MultiArrayList(ImageSource) = .{},
+    /// Presentation attributes of blocks made from raw HTML (`Block.attr`).
+    html_attrs: std.MultiArrayList(HtmlAttr) = .{},
+    /// Every `details` block, in document order: a view's open/closed toggles are indexed by this
+    /// (`za`, M5 task 4). Filled by `finish`.
+    details: std.ArrayList(u32) = .empty,
+    /// The source had raw HTML (inline or block). Incremental reparse falls back to a full parse
+    /// for those documents: nesting can cross the window's cut (ADR-044's scope).
+    has_html: bool = false,
     headings: std.MultiArrayList(Heading) = .{},
     lists: std.MultiArrayList(ListAttr) = .{},
     codes: std.MultiArrayList(CodeAttr) = .{},
@@ -257,6 +300,9 @@ pub const Doc = struct {
         self.runs.deinit(gpa);
         self.links.deinit(gpa);
         self.images.deinit(gpa);
+        self.image_sources.deinit(gpa);
+        self.html_attrs.deinit(gpa);
+        self.details.deinit(gpa);
         self.headings.deinit(gpa);
         self.lists.deinit(gpa);
         self.codes.deinit(gpa);
@@ -275,6 +321,8 @@ pub const Doc = struct {
             .runs = @intCast(self.runs.len),
             .links = @intCast(self.links.len),
             .images = @intCast(self.images.len),
+            .image_sources = @intCast(self.image_sources.len),
+            .html_attrs = @intCast(self.html_attrs.len),
             .headings = @intCast(self.headings.len),
             .lists = @intCast(self.lists.len),
             .codes = @intCast(self.codes.len),
@@ -310,9 +358,39 @@ pub const Doc = struct {
         return self.str(r.text_start, r.text_len);
     }
 
-    /// The source link (into `links`) of image run `run_index`: binary search of `images`.
+    /// The fallback source link (into `links`) of image run `run_index`.
     pub fn imageSrc(self: *const Doc, run_index: u32) u32 {
         return self.images.items(.src)[self.imageIndex(run_index)];
+    }
+
+    /// The `<picture>` candidate that wins at this theme: the first source whose media matches
+    /// (a plain source matches both), else the image's fallback `src`.
+    pub fn imageSourceLink(self: *const Doc, image_index: u32, dark: bool) u32 {
+        const image = self.images.get(image_index);
+        const sources = self.image_sources.items(.src)[image.sources_start..][0..image.sources_len];
+        const media = self.image_sources.items(.media)[image.sources_start..][0..image.sources_len];
+        for (sources, media) |source, condition| {
+            const matches = switch (condition) {
+                .any => true,
+                .dark => dark,
+                .light => !dark,
+                .unsupported => false,
+            };
+            if (matches) return source;
+        }
+        return image.src;
+    }
+
+    /// The winning source URL (`linkHref` of `imageSourceLink`).
+    pub fn imageHref(self: *const Doc, image_index: u32, dark: bool) []const u8 {
+        return self.linkHref(self.imageSourceLink(image_index, dark));
+    }
+
+    /// The ordinal of a `details` block in `Doc.details` (a view's toggle index), or null.
+    pub fn detailsOrdinal(self: *const Doc, block: u32) ?u32 {
+        const list = self.details.items;
+        const at = std.sort.lowerBound(u32, list, block, orderU32);
+        return if (at < list.len and list[at] == block) @intCast(at) else null;
     }
 
     /// The index of image run `run_index` in `images` (its size table index).

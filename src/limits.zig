@@ -94,8 +94,12 @@ pub const result_ring_capacity: u32 = 256;
 /// at a time anyway (ADR-037's cmark mutex); more workers pay off once highlight, math and image
 /// jobs exist (M6+).
 pub const workers_max: u32 = 4;
-/// (directory watch, name) → document entries: one per open document (M5 adds local images).
-pub const watches_max: u32 = docs_max;
+/// Local image files watched per document (M5 task 5): the first N local images of its shown
+/// plan; the rest are not watched live (the app logs it once per plan).
+pub const image_watches_per_doc_max: u32 = 32;
+/// (directory watch, name) → document or image entries: one per open document plus its watched
+/// local images.
+pub const watches_max: u32 = docs_max * (1 + image_watches_per_doc_max);
 /// Watcher → UI raw events between two UI wakes. A save is 2–3 events; past it the watcher
 /// sheds events and the UI reloads every document (ADR-039).
 pub const watch_events_ring_capacity: u32 = 1024;
@@ -187,6 +191,16 @@ pub const ir_blocks_max: u32 = 8_000_000;
 pub const ir_runs_max: u32 = 16_000_000;
 pub const ir_links_max: u32 = 2_000_000;
 pub const ir_headings_max: u32 = 512_000;
+/// The HTML subset (DESIGN §14): attributes kept per tag (the rest are dropped; HTML keeps the
+/// first of a duplicate too), and open elements the bridge nests before it treats the rest as
+/// siblings (well-formed READMEs are ≤ 10 deep; a pathological nest is cut, not an error).
+pub const html_attrs_max: u32 = 16;
+pub const html_depth_max: u32 = 64;
+/// `<picture>` sources kept per image, and `<details>` blocks a view remembers a toggle for
+/// (past it, the rest use their `open` attribute). More sources is a status-free cut (the later
+/// ones never win), more details are laid out at their default.
+pub const image_sources_max: u32 = 8;
+pub const details_max: u32 = 256;
 
 // Images.
 pub const image_cache_bytes: u64 = 256 * MiB;
@@ -238,6 +252,23 @@ pub const image_texture_grace_frames: u32 = 3;
 /// 3-frame grace = 4 608). When full anyway, the manager waits for the GPU and releases
 /// everything (the explicit shed policy: a stall, never unbounded growth). 8 192 × 16 B = 128 KiB.
 pub const image_texture_releases_max: u32 = 8192;
+/// SVG decode guards (ADR-013). lunasvg parses into C++ heap objects and has no caps of its own, so
+/// `image/svg.zig` refuses these before it is handed the bytes: a badge is ≈ 1.5 KiB and a logo
+/// < 10 KiB, while each cap stops a known pathological input (4 MiB encoded, 256 XML levels,
+/// 65 536 elements, 16 Ki text characters, and `<use>` graphs deeper than 8 — depth 12 measured
+/// 2.8 s, and a cycle would never return). Past a cap the image is `undecodable`, never hidden.
+pub const image_svg_bytes_max: u32 = 4 * MiB;
+pub const image_svg_depth_max: u32 = 256;
+pub const image_svg_elements_max: u32 = 65_536;
+pub const image_svg_text_chars_max: u32 = 16 * 1024;
+pub const image_svg_use_depth_max: u8 = 8;
+/// `<use>` references one SVG may carry. The element cap already bounds a document, but each
+/// reference costs a graph edge (16 B) and a depth walk; 4 096 is far past any badge or logo.
+pub const image_svg_use_refs_max: u32 = 4096;
+/// The largest side of a raster embedded in an SVG (`<image href="data:...">`), enforced by
+/// plutovg's stb build (`-DSTBI_MAX_DIMENSIONS=4096` in `build.zig`). Its 2^24 default would let a
+/// crafted header allocate a terabyte; 4096² × 4 B = 64 MiB, and SVG icons are far smaller.
+pub const image_svg_embedded_dimension_max: u32 = 4096;
 
 // Layout.
 /// A laid-out document's height (and a paragraph's), in physical px. Positions are i32 in 1/64 px:
@@ -292,6 +323,8 @@ comptime {
     std.debug.assert(raster_batches_frame_reserve < raster_batches);
     // inotify(7): a read buffer must hold one event with the longest name (NAME_MAX = 255).
     std.debug.assert(watcher_read_bytes >= 16 + 256);
+    std.debug.assert(image_watches_per_doc_max >= 1);
+    std.debug.assert(watches_max >= docs_max + image_watches_per_doc_max);
     std.debug.assert(parse_arena_retain_bytes <= parse_arena_bytes);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
@@ -313,6 +346,14 @@ comptime {
     std.debug.assert(image_disk_cache_files_max >= 1);
     std.debug.assert(image_fetch_redirects_max >= 1);
     std.debug.assert(image_fetch_workers_max >= 1 and image_fetch_workers_max <= 16);
+    // SVG guards (ADR-013/071): far above a badge, while keeping every scanner allocation bounded.
+    std.debug.assert(image_svg_bytes_max >= 64 * 1024);
+    std.debug.assert(image_svg_depth_max >= 16);
+    std.debug.assert(image_svg_elements_max >= 1024);
+    std.debug.assert(image_svg_text_chars_max >= 1024);
+    std.debug.assert(image_svg_use_depth_max >= 4);
+    std.debug.assert(image_svg_use_refs_max >= 64);
+    std.debug.assert(image_svg_embedded_dimension_max >= 256);
     // A height in range, in 1/64 px, is at most half the i32 range.
     std.debug.assert(@as(u64, layout_height_px_max) * 64 <= (std.math.maxInt(i32) + 1) / 2);
     std.debug.assert(display_scale_min > 0 and display_scale_min < 1 and display_scale_max >= 2);

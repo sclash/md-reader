@@ -35,6 +35,27 @@ pub const PathError = error{
     NotLocal,
 };
 
+/// GitHub's theme-only image suffix (M5 task 5): `#gh-dark-mode-only` or
+/// `#gh-light-mode-only` at the end of an image URL. GitHub's stylesheet matches the `src`
+/// attribute's **end**, so only a suffix counts and the match is case-sensitive.
+pub const ThemeOnly = enum { any, dark, light };
+
+/// The theme `href` is restricted to, from its suffix (`any` when it carries neither marker).
+pub fn themeOnly(href: []const u8) ThemeOnly {
+    if (std.mem.endsWith(u8, href, "#gh-dark-mode-only")) return .dark;
+    if (std.mem.endsWith(u8, href, "#gh-light-mode-only")) return .light;
+    return .any;
+}
+
+/// Whether GitHub's stylesheet would show an image at `href` in the `dark` scheme.
+pub fn visible(href: []const u8, dark: bool) bool {
+    return switch (themeOnly(href)) {
+        .any => true,
+        .dark => dark,
+        .light => !dark,
+    };
+}
+
 /// What `href` is, by its scheme or its first bytes (`data:IMAGE/PNG;base64,...` is `data`).
 pub fn kind(href: []const u8) Kind {
     if (href.len == 0) return .invalid;
@@ -53,9 +74,13 @@ pub fn kind(href: []const u8) Kind {
 pub const Data = struct { payload: []const u8 };
 
 pub fn parseData(href: []const u8) ?Data {
-    if (!std.ascii.startsWithIgnoreCase(href, "data:")) return null;
-    const comma = std.mem.indexOfScalar(u8, href, ',') orelse return null;
-    const metadata = href["data:".len..comma];
+    // A URL fragment is not part of the data (a browser never puts `#gh-dark-mode-only` in
+    // the payload), so the theme markers work on data URLs too.
+    const end = std.mem.indexOfScalar(u8, href, '#') orelse href.len;
+    const url = href[0..end];
+    if (!std.ascii.startsWithIgnoreCase(url, "data:")) return null;
+    const comma = std.mem.indexOfScalar(u8, url, ',') orelse return null;
+    const metadata = url["data:".len..comma];
     // `;base64` is a parameter anywhere in the metadata (`data:image/png;charset=utf-8;base64,`).
     var params = std.mem.splitScalar(u8, metadata, ';');
     _ = params.next(); // the media type
@@ -64,7 +89,7 @@ pub fn parseData(href: []const u8) ?Data {
         if (std.ascii.eqlIgnoreCase(param, "base64")) base64 = true;
     }
     if (!base64) return null;
-    return .{ .payload = href[comma + 1 ..] };
+    return .{ .payload = url[comma + 1 ..] };
 }
 
 /// Decode a data URL's base64 payload into `out`. Returns the number of bytes. The caller bounds
@@ -245,6 +270,21 @@ fn percentDecode(input: []const u8, out: []u8) error{NameTooLong}![]const u8 {
 
 const testing = std.testing;
 
+test "themeOnly: GitHub's suffix markers, suffix-only and case-sensitive" {
+    try testing.expectEqual(ThemeOnly.any, themeOnly("a.png"));
+    try testing.expectEqual(ThemeOnly.any, themeOnly("a.png#other"));
+    try testing.expectEqual(ThemeOnly.dark, themeOnly("a.png#gh-dark-mode-only"));
+    try testing.expectEqual(ThemeOnly.light, themeOnly("a.png#gh-light-mode-only"));
+    try testing.expectEqual(ThemeOnly.any, themeOnly("a.png?x#gh-dark-mode-only.png"));
+    try testing.expectEqual(ThemeOnly.any, themeOnly("a.png#GH-DARK-MODE-ONLY"));
+    try testing.expectEqual(ThemeOnly.dark, themeOnly("data:image/png;base64,AAAA#gh-dark-mode-only"));
+    try testing.expect(visible("a.png", true));
+    try testing.expect(visible("a.png#gh-dark-mode-only", true));
+    try testing.expect(!visible("a.png#gh-dark-mode-only", false));
+    try testing.expect(visible("a.png#gh-light-mode-only", false));
+    try testing.expect(!visible("a.png#gh-light-mode-only", true));
+}
+
 test "kind: local paths, data, remote and other schemes" {
     try testing.expectEqual(Kind.local, kind("logo.png"));
     try testing.expectEqual(Kind.local, kind("../assets/logo.png"));
@@ -262,6 +302,7 @@ test "parseData: base64 parameter, media type and payload" {
     const data = parseData("data:image/png;base64,AAAA").?;
     try testing.expectEqualStrings("AAAA", data.payload);
     try testing.expectEqualStrings("AA\nAA", parseData("data:image/png;charset=utf-8;BASE64,AA\nAA").?.payload);
+    try testing.expectEqualStrings("AAAA", parseData("data:image/png;base64,AAAA#gh-dark-mode-only").?.payload);
     try testing.expect(parseData("data:image/png,AAAA") == null);
     try testing.expect(parseData("data:image/png;base64") == null);
     try testing.expect(parseData("not a data URL") == null);

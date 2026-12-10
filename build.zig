@@ -18,7 +18,9 @@ const Modules = struct {
     c_ft: *std.Build.Module,
     c_cmark: *std.Build.Module,
     c_stb: *std.Build.Module,
-    /// Data plane: image decode and its bounded caches (DESIGN §14), the only importer of `c_stb`.
+    c_lunasvg: *std.Build.Module,
+    /// Data plane: image decode and its bounded caches (DESIGN §14), the only importer of `c_stb`
+    /// and `c_lunasvg`.
     image: *std.Build.Module,
     /// Data plane: the cmark-gfm bridge (DESIGN §4), the only importer of `c_cmark`.
     md: *std.Build.Module,
@@ -44,7 +46,7 @@ const Modules = struct {
 };
 
 /// Every fixture in tests/fixtures (the md module's differential test edits each one).
-const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md" };
+const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -255,6 +257,8 @@ fn createModules(
     const c_cmark = translateCmark(b, target, optimize, cmark);
     const stb = vendoredStb(b, target, optimize, strip);
     const c_stb = translateStb(b, target, optimize, stb);
+    const lunasvg = vendoredLunasvg(b, target, optimize, strip);
+    const c_lunasvg = translateLunasvg(b, target, optimize, lunasvg);
     const md = b.createModule(.{
         .root_source_file = b.path("src/md/md.zig"),
         .target = target,
@@ -284,12 +288,31 @@ fn createModules(
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
+        // The vendored lunasvg is C++; its static lib carries `link_libcpp`, and the test binary
+        // that imports `image` must link the C++ runtime too.
+        .link_libcpp = true,
         .imports = &.{
             .{ .name = "limits", .module = limits },
             .{ .name = "core", .module = core },
             .{ .name = "c_stb", .module = c_stb },
+            .{ .name = "c_lunasvg", .module = c_lunasvg },
         },
     });
+    // Test-only: the SVG badge corpus (tests/fixtures/svg/README.md), `@embedFile`d by
+    // `src/image/svg.zig`'s decode tests.
+    for ([_][]const u8{
+        "build-passing-brightgreen.svg",
+        "chat-on-discord-7289da.svg",
+        "for-the-badge.svg",
+        "license-MIT-yellow.svg",
+        "logo-github.svg",
+        "npm-v1.2.3-blue.svg",
+        "stars.svg",
+        "tests-42pct-green.svg",
+        "unicode.svg",
+    }) |name| {
+        image.addAnonymousImport(b.fmt("svg:{s}", .{name}), .{ .root_source_file = b.path(b.fmt("tests/fixtures/svg/{s}", .{name})) });
+    }
     const text = b.createModule(.{
         .root_source_file = b.path("src/text/text.zig"),
         .target = target,
@@ -332,6 +355,11 @@ fn createModules(
     // Test-only: each fixture, Chromium's boxes for it at 1×, 1.25× and 2× and what Chromium copies
     // of it all, imported as "<name>.md", "<name>@<scale>x.boxes" and "<name>.yank.txt"
     // (src/layout/layout_test.zig; `tools/chrome-boxes.sh`, `tools/chrome-yank.sh`).
+    layout.addAnonymousImport("m5-html.md", .{ .root_source_file = b.path("tests/fixtures/m5-html.md") });
+    for ([_][]const u8{ "1", "1.25", "2" }) |scale| {
+        const boxes_name = b.fmt("m5-html@{s}x.boxes", .{scale});
+        layout.addAnonymousImport(boxes_name, .{ .root_source_file = b.path(b.fmt("tests/reference/{s}", .{boxes_name})) });
+    }
     for ([_][]const u8{ "m2-blocks", "m2-inline", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables", "m1-mixed-scripts", "m2-fallback", "m2-decorations" }) |name| {
         const md_name = b.fmt("{s}.md", .{name});
         layout.addAnonymousImport(md_name, .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{md_name})) });
@@ -416,6 +444,7 @@ fn createModules(
         .c_ft = c_ft,
         .c_cmark = c_cmark,
         .c_stb = c_stb,
+        .c_lunasvg = c_lunasvg,
         .image = image,
         .md = md,
         .platform = platform,
@@ -652,6 +681,110 @@ fn translateStb(
     });
     translator.addIncludePath(stb.dep.path(""));
     translator.linkLibrary(stb.lib);
+    return translator.mod;
+}
+
+/// Vendored lunasvg 3.5.0 (ADR-013): a tarball pinned in build.zig.zon, built with Zig's libc++.
+/// Its bundled plutovg is C; our one C++ file is the C ABI shim. `LUNASVG_DISABLE_LOAD_SYSTEM_FONTS`
+/// keeps font resolution to the face `image/svg.zig` registers (the pinned DejaVu Sans).
+const VendoredLunasvg = struct {
+    lib: *std.Build.Step.Compile,
+    dep: *std.Build.Dependency,
+};
+
+fn vendoredLunasvg(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
+) VendoredLunasvg {
+    const dep = b.dependency("lunasvg", .{});
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    mod.addIncludePath(dep.path("include"));
+    mod.addIncludePath(dep.path("plutovg/include"));
+    mod.addIncludePath(b.path("src/c"));
+    mod.addCSourceFiles(.{
+        .root = dep.path("source"),
+        .files = &.{
+            "lunasvg.cpp",
+            "graphics.cpp",
+            "svgelement.cpp",
+            "svggeometryelement.cpp",
+            "svglayoutstate.cpp",
+            "svgpaintelement.cpp",
+            "svgparser.cpp",
+            "svgproperty.cpp",
+            "svgrenderstate.cpp",
+            "svgtextelement.cpp",
+        },
+        .flags = &.{
+            "-std=c++17",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-DLUNASVG_BUILD_STATIC",
+            "-DLUNASVG_DISABLE_LOAD_SYSTEM_FONTS",
+        },
+    });
+    mod.addCSourceFiles(.{
+        .root = dep.path("plutovg/source"),
+        .files = &.{
+            "plutovg-blend.c",
+            "plutovg-canvas.c",
+            "plutovg-font.c",
+            "plutovg-matrix.c",
+            "plutovg-paint.c",
+            "plutovg-path.c",
+            "plutovg-rasterize.c",
+            "plutovg-surface.c",
+            "plutovg-ft-math.c",
+            "plutovg-ft-raster.c",
+            "plutovg-ft-stroker.c",
+        },
+        .flags = &.{
+            "-std=c11",
+            "-DPLUTOVG_BUILD_STATIC",
+            "-DHAVE_THREADS_H",
+            "-D_GNU_SOURCE",
+            // A nested base64 raster in an SVG is decoded by plutovg's stb copy. Its default
+            // per-side cap is 2^24 (a 1 TB allocation for a crafted header); 4096 px is far past
+            // any icon or embedded logo and bounds the raster to 64 MiB. Kept in step with
+            // `limits.image_svg_embedded_dimension_max`.
+            "-DSTBI_MAX_DIMENSIONS=4096",
+        },
+    });
+    mod.addCSourceFiles(.{
+        .root = b.path("src/c"),
+        .files = &.{"lunasvg_shim.cpp"},
+        .flags = &.{ "-std=c++17", "-fno-exceptions", "-fno-rtti", "-DLUNASVG_BUILD_STATIC" },
+    });
+    mod.linkSystemLibrary("m", .{});
+    return .{
+        .lib = b.addLibrary(.{ .name = "lunasvg", .root_module = mod, .linkage = .static }),
+        .dep = dep,
+    };
+}
+
+/// Like `translateC`, but for the vendored SVG renderer: our C shim is the interface, and the
+/// static library (lunasvg + plutovg + the shim) is what it links.
+fn translateLunasvg(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    lunasvg: VendoredLunasvg,
+) *std.Build.Module {
+    const translator: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/lunasvg_shim.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translator.addIncludePath(b.path("src/c"));
+    translator.linkLibrary(lunasvg.lib);
     return translator.mod;
 }
 

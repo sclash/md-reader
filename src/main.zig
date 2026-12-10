@@ -32,6 +32,8 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("MDR_TRACE")) |flag| options.trace = std.mem.eql(u8, flag, "1");
     options.home = init.environ_map.get("HOME");
     options.cache_dir = cacheDir(arena, init.environ_map);
+    // The SVG face: read here, before SDL or any worker thread exists (ADR-013, ADR-018).
+    options.svg_font = init.environ_map.get("MDR_SVG_FONT");
     // The bench and headless renders are measurements: they never talk to a running instance.
     const single_instance = options.render_png == null and !options.first_frame_and_exit;
     var absolute: [std.fs.max_path_bytes]u8 = undefined;

@@ -1,4 +1,5 @@
-//! `stb_image` wrapper (DESIGN §14): encoded bytes → RGBA8. The only importer of `c_stb`.
+//! `stb_image` wrapper (DESIGN §14): encoded bytes → RGBA8. The only importer of `c_stb`; SVG
+//! bytes are routed to `svg.zig` before stb sees them.
 //!
 //! Fault model: arbitrary bytes are safe. A header that is not PNG/JPEG/GIF/BMP is
 //! `error.Unsupported`; a truncated or malformed body is `error.DecodeFailed`; dimensions whose
@@ -19,49 +20,20 @@
 const std = @import("std");
 const limits = @import("limits");
 const c = @import("c_stb");
+const bitmap_types = @import("bitmap.zig");
+const svg = @import("svg.zig");
 
 const assert = std.debug.assert;
 
-pub const Error = error{
-    /// Not PNG, JPEG, GIF or BMP (or too short to hold a header).
-    Unsupported,
-    /// A header stb accepts but a body it cannot decode (truncated, corrupt, over its limits).
-    DecodeFailed,
-    /// `width × height` is past the hard cap; refused before any pixel allocation.
-    TooManyPixels,
-    OutOfMemory,
-};
+pub const Error = bitmap_types.Error;
+pub const Dims = bitmap_types.Dims;
+pub const Bitmap = bitmap_types.Bitmap;
+pub const pixels_hard_max = bitmap_types.pixels_hard_max;
 
-/// The largest area decoded before downscaling. 2 × `image_pixels_max`: past it the stb temporary
-/// alone would be 512 MiB, and no reader needs a bigger picture than a 100 MP photo.
-pub const pixels_hard_max: u64 = 2 * limits.image_pixels_max;
-
-pub const Dims = struct {
-    width: u32,
-    height: u32,
-};
-
-/// A decoded image: RGBA8, straight (not premultiplied) alpha, row-major, top row first.
-/// `pixels.len == width * height * 4`.
-pub const Bitmap = struct {
-    width: u32,
-    height: u32,
-    pixels: []u8,
-
-    pub fn bytes(bitmap: *const Bitmap) u64 {
-        assert(bitmap.pixels.len == @as(usize, bitmap.width) * @as(usize, bitmap.height) * 4);
-        return bitmap.pixels.len;
-    }
-
-    /// Frees the pixels and leaves an empty bitmap, so a second `deinit` is harmless.
-    pub fn deinit(bitmap: *Bitmap, allocator: std.mem.Allocator) void {
-        allocator.free(bitmap.pixels);
-        bitmap.* = .{ .width = 0, .height = 0, .pixels = &.{} };
-    }
-};
-
-/// The intrinsic size without decoding the body (the reserved box, DESIGN §6).
-pub fn info(encoded: []const u8) Error!Dims {
+/// The intrinsic size without decoding the body (the reserved box, DESIGN §6). `allocator` owns
+/// the SVG pre-scan copy; raster formats don't touch it.
+pub fn info(allocator: std.mem.Allocator, encoded: []const u8) Error!Dims {
+    if (svg.sniff(encoded)) return svg.info(allocator, encoded);
     const len = try encodedLen(encoded);
     var width: c_int = 0;
     var height: c_int = 0;
@@ -87,6 +59,7 @@ pub fn decodeLimited(
     hard_max: u64,
 ) Error!Bitmap {
     assert(pixels_max >= 1 and pixels_max <= hard_max);
+    if (svg.sniff(encoded)) return svg.decodeLimited(allocator, encoded, pixels_max, hard_max);
     const len = try encodedLen(encoded);
     if (len == 0) return error.DecodeFailed;
 
@@ -187,29 +160,29 @@ const testing = std.testing;
 
 /// 2×2 RGBA: red, green / blue, half-transparent yellow.
 const png_2x2 = [_]u8{
-    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
-    73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2,
-    8, 6, 0, 0, 0, 114, 182, 13, 36, 0, 0, 0,
-    20, 73, 68, 65, 84, 120, 218, 99, 248, 207, 192, 240,
-    31, 12, 129, 52, 16, 48, 52, 0, 0, 71, 75, 8,
-    121, 195, 37, 135, 235, 0, 0, 0, 0, 73, 69, 78,
-    68, 174, 66, 96, 130,
+    137, 80,  78,  71,  13,  10,  26,  10, 0,   0,   0,   13,
+    73,  72,  68,  82,  0,   0,   0,   2,  0,   0,   0,   2,
+    8,   6,   0,   0,   0,   114, 182, 13, 36,  0,   0,   0,
+    20,  73,  68,  65,  84,  120, 218, 99, 248, 207, 192, 240,
+    31,  12,  129, 52,  16,  48,  52,  0,  0,   71,  75,  8,
+    121, 195, 37,  135, 235, 0,   0,   0,  0,   73,  69,  78,
+    68,  174, 66,  96,  130,
 };
 
 /// 4×4 RGBA in four uniform 2×2 blocks (10,20,30), (40,50,60), (70,80,90), (100,110,120).
 const png_4x4 = [_]u8{
-    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13,
-    73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4,
-    8, 6, 0, 0, 0, 169, 241, 158, 126, 0, 0, 0,
-    34, 73, 68, 65, 84, 120, 218, 99, 224, 18, 145, 251,
-    15, 194, 26, 70, 54, 96, 204, 128, 33, 224, 22, 16,
-    245, 31, 132, 83, 242, 42, 192, 24, 67, 0, 0, 62,
-    193, 28, 33, 74, 217, 72, 141, 0, 0, 0, 0, 73,
-    69, 78, 68, 174, 66, 96, 130,
+    137, 80,  78,  71,  13,  10,  26,  10,  0,   0,   0,   13,
+    73,  72,  68,  82,  0,   0,   0,   4,   0,   0,   0,   4,
+    8,   6,   0,   0,   0,   169, 241, 158, 126, 0,   0,   0,
+    34,  73,  68,  65,  84,  120, 218, 99,  224, 18,  145, 251,
+    15,  194, 26,  70,  54,  96,  204, 128, 33,  224, 22,  16,
+    245, 31,  132, 83,  242, 42,  192, 24,  67,  0,   0,   62,
+    193, 28,  33,  74,  217, 72,  141, 0,   0,   0,   0,   73,
+    69,  78,  68,  174, 66,  96,  130,
 };
 
 test "info and decode a PNG: size, RGBA order, alpha" {
-    const dims = try info(&png_2x2);
+    const dims = try info(testing.allocator, &png_2x2);
     try testing.expectEqual(@as(u32, 2), dims.width);
     try testing.expectEqual(@as(u32, 2), dims.height);
 

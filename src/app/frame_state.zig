@@ -176,6 +176,9 @@ pub const FrameState = struct {
     /// `:set remoteimages=on|off`: the app flips the process's fetcher and re-plans the shown
     /// documents' remote entries, then clears this (`remote images` is process-wide).
     remote_images_request: ?bool = null,
+    /// `za` asked to toggle the `<details>` under the caret or the viewport's top (M5 task 4);
+    /// the app resolves it against the shown layout (it needs the IR and the document's place).
+    details_toggle_requested: bool = false,
     /// `:e {path}`, `:b`, `:bn`, `:bp`, `:ls` (M4 task 5b), the tab commands (5c): the app resolves
     /// it against the document table and the tabs (`Session.runViewCommand`), then clears this. One
     /// channel, so a buffer command typed after `gt` goes to the tab `gt` went to. The argument is
@@ -626,9 +629,10 @@ pub const FrameState = struct {
             .outline_step => |steps| state.pushOutline(.{ .step = steps }),
             .outline_choose => state.pushOutline(.choose),
             .outline_close => state.pushOutline(.close),
-            // `<details>` parsing arrives with M5's HTML subset (ROADMAP M5): say so instead of
-            // toggling raw HTML text.
-            .details_toggle => state.command_error = error.DetailsDeferred,
+            .details_toggle => {
+                state.details_toggle_requested = true;
+                state.dirty = true;
+            },
             .command_line_open, .command_line_update, .command_line_cancel => state.status_dirty = true,
             .line_full => state.command_error = error.CommandLineFull,
             .ex_error => |err| {
@@ -821,8 +825,10 @@ pub const CommandError = vim.cmdline.ParseError || error{
     MarkKeysDropped,
     /// More `gO` keys arrived in one batch than `FrameState.outline_events_max`.
     OutlineKeysDropped,
-    /// `za` before M5 parses `<details>`/`<summary>` (ROADMAP M5).
-    DetailsDeferred,
+    /// `za` with no `<details>` under the caret or the viewport's top.
+    NoDetails,
+    /// `za` past `limits.details_max` in one document (the extras have no toggle state).
+    DetailsLimit,
 };
 
 /// An SDL key press as the vim machine sees it: the typed character (layout-correct), the keys
@@ -1350,7 +1356,7 @@ test "hint mode queues its commands in order for the app; a full queue drops and
     try testing.expectEqual(@as(u8, FrameState.hint_events_max), state.hint_events_len);
 }
 
-test "gO queues its keys; marks queue sets and jumps; za says M5" {
+test "gO queues its keys; marks queue sets and jumps; za queues a details toggle" {
     var state = stateTest();
     typeChar(&state, 'm');
     typeChar(&state, 'a');
@@ -1376,7 +1382,8 @@ test "gO queues its keys; marks queue sets and jumps; za says M5" {
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
     typeChar(&state, 'z');
     typeChar(&state, 'a');
-    try testing.expectEqual(@as(?CommandError, error.DetailsDeferred), state.command_error);
+    try testing.expect(state.details_toggle_requested);
+    try testing.expect(state.dirty);
 }
 
 test "`/` echoes in the title like `:`; a known command without an executor yet is reported" {

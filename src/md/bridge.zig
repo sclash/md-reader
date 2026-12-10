@@ -14,6 +14,7 @@ const cmark = @import("cmark.zig");
 const ir = @import("ir.zig");
 const emoji = @import("emoji.zig");
 const vs16 = @import("vs16.zig");
+const html = @import("html.zig");
 const passes = @import("passes.zig");
 
 const BoundedArena = core.BoundedArena;
@@ -22,9 +23,24 @@ const none = ir.none;
 
 pub const Error = error{ DocumentTooComplex, OutOfMemory, ArenaCapacity };
 
+/// What the walk does with raw HTML (M5 task 4). Production tokenizes it into styles, images,
+/// blocks and `<details>`; the spec-structure oracle (`spec_test.zig`) asks for raw mode, where
+/// inline HTML stays an `html_inline` run and blocks stay `.html`, exactly as cmark rendered them.
+/// The tokenizer has its own tests and fuzz; this split keeps the bridge test about cmark.
+pub const Options = struct { html: bool = true };
+
 /// Builds the IR for `source` (which `tree` was parsed from) in the two arenas.
 pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree) Error!ir.Doc {
-    var doc = try buildPart(ir_arena, strings, source, tree);
+    return buildWith(ir_arena, strings, source, tree, .{});
+}
+
+/// `build` without HTML tokenization, for the cmark structure oracle.
+pub fn buildRaw(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree) Error!ir.Doc {
+    return buildWith(ir_arena, strings, source, tree, .{ .html = false });
+}
+
+pub fn buildWith(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree, options: Options) Error!ir.Doc {
+    var doc = try buildPart(ir_arena, strings, source, tree, options);
     errdefer doc.deinit();
     const gpa = ir_arena.allocator();
     try doc.definitions.ensureTotalCapacityPrecise(gpa, tree.definitions.list.len);
@@ -41,13 +57,13 @@ pub fn build(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8
 
 /// The walk alone: blocks, runs and side tables, without memo keys or passes. Incremental
 /// reparse builds a window's IR with it, splices it in, then `finish`es the whole document.
-pub fn buildPart(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree) Error!ir.Doc {
+pub fn buildPart(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree, options: Options) Error!ir.Doc {
     var doc: ir.Doc = .{ .source = source, .ir_arena = ir_arena, .strings = strings };
     errdefer doc.deinit();
     const gpa = ir_arena.allocator();
     try buildLineStarts(&doc, gpa, source);
 
-    var builder: Builder = .{ .doc = &doc, .gpa = gpa };
+    var builder: Builder = .{ .doc = &doc, .gpa = gpa, .html_enabled = options.html };
     try builder.findReplacements(source);
     // cmark's getters lazily allocate through the tree's arena, so the walk runs under the
     // same enter/leave + jump scope as a parse (exhaustion → clean error.ArenaCapacity).
@@ -65,6 +81,9 @@ pub fn buildPart(ir_arena: *BoundedArena, strings: *BoundedArena, source: []cons
 /// Memo keys (§4.5), then the passes (§4.3: alerts, footnotes, slugs), over the whole document.
 /// Only reads what the walk built, so a spliced IR finishes exactly like a fresh one.
 pub fn finish(doc: *ir.Doc) Error!void {
+    // Container spans must reach their content before keys hash them (`<details>`'s key covers
+    // the Markdown inside it, M5 task 4).
+    try passes.structureHtml(doc);
     finishKeys(doc, null);
     try passes.run(doc);
 }
@@ -74,6 +93,7 @@ pub fn finish(doc: *ir.Doc) Error!void {
 /// blocks and the footnotes section (its key counts references) are keyed again. A kept key is
 /// the one a full parse computes: same kind, bytes, list attributes and `defs_hash`.
 pub fn finishSpliced(doc: *ir.Doc, window: [2]u32, old_defs_hash: u64) Error!void {
+    try passes.structureHtml(doc);
     finishKeys(doc, .{ .window = window, .old_defs_hash = old_defs_hash });
     try passes.run(doc);
 }
@@ -140,9 +160,36 @@ const Replacement = struct { raw_start: u32, raw_end: u32, processed_end: u64 };
 const BlockFrame = struct { index: u32, last_child: u32, lists: u16 };
 const InlineFrame = struct { style: ir.Style, link: u32, parent: ir.Style.CodeParent };
 
+/// An open raw-HTML element. Block elements have an IR block; inline ones only change the style
+/// of the runs after them (they are pushed on `html_inline_stack`).
+const HtmlFrame = struct {
+    element: html.Element,
+    /// The IR block (a block element's), or `none` for an inline element.
+    block: u32 = none,
+    /// Where this element's inline content goes (`cur_leaf` at the time); `none` for a container.
+    leaf: u32 = none,
+    /// On `block_stack`, so the next cmark blocks nest inside it (a `<details>` or `<div>`
+    /// opened in one raw HTML block and closed in another).
+    pushed: bool = false,
+    /// A list frame counts toward `BlockFrame.lists` when pushed.
+    is_list: bool = false,
+    /// A table's section (`thead`/`tbody`/`tfoot`): sets the header flag of its rows.
+    head: bool = false,
+    /// The table this row/cell belongs to (`none` outside a table).
+    table: u32 = none,
+};
+
+const HtmlInlineFrame = struct {
+    element: html.Element,
+    style: ir.Style,
+    link: u32,
+};
+
 const Builder = struct {
     doc: *ir.Doc,
     gpa: std.mem.Allocator,
+    /// False in the spec oracle (`buildRaw`): raw HTML stays verbatim, as cmark wrote it.
+    html_enabled: bool = true,
     block_stack: std.ArrayList(BlockFrame) = .empty,
     inline_stack: std.ArrayList(InlineFrame) = .empty,
     cur_style: ir.Style = .{},
@@ -167,6 +214,28 @@ const Builder = struct {
     /// definition to the end of the document, in reference order), or none.
     footnotes: u32 = none,
 
+    // --- the HTML subset (M5 task 4) ---
+    /// Raw-HTML elements open across blocks (a `<details>` opened in one HTML block, Markdown
+    /// content, a `</details>` in a later one) and, transiently, the elements of the block being
+    /// processed. Frames that stay open at the end of a block go on `block_stack`.
+    html_blocks: std.ArrayList(HtmlFrame) = .empty,
+    /// Raw inline elements inside the current leaf block (`<b>`, `<a>`, …), last opened last.
+    html_inlines: std.ArrayList(HtmlInlineFrame) = .empty,
+    /// The style and link the open inline elements add to Markdown's.
+    html_style: ir.Style = .{},
+    html_link: u32 = none,
+    /// Attribute storage for one tag, and entity-decoded text/attribute values.
+    html_attrs: [limits.html_attrs_max]html.Attribute = undefined,
+    html_scratch: std.ArrayList(u8) = .empty,
+    /// The current HTML block's text after leading closing tags (set by `enterBlock`) and where
+    /// that text starts relative to the block's source.
+    pending_html: []const u8 = "",
+    pending_html_offset: u32 = 0,
+    /// `<picture>` candidates gathered for the next `<img>` in this leaf block.
+    picture_sources: [limits.image_sources_max]ir.ImageSource = undefined,
+    picture_count: u16 = 0,
+    picture_open: bool = false,
+
     fn walk(self: *Builder, tree: cmark.Tree) !void {
         var iter = try tree.iterator();
         defer iter.deinit();
@@ -177,6 +246,8 @@ const Builder = struct {
                 .exit => try self.exit(kind, step.node),
             }
         }
+        // An unclosed `<details>`/`<div>` runs to the end of the document, as in a browser.
+        self.closeHtmlBlocks(0);
         assert(self.block_stack.items.len == 0);
         assert(self.inline_stack.items.len == 0);
     }
@@ -195,6 +266,7 @@ const Builder = struct {
     // --- blocks ---
 
     fn enterBlock(self: *Builder, bk: ir.BlockKind, kind: cmark.Kind, node: cmark.Node) !void {
+        if (bk == .footnote_def and self.footnotes == none) self.closeHtmlBlocks(1);
         if (self.doc.blocks.len >= limits.ir_blocks_max) return error.DocumentTooComplex;
         const pos = node.sourcepos();
         // cmark-gfm gives no position (line 0) to the paragraph a table interrupts (its last lines
@@ -205,6 +277,16 @@ const Builder = struct {
         // cmark can report an HTML block's end column one before its start column on the same
         // line (e.g. a comment-only block); the IR invariant is src_end >= src_start.
         const src_end = if (unknown) src_start else @max(src_start, self.offset(pos.end_line, pos.end_column, true));
+        if (bk == .html) {
+            self.doc.has_html = true;
+            if (self.html_enabled) {
+                const text = node.literal() orelse "";
+                // Closing tags that end elements opened in earlier blocks close them before this
+                // block gets a parent: the block belongs to the now-current one.
+                self.pending_html = (try self.popLeadingHtmlCloses(text, src_start)) orelse return;
+                self.pending_html_offset = @intCast(text.len - self.pending_html.len);
+            }
+        }
         if (bk == .footnote_def and self.footnotes == none) try self.openFootnotes(src_start);
         const parent: u32 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].index else none;
         // Only definitions go straight into the section's list, and they come last.
@@ -256,7 +338,7 @@ const Builder = struct {
 
     fn pushFrame(self: *Builder, index: u32, is_list: bool) !void {
         const outer: u16 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].lists else 0;
-        try self.block_stack.append(self.gpa, .{ .index = index, .last_child = none, .lists = outer +| @intFromBool(is_list) });
+        try self.block_stack.append(self.gpa, .{ .index = index, .last_child = self.lastChildOf(index), .lists = outer +| @intFromBool(is_list) });
     }
 
     /// Appends a block under `parent` (the newest child: pre-order), not yet pushed.
@@ -289,6 +371,8 @@ const Builder = struct {
 
     fn finishEnter(self: *Builder, bk: ir.BlockKind, node: cmark.Node, index: u32, cmark_leaf: bool, parent: u32) !void {
         try self.sideTable(bk, node, index);
+        // A GFM table's first row is its header; HTML tables set this per row (`thead`, `th`).
+        if (bk == .row and parent != none and self.doc.blocks.get(parent).first_child == index) self.setField(index, .attr, 1);
         if (bk == .item and node.isTaskItem()) {
             self.task_item = index;
             self.task_checked = node.tasklistChecked();
@@ -302,6 +386,7 @@ const Builder = struct {
             self.task_item = none;
         }
         if (isLeafText(bk)) {
+            self.resetInlineHtml();
             self.cur_leaf = index;
             self.setField(index, .run_start, @as(u32, @intCast(self.doc.runs.len)));
             if (checkbox and bk == .paragraph) {
@@ -314,8 +399,22 @@ const Builder = struct {
                     try self.appendRun(.{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = .{}, .link = none });
                 }
             }
-            if (bk == .code or bk == .html) try self.emitLeafContent(node);
-            if (cmark_leaf) {
+            if (bk == .code) {
+                try self.emitLeafContent(node);
+            } else if (bk == .html) {
+                if (self.html_enabled) {
+                    try self.emitHtmlBlock(index, self.pending_html, self.pending_html_offset);
+                    self.pending_html = "";
+                    self.pending_html_offset = 0;
+                    if (self.cur_leaf == index) self.cur_leaf = none;
+                    try self.finishHtmlBlock(index);
+                } else {
+                    try self.emitLeafContent(node);
+                    self.setField(index, .run_len, @as(u32, @intCast(self.doc.runs.len)) - self.doc.blocks.get(index).run_start);
+                    self.cur_leaf = none;
+                }
+            }
+            if (cmark_leaf and bk != .html) {
                 self.setField(index, .run_len, @as(u32, @intCast(self.doc.runs.len - self.doc.blocks.get(index).run_start)));
                 self.cur_leaf = none;
             }
@@ -323,13 +422,14 @@ const Builder = struct {
     }
 
     fn exitBlock(self: *Builder, kind: cmark.Kind) !void {
+        if (kind == .document) self.closeHtmlBlocks(0);
         if (kind == .document and self.footnotes != none) {
             // The section's list, then the section, close before the document.
             const list = self.block_stack.pop().?;
             const section = self.block_stack.pop().?;
             assert(list.index == self.footnotes + 1 and section.index == self.footnotes);
         }
-        const frame = self.block_stack.pop().?;
+        const frame = self.block_stack.pop() orelse return;
         if (frame.index == self.task_item) self.task_item = none; // no leading paragraph
         if (isLeafText(blockKind(kind).?)) {
             const start = self.doc.blocks.get(frame.index).run_start;
@@ -414,6 +514,884 @@ const Builder = struct {
         try self.appendRun(.{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = .{}, .link = none });
     }
 
+    // --- raw HTML (M5 task 4) -------------------------------------------------------------
+
+    /// The style Markdown's inline nesting gives `base`, with the open raw-HTML elements added.
+    fn withHtmlStyle(self: *const Builder, base: ir.Style) ir.Style {
+        var style = base;
+        style.bold = style.bold or self.html_style.bold;
+        style.italic = style.italic or self.html_style.italic;
+        style.strike = style.strike or self.html_style.strike;
+        style.code = style.code or self.html_style.code;
+        style.sup = style.sup or self.html_style.sup;
+        style.sub = style.sub or self.html_style.sub;
+        style.kbd = style.kbd or self.html_style.kbd;
+        style.underline = style.underline or self.html_style.underline;
+        style.link = style.link or self.html_style.link;
+        // Only the HTML element changes inline code's decorating parent; Markdown's `cur_parent`
+        // already recorded its own (`del code { text-decoration: inherit }`).
+        if (style.code and self.html_style.strike and style.code_parent == .other) style.code_parent = .del;
+        if (style.code and self.html_style.link and style.code_parent == .other) style.code_parent = .link;
+        if (self.html_style.strike and self.html_style.link) style.strike_in_link = true;
+        return style;
+    }
+
+    fn linkNow(self: *const Builder) u32 {
+        return if (self.html_link != none) self.html_link else self.cur_link;
+    }
+
+    fn resetInlineHtml(self: *Builder) void {
+        self.html_inlines.clearRetainingCapacity();
+        self.html_style = .{};
+        self.html_link = none;
+        self.picture_count = 0;
+        self.picture_open = false;
+    }
+
+    fn decode(self: *Builder, value: []const u8) ![]const u8 {
+        try self.html_scratch.resize(self.gpa, value.len);
+        return html.decodeEntities(value, self.html_scratch.items);
+    }
+
+    /// A link from an HTML `href`/`src` (entities decoded; copied into the strings arena).
+    fn addHtmlLink(self: *Builder, href: []const u8, title: []const u8) !u32 {
+        if (self.doc.links.len >= limits.ir_links_max) return error.DocumentTooComplex;
+        const decoded_href = try self.decode(href);
+        const href_ref = try self.copyStrings(decoded_href);
+        const decoded_title = try self.decode(title);
+        const title_ref = try self.copyStrings(decoded_title);
+        const index: u32 = @intCast(self.doc.links.len);
+        try self.doc.links.append(self.gpa, .{
+            .href_start = href_ref.start,
+            .href_len = href_ref.len,
+            .title_start = title_ref.start,
+            .title_len = title_ref.len,
+            .kind = classifyLink(decoded_href),
+        });
+        return index;
+    }
+
+    /// Pushes an inline HTML element's style bits. A tag the allowlist drops pushes nothing.
+    fn openHtmlInline(self: *Builder, element: html.Element, tag: *const html.Tag) !void {
+        if (tag.closing) return;
+        if (self.html_inlines.items.len >= limits.html_depth_max) return;
+        var style = self.html_style;
+        var link = self.html_link;
+        switch (element) {
+            .b, .strong => style.bold = true,
+            .i, .em => style.italic = true,
+            .s, .strike, .del => style.strike = true,
+            .ins => style.underline = true,
+            .code => style.code = true,
+            .kbd => style.kbd = true,
+            .sup => style.sup = true,
+            .sub => style.sub = true,
+            .a => {
+                if (tag.attr("href")) |href| {
+                    const title = tag.attr("title") orelse "";
+                    link = try self.addHtmlLink(href, title);
+                    style.link = true;
+                } else return; // `<a name=…>` is an anchor, not a link
+            },
+            .picture => {
+                self.picture_open = true;
+                self.picture_count = 0;
+                return;
+            },
+            .source => {
+                if (!self.picture_open or self.picture_count >= limits.image_sources_max) return;
+                const value = tag.attr("srcset") orelse tag.attr("src") orelse return;
+                const url = html.srcsetUrl(value);
+                if (url.len == 0) return;
+                const link_index = try self.addHtmlLink(url, tag.attr("title") orelse "");
+                const media = if (tag.attr("media")) |media_value| html.media(media_value) else .any;
+                if (media == .unsupported) return;
+                self.picture_sources[self.picture_count] = .{ .src = link_index, .media = media };
+                self.picture_count += 1;
+                return;
+            },
+            else => return, // unknown or block: no inline style
+        }
+        try self.html_inlines.append(self.gpa, .{ .element = element, .style = self.html_style, .link = self.html_link });
+        self.html_style = style;
+        self.html_link = link;
+    }
+
+    /// Pops inline HTML elements through `element` (tolerant: a missing opener is ignored).
+    fn closeHtmlInline(self: *Builder, element: html.Element) void {
+        var i = self.html_inlines.items.len;
+        while (i > 0) {
+            i -= 1;
+            const frame = self.html_inlines.items[i];
+            self.html_inlines.items.len = i;
+            self.html_style = frame.style;
+            self.html_link = frame.link;
+            if (frame.element == element) return;
+        }
+        self.html_style = .{};
+        self.html_link = none;
+    }
+
+    /// An HTML `<img>`: the source (a `srcset` candidate or `src`), alt text, dimensions and the
+    /// `<picture>` candidates gathered before it. Appends the image run and its table entry.
+    fn emitHtmlImage(self: *Builder, tag: *const html.Tag, style: ir.Style) !void {
+        assert(self.cur_leaf != none);
+        const url = blk: {
+            if (tag.attr("srcset")) |set| {
+                const first = html.srcsetUrl(set);
+                if (first.len > 0) break :blk first;
+            }
+            break :blk tag.attr("src") orelse "";
+        };
+        const title = tag.attr("title") orelse "";
+        const link = try self.addHtmlLink(url, title);
+        const alt = try self.decode(tag.attr("alt") orelse "");
+        const alt_ref = try self.copyStrings(alt);
+        const run_index: u32 = @intCast(self.doc.runs.len);
+        try self.appendRun(.{
+            .kind = .image,
+            .text_start = alt_ref.start,
+            .text_len = alt_ref.len,
+            .style = self.withHtmlStyle(style),
+            .link = if (self.html_link != none) self.html_link else self.cur_link,
+        });
+        const sources_start: u32 = @intCast(self.doc.image_sources.len);
+        if (self.picture_open and self.picture_count > 0) {
+            for (self.picture_sources[0..self.picture_count]) |source| try self.doc.image_sources.append(self.gpa, source);
+        }
+        try self.doc.images.append(self.gpa, .{
+            .run = run_index,
+            .src = link,
+            .sources_start = sources_start,
+            .sources_len = if (self.picture_open) self.picture_count else 0,
+            .width_px = if (tag.attr("width")) |w| html.dimension(w) else 0,
+            .height_px = if (tag.attr("height")) |h| html.dimension(h) else 0,
+        });
+        self.picture_count = 0;
+        self.picture_open = false;
+    }
+
+    /// One raw inline tag (`enterInline`'s `.html_inline`): updates the inline style stack,
+    /// emits `<br>`/`<img>`, drops unknown tags.
+    fn handleHtmlInline(self: *Builder, text: []const u8) !void {
+        var tokenizer: html.Tokenizer = .init(text, &self.html_attrs);
+        while (tokenizer.next()) |token| switch (token) {
+            .text => |bytes| {
+                if (self.alt) |*alt| {
+                    try alt.appendSlice(self.gpa, bytes);
+                    continue;
+                }
+                try self.emitHtmlText(bytes, self.cur_style);
+            },
+            .literal_less_than => {
+                if (self.alt) |*alt| try alt.append(self.gpa, '<') else try self.emitHtmlText("<", self.cur_style);
+            },
+            .tag => |tag| {
+                const element = tag.element();
+                if (tag.closing) {
+                    if (element == .picture) {
+                        self.picture_open = false;
+                        self.picture_count = 0;
+                    } else {
+                        self.closeHtmlInline(element);
+                    }
+                    continue;
+                }
+                switch (element) {
+                    .br => {
+                        if (self.alt) |*alt| try alt.append(self.gpa, '\n') else try self.appendRun(.{ .kind = .hard_break, .text_start = 0, .text_len = 0, .style = self.withHtmlStyle(self.cur_style), .link = self.linkNow() });
+                    },
+                    .img => {
+                        if (self.alt) |*alt| {
+                            if (tag.attr("alt")) |attribute| try alt.appendSlice(self.gpa, attribute);
+                        } else try self.emitHtmlImage(&tag, self.cur_style);
+                    },
+                    else => try self.openHtmlInline(element, &tag),
+                }
+            },
+            .comment, .declaration => {},
+        };
+    }
+
+    /// Raw HTML text into the current leaf: entities decoded, no Markdown emoji/VS16 splitting
+    /// (GitHub doesn't run them over HTML text). Collapses like normal text in layout.
+    fn emitHtmlText(self: *Builder, text: []const u8, base: ir.Style) !void {
+        if (text.len == 0) return;
+        const decoded = try self.decode(text);
+        const ref = try self.copyStrings(decoded);
+        const style = if (self.cur_leaf != none and self.doc.blocks.items(.kind)[self.cur_leaf] == .code)
+            base
+        else
+            self.withHtmlStyle(base);
+        assert(self.cur_leaf != none);
+        if (self.doc.runs.len >= limits.ir_runs_max) return error.DocumentTooComplex;
+        try self.doc.runs.append(self.gpa, .{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = style, .link = self.linkNow() });
+    }
+
+    /// The last child of `parent` (by walking the sibling links; HTML's child lists are small).
+    fn lastChildOf(self: *const Builder, parent: u32) u32 {
+        const blocks = self.doc.blocks.slice();
+        var child = blocks.items(.first_child)[parent];
+        if (child == none) return none;
+        while (blocks.items(.next_sibling)[child] != none) child = blocks.items(.next_sibling)[child];
+        return child;
+    }
+
+    /// Appends a block under `parent` (the IR's pre-order), linking it after the parent's current
+    /// last child. Unlike `appendBlock`, the parent need not be the top of `block_stack`.
+    fn appendHtmlBlock(self: *Builder, bk: ir.BlockKind, parent: u32, src_start_in: u32, src_end_in: u32) !u32 {
+        if (self.doc.blocks.len >= limits.ir_blocks_max) return error.DocumentTooComplex;
+        const source_len: u32 = @intCast(self.doc.source.len);
+        const src_start = @min(src_start_in, source_len);
+        const src_end = @max(src_start, @min(src_end_in, source_len));
+        const index: u32 = @intCast(self.doc.blocks.len);
+        const last = self.lastChildOf(parent);
+        try self.doc.blocks.append(self.gpa, .{
+            .kind = bk,
+            .parent = parent,
+            .first_child = none,
+            .next_sibling = none,
+            .src_start = src_start,
+            .src_end = src_end,
+            .run_start = none,
+            .run_len = 0,
+            .attr = none,
+            .key = 0,
+        });
+        if (last == none) {
+            self.setField(parent, .first_child, index);
+        } else {
+            self.setField(last, .next_sibling, index);
+        }
+        return index;
+    }
+
+    /// The current parent for HTML block content: the innermost open HTML element, else the
+    /// builder's block stack top.
+    fn htmlParent(self: *const Builder) u32 {
+        if (self.html_blocks.items.len > 0) {
+            const frame = self.html_blocks.items[self.html_blocks.items.len - 1];
+            return if (frame.block != none) frame.block else self.block_stack.items[self.block_stack.items.len - 1].index;
+        }
+        return if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].index else 0;
+    }
+
+    fn htmlFrameIndex(self: *const Builder, element: html.Element) ?usize {
+        var i = self.html_blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.html_blocks.items[i].element == element) return i;
+        }
+        return null;
+    }
+
+    /// Ends inline content of `frame`: its leaf's run length (if the frame owns it).
+    fn finishHtmlLeaf(self: *Builder, frame: HtmlFrame) void {
+        const leaf = frame.leaf;
+        if (leaf == none) return;
+        const block = self.doc.blocks.get(leaf);
+        if (block.run_start != none) {
+            self.setField(leaf, .run_len, @as(u32, @intCast(self.doc.runs.len)) - block.run_start);
+        }
+        if (self.cur_leaf == leaf) self.cur_leaf = none;
+    }
+
+    /// Pops the innermost HTML frame: its leaf's runs end, and a pushed frame leaves
+    /// `block_stack` first.
+    /// Whether the innermost `block_stack` frame is the document or an HTML frame we pushed:
+    /// only then can an HTML element close without popping a live cmark container (a list or
+    /// quote in between would see its EXIT twice). Cross-block HTML inside a cmark container is
+    /// therefore flattened at the container's first block, which is also what GitHub's Markdown
+    /// parser does for `<details>` inside a list item.
+    fn htmlAtTop(self: *const Builder) bool {
+        if (self.block_stack.items.len == 0) return false;
+        if (self.block_stack.items.len == 1) return true;
+        const top = self.block_stack.items[self.block_stack.items.len - 1].index;
+        for (self.html_blocks.items) |frame| {
+            if (frame.pushed and frame.block == top) return true;
+        }
+        return false;
+    }
+
+    fn popHtmlFrame(self: *Builder) HtmlFrame {
+        const frame = self.html_blocks.pop().?;
+        self.finishHtmlLeaf(frame);
+        if (frame.pushed) {
+            // Guards keep this frame at the top (`htmlAtTop`); a malformed document may not, and
+            // dropping the block-stack frames above it is the tolerant close a browser does.
+            while (self.block_stack.pop()) |top| {
+                if (top.index == frame.block) break;
+            }
+        }
+        return frame;
+    }
+
+    /// Pops HTML block frames from the end down to (and including) `element`, or all when null.
+    /// `src_end` is the closing tag's end (0: the document ended).
+    fn closeHtmlTo(self: *Builder, element: html.Element, src_end: u32) void {
+        if (self.htmlFrameIndex(element) == null or !self.htmlAtTop()) return;
+        const end = @min(src_end, @as(u32, @intCast(self.doc.source.len)));
+        while (self.html_blocks.items.len > 0) {
+            const frame = self.popHtmlFrame();
+            if (frame.block != none and end > 0) {
+                const block = self.doc.blocks.get(frame.block);
+                self.setField(frame.block, .src_end, @max(block.src_end, end));
+            }
+            if (frame.element == element) return;
+        }
+    }
+
+    /// Pops every open HTML frame (unclosed elements run to the end of the document).
+    fn closeHtmlBlocks(self: *Builder, keep: usize) void {
+        while (self.html_blocks.items.len > keep) _ = self.popHtmlFrame();
+    }
+
+    /// At the start of a raw HTML block: consumes leading end tags that close elements opened in
+    /// earlier blocks. Returns the remaining text, or null when the block holds nothing else.
+    fn popLeadingHtmlCloses(self: *Builder, text: []const u8, src_base: u32) !?[]const u8 {
+        var tokenizer: html.Tokenizer = .init(text, &self.html_attrs);
+        var significant = false;
+        while (tokenizer.next()) |token| switch (token) {
+            .comment, .declaration => continue,
+            .literal_less_than => {
+                significant = true;
+                return text[tokenizer.pos - 1 ..];
+            },
+            .text => |bytes| {
+                if (std.mem.trim(u8, bytes, " \t\r\n").len > 0) return bytes;
+                continue;
+            },
+            .tag => |tag| {
+                if (!tag.closing) {
+                    if (!significant) return text[tag.start..];
+                    return text[tag.start..];
+                }
+                const element = tag.element();
+                if (self.htmlFrameIndex(element)) |_| {
+                    self.closeHtmlTo(element, src_base + @as(u32, @intCast(tag.end)));
+                    significant = true;
+                    continue;
+                }
+                // A closing tag with no opener: the parser drops it; if it is all there is,
+                // there is nothing to lay out.
+                continue;
+            },
+        };
+        return null;
+    }
+
+    /// After an HTML block: inline elements don't cross blocks; leaf block elements (p, summary,
+    /// headings, cells) don't either. Containers (details, div, quote, lists, tables) stay open
+    /// and their frames go on `block_stack` for the next cmark blocks to nest in.
+    fn finishHtmlBlock(self: *Builder, index: u32) !void {
+        // Inline elements: a raw block's text ends with the block.
+        self.html_inlines.clearRetainingCapacity();
+        self.html_style = .{};
+        self.html_link = none;
+        self.picture_count = 0;
+        self.picture_open = false;
+        // Close leaf block elements from the end (a `<p>` cannot hold a Markdown block).
+        while (self.html_blocks.items.len > 0) {
+            const frame = self.html_blocks.items[self.html_blocks.items.len - 1];
+            const closes = switch (frame.element) {
+                .p, .summary, .h1, .h2, .h3, .h4, .h5, .h6, .td, .th, .tr, .pre => true,
+                else => false,
+            };
+            if (!closes) break;
+            _ = self.popHtmlFrame();
+        }
+        // Keep containers open across blocks, but only where the HTML frame is the innermost
+        // block-stack frame; inside a live cmark container (a list item) the element ends here.
+        if (self.htmlAtTop()) {
+            for (self.html_blocks.items) |*frame| {
+                if (frame.pushed or frame.block == none) continue;
+                try self.pushHtmlFrame(frame);
+            }
+        } else {
+            while (self.html_blocks.items.len > 0 and !self.html_blocks.items[self.html_blocks.items.len - 1].pushed) {
+                _ = self.popHtmlFrame();
+            }
+        }
+        // The html block itself may be an inline-only paragraph: its run length covers its runs.
+        const block = self.doc.blocks.get(index);
+        if (block.kind == .html_div or block.kind == .paragraph) {
+            const start = block.run_start;
+            if (start != none) {
+                self.setField(index, .run_len, @as(u32, @intCast(self.doc.runs.len)) - start);
+            }
+        }
+        self.cur_leaf = none;
+    }
+
+    fn pushHtmlFrame(self: *Builder, frame: *HtmlFrame) !void {
+        assert(!frame.pushed);
+        if (self.block_stack.items.len >= limits.html_depth_max) return;
+        try self.pushFrame(frame.block, frame.is_list);
+        frame.pushed = true;
+    }
+
+    /// A `<details>`/`<div>`/list/table frame whose content a block child is about to start:
+    /// inline runs already in the container become an anonymous paragraph before the child.
+    fn splitInlineRuns(self: *Builder, frame: *HtmlFrame, src_at: u32) !void {
+        if (frame.leaf == none) return;
+        const leaf = frame.leaf;
+        frame.leaf = none;
+        if (leaf == frame.block) {
+            const block = self.doc.blocks.get(leaf);
+            if (block.kind != .html_div) {
+                self.finishHtmlLeaf(.{ .element = frame.element, .block = frame.block, .leaf = leaf });
+                return;
+            }
+            if (block.run_start == none) return;
+            const start = block.run_start;
+            const len: u32 = @as(u32, @intCast(self.doc.runs.len)) - start;
+            if (len == 0) return;
+            const child = try self.appendHtmlBlock(.paragraph, frame.block, block.src_start, src_at);
+            self.setField(child, .run_start, start);
+            self.setField(child, .run_len, len);
+            self.setField(frame.block, .run_len, 0);
+        } else {
+            self.finishHtmlLeaf(.{ .element = frame.element, .block = frame.block, .leaf = leaf });
+        }
+        self.cur_leaf = none;
+    }
+
+    /// The leaf a block container receives inline content in, created on demand.
+    fn htmlLeaf(self: *Builder, frame: *HtmlFrame, src_at: u32) !u32 {
+        if (frame.leaf != none) return frame.leaf;
+        if (frame.block == none) return none;
+        const block = self.doc.blocks.get(frame.block);
+        switch (block.kind) {
+            .table, .row => return none,
+            .cell, .summary, .code => {
+                frame.leaf = frame.block;
+                self.cur_leaf = frame.block;
+                return frame.block;
+            },
+            .html_div => if (block.run_len == 0 and block.first_child == none) {
+                // A div can hold inline content itself until a block child arrives.
+                frame.leaf = frame.block;
+                self.cur_leaf = frame.block;
+                return frame.block;
+            },
+            else => {},
+        }
+        const child = try self.appendHtmlBlock(.paragraph, frame.block, src_at, src_at);
+        self.setField(child, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+        frame.leaf = child;
+        self.cur_leaf = child;
+        return child;
+    }
+
+    fn htmlAttr(self: *Builder, tag: *const html.Tag, source_start: u32, margin_top: u16, margin_bottom: u16) !u32 {
+        const index: u32 = @intCast(self.doc.html_attrs.len);
+        var attr: ir.HtmlAttr = .{
+            .tag = tag.element(),
+            .margin_top_px = margin_top,
+            .margin_bottom_px = margin_bottom,
+        };
+        if (tag.attr("align")) |value| {
+            attr.text_align = if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r\n"), "center"))
+                .center
+            else if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r\n"), "right"))
+                .end
+            else if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r\n"), "justify"))
+                .justify
+            else
+                .start;
+        }
+        _ = source_start;
+        try self.doc.html_attrs.append(self.gpa, attr);
+        return index;
+    }
+
+    fn addHtmlHeading(self: *Builder, level: u8, block: u32) !void {
+        if (self.doc.headings.len >= limits.ir_headings_max) return error.DocumentTooComplex;
+        const index: u32 = @intCast(self.doc.headings.len);
+        try self.doc.headings.append(self.gpa, .{ .level = level, .slug_start = 0, .slug_len = 0, .block = block });
+        self.setField(block, .attr, index);
+    }
+
+    fn addHtmlList(self: *Builder, ordered: bool, start: u32, block: u32) !void {
+        const index: u32 = @intCast(self.doc.lists.len);
+        const outer: u16 = if (self.block_stack.items.len > 0) self.block_stack.items[self.block_stack.items.len - 1].lists else 0;
+        try self.doc.lists.append(self.gpa, .{ .start = start, .tight = true, .ordered = ordered, .delim = if (ordered) '.' else 0, .depth = outer });
+        self.setField(block, .attr, index);
+    }
+
+    fn addHtmlCode(self: *Builder, block: u32) !void {
+        const index: u32 = @intCast(self.doc.codes.len);
+        try self.doc.codes.append(self.gpa, .{ .lang_start = 0, .lang_len = 0, .info_start = 0, .info_len = 0, .fenced = false });
+        self.setField(block, .attr, index);
+    }
+
+    fn addHtmlTable(self: *Builder, block: u32) !void {
+        const index: u32 = @intCast(self.doc.tables.len);
+        try self.doc.tables.append(self.gpa, .{ .columns = 0, .aligns_start = @intCast(self.doc.table_aligns.items.len), .aligns_len = 0 });
+        self.setField(block, .attr, index);
+    }
+
+    /// The innermost open table frame (for a `tr`/`td`), or none.
+    fn htmlTable(self: *const Builder) ?*HtmlFrame {
+        var i = self.html_blocks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const frame = &self.html_blocks.items[i];
+            if (frame.element == .table) return frame;
+        }
+        return null;
+    }
+
+    /// Gives an HTML table cell its column's alignment byte and grows the table's column count.
+    fn addHtmlCellAlign(self: *Builder, table: *HtmlFrame, tag: *const html.Tag, column: u32) !void {
+        const attr_index = self.doc.blocks.items(.attr)[table.block];
+        if (attr_index == none) return;
+        const table_attr = &self.doc.tables.items(.columns)[attr_index];
+        if (column >= table_attr.*) {
+            const wanted: u16 = @intCast(column + 1);
+            var aligns = self.doc.tables.get(attr_index);
+            while (@as(u32, aligns.aligns_start) + aligns.aligns_len < column + 1) {
+                try self.doc.table_aligns.append(self.gpa, 0);
+                aligns.aligns_len += 1;
+            }
+            table_attr.* = wanted;
+            aligns.columns = wanted;
+            aligns.aligns_len = wanted;
+            self.doc.tables.set(attr_index, aligns);
+        }
+        // The first cell in the column sets its alignment; `th` without one keeps the header's
+        // centred default (0 here: `cellStyle` centres a header cell with no column alignment).
+        if (tag.attr("align")) |value| {
+            const trimmed = std.mem.trim(u8, value, " \t\r\n");
+            const byte: u8 = if (std.ascii.eqlIgnoreCase(trimmed, "center"))
+                'c'
+            else if (std.ascii.eqlIgnoreCase(trimmed, "right"))
+                'r'
+            else if (std.ascii.eqlIgnoreCase(trimmed, "left"))
+                'l'
+            else
+                0;
+            const align_slice = self.doc.table_aligns.items;
+            const at = self.doc.tables.items(.aligns_start)[attr_index] + column;
+            if (at < align_slice.len and align_slice[at] == 0) align_slice[at] = byte;
+        }
+    }
+
+    /// One raw HTML block: repurposes the `.html` block for its first block element (or holds
+    /// its inline text), and appends child blocks for the rest. Tokens are in source order.
+    fn emitHtmlBlock(self: *Builder, index: u32, text: []const u8, text_offset: u32) !void {
+        self.doc.has_html = true;
+        const src_base: u32 = self.doc.blocks.get(index).src_start + text_offset;
+        // The block starts as a div-like container; a first block element changes its kind.
+        if (text.len > 0) {
+            self.setField(index, .kind, .html_div);
+        } else {
+            self.setField(index, .kind, .html_div);
+            self.setField(index, .run_len, 0);
+            return;
+        }
+        var reuse: ?u32 = index;
+        var tokenizer: html.Tokenizer = .init(text, &self.html_attrs);
+        while (tokenizer.next()) |token| switch (token) {
+            .comment, .declaration => {},
+            .literal_less_than => {
+                const leaf = try self.htmlBlockLeaf(index, &reuse, src_base + @as(u32, @intCast(tokenizer.pos - 1)));
+                if (leaf != none) try self.emitHtmlText("<", self.cur_style);
+            },
+            .text => |bytes| {
+                const at = src_base + (@as(u32, @intCast(@intFromPtr(bytes.ptr) - @intFromPtr(text.ptr))));
+                const whitespace = std.mem.trim(u8, bytes, " \t\r\n").len == 0;
+                const in_pre = self.html_blocks.items.len > 0 and self.html_blocks.items[self.html_blocks.items.len - 1].element == .pre;
+                if (whitespace and self.cur_leaf == none and !in_pre) continue;
+                const leaf = try self.htmlBlockLeaf(index, &reuse, at);
+                if (leaf != none) {
+                    try self.emitHtmlText(bytes, self.cur_style);
+                    self.touchHtml(leaf, at + @as(u32, @intCast(bytes.len)));
+                    reuse = null;
+                }
+            },
+            .tag => |tag| {
+                if (tag.closing) {
+                    try self.handleHtmlEnd(&tag, src_base);
+                    continue;
+                }
+                const element = tag.element();
+                if (element == .unknown) {
+                    if (std.ascii.eqlIgnoreCase(tag.name, "script") or std.ascii.eqlIgnoreCase(tag.name, "style") or
+                        std.ascii.eqlIgnoreCase(tag.name, "textarea") or std.ascii.eqlIgnoreCase(tag.name, "title"))
+                    {
+                        tokenizer.skipRawText(tag.name);
+                    }
+                    continue;
+                }
+                if (element.isBlock()) {
+                    try self.handleHtmlStart(index, &reuse, &tag, src_base);
+                } else {
+                    // Inline element: needs a leaf to carry its runs.
+                    const leaf = try self.htmlBlockLeaf(index, &reuse, src_base + @as(u32, @intCast(tag.start)));
+                    if (leaf == none) continue;
+                    if (element == .img) {
+                        try self.emitHtmlImage(&tag, self.cur_style);
+                    } else if (element == .br) {
+                        try self.appendRun(.{ .kind = .hard_break, .text_start = 0, .text_len = 0, .style = self.withHtmlStyle(self.cur_style), .link = self.linkNow() });
+                    } else if (element == .picture) {
+                        self.picture_open = true;
+                        self.picture_count = 0;
+                    } else if (element == .source) {
+                        try self.openHtmlInline(element, &tag);
+                    } else {
+                        try self.openHtmlInline(element, &tag);
+                    }
+                    if (self.cur_leaf != none) self.touchHtml(self.cur_leaf, src_base + @as(u32, @intCast(tag.end)));
+                    reuse = null;
+                }
+            },
+        };
+    }
+
+    fn touchHtml(self: *Builder, leaf: u32, end_in: u32) void {
+        if (leaf == none) return;
+        const block = self.doc.blocks.get(leaf);
+        const end = @min(end_in, @as(u32, @intCast(self.doc.source.len)));
+        if (end > block.src_end) self.setField(leaf, .src_end, end);
+    }
+
+    /// The leaf for inline text/tags in an HTML block: the current leaf, a container's own
+    /// inline content (a div before its first block child), or a new anonymous paragraph.
+    fn htmlBlockLeaf(self: *Builder, index: u32, reuse: *?u32, src_at: u32) !u32 {
+        if (self.cur_leaf != none) return self.cur_leaf;
+        if (self.html_blocks.items.len > 0) {
+            const frame = &self.html_blocks.items[self.html_blocks.items.len - 1];
+            return self.htmlLeaf(frame, src_at);
+        }
+        if (reuse.* != null) {
+            self.setField(index, .kind, .html_div);
+            self.setField(index, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+            self.cur_leaf = index;
+            return index;
+        }
+        // Text after a closed block element in the same raw block: an anonymous paragraph.
+        const child = try self.appendHtmlBlock(.paragraph, index, src_at, src_at);
+        self.setField(child, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+        self.cur_leaf = child;
+        return child;
+    }
+
+    /// Inline runs in the html block itself become an anonymous paragraph before its first
+    /// block child.
+    fn splitRootInline(self: *Builder, index: u32, src_at: u32) !void {
+        if (self.cur_leaf != index) return;
+        const block = self.doc.blocks.get(index);
+        if (block.run_len == 0 and block.run_start != none and self.doc.runs.len == block.run_start) {
+            self.cur_leaf = none;
+            return; // no runs yet: a block element may reuse the block
+        }
+        if (block.run_start == none) return;
+        const start = block.run_start;
+        const len: u32 = @as(u32, @intCast(self.doc.runs.len)) - start;
+        if (len > 0) {
+            const child = try self.appendHtmlBlock(.paragraph, index, block.src_start, src_at);
+            self.setField(child, .run_start, start);
+            self.setField(child, .run_len, len);
+            self.setField(index, .run_len, 0);
+        }
+        self.cur_leaf = none;
+    }
+
+    /// A raw block-level start tag. The first one reuses the `.html` block; the rest append
+    /// children of the innermost open container. Leaf block elements of the same container are
+    /// auto-closed (HTML's `<p>`/`<li>` rules).
+    fn handleHtmlStart(self: *Builder, index: u32, reuse: *?u32, tag: *const html.Tag, src_base: u32) !void {
+        const element = tag.element();
+        const start: u32 = src_base + @as(u32, @intCast(tag.start));
+        const end: u32 = src_base + @as(u32, @intCast(tag.end));
+
+        // Table sections only change the table frame's header state.
+        if (element == .thead or element == .tbody or element == .tfoot) {
+            if (self.htmlTable()) |table| table.head = element == .thead;
+            return;
+        }
+
+        // Auto-close the leaf block elements a new block tag implicitly ends.
+        while (self.html_blocks.items.len > 0) {
+            const top = self.html_blocks.items[self.html_blocks.items.len - 1];
+            const closes = switch (element) {
+                .li => top.element == .li,
+                .tr => top.element == .td or top.element == .th or top.element == .tr,
+                .td, .th => top.element == .td or top.element == .th,
+                .summary => top.element == .summary,
+                else => switch (top.element) {
+                    .p, .h1, .h2, .h3, .h4, .h5, .h6, .summary, .td, .th, .tr => true,
+                    else => false,
+                },
+            };
+            if (!closes) break;
+            _ = self.popHtmlFrame();
+        }
+        if (self.html_blocks.items.len > 0) {
+            const top = &self.html_blocks.items[self.html_blocks.items.len - 1];
+            try self.splitInlineRuns(top, start);
+        } else {
+            try self.splitRootInline(index, start);
+        }
+
+        const parent: u32 = if (self.html_blocks.items.len > 0) self.htmlParent() else index;
+        const root_run_start = self.doc.blocks.get(index).run_start;
+        const first = reuse.* != null and (root_run_start == none or
+            root_run_start == @as(u32, @intCast(self.doc.runs.len)));
+        const kind: ir.BlockKind = switch (element) {
+            .details => .details,
+            .summary => .summary,
+            .p, .div, .dl, .dt, .dd => .html_div,
+            .h1, .h2, .h3, .h4, .h5, .h6 => .heading,
+            .blockquote => .quote,
+            .ul, .ol => .list,
+            .li => .item,
+            .pre => .code,
+            .hr => .hr,
+            .table => .table,
+            .tr => .row,
+            .td, .th => .cell,
+            else => .html_div,
+        };
+        var block: u32 = undefined;
+        if (first) {
+            block = reuse.*.?;
+            reuse.* = null;
+            const source_len: u32 = @intCast(self.doc.source.len);
+            self.setField(block, .kind, kind);
+            self.setField(block, .src_start, @min(start, source_len));
+            self.setField(block, .src_end, @min(end, source_len));
+        } else {
+            reuse.* = null;
+            block = try self.appendHtmlBlock(kind, parent, start, end);
+        }
+
+        var frame: HtmlFrame = .{ .element = element, .block = block, .leaf = none };
+        switch (kind) {
+            .details => {
+                const open = if (tag.attr("open")) |value| !std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r\n"), "false") else false;
+                self.setField(block, .attr, @intFromBool(open));
+            },
+            .summary => {
+                self.setField(block, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+                frame.leaf = block;
+                self.cur_leaf = block;
+            },
+            .html_div => {
+                const margin_bottom: u16 = switch (element) {
+                    .p, .dl => 16,
+                    else => 0,
+                };
+                self.setField(block, .attr, try self.htmlAttr(tag, start, 0, margin_bottom));
+                self.setField(block, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+                frame.leaf = block;
+                self.cur_leaf = block;
+            },
+            .heading => {
+                const level: u8 = switch (element) {
+                    .h1 => 1,
+                    .h2 => 2,
+                    .h3 => 3,
+                    .h4 => 4,
+                    .h5 => 5,
+                    else => 6,
+                };
+                try self.addHtmlHeading(level, block);
+                self.setField(block, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+                frame.leaf = block;
+                self.cur_leaf = block;
+            },
+            .quote => {
+                self.setField(block, .first_child, none);
+            },
+            .list => {
+                const start_number = if (tag.attr("start")) |value| std.fmt.parseInt(u32, std.mem.trim(u8, value, " \t\r\n"), 10) catch 1 else 1;
+                try self.addHtmlList(element == .ol, start_number, block);
+                frame.is_list = true;
+            },
+            .item => {
+                // The item's text goes into an anonymous paragraph, as GitHub wraps it.
+            },
+            .code => {
+                try self.addHtmlCode(block);
+                self.setField(block, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+                frame.leaf = block;
+                self.cur_leaf = block;
+            },
+            .hr => {},
+            .table => {
+                try self.addHtmlTable(block);
+                frame.table = block;
+            },
+            .row => {
+                if (self.htmlTable()) |table| {
+                    frame.table = table.block;
+                    if (table.head) self.setField(block, .attr, 1);
+                }
+            },
+            .cell => {
+                if (self.htmlTable()) |table| {
+                    frame.table = table.block;
+                    const column = self.rowCellCount(block);
+                    try self.addHtmlCellAlign(table, tag, column);
+                }
+                self.setField(block, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+                frame.leaf = block;
+                self.cur_leaf = block;
+                self.setField(block, .attr, try self.htmlAttr(tag, start, 0, 0));
+            },
+            else => {},
+        }
+        try self.html_blocks.append(self.gpa, frame);
+        // `td`/`th`/`tr` close at the end of the HTML block anyway; sections (`thead`) only
+        // change the table frame's state.
+        if (element == .thead or element == .tbody or element == .tfoot) {
+            if (self.htmlTable()) |table| table.head = element == .thead;
+            _ = self.html_blocks.pop();
+        }
+        if (element == .br or element == .hr) {
+            _ = self.html_blocks.pop();
+        }
+    }
+
+    /// How many cells already precede the row being built (the new cell's column).
+    fn rowCellCount(self: *const Builder, row_or_self: u32) u32 {
+        // The current row is the last child of the innermost open table frame.
+        if (self.htmlTable()) |table| {
+            const row = self.lastChildOf(table.block);
+            if (row == none) return 0;
+            var count: u32 = 0;
+            var cell = self.doc.blocks.items(.first_child)[row];
+            while (cell != none) : (cell = self.doc.blocks.items(.next_sibling)[cell]) count += 1;
+            return if (count > 0) count - 1 else 0; // the new cell was appended already
+        }
+        _ = row_or_self;
+        return 0;
+    }
+
+    /// A raw block-level end tag: closes the matching element (and the leaf elements it implicitly
+    /// ends), extends the block's source span through the tag, and leaves the rest alone.
+    fn handleHtmlEnd(self: *Builder, tag: *const html.Tag, src_base: u32) !void {
+        const element = tag.element();
+        if (element == .unknown) return;
+        if (element == .picture) {
+            self.picture_open = false;
+            self.picture_count = 0;
+            return;
+        }
+        if (element == .thead or element == .tbody or element == .tfoot) {
+            if (self.htmlTable()) |table| table.head = false;
+            return;
+        }
+        if (!element.isBlock()) {
+            self.closeHtmlInline(element);
+            return;
+        }
+        const end: u32 = src_base + @as(u32, @intCast(tag.end));
+        self.closeHtmlTo(element, end);
+    }
+
     // --- inlines ---
 
     fn enterInline(self: *Builder, kind: cmark.Kind, node: cmark.Node) !void {
@@ -443,7 +1421,11 @@ const Builder = struct {
                     try alt.appendSlice(self.gpa, text);
                     return;
                 }
-                try self.emitRun(.html_inline, text, self.cur_style); // no emoji/VS16 split: verbatim
+                if (self.html_enabled) {
+                    try self.handleHtmlInline(text);
+                } else {
+                    try self.emitRun(.html_inline, text, self.cur_style);
+                }
             },
             .text, .code, .custom_inline => {
                 const text = node.literal() orelse "";
@@ -464,14 +1446,14 @@ const Builder = struct {
                     try alt.append(self.gpa, ' ');
                     return;
                 }
-                try self.appendRun(.{ .kind = .soft_break, .text_start = 0, .text_len = 0, .style = self.cur_style, .link = none });
+                try self.appendRun(.{ .kind = .soft_break, .text_start = 0, .text_len = 0, .style = self.withHtmlStyle(self.cur_style), .link = self.linkNow() });
             },
             .hard_break => {
                 if (self.alt) |*alt| {
                     try alt.append(self.gpa, '\n');
                     return;
                 }
-                try self.appendRun(.{ .kind = .hard_break, .text_start = 0, .text_len = 0, .style = self.cur_style, .link = none });
+                try self.appendRun(.{ .kind = .hard_break, .text_start = 0, .text_len = 0, .style = self.withHtmlStyle(self.cur_style), .link = self.linkNow() });
             },
             .footnote_reference => {
                 const label = node.literal() orelse "";
@@ -480,7 +1462,7 @@ const Builder = struct {
                     return;
                 }
                 const ref = try self.copyStrings(label);
-                try self.appendRun(.{ .kind = .footnote_ref, .text_start = ref.start, .text_len = ref.len, .style = self.cur_style, .link = none });
+                try self.appendRun(.{ .kind = .footnote_ref, .text_start = ref.start, .text_len = ref.len, .style = self.withHtmlStyle(self.cur_style), .link = none });
             },
             .image => {
                 if (self.alt != null) {
@@ -489,7 +1471,7 @@ const Builder = struct {
                 }
                 const link = try self.addLink(node);
                 const run_index: u32 = @intCast(self.doc.runs.len);
-                try self.appendRun(.{ .kind = .image, .text_start = 0, .text_len = 0, .style = self.cur_style, .link = self.cur_link });
+                try self.appendRun(.{ .kind = .image, .text_start = 0, .text_len = 0, .style = self.withHtmlStyle(self.cur_style), .link = self.linkNow() });
                 try self.doc.images.append(self.gpa, .{ .run = run_index, .src = link });
                 self.alt_run = run_index;
                 self.alt = .empty;
@@ -528,7 +1510,8 @@ const Builder = struct {
     /// One cmark text node → text runs, with `:shortcode:`s split out as emoji runs and VS16
     /// sequences marked `g_emoji` (never in code). Splitting here, while runs are appended, avoids
     /// rebuilding the SoA run list later.
-    fn emitText(self: *Builder, text: []const u8, style: ir.Style) !void {
+    fn emitText(self: *Builder, text: []const u8, base: ir.Style) !void {
+        const style = self.withHtmlStyle(base);
         if (style.code or text.len == 0) return self.emitRun(.text, text, style);
         var from: usize = 0;
         while (emoji.findNext(text, from)) |m| : (from = m.end) {
@@ -556,7 +1539,7 @@ const Builder = struct {
 
     fn emitRun(self: *Builder, kind: ir.RunKind, text: []const u8, style: ir.Style) !void {
         const ref = try self.copyStrings(text);
-        try self.appendRun(.{ .kind = kind, .text_start = ref.start, .text_len = ref.len, .style = style, .link = self.cur_link });
+        try self.appendRun(.{ .kind = kind, .text_start = ref.start, .text_len = ref.len, .style = style, .link = self.linkNow() });
     }
 
     fn appendRun(self: *Builder, run: ir.Run) !void {
@@ -752,7 +1735,7 @@ fn blockKey(doc: *const ir.Doc, index: u32) u64 {
     // a spliced IR keys its unchanged alerts again (ADR-044). Alert-ness is in the span anyway.
     const kind: ir.BlockKind = if (block.kind == .alert) .quote else block.kind;
     h.update(&[_]u8{@intFromEnum(kind)});
-    h.update(doc.source[block.src_start..block.src_end]);
+    h.update(doc.source[block.src_start..@min(block.src_end, @as(u32, @intCast(doc.source.len)))]);
     if (block.kind == .list and block.attr != none) {
         const la = doc.lists.get(block.attr);
         h.update(std.mem.asBytes(&la.start));

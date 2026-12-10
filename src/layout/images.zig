@@ -26,6 +26,9 @@ pub const Status = enum {
     missing,
     /// The bytes aren't an image stb can decode.
     undecodable,
+    /// GitHub's `#gh-dark-mode-only` / `#gh-light-mode-only` excludes it at this theme
+    /// (`display: none`): no box, no label, no decode (M5 task 5).
+    hidden,
 };
 
 pub const Size = struct {
@@ -113,7 +116,7 @@ pub fn resolve(entry: Entry, content_width_64: i32, scale: f32) ?Box {
 /// The short reason shown for a broken image (§17 `image_broken`), or null when it isn't broken.
 pub fn reason(status: Status) ?[]const u8 {
     return switch (status) {
-        .pending, .ready => null,
+        .pending, .ready, .hidden => null,
         .missing => "missing",
         .undecodable => "undecodable",
     };
@@ -221,7 +224,8 @@ test "displaySource: scheme, path, data and truncation" {
 test "reason and broken" {
     try testing.expect(reason(.pending) == null);
     try testing.expect(reason(.ready) == null);
+    try testing.expect(reason(.hidden) == null);
     try testing.expectEqualStrings("missing", reason(.missing).?);
     try testing.expectEqualStrings("undecodable", reason(.undecodable).?);
-    try testing.expect(!broken(.ready) and broken(.missing) and broken(.undecodable));
+    try testing.expect(!broken(.ready) and !broken(.hidden) and broken(.missing) and broken(.undecodable));
 }

@@ -8,8 +8,10 @@ const limits = @import("limits");
 const core = @import("core");
 const platform = @import("platform");
 const style = @import("style");
+const fonts = @import("fonts");
 const vim = @import("vim");
 const render = @import("render");
+const image = @import("image");
 /// Public for `zig build bench` (frame CPU), which drives a view without a window.
 pub const document_view = @import("document_view.zig");
 
@@ -90,6 +92,10 @@ pub const Options = struct {
     /// `$XDG_CACHE_HOME/mdr/img` (or `$HOME/.cache/mdr/img`): the remote images' disk cache
     /// (DESIGN §14). Null: no disk cache (the images are still fetched when remote images are on).
     cache_dir: ?[]const u8 = null,
+    /// `$MDR_SVG_FONT`: the face lunasvg renders SVG text with (the dev shell pins DejaVu Sans,
+    /// ADR-013). Read in `main` before any thread exists; null falls back to the text stack's body
+    /// face in `Session.init`.
+    svg_font: ?[]const u8 = null,
 };
 
 pub const RenderPng = struct {
@@ -150,7 +156,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
         // Headless has no budget: the startup job runs on this thread.
-        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .session = &session, .layout_at = null };
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .session = &session, .layout_at = null };
         startup.run();
         defer startup.deinit();
         try startup.result;
@@ -174,6 +180,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
             .counting = &counting,
             .path = options.path,
             .cache_dir = options.cache_dir,
+            .svg_font = options.svg_font,
             .session = &session,
             .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
         };
@@ -487,6 +494,8 @@ const Session = struct {
     visible_images: [limits.document_images_max]u32 = undefined,
     /// `buildFrame` created a texture: draw once more so the next layout drops the placeholder.
     frame_images_changed: bool = false,
+    /// A watched local image changed this drain: queue its re-decode once, after every event.
+    image_watch_changed: bool = false,
     scheduler: Scheduler = .{},
     /// Started by `startLive` in window mode; headless renders parse once, at startup.
     workers: Workers = undefined,
@@ -508,6 +517,9 @@ const Session = struct {
     /// last reported scheme (every window resolves the mode against it).
     mode: theme.Mode = .system,
     system_scheme: ?theme.Scheme = null,
+    /// The scheme the image plans were resolved at (M5 task 4): a theme change re-plans every
+    /// loaded document's `<picture>` sources.
+    image_scheme: theme.Scheme = .light,
     /// Staging for the clipboard (SDL takes a NUL-terminated copy): `limits.clipboard_bytes_max`
     /// + 1 reserved at startup, touched only as far as a yank fills it.
     clipboard_arena: core.BoundedArena = undefined,
@@ -523,8 +535,9 @@ const Session = struct {
     quit_requested: bool = false,
 
     /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
-    /// images' disk cache (null disables it).
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8) Error!void {
+    /// images' disk cache (null disables it). `svg_font`: `$MDR_SVG_FONT`, read in `main` before
+    /// any thread existed.
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8) Error!void {
         session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined, .windows = undefined };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
@@ -539,6 +552,10 @@ const Session = struct {
             return error.FontsInit;
         };
         errdefer session.text.deinit();
+        // SVG text (ADR-013): register one face before any worker can decode an SVG. The dev
+        // shell pins DejaVu Sans in MDR_SVG_FONT; the text stack's body face is the fallback.
+        const face_path = svg_font orelse session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+        if (!image.svg.registerFont(face_path)) log.warn("cannot register the SVG font {s}", .{face_path});
         // Startup allocation: every slot reserved now (0.52 ms for 64, measured), none later.
         session.table = gpa.create(Table) catch return error.OutOfMemory;
         errdefer gpa.destroy(session.table);
@@ -571,7 +588,7 @@ const Session = struct {
         };
         // The first version's image table (M5 task 1c): workers aren't running yet, so plan only
         // resolves sources and reuses cached bitmaps; `startLive` submits the misses.
-        if (path) |given| _ = session.images.plan(first.shown(), null, given);
+        if (path) |given| _ = session.images.plan(first.shown(), null, given, session.image_scheme == .dark);
         session.list = try render.DrawList.init(gpa);
         errdefer session.list.deinit(gpa);
         // Startup allocation: every window's parts (≈ 131 KiB a slot, the search matches' arena
@@ -635,8 +652,101 @@ const Session = struct {
         defer parse_arena.deinit();
         const empty = session.content(0);
         empty.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
-        _ = session.images.plan(empty.back(), null, "");
+        _ = session.images.plan(empty.back(), null, "", session.image_scheme == .dark);
         _ = empty.showNext(&session.text, 0) catch return error.DocumentLayout;
+    }
+
+    /// A theme change re-resolves every loaded document's `<picture>` sources (M5 task 4): plan
+    /// bumps `images.generation`, so the next layout stops reusing the blocks that show them.
+    fn refreshImageScheme(session: *Session) void {
+        const scheme = theme.resolve(session.mode, session.system_scheme);
+        if (scheme == session.image_scheme) return;
+        session.planImagesAt(scheme);
+    }
+
+    /// Plans every loaded document's images for `scheme` (`<picture>` picks its source, and a
+    /// theme-only image becomes hidden or visible), before the first draw too:
+    /// `--first-frame-and-exit` must not show the light source in dark mode. The plan is both
+    /// target and previous, so unchanged images keep their generation number and a real change
+    /// (a different source or the hidden bit) bumps it and stops the layout memo.
+    fn planImagesAt(session: *Session, scheme: theme.Scheme) void {
+        session.image_scheme = scheme;
+        for (&session.table.docs, 0..) |*doc, index| {
+            const target = doc.content.shown();
+            if (!target.filled) continue;
+            _ = session.images.plan(target, target, session.docPath(@intCast(index)), scheme == .dark);
+            if (session.watcher_running) session.syncImageWatches(@intCast(index));
+        }
+    }
+
+    /// `za`: toggles the `<details>` whose box holds the viewport's top (M5 task 4). The fold is
+    /// kept with the document (`docs.Place.details`), so every view of it sees the change; its
+    /// serial makes `ensureLayout` lay out again at the same width.
+    fn toggleDetails(session: *Session, win: *Window) void {
+        const state = &win.state;
+        const id = state.view.doc;
+        const view = session.viewIn(win);
+        if (view.laid_width_px == 0) {
+            state.command_error = error.NoDetails;
+            return;
+        }
+        const generation = view.shownConst();
+        const doc = &generation.doc;
+        const document = &generation.document;
+        const y_64 = state.view.scroll_64 - view.page.padding_64;
+        // Vim's `za` folds at the cursor: with a caret, the innermost `<details>` above its text.
+        var chosen: ?u32 = null;
+        if (state.view.caret.pos) |pos| {
+            if (pos.text < document.counts.texts and document.texts[pos.text].box != md.ir.none) {
+                var at = document.boxes[document.texts[pos.text].box].block;
+                while (at != md.ir.none and at != 0) : (at = doc.blocks.items(.parent)[at]) {
+                    if (doc.blocks.items(.kind)[at] == .details) {
+                        chosen = at;
+                        break;
+                    }
+                }
+            }
+        }
+        var chosen_depth: u16 = 0;
+        if (chosen == null) {
+            for (document.boxes[0..document.counts.boxes]) |box| {
+                if (doc.blocks.items(.kind)[box.block] != .details) continue;
+                var top = box.block;
+                while (doc.blocks.items(.parent)[top] != 0 and doc.blocks.items(.parent)[top] != md.ir.none) {
+                    top = doc.blocks.items(.parent)[top];
+                }
+                var root_top_64: ?i32 = null;
+                for (document.laid[0..document.laid_count]) |entry| {
+                    if (entry.block == top) {
+                        root_top_64 = entry.top_64;
+                        break;
+                    }
+                }
+                const abs_top = (root_top_64 orelse continue) + box.y_64;
+                if (y_64 >= abs_top and y_64 < abs_top + box.height_64 and box.depth >= chosen_depth) {
+                    chosen = box.block;
+                    chosen_depth = box.depth;
+                }
+            }
+        }
+        const block = chosen orelse {
+            state.command_error = error.NoDetails;
+            return;
+        };
+        const ordinal = doc.detailsOrdinal(block) orelse {
+            state.command_error = error.NoDetails;
+            return;
+        };
+        if (ordinal >= limits.details_max) {
+            state.command_error = error.DetailsLimit;
+            return;
+        }
+        const open = generation.document.details.isOpen(doc, block);
+        session.slot(id).place.details.toggle(ordinal, !open);
+        // `ensureLayout` compares the view's copy against the shown layout's serial; updating it
+        // here also makes a direct layout call after the toggle see the new state.
+        view.details = .{ .states = session.slot(id).place.details.states, .serial = session.slot(id).place.details.serial };
+        state.dirty = true;
     }
 
     /// The document's path; empty for the daemon's empty document.
@@ -670,7 +780,10 @@ const Session = struct {
             return;
         };
         session.watcher_running = true;
-        if (session.table.buffers.isUsed(0)) session.watchDoc(0);
+        if (session.table.buffers.isUsed(0)) {
+            session.watchDoc(0);
+            session.syncImageWatches(0);
+        }
     }
 
     fn watchDoc(session: *Session, id: DocId) void {
@@ -715,6 +828,10 @@ const Session = struct {
         if (session.watcher_running) session.watcher.drain(session);
         session.drainResults();
         session.drainImageResults();
+        if (session.image_watch_changed) {
+            session.image_watch_changed = false;
+            session.fillImageJobs();
+        }
         // Glyphs back from the workers (M3 task 7b). Only a frame waiting for some is drawn again
         // (ones that came back undone or found the page full are met again by it); a complete
         // frame doesn't change when prefetched glyphs arrive.
@@ -948,6 +1065,7 @@ const Session = struct {
         const state = &win.state;
         if (state.size.isEmpty()) return;
         const view = session.viewIn(win);
+        view.details = .{ .states = session.slot(state.view.doc).place.details.states, .serial = session.slot(state.view.doc).place.details.serial };
         // A failure is the next frame's to report (it lays out the same width and scale).
         _ = view.ensureLayout(&session.text, state.size.width_px, state.layoutScale()) catch return;
         if (view.convertScroll(from, win.lane, state.view.scroll_64)) |scroll_64| {
@@ -1350,6 +1468,90 @@ const Session = struct {
         }
     }
 
+    /// The watcher's verdict on one watched local image of `id` (`Watcher.drain`, M5 task 5):
+    /// drop its decoded bitmap and GPU texture, return the plan entry to the placeholder
+    /// (`missing` when the file was removed), and let the next `onWake` queue the re-decode.
+    pub fn onImageAction(session: *Session, id: watcher_mod.DocId, key: u64, action: watcher_mod.Action) void {
+        if (!session.table.buffers.isUsed(id)) return log.debug("an image event for a closed document: ignored", .{});
+        const gone = action == .gone;
+        if (!gone and action != .reload and action != .reload_all) return;
+        const generation = session.slot(id).content.shown();
+        if (!generation.filled) return;
+        // An event can still be in the ring after a plan dropped the watch (a theme switch, a
+        // reload): don't evict a bitmap or texture another document now uses.
+        var known = false;
+        for (0..generation.image_plan.count) |index| {
+            if (generation.image_plan.keys[index] != key) continue;
+            if (generation.image_plan.kinds[index] == .local and generation.image_plan.entries[index].status != .hidden) known = true;
+        }
+        if (!known) return;
+        log.debug("watched image {x} of {s} {s}", .{ key, session.docPath(id), if (gone) "was removed" else "changed: decoding it again" });
+        const changed = session.images.refreshLocal(generation, key, gone);
+        // A texture keyed by the source survives the bitmap; it must go too or `prepare` would
+        // keep drawing the old pixels. Its release is deferred by the texture manager.
+        if (session.gpu) |gpu| gpu.imageTextures().remove(key);
+        if (gone) return;
+        session.image_watch_changed = true;
+        if (!changed) return;
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            if (win.state.view.doc == id) win.wake.redraw = true;
+        }
+    }
+
+    /// Registers the local image files of `id`'s shown plan (M5 task 5), resolving each href
+    /// against the plan's directory. Watches whose key left the plan are dropped first, so a live
+    /// edit doesn't churn directory watches; at most `limits.image_watches_per_doc_max` are kept.
+    fn syncImageWatches(session: *Session, id: DocId) void {
+        assert(session.watcher_running);
+        const generation = session.slot(id).content.shownConst();
+        if (!generation.filled) return;
+        const plan = &generation.image_plan;
+        var wanted: [limits.image_watches_per_doc_max]u64 = undefined;
+        var count: u32 = 0;
+        for (0..plan.count) |index_usize| {
+            const index: u32 = @intCast(index_usize);
+            if (plan.kinds[index] != .local or plan.entries[index].status == .hidden) continue;
+            const key = plan.keys[index];
+            var duplicate = false;
+            for (wanted[0..count]) |prior| if (prior == key) {
+                duplicate = true;
+                break;
+            };
+            if (duplicate) continue; // One watch per file, however often it appears.
+            if (count == limits.image_watches_per_doc_max) {
+                log.warn("watching the first {d} local images of {s}: the rest won't update live", .{
+                    limits.image_watches_per_doc_max, session.docPath(id),
+                });
+                break;
+            }
+            wanted[count] = key;
+            count += 1;
+        }
+        session.watcher.retainImages(id, wanted[0..count]);
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        var added: u32 = 0;
+        for (0..plan.count) |index_usize| {
+            if (added == count) break;
+            const index: u32 = @intCast(index_usize);
+            if (plan.kinds[index] != .local or plan.entries[index].status == .hidden) continue;
+            var duplicate = false;
+            for (wanted[0..added]) |prior| if (prior == plan.keys[index]) {
+                duplicate = true;
+                break;
+            };
+            if (duplicate) continue;
+            added += 1;
+            const href = generation.doc.imageHref(index, session.image_scheme == .dark);
+            const path = image.source.resolveLocal(href, plan.dir, &path_buffer) catch continue;
+            session.watcher.watchImage(id, plan.keys[index], path) catch |err| switch (err) {
+                error.TooManyWatches => log.warn("the watch table is full: {s} won't update live", .{path}),
+                else => log.warn("cannot watch {s} ({t}): changes to it won't show until `:e`", .{ path, err }),
+            };
+        }
+    }
+
     /// The document changed (`:e`, the watcher, an OPEN, a BUFFER, a CLOSE): parse it again on a
     /// worker, or fold the request into the pending one if a parse is running (`launch` picks the
     /// source when the job starts). The daemon's empty document has no file to read.
@@ -1588,7 +1790,7 @@ const Session = struct {
             .image_broken => |status| win.setHintNote(.{ .kind = switch (status) {
                 .missing => .image_missing,
                 .undecodable => .image_undecodable,
-                .pending, .ready => unreachable,
+                .pending, .ready, .hidden => unreachable,
             } }),
         }
     }
@@ -2317,7 +2519,8 @@ const Session = struct {
                 // box at once; a miss stays a measured placeholder until its job comes back.
                 // The shown version's plan keeps unchanged images drawable and its generation
                 // number, so the layout memo still reuses blocks around a text edit.
-                _ = session.images.plan(view.back(), view.shown(), session.docPath(id));
+                _ = session.images.plan(view.back(), view.shown(), session.docPath(id), session.image_scheme == .dark);
+                view.details = .{ .states = session.slot(id).place.details.states, .serial = session.slot(id).place.details.serial };
                 if (view.showNextAll(&session.text, scrolls[0..follows.len])) |_| {
                     for (follows.scrolls[0..follows.len], follows.hscrolls[0..follows.len], scrolls[0..follows.len]) |scroll_64, hscroll, scroll| {
                         scroll_64.* = scroll.scroll_64;
@@ -2336,6 +2539,9 @@ const Session = struct {
                         result.stamp.swapped_ns = core.trace.nowNs(session.io);
                         target.shown_stamp = result.stamp;
                     }
+                    // The shown plan's local images: keep the watches that still apply, add
+                    // the new ones, drop the rest (M5 task 5).
+                    if (session.watcher_running) session.syncImageWatches(id);
                 } else |err| {
                     log.warn("cannot lay out the new version of {s} ({t}): the last good render stays", .{ session.docPath(id), err });
                 }
@@ -2372,6 +2578,7 @@ const Session = struct {
     fn layout(session: *Session, id: DocId, lane: document_view.Lane, width_px: u32, scale: f32) Error!u32 {
         const view = session.content(id);
         view.selectLane(lane);
+        view.details = .{ .states = session.slot(id).place.details.states, .serial = session.slot(id).place.details.serial };
         const height_px = view.ensureLayout(&session.text, width_px, scale) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
@@ -2642,6 +2849,10 @@ const Session = struct {
             session.setRemoteImages(on);
             state.remote_images_request = null;
         }
+        if (state.details_toggle_requested) {
+            session.toggleDetails(win);
+            state.details_toggle_requested = false;
+        }
         if (state.view_request) |request| session.runViewCommand(win, request, home);
         state.view_request = null;
     }
@@ -2801,6 +3012,7 @@ const Startup = struct {
     counting: *core.CountingAllocator,
     path: ?[]const u8,
     cache_dir: ?[]const u8 = null,
+    svg_font: ?[]const u8 = null,
     session: *Session,
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
@@ -2821,7 +3033,7 @@ const Startup = struct {
     fn work(startup: *Startup) Error!void {
         const begin = std.Io.Timestamp.now(startup.io, .awake);
         assert(!startup.ready); // Runs once.
-        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir);
+        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir, startup.svg_font);
         startup.ready = true;
         const set_up = std.Io.Timestamp.now(startup.io, .awake);
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);
@@ -2962,6 +3174,8 @@ fn runWindow(
     const display: Display = .{ .gpu = gpu, .renderer = renderer, .format = swapchain.format };
     session.mode = options.theme_mode;
     session.system_scheme = schemeOf(sdl.systemTheme());
+    const image_scheme = theme.resolve(session.mode, session.system_scheme);
+    if (image_scheme != session.image_scheme) session.planImagesAt(image_scheme);
     // The daemon's window is unmapped until the first OPEN: nothing to draw into until then.
     const first = session.openWindow(window, swapchain, .{}, options.path != null) catch |err| {
         gpu.releaseWindow(swapchain);
@@ -3009,6 +3223,7 @@ fn runWindow(
         while (open.next()) |lane| session.runCommands(&session.windows[lane], options.home);
         assert(session.counting.count == allocations);
         session.shareSearchAndMode();
+        session.refreshImageScheme();
         if (session.quit_requested) return;
         session.openRequestedWindow(display); // `:win`
         if (!session.closeRequested(display, options.path == null)) return; // The last window closed.
@@ -3118,6 +3333,9 @@ fn showTitle(window: sdl.Window, path: []const u8) void {
 fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, render_png: RenderPng) Error!void {
     const width_px = render_png.widthPhysicalPx();
     assert(width_px > 0 and width_px <= limits.render_png_width_px_max); // checkRenderSize
+    // The startup job planned images before the theme was known (`--theme` is resolved here):
+    // re-plan so a `<picture>` picks the source for the requested scheme (M5 task 4).
+    session.planImagesAt(scheme);
     // Headless has no worker threads: decode the document's images here, before the layout whose
     // reserved boxes they size (M5 task 1c).
     session.images.decodeSync(io, session.content(0).shown());
