@@ -40,6 +40,9 @@ const rules = [_]Rule{
     .{ .name = "import", .class = .keyword },
     .{ .name = "string.regexp", .class = .string },
     .{ .name = "string.escape", .class = .string },
+    // JSON/YAML keys: nvim's grammars capture them as `string.special.key`; GitHub paints a key
+    // as `pl-ent` (entity_tag), not as a string literal.
+    .{ .name = "string.special.key", .class = .entity_tag },
     .{ .name = "string.special", .class = .string },
     .{ .name = "string", .class = .string },
     .{ .name = "character", .class = .string },
@@ -59,9 +62,10 @@ const rules = [_]Rule{
     .{ .name = "module", .class = .entity },
     .{ .name = "tag", .class = .entity_tag },
     .{ .name = "attribute", .class = .entity },
-    .{ .name = "property", .class = .variable },
-    .{ .name = "field", .class = .variable },
-    .{ .name = "variable", .class = .variable },
+    // GitHub's `pl-smi`/`pl-s1` (locals, parameters, fields, TOML keys) is the default
+    // foreground, not `pl-v`; an unmapped capture keeps the block's colour (§18). Languages that
+    // paint a specific `property` differently (JSON/YAML/TOML/JS/TS/Go/Python/Bash) override it
+    // in `classOf`.
     .{ .name = "label", .class = .entity },
     .{ .name = "uri", .class = .constant_other_reference_link },
 };
@@ -69,7 +73,38 @@ const rules = [_]Rule{
 /// The class for a capture name (without its leading `@`), or null: the span keeps the block's
 /// colour. `spell`, `nospell`, `conceal`, `none`, `operator`, `punctuation`, `embedded`, `text`
 /// and `special` are deliberately absent.
-pub fn classOf(name: []const u8) ?SyntaxClass {
+///
+/// A few names mean different things per grammar: a JSON/YAML key is `pl-ent` (entity_tag), a
+/// TOML key is `pl-smi` (default foreground), and a JavaScript/TypeScript property is `pl-c1`
+/// (constant). The vocabulary is nvim-treesitter's, so the language is part of the mapping.
+pub fn classOf(language: []const u8, name: []const u8) ?SyntaxClass {
+    if (std.mem.eql(u8, language, "zig")) {
+        // GitHub's Zig tokenizer paints locals and `std.*` as `pl-v` (orange), and builtin types
+        // (`u32`, `void`) as keywords.
+        if (std.mem.eql(u8, name, "variable") or std.mem.startsWith(u8, name, "variable.")) return .variable;
+        if (std.mem.eql(u8, name, "type.builtin")) return .keyword;
+    } else if (std.mem.eql(u8, language, "go")) {
+        // GitHub paints a selected member (`fmt.Printf`) as `pl-c1`, and a function declaration
+        // (`main`) as `pl-s1` (default foreground).
+        if (std.mem.eql(u8, name, "property")) return .constant;
+        if (std.mem.eql(u8, name, "function")) return null;
+    } else if (std.mem.eql(u8, language, "python")) {
+        // `math.sqrt`: GitHub paints the selected member as `pl-c1`.
+        if (std.mem.eql(u8, name, "property")) return .constant;
+    } else if (std.mem.eql(u8, language, "bash")) {
+        // GitHub's shell tokenizer: builtins (`set`, `echo`) are `pl-c1`, and `$variables` are
+        // `pl-smi` (default foreground).
+        if (std.mem.eql(u8, name, "property")) return null;
+        if (std.mem.eql(u8, name, "function")) return .constant;
+    } else if (std.mem.eql(u8, language, "json")) {
+        if (std.mem.eql(u8, name, "string.special.key")) return .entity_tag;
+    } else if (std.mem.eql(u8, language, "yaml")) {
+        if (std.mem.eql(u8, name, "property")) return .entity_tag;
+    } else if (std.mem.eql(u8, language, "toml")) {
+        if (std.mem.eql(u8, name, "property") or std.mem.eql(u8, name, "type")) return null;
+    } else if (std.mem.eql(u8, language, "javascript") or std.mem.eql(u8, language, "typescript")) {
+        if (std.mem.eql(u8, name, "property")) return .constant;
+    }
     for (rules) |rule| {
         if (std.mem.eql(u8, name, rule.name)) return rule.class;
         // A dot-separated child: `keyword.function` matches `keyword`, `function.call` does not
@@ -79,34 +114,68 @@ pub fn classOf(name: []const u8) ?SyntaxClass {
     return null;
 }
 
+/// A key capture that must outrank the generic `(string) @string` on the same node (JSON/YAML).
+/// The pass adds 1 to its pattern priority; a plain `@string` keeps 0.
+pub fn isKeyCapture(language: []const u8, name: []const u8) bool {
+    if (std.mem.eql(u8, language, "json")) return std.mem.eql(u8, name, "string.special.key");
+    if (std.mem.eql(u8, language, "yaml")) return std.mem.eql(u8, name, "property");
+    return false;
+}
+
 const testing = std.testing;
 
 test "captures: nvim names map to GitHub's prettylights classes" {
-    try testing.expectEqual(SyntaxClass.keyword, classOf("keyword").?);
-    try testing.expectEqual(SyntaxClass.keyword, classOf("keyword.function").?);
-    try testing.expectEqual(SyntaxClass.keyword, classOf("keyword.operator").?);
-    try testing.expectEqual(SyntaxClass.string, classOf("string").?);
-    try testing.expectEqual(SyntaxClass.string, classOf("string.special.path").?);
-    try testing.expectEqual(SyntaxClass.string, classOf("string.regexp").?);
-    try testing.expectEqual(SyntaxClass.comment, classOf("comment.documentation").?);
-    try testing.expectEqual(SyntaxClass.constant, classOf("number.float").?);
-    try testing.expectEqual(SyntaxClass.constant, classOf("constant.builtin").?);
-    try testing.expectEqual(SyntaxClass.entity, classOf("function.call").?);
-    try testing.expectEqual(SyntaxClass.entity, classOf("type.builtin").?);
-    try testing.expectEqual(SyntaxClass.entity, classOf("constructor").?);
-    try testing.expectEqual(SyntaxClass.entity_tag, classOf("tag").?);
-    try testing.expectEqual(SyntaxClass.variable, classOf("variable.parameter").?);
-    try testing.expectEqual(SyntaxClass.variable, classOf("variable.member").?);
-    try testing.expectEqual(SyntaxClass.markup_heading, classOf("markup.heading.1").?);
-    try testing.expectEqual(SyntaxClass.constant_other_reference_link, classOf("markup.link.url").?);
-    try testing.expectEqual(SyntaxClass.markup_inserted, classOf("diff.plus").?);
-    try testing.expectEqual(SyntaxClass.markup_deleted, classOf("diff.minus").?);
+    const zig = "zig";
+    try testing.expectEqual(SyntaxClass.keyword, classOf(zig, "keyword").?);
+    try testing.expectEqual(SyntaxClass.keyword, classOf(zig, "keyword.function").?);
+    try testing.expectEqual(SyntaxClass.keyword, classOf(zig, "keyword.operator").?);
+    try testing.expectEqual(SyntaxClass.string, classOf(zig, "string").?);
+    try testing.expectEqual(SyntaxClass.string, classOf(zig, "string.special.path").?);
+    try testing.expectEqual(SyntaxClass.string, classOf(zig, "string.regexp").?);
+    try testing.expectEqual(SyntaxClass.comment, classOf(zig, "comment.documentation").?);
+    try testing.expectEqual(SyntaxClass.constant, classOf(zig, "number.float").?);
+    try testing.expectEqual(SyntaxClass.constant, classOf(zig, "constant.builtin").?);
+    try testing.expectEqual(SyntaxClass.entity, classOf(zig, "function.call").?);
+    // Zig is the one shipped grammar whose variables are `pl-v` and whose builtin types are
+    // keywords in GitHub's rendering.
+    try testing.expectEqual(SyntaxClass.keyword, classOf(zig, "type.builtin").?);
+    try testing.expectEqual(SyntaxClass.variable, classOf(zig, "variable.parameter").?);
+    try testing.expectEqual(SyntaxClass.variable, classOf(zig, "variable.member").?);
+    try testing.expectEqual(SyntaxClass.entity, classOf(zig, "constructor").?);
+    try testing.expectEqual(SyntaxClass.entity_tag, classOf(zig, "tag").?);
+    try testing.expect(classOf(zig, "field") == null);
+    try testing.expect(classOf("rust", "property") == null); // generic property is plain (§18)
+    try testing.expectEqual(SyntaxClass.markup_heading, classOf(zig, "markup.heading.1").?);
+    try testing.expectEqual(SyntaxClass.constant_other_reference_link, classOf(zig, "markup.link.url").?);
+    try testing.expectEqual(SyntaxClass.markup_inserted, classOf(zig, "diff.plus").?);
+    try testing.expectEqual(SyntaxClass.markup_deleted, classOf(zig, "diff.minus").?);
     // No colour.
-    try testing.expect(classOf("spell") == null);
-    try testing.expect(classOf("operator") == null);
-    try testing.expect(classOf("punctuation.bracket") == null);
-    try testing.expect(classOf("punctuation.special") == null);
-    try testing.expect(classOf("embedded") == null);
-    try testing.expect(classOf("none") == null);
-    try testing.expect(classOf("functionality") == null);
+    try testing.expect(classOf(zig, "spell") == null);
+    try testing.expect(classOf(zig, "operator") == null);
+    try testing.expect(classOf(zig, "punctuation.bracket") == null);
+    try testing.expect(classOf(zig, "punctuation.special") == null);
+    try testing.expect(classOf(zig, "embedded") == null);
+    try testing.expect(classOf(zig, "none") == null);
+    try testing.expect(classOf(zig, "functionality") == null);
+}
+
+test "captures: language-specific key and property classes" {
+    // Checked against the m6-code GitHub reference (ADR-074, §18).
+    try testing.expectEqual(SyntaxClass.entity_tag, classOf("json", "string.special.key").?);
+    try testing.expectEqual(SyntaxClass.entity_tag, classOf("yaml", "property").?);
+    try testing.expect(classOf("toml", "property") == null);
+    try testing.expect(classOf("toml", "type") == null);
+    try testing.expectEqual(SyntaxClass.constant, classOf("javascript", "property").?);
+    try testing.expectEqual(SyntaxClass.constant, classOf("typescript", "property").?);
+    try testing.expectEqual(SyntaxClass.constant, classOf("python", "property").?);
+    try testing.expectEqual(SyntaxClass.constant, classOf("go", "property").?);
+    try testing.expect(classOf("go", "function") == null);
+    try testing.expect(capturesKey("json", "string.special.key"));
+    try testing.expect(capturesKey("yaml", "property"));
+    try testing.expect(!capturesKey("toml", "property"));
+    try testing.expect(!capturesKey("typescript", "property"));
+}
+
+fn capturesKey(language: []const u8, name: []const u8) bool {
+    return isKeyCapture(language, name);
 }

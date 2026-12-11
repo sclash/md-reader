@@ -59,8 +59,8 @@ pre-scan, `MDR_SVG_FONT` registration, the 9-badge corpus and `m5-svg` goldens).
 (2026-12-10, ADR-072): the pinned 33-README corpus (`tests/corpus/`) renders offline and online
 through the production path with 0 failures, 1 650 corpus mutations are clean, 90/90 goldens and
 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms,
-edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). M6 is in
-progress: task 1 is done (ADR-073: tree-sitter 0.26.8 vendored in `vendor/tree-sitter/` as one
+edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). M6 is
+closed (2026-12-11): task 1 is done (ADR-073: tree-sitter 0.26.8 vendored in `vendor/tree-sitter/` as one
 translation unit, the thread-local `BoundedArena` behind `ts_set_allocator` with the cmark
 `JmpScope` fault model, grammar discovery over `MDR_GRAMMAR_PATH`/XDG/injected roots in the nix
 `<lang>/parser` and flat `.so` layouts, fence aliases, the ABI 13–15 check, and a cached 64-entry
@@ -73,8 +73,10 @@ from the process grammar search; `Generation.parse` takes the calling thread's h
 bounded `cache.Cache` keys (canonical language, Wyhash of the block) → block-relative spans in a
 fixed 256-entry / 32 768-span pool, exact-LRU and compacted in place, so unchanged blocks and
 incremental reparse's spliced blocks skip tree-sitter; tests, 96/96 goldens, bench and size green,
-ReleaseSmall 2 648 384 B, 88 % of 3 MB). All M6 tasks are ticked: run the milestone review against
-the exit criteria, then start M7.
+ReleaseSmall 2 648 384 B, 88 % of 3 MB). The gate review is done (ADR-076: fence-name validation
+before `dlopen`, a compiled `#match?`/`#lua-match?` subset with a step budget, per-language key
+classes, corrected diff headers and the TypeScript overlay; 574/574 tests, 96/96 goldens,
+ReleaseSmall 2 659 344 B). Start M7 task 7a (math) in a fresh session.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

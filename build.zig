@@ -862,7 +862,6 @@ fn vendoredTreeSitter(
     });
     mod.addIncludePath(b.path("vendor/tree-sitter/include"));
     mod.addIncludePath(b.path("vendor/tree-sitter/src"));
-    mod.addIncludePath(b.path("vendor/tree-sitter/src/wasm"));
     mod.addCSourceFiles(.{
         .root = b.path("vendor/tree-sitter"),
         .files = &.{"src/lib.c"},

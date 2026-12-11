@@ -52,9 +52,15 @@
             name = l;
             path = if l == "typescript" then
               pkgs.runCommand "tree-sitter-typescript-with-queries" { } ''
-                mkdir -p $out
+                mkdir -p $out/queries
                 ln -s ${pkg}/parser $out/parser
-                cp -r ${pkg.src}/queries $out/queries
+                # The TypeScript grammar is a superset of JavaScript: the JS query covers
+                # strings, templates, variables and functions, then the TS query adds types and
+                # TS-only keywords. Later rules win equal-priority ties (ADR-074).
+                cat ${pkgs.tree-sitter-grammars.tree-sitter-javascript}/queries/highlights.scm \
+                  > $out/queries/highlights.scm
+                cat ${pkg.src}/queries/highlights.scm \
+                  >> $out/queries/highlights.scm
               ''
             else pkg;
           }) grammarLangs

@@ -307,18 +307,17 @@ pub const grammars_max: u32 = 64;
 /// Bytes of an alias-resolved language key kept in the table ("typescript" is 10, "c_sharp" 7).
 /// Longer keys are truncated and refused: no grammar name in the alias table comes close.
 pub const grammar_name_bytes_max: u32 = 32;
-/// Grammar search roots kept from `MDR_GRAMMAR_PATH` plus `$XDG_DATA_HOME/mdr/grammars`, the
-/// injected dev-shell directory and nvim-treesitter's parser/queries dirs.
+/// Grammar search roots kept from `MDR_GRAMMAR_PATH` plus `$XDG_DATA_HOME/mdr/grammars` and the
+/// injected dev-shell directory (nvim-treesitter roots are planned, not wired yet).
 pub const grammar_roots_max: u32 = 16;
 /// One grammar path: a root, `/libtree-sitter-`, the language and `.so`, within a path.
 pub const grammar_path_bytes_max: u32 = std.fs.max_path_bytes;
-/// Address space reserved for one worker's tree-sitter arena (DESIGN §3). A parse of a 200 KB
-/// code block allocates a tree of roughly 10–20× its source; 1 GiB covers that comfortably, while
-/// a pathological 32 MiB block hits the explicit `error.ArenaCapacity` instead of growing. No page
-/// is committed until touched.
+/// Address space for the bounded allocator's own test arena (`src/highlight/allocator.zig`); the
+/// production highlighter uses `highlight_scratch_bytes` / `highlight_scratch_retain_bytes`.
+/// A parse of a 200 KB code block allocates a tree of roughly 10–20× its source. No page is
+/// committed until touched.
 pub const grammar_arena_bytes: u64 = 1 * 1024 * MiB;
-/// Tree-sitter arena bytes a worker keeps touched between parses, like `parse_arena_retain_bytes`:
-/// one pathological block's pages go back to the OS instead of being pinned.
+/// Test-arena bytes kept touched between parses, like `parse_arena_retain_bytes`.
 pub const grammar_arena_retain_bytes: u64 = 64 * MiB;
 
 /// Compiled queries kept by the highlighter (one per grammar; `grammars_max` languages exist).
@@ -333,6 +332,28 @@ pub const highlight_patterns_max: u32 = 2048;
 pub const highlight_captures_per_block_max: u32 = 16_384;
 /// A grammar's `highlights.scm` is read up to this size; a larger one leaves the language plain.
 pub const highlight_query_bytes_max: u32 = 1 * 1024 * 1024;
+/// Pending matches one query cursor may hold (`ts_query_cursor_set_match_limit`); past it
+/// tree-sitter stops reporting matches for the block.
+pub const highlight_match_limit: u32 = 4096;
+/// Captures active at one byte boundary; deeper nesting drops the innermost captures (their
+/// outer colour still applies). No real code block nests this deep.
+pub const highlight_active_max: u32 = 64;
+/// Distinct `#match?`/`#lua-match?` patterns compiled per grammar; later ones fail closed (the
+/// capture keeps the block's colour) instead of passing every identifier.
+pub const highlight_regexes_max: u32 = 64;
+/// The predicate regex subset (`src/highlight/regex.zig`) is bounded in pattern, program and
+/// subject size. A pattern past any cap refuses to compile, so the predicate fails closed.
+pub const highlight_regex_pattern_bytes_max: usize = 1024;
+pub const highlight_regex_nodes_max: u16 = 2048;
+pub const highlight_regex_kids_max: u16 = 2048;
+pub const highlight_regex_classes_max: u8 = 64;
+pub const highlight_regex_nesting_max: u8 = 64;
+/// Predicate subjects are identifiers, names and short comments; an end anchor on a longer one
+/// fails closed.
+pub const highlight_regex_text_bytes_max: usize = 256;
+/// Work budget for one `matches` call. Nested repeats (`((a*)*)*b`) are accepted by the grammar;
+/// this bound makes them linear instead of exponential, and exhaustion fails the predicate closed.
+pub const highlight_regex_steps_max: u32 = 32_768;
 /// Address space for the highlighter's resident tree-sitter state (queries, parser, cursor). Kept
 /// for the process; queries never move, so a cached `TSQuery` stays valid.
 pub const highlight_resident_bytes: u64 = 64 * MiB;
@@ -391,6 +412,16 @@ comptime {
     std.debug.assert(highlight_cache_entries_max >= 1);
     std.debug.assert(highlight_cache_entries_max <= 4096);
     std.debug.assert(highlight_cache_spans_max >= 1024);
+    std.debug.assert(highlight_match_limit >= 256);
+    std.debug.assert(highlight_active_max >= 16);
+    std.debug.assert(highlight_regexes_max >= 8);
+    std.debug.assert(highlight_regex_pattern_bytes_max <= 4096);
+    std.debug.assert(highlight_regex_nodes_max >= 64);
+    std.debug.assert(highlight_regex_kids_max >= highlight_regex_nodes_max);
+    std.debug.assert(highlight_regex_classes_max >= 8);
+    std.debug.assert(highlight_regex_nesting_max >= 8);
+    std.debug.assert(highlight_regex_text_bytes_max <= 4096);
+    std.debug.assert(highlight_regex_steps_max >= 1024);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);

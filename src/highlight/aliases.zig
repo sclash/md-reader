@@ -3,8 +3,11 @@
 //! GitHub calls a ```` ```js ```` block JavaScript and a ```` ```sh ```` block Bash; tree-sitter
 //! grammar packages use `javascript` and `bash`. The table is small and static, and unknown
 //! names pass through lowercased so a grammar named exactly like its fence language (zig, c,
-//! rust, …) needs no entry. A name too long for the table's key buffer is refused (null): no
-//! real language name comes close to `limits.grammar_name_bytes_max`.
+//! rust, …) needs no entry. A passed-through name must be identifier-safe (`[a-z0-9_-]`): it is
+//! concatenated into a filesystem path and a C symbol, and a fence is attacker-controlled input
+//! (a document must never choose a path outside the grammar roots). A name too long for the
+//! table's key buffer is refused too (null): no real language name comes close to
+//! `limits.grammar_name_bytes_max`.
 const std = @import("std");
 const limits = @import("limits");
 
@@ -56,7 +59,8 @@ const map = std.StaticStringMap([]const u8).initComptime(.{
 });
 
 /// Resolves the first word of a fence info string to a grammar language name, or null when it
-/// is empty or too long. The result is either a static table slice or `lower[0..len]`.
+/// is empty, too long, or unsafe as a path/symbol component. The result is either a static table
+/// slice or `lower[0..len]`.
 pub fn canonical(info: []const u8, lower: *[limits.grammar_name_bytes_max]u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, info, " \t\r\n");
     const end = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse trimmed.len;
@@ -64,7 +68,11 @@ pub fn canonical(info: []const u8, lower: *[limits.grammar_name_bytes_max]u8) ?[
     if (word.len == 0 or word.len > lower.len) return null;
     for (word, 0..) |byte, index| lower[index] = std.ascii.toLower(byte);
     const key = lower[0..word.len];
-    return map.get(key) orelse key;
+    if (map.get(key)) |mapped| return mapped;
+    for (key) |byte| {
+        if (!(std.ascii.isLower(byte) or std.ascii.isDigit(byte) or byte == '_' or byte == '-')) return null;
+    }
+    return key;
 }
 
 /// The `tree_sitter_<name>` C symbol for a canonical language name, written NUL-terminated into
@@ -100,6 +108,17 @@ test "aliases: fence names resolve to tree-sitter language names" {
     try testing.expectEqualStrings("rust", canonical("  rust\n", &lower).?);
     try testing.expect(canonical("", &lower) == null);
     try testing.expect(canonical("   ", &lower) == null);
+    // A fence is untrusted input: no path separators, dots or shell metacharacters reach a
+    // grammar path or a C symbol (ADR-073's discovery concatenates the name).
+    try testing.expect(canonical("../../tmp/evil", &lower) == null);
+    try testing.expect(canonical("../x", &lower) == null);
+    try testing.expect(canonical("/tmp/evil", &lower) == null);
+    try testing.expect(canonical("a/b", &lower) == null);
+    try testing.expect(canonical("evil.so", &lower) == null);
+    try testing.expect(canonical("zig\"", &lower) == null);
+    // Identifier-safe names still pass through, including the dash form.
+    try testing.expectEqualStrings("some-lang", canonical("Some-Lang", &lower).?);
+    try testing.expect(canonical("zig!", &lower) == null);
     var too_long: [limits.grammar_name_bytes_max + 1]u8 = undefined;
     @memset(&too_long, 'x');
     try testing.expect(canonical(&too_long, &lower) == null);

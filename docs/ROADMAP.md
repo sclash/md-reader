@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M6 task 3 is done (ADR-075: per-worker highlighters, the shared bounded (canonical language, content hash) span cache, and `Generation.parse`'s highlighter parameter; tests, 96/96 goldens, bench and size all green). All M6 tasks are ticked: run the milestone review against the exit criteria, then start M7 task 7a (math). M6 task 2 is done (ADR-074): `highlights.scm` → captures → prettylights classes (light/dark), the `#eq?`/`#any-of?` predicates and `#set! priority`, diff line backgrounds (`pl-mdr`/`pl-mi1`/`pl-md`/`pl-mc`), layout's per-token spans and clipped line backgrounds, and the `m6-code` fixture with goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go, diff and a no-grammar fallback. M5 is closed (2026-12-10, ADR-072): 33 pinned READMEs (`tests/corpus/`) render offline and online through the production path with 0 failures, 1 650 corpus mutations parse and lay out cleanly, 90/90 goldens and 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms, edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). Start M6 at its first unchecked box. M5 detail: the SVG integration is ADR-071, task 5 ADR-070, task 4 ADR-069 (HTML tokenizer/allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, `kbd`/`sup`/`sub`), task 3 ADR-068 (shared `std.http.Client`, 10 s Select watchdog, 4-thread fetch pool, 512 MiB disk cache, `:set remoteimages=on|off`), task 2 ADR-013/071, task 1 ADR-066/067. M4 closed 2026-12-09.
+**Next up:** M6 is closed (2026-12-11, ADR-076; the gate re-review passed). Start M7 task 7a (math) in a fresh session: tokenizer, parser, atoms, TeX Appendix-G layout with `hb_ot_math_*`, inline + display integration, error rendering, box-tree snapshots, fuzzing. M6 task 2 is done (ADR-074): `highlights.scm` → captures → prettylights classes (light/dark), the `#eq?`/`#any-of?` predicates and `#set! priority`, diff line backgrounds (`pl-mdr`/`pl-mi1`/`pl-md`/`pl-mc`), layout's per-token spans and clipped line backgrounds, and the `m6-code` fixture with goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go, diff and a no-grammar fallback. M5 is closed (2026-12-10, ADR-072): 33 pinned READMEs (`tests/corpus/`) render offline and online through the production path with 0 failures, 1 650 corpus mutations parse and lay out cleanly, 90/90 goldens and 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms, edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). Start M6 at its first unchecked box. M5 detail: the SVG integration is ADR-071, task 5 ADR-070, task 4 ADR-069 (HTML tokenizer/allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, `kbd`/`sup`/`sub`), task 3 ADR-068 (shared `std.http.Client`, 10 s Select watchdog, 4-thread fetch pool, 512 MiB disk cache, `:set remoteimages=on|off`), task 2 ADR-013/071, task 1 ADR-066/067. M4 closed 2026-12-09.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -700,6 +700,17 @@ with `tests/bench/images-readme.md` (50 412 B, three data-URL images): cold star
 
 **Exit:** goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go and diff are
 reviewed against GitHub · a missing grammar degrades to plain monospace · binary size budget still met.
+
+**Review (2026-12-11, ADR-076):** the fresh-context gate review failed on one blocker and six majors: a fence
+word could reach `dlopen` through `../../../tmp/evil`; diff headers had the wrong classes/backgrounds; ignored
+`#match?` predicates made every identifier a constant; the TypeScript overlay covered no strings/templates/
+variables; JSON/YAML/TOML keys and the diff `index` line differed; `gh-compare`/ADR-074 wrongly claimed the
+GitHub API returns no spans; and nvim-treesitter discovery was documented but absent. All are fixed except the
+nvim roots, now documented as planned. Evidence: 574/574 tests, 96/96 goldens (the six `m6-code` PNGs updated,
+the other 90 byte-identical), gh-compare dark@1.25x 1.31 % diff / 0.016 % strong (was 1.51/0.069) and light@1x
+1.50/0.058 (was 1.63/0.127), ReleaseSmall 2 659 344 B, bench cold start 59.8 ms, edit-to-photon p50 3.63 / p99
+6.49 ms (16 ms budget). Round 2 re-review: PASS on all 15 findings and the regex blocker; no new blockers/majors.
+**M6 closed (2026-12-11).**
 
 ## M7: Math
 - [ ] **7a:** tokenizer, parser, atoms, Appendix-G layout with `hb_ot_math_*`, inline + display integration,

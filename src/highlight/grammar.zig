@@ -3,10 +3,11 @@
 //! Search order, first match wins:
 //!   1. every `$MDR_GRAMMAR_PATH` entry (colon-separated),
 //!   2. `$XDG_DATA_HOME/mdr/grammars`,
-//!   3. the directory the Nix package wrapper injects (`$MDR_GRAMMAR_DIR`),
-//!   4. nvim-treesitter's parser/queries directories, only with `:set nvimgrammars`.
+//!   3. the directory the Nix package wrapper injects (`$MDR_GRAMMAR_DIR`).
+//! nvim-treesitter's parser/queries roots are planned but not implemented: they need a
+//! `:set nvimgrammars` option, which does not exist yet.
 //!
-//! In each root four layouts are tried, in this order:
+//! In each root three layouts are tried, in this order:
 //!   - `<root>/<lang>/parser` (the dev shell's grammar packages, a shared object despite the
 //!     name; queries at `<root>/<lang>/queries/`),
 //!   - `<root>/<lang>.so` and `<root>/libtree-sitter-<lang>.so` (queries at
@@ -72,7 +73,7 @@ pub const Search = struct {
     storage: [limits.grammar_roots_max][]const u8 = undefined,
     len: u8 = 0,
 
-    /// Splits `MDR_GRAMMAR_PATH` and appends the two fixed roots in DESIGN §11's order.
+    /// Splits `MDR_GRAMMAR_PATH` and appends the fixed roots in DESIGN §11's order.
     /// Empty entries are ignored; past `limits.grammar_roots_max` the extra roots are dropped.
     pub fn init(grammar_path: ?[]const u8, data_grammars: ?[]const u8, injected: ?[]const u8) Search {
         var search: Search = .{};

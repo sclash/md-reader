@@ -1,0 +1,105 @@
+<h1>Syntax highlighting</h1>
+<p>GitHub's prettylights classes, one block per grammar the dev shell ships (M6 exit).</p>
+<h2>zig</h2>
+<div class="highlight highlight-source-zig"><pre class="notranslate"><span class="pl-k">const</span> <span class="pl-v">std</span> <span class="pl-k">=</span> <span class="pl-k">@import</span>(<span class="pl-s">"std"</span>);
+
+<span class="pl-k">pub</span> <span class="pl-k">fn</span> <span class="pl-en">main</span>() <span class="pl-k">!</span><span class="pl-k">void</span> {
+    <span class="pl-c">// Comment</span>
+    <span class="pl-k">const</span> <span class="pl-smi">answer</span>: <span class="pl-k">u32</span> <span class="pl-k">=</span> <span class="pl-c1">42</span>;
+    <span class="pl-v">std</span>.<span class="pl-v">debug</span>.<span class="pl-v">print</span>(<span class="pl-s">"answer = {d}<span class="pl-cce">\n</span>"</span>, .{<span class="pl-v">answer</span>});
+}</pre></div>
+<h2>c</h2>
+<div class="highlight highlight-source-c"><pre class="notranslate"><span class="pl-k">#include</span> <span class="pl-s">&lt;stdio.h&gt;</span>
+
+<span class="pl-smi">int</span> <span class="pl-en">main</span>(<span class="pl-smi">void</span>) {
+    <span class="pl-c">/* comment */</span>
+    <span class="pl-k">const</span> <span class="pl-smi">unsigned</span> <span class="pl-s1">answer</span> <span class="pl-c1">=</span> <span class="pl-c1">42</span>;
+    <span class="pl-en">printf</span>(<span class="pl-s">"answer = %u\n"</span>, <span class="pl-s1">answer</span>);
+    <span class="pl-k">return</span> <span class="pl-c1">0</span>;
+}</pre></div>
+<h2>rust</h2>
+<div class="highlight highlight-source-rust"><pre class="notranslate"><span class="pl-k">use</span> std<span class="pl-kos">::</span>fmt<span class="pl-kos">;</span>
+
+<span class="pl-k">pub</span> <span class="pl-k">struct</span> <span class="pl-smi">Answer</span><span class="pl-kos">(</span><span class="pl-smi">u32</span><span class="pl-kos">)</span><span class="pl-kos">;</span>
+
+<span class="pl-k">fn</span> <span class="pl-en">main</span><span class="pl-kos">(</span><span class="pl-kos">)</span> <span class="pl-kos">{</span>
+    <span class="pl-k">let</span> answer = <span class="pl-c1">42</span><span class="pl-kos">;</span>
+    <span class="pl-en">println</span><span class="pl-en">!</span><span class="pl-kos">(</span><span class="pl-s">"answer = {answer}"</span><span class="pl-kos">)</span><span class="pl-kos">;</span>
+<span class="pl-kos">}</span></pre></div>
+<h2>python</h2>
+<div class="highlight highlight-source-python"><pre class="notranslate"><span class="pl-k">import</span> <span class="pl-s1">math</span>
+
+
+<span class="pl-k">def</span> <span class="pl-en">answer</span>() <span class="pl-c1">-&gt;</span> <span class="pl-smi">int</span>:
+    <span class="pl-c"># comment</span>
+    <span class="pl-k">return</span> <span class="pl-en">int</span>(<span class="pl-s1">math</span>.<span class="pl-c1">sqrt</span>(<span class="pl-c1">1764</span>))
+
+
+<span class="pl-en">print</span>(<span class="pl-s">f"answer = <span class="pl-s1"><span class="pl-kos">{</span><span class="pl-en">answer</span>()<span class="pl-kos">}</span></span>"</span>)</pre></div>
+<h2>javascript</h2>
+<div class="highlight highlight-source-js"><pre class="notranslate"><span class="pl-k">const</span> <span class="pl-s1">answer</span> <span class="pl-c1">=</span> <span class="pl-c1">42</span><span class="pl-kos">;</span>
+
+<span class="pl-k">function</span> <span class="pl-en">greet</span><span class="pl-kos">(</span><span class="pl-s1">name</span><span class="pl-kos">)</span> <span class="pl-kos">{</span>
+  <span class="pl-c">// comment</span>
+  <span class="pl-k">return</span> <span class="pl-s">`hello <span class="pl-s1"><span class="pl-kos">${</span><span class="pl-s1">name</span><span class="pl-kos">}</span></span>, answer = <span class="pl-s1"><span class="pl-kos">${</span><span class="pl-s1">answer</span><span class="pl-kos">}</span></span>`</span><span class="pl-kos">;</span>
+<span class="pl-kos">}</span></pre></div>
+<h2>typescript</h2>
+<div class="highlight highlight-source-ts"><pre class="notranslate"><span class="pl-k">interface</span> <span class="pl-smi">Greeting</span> <span class="pl-kos">{</span>
+  <span class="pl-c1">name</span>: <span class="pl-smi">string</span><span class="pl-kos">;</span>
+  <span class="pl-c1">answer</span>: <span class="pl-smi">number</span><span class="pl-kos">;</span>
+<span class="pl-kos">}</span>
+
+<span class="pl-k">const</span> <span class="pl-en">greet</span> <span class="pl-c1">=</span> <span class="pl-kos">(</span><span class="pl-s1">g</span>: <span class="pl-smi">Greeting</span><span class="pl-kos">)</span>: <span class="pl-smi">string</span> <span class="pl-c1">=&gt;</span> <span class="pl-s">`hello <span class="pl-s1"><span class="pl-kos">${</span><span class="pl-s1">g</span><span class="pl-kos">.</span><span class="pl-c1">name</span><span class="pl-kos">}</span></span>: <span class="pl-s1"><span class="pl-kos">${</span><span class="pl-s1">g</span><span class="pl-kos">.</span><span class="pl-c1">answer</span><span class="pl-kos">}</span></span>`</span><span class="pl-kos">;</span></pre></div>
+<h2>bash</h2>
+<div class="highlight highlight-source-shell"><pre class="notranslate"><span class="pl-c"><span class="pl-c">#!</span>/usr/bin/env bash</span>
+<span class="pl-c1">set</span> -euo pipefail
+
+message=<span class="pl-s"><span class="pl-pds">"</span>answer = 42<span class="pl-pds">"</span></span>
+<span class="pl-c1">echo</span> <span class="pl-s"><span class="pl-pds">"</span><span class="pl-smi">$message</span><span class="pl-pds">"</span></span> <span class="pl-k">|</span> tr a-z A-Z</pre></div>
+<h2>json</h2>
+<div class="highlight highlight-source-json"><pre class="notranslate">{
+  <span class="pl-ent">"name"</span>: <span class="pl-s"><span class="pl-pds">"</span>mdr<span class="pl-pds">"</span></span>,
+  <span class="pl-ent">"answer"</span>: <span class="pl-c1">42</span>,
+  <span class="pl-ent">"tags"</span>: [<span class="pl-s"><span class="pl-pds">"</span>markdown<span class="pl-pds">"</span></span>, <span class="pl-s"><span class="pl-pds">"</span>zig<span class="pl-pds">"</span></span>],
+  <span class="pl-ent">"private"</span>: <span class="pl-c1">false</span>
+}</pre></div>
+<h2>yaml</h2>
+<div class="highlight highlight-source-yaml"><pre class="notranslate"><span class="pl-ent">name</span>: <span class="pl-s">mdr</span>
+<span class="pl-ent">answer</span>: <span class="pl-c1">42</span>
+<span class="pl-ent">tags</span>:
+  - <span class="pl-s">markdown</span>
+  - <span class="pl-s">zig</span>
+<span class="pl-ent">private</span>: <span class="pl-c1">false</span></pre></div>
+<h2>toml</h2>
+<div class="highlight highlight-source-toml"><pre class="notranslate"><span class="pl-smi">name</span> = <span class="pl-s"><span class="pl-pds">"</span>mdr<span class="pl-pds">"</span></span>
+<span class="pl-smi">answer</span> = <span class="pl-c1">42</span>
+<span class="pl-smi">tags</span> = [<span class="pl-s"><span class="pl-pds">"</span>markdown<span class="pl-pds">"</span></span>, <span class="pl-s"><span class="pl-pds">"</span>zig<span class="pl-pds">"</span></span>]
+<span class="pl-smi">private</span> = <span class="pl-c1">false</span></pre></div>
+<h2>lua</h2>
+<div class="highlight highlight-source-lua"><pre class="notranslate"><span class="pl-k">local</span> <span class="pl-smi">answer</span> <span class="pl-k">=</span> <span class="pl-c1">42</span>
+
+<span class="pl-k">local</span> <span class="pl-k">function</span> <span class="pl-en">greet</span>(<span class="pl-smi">name</span>)
+  <span class="pl-c"><span class="pl-c">--</span> comment</span>
+  <span class="pl-k">return</span> <span class="pl-c1">string.format</span>(<span class="pl-s"><span class="pl-pds">"</span>hello %s: %d<span class="pl-pds">"</span></span>, <span class="pl-smi">name</span>, <span class="pl-smi">answer</span>)
+<span class="pl-k">end</span></pre></div>
+<h2>go</h2>
+<div class="highlight highlight-source-go"><pre class="notranslate"><span class="pl-k">package</span> main
+
+<span class="pl-k">import</span> <span class="pl-s">"fmt"</span>
+
+<span class="pl-k">func</span> <span class="pl-s1">main</span>() {
+	<span class="pl-s1">answer</span> <span class="pl-c1">:=</span> <span class="pl-c1">42</span>
+	<span class="pl-s1">fmt</span>.<span class="pl-c1">Printf</span>(<span class="pl-s">"answer = %d<span class="pl-cce">\n</span>"</span>, <span class="pl-s1">answer</span>)
+}</pre></div>
+<h2>diff</h2>
+<div class="highlight highlight-source-diff"><pre class="notranslate"><span class="pl-c1">diff --git a/answer.txt b/answer.txt</span>
+index 1111111..2222222 100644
+<span class="pl-md">--- a/answer.txt</span>
+<span class="pl-mi1">+++ b/answer.txt</span>
+<span class="pl-mdr">@@ -1,2 +1,2 @@</span>
+<span class="pl-md"><span class="pl-md">-</span>answer = 41</span>
+<span class="pl-mi1"><span class="pl-mi1">+</span>answer = 42</span>
+ unchanged</pre></div>
+<h2>no grammar</h2>
+<div class="highlight highlight-source-haskell"><pre class="notranslate"><span class="pl-en">answer</span> <span class="pl-k">::</span> <span class="pl-en"><span class="pl-c1">Int</span></span>
+answer <span class="pl-k">=</span> <span class="pl-c1">42</span></pre></div>
