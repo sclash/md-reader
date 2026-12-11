@@ -38,15 +38,26 @@
 
       # Test grammars for M6, laid out as <dir>/<lang>/{parser,queries/highlights.scm}.
       # Shipped binaries never hardcode this path: it is passed via MDR_GRAMMAR_DIR (see §11).
+      # nixpkgs' tree-sitter-typescript package installs only `parser` (its installPhase copies
+      # `queries/` only when the source root has it, and this package's build root does not);
+      # upstream's queries/ is the reference highlights.scm, so the dev shell overlays it (ADR-074).
       grammarLangs = [
         "zig" "c" "rust" "python" "javascript" "typescript" "bash"
         "json" "yaml" "toml" "lua" "go" "diff"
       ];
       grammars = pkgs.linkFarm "mdr-test-grammars" (
-        map (l: {
-          name = l;
-          path = pkgs.tree-sitter-grammars."tree-sitter-${l}";
-        }) grammarLangs
+        map (l:
+          let pkg = pkgs.tree-sitter-grammars."tree-sitter-${l}";
+          in {
+            name = l;
+            path = if l == "typescript" then
+              pkgs.runCommand "tree-sitter-typescript-with-queries" { } ''
+                mkdir -p $out
+                ln -s ${pkg}/parser $out/parser
+                cp -r ${pkg.src}/queries $out/queries
+              ''
+            else pkg;
+          }) grammarLangs
       );
 
       # Libraries SDL3 dlopen()s at runtime (Vulkan loader, Wayland client, xkbcommon, libdecor).
