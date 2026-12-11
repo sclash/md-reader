@@ -345,6 +345,13 @@ pub const highlight_scratch_retain_bytes: u64 = 8 * MiB;
 /// Bytes of one code block passed to tree-sitter. Blocks are bounded by `doc_bytes_max` anyway; this
 /// is the explicit refusal (the block stays plain) for a pathological one.
 pub const highlight_block_bytes_max: u32 = 32 * MiB;
+/// Blocks whose (canonical language, content hash) the highlight cache remembers (M6 task 3).
+/// An incremental reparse splices unchanged blocks, so they hit here instead of running
+/// tree-sitter again; the least recently used entry makes room for a new one.
+pub const highlight_cache_entries_max: u32 = 256;
+/// Spans (`start`, `end`, `class`, 12 B) the highlight cache's fixed pool holds (≈ 384 KiB).
+/// Compacted when it fills; a single block larger than the pool is simply not cached.
+pub const highlight_cache_spans_max: u32 = 32_768;
 
 // Diagnostics.
 /// Spans kept per trace ring (one ring per thread). Oldest spans are overwritten.
@@ -381,6 +388,9 @@ comptime {
     std.debug.assert(highlight_scratch_bytes >= highlight_query_bytes_max);
     std.debug.assert(highlight_scratch_retain_bytes <= highlight_scratch_bytes);
     std.debug.assert(highlight_captures_per_block_max >= 1024);
+    std.debug.assert(highlight_cache_entries_max >= 1);
+    std.debug.assert(highlight_cache_entries_max <= 4096);
+    std.debug.assert(highlight_cache_spans_max >= 1024);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);

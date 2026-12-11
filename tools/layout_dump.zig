@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     defer view.deinit();
     // Highlight as the app does when the environment names grammars, so a highlighted document's
     // boxes can be diffed against a plain one (M6): the spans must not move anything.
-    var highlighter: highlight.Highlighter = try .init(io, grammarSearch());
+    var highlighter: highlight.Highlighter = try .init(io, grammarSearch(), null);
     defer highlighter.deinit();
     view.setHighlighter(&highlighter);
     var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);

@@ -11,10 +11,12 @@ const std = @import("std");
 
 pub const allocator = @import("allocator.zig");
 pub const aliases = @import("aliases.zig");
+pub const cache = @import("cache.zig");
 pub const captures = @import("captures.zig");
 pub const grammar = @import("grammar.zig");
 pub const pass = @import("pass.zig");
 pub const Highlighter = pass.Highlighter;
+pub const Cache = cache.Cache;
 
 /// Installs tree-sitter's allocator callbacks. Call once at startup, before any worker.
 pub const install = allocator.install;
@@ -22,6 +24,7 @@ pub const install = allocator.install;
 test {
     _ = allocator;
     _ = aliases;
+    _ = cache;
     _ = captures;
     _ = grammar;
     _ = pass;

@@ -502,8 +502,13 @@ const Session = struct {
     /// the GPU exists (before that, headless planning still works).
     images: images_mod.Store = undefined,
     /// Syntax highlighting (M6): grammars, compiled queries and the bounded tree-sitter arenas.
-    /// Shared by every document; `fill` is serialized by its mutex.
+    /// Startup, headless renders and tools use this one; parse workers each own theirs (task 3).
     highlighter: highlight.Highlighter = undefined,
+    /// DESIGN §11's grammar roots, read from the environment before any thread exists; every
+    /// worker's `Highlighter` gets a copy.
+    grammar_search: highlight.grammar.Search = undefined,
+    /// The process's shared (lang, content hash) → spans cache (M6 task 3), guarded by its own mutex.
+    highlight_cache: highlight.Cache = undefined,
     gpu: ?Gpu = null,
     /// Image decode jobs on the workers now; `limits.image_jobs_max` caps them.
     image_jobs_out: u32 = 0,
@@ -594,8 +599,11 @@ const Session = struct {
         // workers that will enter their bounded arenas (M6, ADR-073).
         highlight.install();
         // The grammar search roots (DESIGN §11), read from the environment in `main`; queries and
-        // the parser live here for the process.
-        session.highlighter = highlight.Highlighter.init(io, highlight.grammar.Search.init(grammars.path, grammars.data, grammars.injected)) catch |err| {
+        // the parser live here for the process. The span cache is shared with every worker (M6
+        // task 3): a block highlighted at startup or by one worker is a hit for the others.
+        session.grammar_search = highlight.grammar.Search.init(grammars.path, grammars.data, grammars.injected);
+        session.highlight_cache = .init(io);
+        session.highlighter = highlight.Highlighter.init(io, session.grammar_search, &session.highlight_cache) catch |err| {
             log.err("cannot set up syntax highlighting: {t}", .{err});
             return error.OutOfMemory;
         };
@@ -793,7 +801,7 @@ const Session = struct {
     fn startLive(session: *Session, io: std.Io, instance: ?*const ipc.Instance) Error!void {
         assert(!session.workers_running and !session.watcher_running and !session.server_running);
         const waker = sdl.registerWake() catch return error.WorkersStart;
-        session.workers.start(io, waker) catch |err| {
+        session.workers.start(io, waker, .{ .grammars = session.grammar_search, .cache = &session.highlight_cache }) catch |err| {
             log.err("cannot start the worker threads: {t}", .{err});
             return error.WorkersStart;
         };

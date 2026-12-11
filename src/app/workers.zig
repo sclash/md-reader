@@ -30,6 +30,7 @@ const text = @import("text");
 const glyph_jobs = text.glyph_jobs;
 const image = @import("image");
 const image_jobs = @import("image_jobs.zig");
+const highlight = @import("highlight");
 
 const Generation = document_view.Generation;
 const assert = std.debug.assert;
@@ -108,6 +109,9 @@ pub const Workers = struct {
     stopping: std.atomic.Value(bool),
     /// One per worker: cmark's tree for the parse that worker runs.
     parse_arenas: [limits.workers_max]core.BoundedArena,
+    /// One per worker: its tree-sitter state (M6 task 3), so no mutex serialises highlighting.
+    /// Every highlighter shares the one span cache (a short mutex only around lookups/puts).
+    highlighters: [limits.workers_max]highlight.Highlighter,
     /// One per worker: its FreeType for raster jobs.
     rasterizers: [limits.workers_max]glyph_jobs.Rasterizer,
     threads: [limits.workers_max]std.Thread,
@@ -122,12 +126,19 @@ pub const Workers = struct {
     free: [limits.raster_batches]u8,
     free_len: u32,
 
-    pub const StartError = core.BoundedArena.InitError || std.Thread.SpawnError || glyph_jobs.Rasterizer.InitError;
+    pub const StartError = core.BoundedArena.InitError || std.Thread.SpawnError || glyph_jobs.Rasterizer.InitError || highlight.Highlighter.InitError;
+
+    /// The highlighting the workers get. `.{}` (no roots, no cache) is for tests and tools that
+    /// only need the parse; the app passes the process's grammar roots and shared span cache.
+    pub const Options = struct {
+        grammars: highlight.grammar.Search = .{},
+        cache: ?*highlight.Cache = null,
+    };
 
     /// Starts min(`limits.workers_max`, cores − 1) parse/raster workers (at least 1) and
     /// `limits.image_fetch_workers_max` fetch workers, in place (the threads point at `workers`: it
     /// must not move). cmark's extensions must be registered already.
-    pub fn start(workers: *Workers, io: std.Io, waker: platform.sdl.Waker) StartError!void {
+    pub fn start(workers: *Workers, io: std.Io, waker: platform.sdl.Waker, options: Options) StartError!void {
         const cores = std.Thread.getCpuCount() catch 2;
         const count: u32 = @intCast(std.math.clamp(cores -| 1, 1, limits.workers_max));
         workers.* = .{
@@ -144,6 +155,7 @@ pub const Workers = struct {
             .posted = .init(0),
             .stopping = .init(false),
             .parse_arenas = undefined,
+            .highlighters = undefined,
             .rasterizers = undefined,
             .threads = undefined,
             .count = 0,
@@ -171,12 +183,18 @@ pub const Workers = struct {
         while (workers.count < count) {
             const index = workers.count;
             workers.parse_arenas[index] = try .init(limits.parse_arena_bytes);
+            workers.highlighters[index] = highlight.Highlighter.init(io, options.grammars, options.cache) catch |err| {
+                workers.parse_arenas[index].deinit();
+                return err;
+            };
             workers.rasterizers[index].init() catch |err| {
+                workers.highlighters[index].deinit();
                 workers.parse_arenas[index].deinit();
                 return err;
             };
             workers.threads[index] = std.Thread.spawn(.{}, loop, .{ workers, index }) catch |err| {
                 workers.rasterizers[index].deinit();
+                workers.highlighters[index].deinit();
                 workers.parse_arenas[index].deinit();
                 return err;
             };
@@ -201,8 +219,9 @@ pub const Workers = struct {
         workers.io.futexWake(u32, &workers.posted.raw, std.math.maxInt(u32));
         _ = workers.remote_posted.fetchAdd(1, .release);
         workers.io.futexWake(u32, &workers.remote_posted.raw, std.math.maxInt(u32));
-        for (workers.threads[0..workers.count], workers.parse_arenas[0..workers.count], workers.rasterizers[0..workers.count]) |thread, *arena, *rasterizer| {
+        for (workers.threads[0..workers.count], workers.parse_arenas[0..workers.count], workers.rasterizers[0..workers.count], workers.highlighters[0..workers.count]) |thread, *arena, *rasterizer, *highlighter| {
             thread.join();
+            highlighter.deinit();
             arena.deinit();
             rasterizer.deinit();
         }
@@ -324,11 +343,11 @@ pub const Workers = struct {
             const seen = workers.posted.load(.acquire);
             while (true) {
                 if (workers.jobs.pop()) |job| {
-                    workers.run(job, parse_arena);
+                    workers.run(index, job, parse_arena);
                 } else if (workers.raster_jobs.pop()) |batch| {
                     workers.rasterBatch(index, batch, parse_arena);
                 } else if (workers.image_jobs.pop()) |job| {
-                    workers.runImage(job, parse_arena);
+                    workers.runImage(index, job, parse_arena);
                 } else if (workers.prefetch_jobs.pop()) |batch| {
                     workers.rasterBatch(index, batch, parse_arena);
                 } else break;
@@ -343,7 +362,7 @@ pub const Workers = struct {
         assert(batch.len > 0);
         for (0..batch.len) |i| {
             // A parse never waits behind a raster job (the user's choice): look before each glyph.
-            while (workers.jobs.pop()) |job| workers.run(job, parse_arena);
+            while (workers.jobs.pop()) |job| workers.run(index, job, parse_arena);
             workers.rasterizers[index].rasterize(batch, @intCast(i));
         }
         const pushed = workers.raster_done.push(batch_index); // The ring holds the whole pool.
@@ -353,9 +372,9 @@ pub const Workers = struct {
 
     /// One image decode (M5 task 1c): a parse that arrived first never waits behind it. The
     /// decoded bitmap travels on the result ring; the UI puts it in the decoded-image LRU.
-    fn runImage(workers: *Workers, job: image_jobs.Job, parse_arena: *core.BoundedArena) void {
+    fn runImage(workers: *Workers, index: u32, job: image_jobs.Job, parse_arena: *core.BoundedArena) void {
         assert(job.source != .remote); // Remote jobs go to `fetchLoop`.
-        while (workers.jobs.pop()) |parse_job| workers.run(parse_job, parse_arena);
+        while (workers.jobs.pop()) |parse_job| workers.run(index, parse_job, parse_arena);
         workers.finishImage(job, image.jobs.run(workers.io, std.heap.smp_allocator, job.source));
     }
 
@@ -390,10 +409,10 @@ pub const Workers = struct {
         workers.waker.wake();
     }
 
-    fn run(workers: *Workers, job: Job, parse_arena: *core.BoundedArena) void {
+    fn run(workers: *Workers, index: u32, job: Job, parse_arena: *core.BoundedArena) void {
         var result: Result = .{ .doc = job.doc, .epoch = job.epoch, .err = null, .stamp = job.stamp };
         result.stamp.started_ns = core.trace.nowNs(workers.io);
-        load(workers.io, job, parse_arena, &result) catch |err| {
+        load(workers.io, job, parse_arena, &workers.highlighters[index], &result) catch |err| {
             result.err = err;
         };
         assert((result.err == null and result.skipped == null) == job.target.filled);
@@ -404,7 +423,7 @@ pub const Workers = struct {
 };
 
 /// Reads or copies the job's text, then parses it unless it is known already.
-fn load(io: std.Io, job: Job, parse_arena: *core.BoundedArena, result: *Result) Generation.LoadError!void {
+fn load(io: std.Io, job: Job, parse_arena: *core.BoundedArena, highlighter: *highlight.Highlighter, result: *Result) Generation.LoadError!void {
     const target = job.target;
     switch (job.source) {
         .file => |file| {
@@ -431,7 +450,7 @@ fn load(io: std.Io, job: Job, parse_arena: *core.BoundedArena, result: *Result) 
         },
     }
     result.stamp.taken_ns = core.trace.nowNs(io);
-    result.stamp.parse_kind = try target.parse(io, parse_arena, job.previous);
+    result.stamp.parse_kind = try target.parse(io, parse_arena, job.previous, highlighter);
     result.stamp.parsed_ns = core.trace.nowNs(io);
 }
 
@@ -453,7 +472,7 @@ test "a job parses its file on a worker, and its result wakes the UI thread" {
     for (&generations) |*generation| try generation.init();
     defer for (&generations) |*generation| generation.deinit();
     @import("md").cmark.registerExtensions();
-    try workers.start(io, try platform.sdl.registerWake());
+    try workers.start(io, try platform.sdl.registerWake(), .{});
     defer workers.stop();
 
     // The missing file's warning is expected: keep the test's output clean.
@@ -497,7 +516,7 @@ test "a buffer job parses its slot's newest text; a file equal to the buffer, or
     try generation.init();
     defer generation.deinit();
     @import("md").cmark.registerExtensions();
-    try workers.start(io, try platform.sdl.registerWake());
+    try workers.start(io, try platform.sdl.registerWake(), .{});
     defer workers.stop();
 
     const untraced: edit_trace.Stamp = .{ .origin = .file, .received_ns = 0 };
@@ -550,7 +569,7 @@ test "raster jobs: a frame's queued misses come back rasterised and are hits aft
     defer cache.deinit();
     const workers = try testing.allocator.create(Workers);
     defer testing.allocator.destroy(workers);
-    try workers.start(io, try platform.sdl.registerWake());
+    try workers.start(io, try platform.sdl.registerWake(), .{});
     defer workers.stop();
 
     // More misses than one job holds, so they spread over several jobs (and workers).

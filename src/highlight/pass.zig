@@ -1,13 +1,13 @@
-//! The `highlights.scm` pass (DESIGN §11, M6 task 2): parse a code block with its grammar, run the
-//! grammar's query, map captures to prettylights classes, and write non-overlapping spans into
-//! `ir.Doc.highlights`.
+//! The `highlights.scm` pass (DESIGN §11, M6 task 2, cached by M6 task 3): parse a code block with
+//! its grammar, run the grammar's query, map captures to prettylights classes, and write
+//! non-overlapping spans into `ir.Doc.highlights`.
 //!
-//! One `Highlighter` owns the resident tree-sitter state (parser, cursor, compiled queries) and a
-//! scratch arena the tree and match lists live in; the scratch is reset after every block, the
-//! resident state lasts for the process. `fill` is called by the parse path, which already runs on
-//! workers; a mutex serializes it so the one parser/cursor (and the process-global allocator's
-//! thread-local arena) see one block at a time. Task 3 adds per-worker state and the
-//! (lang, content hash) cache.
+//! One `Highlighter` owns the tree-sitter state of one thread: a resident arena for compiled
+//! queries and a scratch arena the tree and match lists live in. The scratch is reset after every
+//! block; the resident state lasts for the process. Parse workers each own one, so no mutex
+//! serialises the pass; the only shared state is the bounded `cache.Cache`, whose lookups and
+//! inserts are short critical sections. Each `Highlighter` has its own thread-safe `GrammarSet`
+//! over the same search roots.
 //!
 //! Fault model: a missing grammar is silent (DESIGN §11: plain monospace); a query that does not
 //! compile, a block past `limits.highlight_block_bytes_max`, or an exhausted arena logs once and
@@ -19,6 +19,7 @@ const limits = @import("limits");
 const md = @import("md");
 const allocator = @import("allocator.zig");
 const aliases = @import("aliases.zig");
+const cache_mod = @import("cache.zig");
 const captures_mod = @import("captures.zig");
 const grammar = @import("grammar.zig");
 
@@ -26,6 +27,8 @@ const ir = md.ir;
 const log = std.log.scoped(.highlight);
 const SyntaxClass = ir.SyntaxClass;
 const BoundedArena = core.BoundedArena;
+const Span = cache_mod.Span;
+const Cache = cache_mod.Cache;
 
 /// Priorities and orders are i16/u32 so the overlay of a diff line (max) wins over any query
 /// `#set! priority`.
@@ -40,22 +43,25 @@ pub const Highlighter = struct {
     scratch: BoundedArena,
     entries: [limits.highlight_queries_max]Entry = undefined,
     len: u32 = 0,
-    mutex: std.Io.Mutex = .init,
+    /// The shared (lang, content hash) span cache. Null: every block runs the pass (tools that
+    /// do not set one up).
+    cache: ?*Cache = null,
     /// The limits below were hit at least once; logged once, not on every block.
     warned_truncated: bool = false,
     warned_arena: bool = false,
     warned_full: bool = false,
     warned_block: bool = false,
 
-    const Failure = enum { missing_query, invalid_query, too_many_captures };
+    const Failure = enum { missing_query, invalid_query, too_many_captures, query_arena };
 
     const Query = struct {
         query: *c.TSQuery,
-        /// `@intFromEnum(class) + 1` per capture id; 0: the capture colours nothing.
-        capture_class: [limits.highlight_captures_max]u8,
+        /// `@intFromEnum(class) + 1` per capture id; 0: the capture colours nothing. Both slices
+        /// live in `resident`.
+        capture_class: []u8,
         capture_count: u32,
-        /// `#set! priority N` per pattern; extra patterns keep 0.
-        priorities: [limits.highlight_patterns_max]i16,
+        /// `#set! priority N` per pattern; patterns past `limits.highlight_patterns_max` keep 0.
+        priorities: []i16,
         pattern_count: u32,
     };
 
@@ -67,7 +73,8 @@ pub const Highlighter = struct {
     pub const InitError = BoundedArena.InitError || error{ArenaCapacity};
 
     /// `search` is built from the environment before any worker exists (DESIGN §11's order).
-    pub fn init(io: std.Io, search: grammar.Search) InitError!Highlighter {
+    /// `cache` is the process's shared span cache (null: no caching).
+    pub fn init(io: std.Io, search: grammar.Search, cache: ?*Cache) InitError!Highlighter {
         allocator.install(); // Idempotent; no tree-sitter call may precede it.
         var resident = try BoundedArena.init(limits.highlight_resident_bytes);
         errdefer resident.deinit();
@@ -78,6 +85,7 @@ pub const Highlighter = struct {
             .grammars = grammar.GrammarSet.init(io, search),
             .resident = resident,
             .scratch = scratch,
+            .cache = cache,
         };
         return highlighter;
     }
@@ -96,10 +104,9 @@ pub const Highlighter = struct {
     }
 
     /// Adds the classes of every fenced code block in `doc` to `doc.highlights`. Runs on the parse
-    /// path; blocks of a language without a grammar stay plain (the documented fallback).
+    /// path (a worker owns this `Highlighter`); blocks of a language without a grammar stay plain
+    /// (the documented fallback).
     pub fn fill(highlighter: *Highlighter, doc: *ir.Doc) void {
-        highlighter.mutex.lockUncancelable(highlighter.io);
-        defer highlighter.mutex.unlock(highlighter.io);
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
             if (block.kind != .code or block.attr == ir.none) continue;
@@ -136,12 +143,43 @@ pub const Highlighter = struct {
         }
         const text = doc.str(run.text_start, run.text_len);
 
-        const found = highlighter.grammars.get(lang) orelse return; // Missing: plain monospace.
         var lower: [limits.grammar_name_bytes_max]u8 = undefined;
         const canonical = aliases.canonical(lang, &lower) orelse return;
-        const query = highlighter.queryFor(found, canonical) orelse return;
+        const content_hash = std.hash.Wyhash.hash(0, text);
 
         defer highlighter.scratch.reset(@min(highlighter.scratch.usedBytes(), limits.highlight_scratch_retain_bytes));
+        // The pass's spans (and a cache hit's copy) live in the scratch arena; `appendSpans`
+        // copies what survives into the IR.
+        var spans: std.ArrayList(Span) = .empty;
+        const gpa = highlighter.scratch.allocator();
+
+        // An unchanged block replays its cached spans and never reaches tree-sitter. An empty
+        // cached list is a hit too: the block is plain but still skips the pass.
+        if (highlighter.cache) |cache| {
+            if (cache.fetch(canonical, content_hash, &spans, gpa)) {
+                try appendSpans(doc, block_index, spans.items);
+                return;
+            }
+        }
+
+        const found = highlighter.grammars.get(canonical) orelse return; // Missing: plain monospace.
+        const query = highlighter.queryFor(found, canonical) orelse return;
+        try highlighter.runPass(&spans, found, text, query, canonical);
+        if (highlighter.cache) |cache| _ = cache.put(canonical, content_hash, spans.items);
+        try appendSpans(doc, block_index, spans.items);
+    }
+
+    /// Parses one block and fills `spans`. The tree-sitter arena is thread-local, so `enter` makes
+    /// this thread's scratch arena the one the C callbacks see; the scratch is reset by the caller.
+    fn runPass(
+        highlighter: *Highlighter,
+        spans: *std.ArrayList(Span),
+        found: *const grammar.Grammar,
+        text: []const u8,
+        query: *const Query,
+        canonical: []const u8,
+    ) BlockError!void {
+        const gpa = highlighter.scratch.allocator();
         allocator.enter(&highlighter.scratch);
         defer allocator.leave();
         var scope: allocator.JmpScope = .{};
@@ -151,7 +189,7 @@ pub const Highlighter = struct {
 
         // A parser per block: its stacks are allocated from the scratch arena and die with it (a
         // parser kept across blocks would point into reset pages). The unit cost is small beside
-        // the parse itself, and task 3's (lang, hash) cache skips most calls.
+        // the parse itself, and the (lang, hash) cache skips most calls.
         const parser = c.ts_parser_new() orelse return error.ArenaCapacity;
         defer c.ts_parser_delete(parser);
         _ = c.ts_parser_set_language(parser, found.language);
@@ -163,7 +201,21 @@ pub const Highlighter = struct {
         c.ts_query_cursor_set_match_limit(cursor, 4096);
         defer c.ts_query_cursor_delete(cursor);
         c.ts_query_cursor_exec(cursor, query.query, c.ts_tree_root_node(tree));
-        try highlighter.collect(doc, block_index, text, query, cursor, canonical);
+        try highlighter.collect(gpa, spans, text, query, cursor, canonical);
+    }
+
+    /// Appends one block's spans to `doc.highlights` (sorted by block, then start because `fill`
+    /// walks blocks in order).
+    fn appendSpans(doc: *ir.Doc, block_index: u32, spans: []const Span) BlockError!void {
+        const gpa = doc.ir_arena.allocator();
+        for (spans) |span| {
+            doc.highlights.append(gpa, .{
+                .block = block_index,
+                .start = span.start,
+                .end = span.end,
+                .class = span.class,
+            }) catch return error.ArenaCapacity;
+        }
     }
 
     /// The compiled query for `grammar`, loaded on first use and cached (a failure too).
@@ -190,8 +242,10 @@ pub const Highlighter = struct {
                 error.missing_query => .missing_query,
                 error.invalid_query => .invalid_query,
                 error.too_many_captures => .too_many_captures,
+                error.ArenaCapacity => .query_arena,
             } };
             if (err == error.invalid_query) log.warn("grammar {s}: highlights.scm does not compile", .{canonical});
+            if (err == error.ArenaCapacity) log.warn("grammar {s}: the query arena is full", .{canonical});
             return null;
         };
         entry.state = .{ .query = loaded };
@@ -201,7 +255,7 @@ pub const Highlighter = struct {
         };
     }
 
-    const QueryError = error{ missing_query, invalid_query, too_many_captures };
+    const QueryError = error{ missing_query, invalid_query, too_many_captures, ArenaCapacity };
 
     fn loadQuery(highlighter: *Highlighter, found: *const grammar.Grammar, canonical: []const u8) QueryError!Query {
         var path_buffer: [limits.grammar_path_bytes_max]u8 = undefined;
@@ -215,26 +269,34 @@ pub const Highlighter = struct {
         var scope: allocator.JmpScope = .{};
         scope.arm();
         defer scope.end();
-        if (allocator.setjmp(&scope.env) != 0) return error.missing_query;
+        if (allocator.setjmp(&scope.env) != 0) return error.ArenaCapacity;
         var error_offset: u32 = 0;
         var error_type: c.TSQueryError = undefined;
         const query = c.ts_query_new(found.language, source.ptr, @intCast(source.len), &error_offset, &error_type) orelse {
             log.warn("{s}: query error {d} at byte {d}", .{ path, error_type, error_offset });
             return error.invalid_query;
         };
+        errdefer c.ts_query_delete(query); // A failed load leaves no C query behind.
         const capture_count = c.ts_query_capture_count(query);
         if (capture_count > limits.highlight_captures_max) {
             log.warn("{s}: {d} captures, the limit is {d}", .{ path, capture_count, limits.highlight_captures_max });
             return error.too_many_captures;
         }
+        const period_count = c.ts_query_pattern_count(query);
+        const kept_patterns = @min(period_count, limits.highlight_patterns_max);
+        // The per-capture and per-pattern tables live in the resident arena beside the query, so a
+        // cached `Query` holds two slices and two counts, not a few KB per grammar.
+        const gpa = highlighter.resident.allocator();
+        const capture_class = gpa.alloc(u8, capture_count) catch return error.ArenaCapacity;
+        const priorities = gpa.alloc(i16, kept_patterns) catch return error.ArenaCapacity;
         var loaded: Query = .{
             .query = query,
-            .capture_class = undefined,
+            .capture_class = capture_class,
             .capture_count = capture_count,
-            .priorities = undefined,
-            .pattern_count = c.ts_query_pattern_count(query),
+            .priorities = priorities,
+            .pattern_count = period_count,
         };
-        @memset(&loaded.capture_class, 0);
+        @memset(loaded.capture_class, 0);
         var capture_id: u32 = 0;
         while (capture_id < capture_count) : (capture_id += 1) {
             var name_len: u32 = 0;
@@ -243,8 +305,7 @@ pub const Highlighter = struct {
             if (captures_mod.classOf(name)) |class| loaded.capture_class[capture_id] = @backingInt(class) + 1;
         }
         // `#set! priority N` per pattern; the rest of each predicate is evaluated per match.
-        @memset(&loaded.priorities, 0);
-        const kept_patterns = @min(loaded.pattern_count, limits.highlight_patterns_max);
+        @memset(loaded.priorities, 0);
         var pattern: u32 = 0;
         while (pattern < kept_patterns) : (pattern += 1) {
             var step_count: u32 = 0;
@@ -293,8 +354,7 @@ pub const Highlighter = struct {
 
     /// Runs the cursor and folds captures, predicates and (for diff) line classes into one
     /// non-overlapping span per run of equal class.
-    fn collect(highlighter: *Highlighter, doc: *ir.Doc, block_index: u32, text: []const u8, query: *const Query, cursor: *c.TSQueryCursor, canonical: []const u8) BlockError!void {
-        const gpa = highlighter.scratch.allocator();
+    fn collect(highlighter: *Highlighter, gpa: std.mem.Allocator, spans: *std.ArrayList(Span), text: []const u8, query: *const Query, cursor: *c.TSQueryCursor, canonical: []const u8) BlockError!void {
         const captures = gpa.alloc(Capture, limits.highlight_captures_per_block_max) catch return error.ArenaCapacity;
         const events = gpa.alloc(Event, 2 * limits.highlight_captures_per_block_max) catch return error.ArenaCapacity;
         var capture_count: u32 = 0;
@@ -360,12 +420,12 @@ pub const Highlighter = struct {
             highlighter.warned_truncated = true;
             log.warn("a code block has more than {d} highlights; the rest are dropped", .{limits.highlight_captures_per_block_max});
         }
-        try sweep(doc, block_index, @intCast(text.len), captures[0..capture_count], events);
+        try sweep(gpa, spans, @intCast(text.len), captures[0..capture_count], events);
     }
 
     /// Paints the captures onto the block's byte range: a boundary sweep keeps the innermost
     /// (highest priority, then latest) capture, and writes one span per run of equal class.
-    fn sweep(doc: *ir.Doc, block_index: u32, text_len: u32, captures: []const Capture, events: []Event) BlockError!void {
+    fn sweep(gpa: std.mem.Allocator, spans: *std.ArrayList(Span), text_len: u32, captures: []const Capture, events: []Event) BlockError!void {
         var event_count: u32 = 0;
         for (captures, 0..) |capture, index| {
             events[event_count] = .{ .pos = capture.start, .capture = @intCast(index), .start = true };
@@ -381,7 +441,7 @@ pub const Highlighter = struct {
         var event: u32 = 0;
         while (event < event_count) {
             const pos = events[event].pos;
-            if (pos > position) try emit(doc, block_index, captures, active[0..active_len], position, pos);
+            if (pos > position) try emit(gpa, spans, captures, active[0..active_len], position, pos);
             while (event < event_count and events[event].pos == pos) : (event += 1) {
                 const capture_index = events[event].capture;
                 if (events[event].start) {
@@ -400,23 +460,20 @@ pub const Highlighter = struct {
             }
             position = pos;
         }
-        if (position < text_len) try emit(doc, block_index, captures, active[0..active_len], position, text_len);
+        if (position < text_len) try emit(gpa, spans, captures, active[0..active_len], position, text_len);
     }
 
-    fn emit(doc: *ir.Doc, block_index: u32, captures: []const Capture, active: []const u32, start: u32, end: u32) BlockError!void {
+    fn emit(gpa: std.mem.Allocator, spans: *std.ArrayList(Span), captures: []const Capture, active: []const u32, start: u32, end: u32) BlockError!void {
         const best = top(captures, active) orelse return;
         const class: SyntaxClass = @fromBackingInt(@intCast(best.class - 1));
-        if (doc.highlights.len > 0) {
-            const last = doc.highlights.len - 1;
-            if (doc.highlights.items(.block)[last] == block_index and
-                doc.highlights.items(.class)[last] == class and
-                doc.highlights.items(.end)[last] == start)
-            {
-                doc.highlights.items(.end)[last] = end;
+        if (spans.items.len > 0) {
+            const last = spans.items.len - 1;
+            if (spans.items[last].class == class and spans.items[last].end == start) {
+                spans.items[last].end = end;
                 return;
             }
         }
-        doc.highlights.append(doc.ir_arena.allocator(), .{ .block = block_index, .start = start, .end = end, .class = class }) catch return error.ArenaCapacity;
+        spans.append(gpa, .{ .start = start, .end = end, .class = class }) catch return error.ArenaCapacity;
     }
 
     /// The capture that paints over the others: highest priority, then the latest in query order.
@@ -530,22 +587,28 @@ test "highlight: diff lines take GitHub's line classes" {
 }
 
 test "highlight: sweep keeps the highest priority, then the latest, and merges" {
-    var arena: BoundedArena = try .init(limits.ir_arena_bytes);
-    defer arena.deinit();
-    var doc: ir.Doc = .{ .source = "", .ir_arena = &arena, .strings = undefined };
-    defer doc.deinit();
     const captures = [_]Highlighter.Capture{
         .{ .start = 0, .end = 5, .class = @backingInt(SyntaxClass.keyword) + 1, .priority = 0, .order = 0 },
         .{ .start = 1, .end = 3, .class = @backingInt(SyntaxClass.string) + 1, .priority = 1, .order = 1 },
         .{ .start = 3, .end = 4, .class = @backingInt(SyntaxClass.comment) + 1, .priority = 0, .order = 2 },
     };
     var events: [2 * captures.len]Highlighter.Event = undefined;
-    try Highlighter.sweep(&doc, 0, 5, &captures, &events);
-    const spans = doc.highlightRange(0);
+    var spans: std.ArrayList(Span) = .empty;
+    defer spans.deinit(testing.allocator);
+    try Highlighter.sweep(testing.allocator, &spans, 5, &captures, &events);
     // [0,1) keyword; [1,3) string (higher priority); [3,4) comment (later order); [4,5) keyword.
-    try testing.expectEqualSlices(u32, &.{ 0, 1, 3, 4 }, spans.start);
-    try testing.expectEqualSlices(u32, &.{ 1, 3, 4, 5 }, spans.end);
-    try testing.expectEqualSlices(SyntaxClass, &.{ .keyword, .string, .comment, .keyword }, spans.class);
+    try testing.expectEqual(@as(usize, 4), spans.items.len);
+    try testing.expectEqual(@as(u32, 0), spans.items[0].start);
+    try testing.expectEqual(@as(u32, 1), spans.items[0].end);
+    try testing.expectEqual(SyntaxClass.keyword, spans.items[0].class);
+    try testing.expectEqual(@as(u32, 1), spans.items[1].start);
+    try testing.expectEqual(@as(u32, 3), spans.items[1].end);
+    try testing.expectEqual(SyntaxClass.string, spans.items[1].class);
+    try testing.expectEqual(@as(u32, 3), spans.items[2].start);
+    try testing.expectEqual(SyntaxClass.comment, spans.items[2].class);
+    try testing.expectEqual(@as(u32, 4), spans.items[3].start);
+    try testing.expectEqual(@as(u32, 5), spans.items[3].end);
+    try testing.expectEqual(SyntaxClass.keyword, spans.items[3].class);
 }
 
 test "highlight: the dev shell's zig grammar colours a code block" {
@@ -562,7 +625,8 @@ test "highlight: the dev shell's zig grammar colours a code block" {
     var doc = try md.bridge.build(&ir_arena, &strings, source, tree);
     defer doc.deinit();
 
-    var highlighter = try Highlighter.init(testing.io, grammar.Search.init(null, null, std.mem.span(dir_c)));
+    var cache: Cache = .init(testing.io);
+    var highlighter = try Highlighter.init(testing.io, grammar.Search.init(null, null, std.mem.span(dir_c)), &cache);
     defer highlighter.deinit();
     highlighter.fill(&doc);
 
@@ -585,4 +649,59 @@ test "highlight: the dev shell's zig grammar colours a code block" {
         }
     }
     try testing.expect(saw_comment and saw_keyword and saw_string);
+
+    // A second fill of the same text is served by the cache: no grammar parse, same spans.
+    const before = cache.stats();
+    try testing.expectEqual(@as(u64, 1), before.misses);
+    highlighter.fill(&doc);
+    try testing.expectEqual(@as(u64, 1), cache.stats().misses);
+    try testing.expectEqual(@as(u64, 1), cache.stats().hits);
+}
+
+test "highlight: a cached block is replayed at its new block index" {
+    const dir_c = std.c.getenv("MDR_GRAMMAR_DIR") orelse return error.SkipZigTest;
+    // The same code block moves from top-level index 1 to index 2: the cache is keyed by content,
+    // and its spans are block-relative, so the hit must rebase onto the new index.
+    const before = "intro\n\n```zig\nconst x = 1;\n```\n";
+    const after = "new intro\n\nsecond\n\n```zig\nconst x = 1;\n```\n";
+    md.cmark.registerExtensions();
+
+    var parse_arena_a: BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena_a.deinit();
+    var parse_arena_b: BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena_b.deinit();
+    var ir_a: BoundedArena = try .init(limits.ir_arena_bytes);
+    defer ir_a.deinit();
+    var ir_b: BoundedArena = try .init(limits.ir_arena_bytes);
+    defer ir_b.deinit();
+    var strings_a: BoundedArena = try .init(limits.ir_strings_bytes);
+    defer strings_a.deinit();
+    var strings_b: BoundedArena = try .init(limits.ir_strings_bytes);
+    defer strings_b.deinit();
+    var doc_a = try md.bridge.build(&ir_a, &strings_a, before, try md.cmark.parse(testing.io, &parse_arena_a, before));
+    defer doc_a.deinit();
+    var doc_b = try md.bridge.build(&ir_b, &strings_b, after, try md.cmark.parse(testing.io, &parse_arena_b, after));
+    defer doc_b.deinit();
+
+    var cache: Cache = .init(testing.io);
+    var highlighter = try Highlighter.init(testing.io, grammar.Search.init(null, null, std.mem.span(dir_c)), &cache);
+    defer highlighter.deinit();
+    highlighter.fill(&doc_a);
+    try testing.expectEqual(@as(u64, 1), cache.stats().misses);
+
+    highlighter.fill(&doc_b);
+    try testing.expectEqual(@as(u64, 1), cache.stats().misses); // The pass did not run again.
+    try testing.expectEqual(@as(u64, 1), cache.stats().hits);
+    var code_a: u32 = 0;
+    while (code_a < doc_a.blocks.len and doc_a.blocks.items(.kind)[code_a] != .code) code_a += 1;
+    var code_b: u32 = 0;
+    while (code_b < doc_b.blocks.len and doc_b.blocks.items(.kind)[code_b] != .code) code_b += 1;
+    try testing.expect(code_a < doc_a.blocks.len and code_b < doc_b.blocks.len);
+    try testing.expect(code_a != code_b);
+    const spans_a = doc_a.highlightRange(code_a);
+    const spans_b = doc_b.highlightRange(code_b);
+    try testing.expect(spans_a.len() > 0);
+    try testing.expectEqualSlices(u32, spans_a.start, spans_b.start);
+    try testing.expectEqualSlices(u32, spans_a.end, spans_b.end);
+    try testing.expectEqualSlices(SyntaxClass, spans_a.class, spans_b.class);
 }

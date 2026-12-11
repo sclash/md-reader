@@ -261,7 +261,7 @@ fn firstFrame(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu
 fn jumpWithWorkers(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8) !void {
     const workers = try std.heap.page_allocator.create(Workers);
     defer std.heap.page_allocator.destroy(workers);
-    try workers.start(io, try platform.sdl.registerWake());
+    try workers.start(io, try platform.sdl.registerWake(), .{});
     defer workers.stop();
     var generation: document_view.Generation = undefined;
     try generation.init();
@@ -312,7 +312,7 @@ fn jumpWithWorkers(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platfor
 fn scrollPaced(io: std.Io, out: *std.Io.Writer, gpu: Gpu, offscreen: platform.gpu.Offscreen, renderer: *platform.gpu.QuadRenderer, scene: *Scene, label: []const u8, prefetching: bool) !void {
     const workers = try std.heap.page_allocator.create(Workers);
     defer std.heap.page_allocator.destroy(workers);
-    try workers.start(io, try platform.sdl.registerWake());
+    try workers.start(io, try platform.sdl.registerWake(), .{});
     defer workers.stop();
     const period_ns: u64 = 16_666_667;
     const frames_per_screen = 30;

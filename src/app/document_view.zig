@@ -242,9 +242,9 @@ pub const Generation = struct {
     made: LaneSet = .empty,
     sized: LaneSet = .empty,
     filled: bool = false,
-    /// Where syntax highlighting comes from (M6 task 2). Null: code blocks stay plain (tools and
-    /// tests that only need the IR). Set once by `Session.init`; shared by every generation, so the
-    /// highlighter serializes its passes.
+    /// Where syntax highlighting comes from for the non-worker parses (startup, tools, tests).
+    /// Null: code blocks stay plain. Set once by `Session.init`; a parse worker passes its own
+    /// `Highlighter` to `parse` instead, so this one is never used concurrently (M6 task 3).
     highlighter: ?*highlight.Highlighter = null,
 
     pub const InitError = core.BoundedArena.InitError;
@@ -276,7 +276,7 @@ pub const Generation = struct {
     /// until the IR has copied what it needs.
     pub fn loadFile(generation: *Generation, io: std.Io, path: []const u8, parse_arena: *core.BoundedArena) LoadError!void {
         try generation.readFile(io, path);
-        _ = try generation.parse(io, parse_arena, null);
+        _ = try generation.parse(io, parse_arena, null, generation.highlighter);
     }
 
     /// The first half of `loadFile`: empties the generation and reads the file into its source,
@@ -311,13 +311,15 @@ pub const Generation = struct {
         const copy = generation.source_arena.allocSlice(u8, source.len) catch return error.ArenaCapacity;
         @memcpy(copy, source);
         generation.source = copy;
-        _ = try generation.parse(io, parse_arena, null);
+        _ = try generation.parse(io, parse_arena, null, generation.highlighter);
     }
 
     /// Builds the IR of `source`: spliced from `previous`'s when that is safe (incremental
     /// reparse, ADR-044), else parsed in full. `previous` is only read: a worker may read the
     /// shown generation while the UI thread draws it (nothing changes a shown IR or its source).
-    pub fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena, previous: ?*const Generation) ParseError!edit_trace.Parse {
+    /// `highlighter` is the calling thread's: a parse worker passes its own (M6 task 3), startup
+    /// and the tools pass `generation.highlighter`.
+    pub fn parse(generation: *Generation, io: std.Io, parse_arena: *core.BoundedArena, previous: ?*const Generation, highlighter: ?*highlight.Highlighter) ParseError!edit_trace.Parse {
         assert(!generation.filled);
         assert(previous != generation);
         // cmark's tree goes once the IR has copied it. Up to `parse_arena_retain_bytes` of its
@@ -328,7 +330,7 @@ pub const Generation = struct {
                 .spliced => |doc| {
                     generation.doc = doc;
                     errdefer generation.doc.deinit();
-                    if (generation.highlighter) |highlighter| highlighter.fill(&generation.doc);
+                    if (highlighter) |h| h.fill(&generation.doc);
                     try generation.makeDocument();
                     generation.filled = true;
                     return .window;
@@ -345,7 +347,7 @@ pub const Generation = struct {
         const tree = try md.cmark.parse(io, parse_arena, generation.source);
         generation.doc = try md.bridge.build(&generation.ir_arena, &generation.strings, generation.source, tree);
         errdefer generation.doc.deinit();
-        if (generation.highlighter) |highlighter| highlighter.fill(&generation.doc);
+        if (highlighter) |h| h.fill(&generation.doc);
         try generation.makeDocument();
         generation.filled = true;
         return .full;
@@ -516,8 +518,8 @@ pub const DocumentView = struct {
         view.* = undefined;
     }
 
-    /// Points both generations at the process's highlighter (M6 task 2). `Session.init` calls this
-    /// once; `reset` and `clearRetaining` keep it.
+    /// Points both generations at the process's startup highlighter (M6 task 2). `Session.init`
+    /// calls this once; `reset` and `clearRetaining` keep it. Parse workers pass their own.
     pub fn setHighlighter(view: *DocumentView, highlighter: ?*highlight.Highlighter) void {
         for (&view.generations) |*generation| generation.highlighter = highlighter;
     }

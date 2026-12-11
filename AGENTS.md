@@ -68,7 +68,13 @@ table; ReleaseSmall 2 601 184 B, 86 % of 3 MB) and task 2 is done (ADR-074: `ir.
 `Doc.highlights`, the `highlights.scm` → capture → prettylights pass with `#eq?`/`#any-of?` and
 `#set! priority`, diff line backgrounds, layout's per-token spans and clipped background rects, the
 `m6-code` fixture with 13 languages plus a no-grammar fallback and 6 goldens; ReleaseSmall
-2 649 168 B, 88 % of 3 MB). Next: highlighting on workers with the (lang, content hash) cache.
+2 649 168 B, 88 % of 3 MB). Task 3 is done (ADR-075: each parse worker owns a `Highlighter` built
+from the process grammar search; `Generation.parse` takes the calling thread's highlighter; a shared
+bounded `cache.Cache` keys (canonical language, Wyhash of the block) → block-relative spans in a
+fixed 256-entry / 32 768-span pool, exact-LRU and compacted in place, so unchanged blocks and
+incremental reparse's spliced blocks skip tree-sitter; tests, 96/96 goldens, bench and size green,
+ReleaseSmall 2 648 384 B, 88 % of 3 MB). All M6 tasks are ticked: run the milestone review against
+the exit criteria, then start M7.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
