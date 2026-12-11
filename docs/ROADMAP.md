@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M6 task 2: `highlights.scm` → prettylights mapping (light/dark), `diff` line backgrounds and the alias table (§11). M5 is closed (2026-12-10, ADR-072): 33 pinned READMEs (`tests/corpus/`) render offline and online through the production path with 0 failures, 1 650 corpus mutations parse and lay out cleanly, 90/90 goldens and 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms, edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). Start M6 at its first unchecked box. M5 detail: the SVG integration is ADR-071, task 5 ADR-070, task 4 ADR-069 (HTML tokenizer/allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, `kbd`/`sup`/`sub`), task 3 ADR-068 (shared `std.http.Client`, 10 s Select watchdog, 4-thread fetch pool, 512 MiB disk cache, `:set remoteimages=on|off`), task 2 ADR-013/071, task 1 ADR-066/067. M4 closed 2026-12-09.
+**Next up:** M6 task 3: highlighting on workers, per-worker state and the (lang, content hash) cache. M6 task 2 is done (ADR-074): `highlights.scm` → captures → prettylights classes (light/dark), the `#eq?`/`#any-of?` predicates and `#set! priority`, diff line backgrounds (`pl-mdr`/`pl-mi1`/`pl-md`/`pl-mc`), layout's per-token spans and clipped line backgrounds, and the `m6-code` fixture with goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go, diff and a no-grammar fallback. M5 is closed (2026-12-10, ADR-072): 33 pinned READMEs (`tests/corpus/`) render offline and online through the production path with 0 failures, 1 650 corpus mutations parse and lay out cleanly, 90/90 goldens and 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms, edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). Start M6 at its first unchecked box. M5 detail: the SVG integration is ADR-071, task 5 ADR-070, task 4 ADR-069 (HTML tokenizer/allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, `kbd`/`sup`/`sub`), task 3 ADR-068 (shared `std.http.Client`, 10 s Select watchdog, 4-thread fetch pool, 512 MiB disk cache, `:set remoteimages=on|off`), task 2 ADR-013/071, task 1 ADR-066/067. M4 closed 2026-12-09.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -685,7 +685,11 @@ with `tests/bench/images-readme.md` (50 412 B, three data-URL images): cold star
       tree-sitter 0.26.8 in `vendor/tree-sitter/` as one TU, the thread-local `BoundedArena` behind
       `ts_set_allocator` with the cmark `JmpScope` fault model, discovery over `MDR_GRAMMAR_PATH`/XDG/injected
       dirs in the nix `<lang>/parser` and flat `.so` layouts, aliases, ABI 13–15, a cached 64-entry table.)*
-- [ ] highlights.scm → capture → prettylights mapping (light/dark). `diff` line backgrounds. Alias table.
+- [x] highlights.scm → capture → prettylights mapping (light/dark). `diff` line backgrounds. Alias table.
+      *(ADR-074: `ir.SyntaxClass`/`Doc.highlights`, `captures.zig`, `pass.zig` with `#eq?`/`#any-of?` and
+      `#set! priority`, diff `pl-mdr`/`pl-mi1`/`pl-md`/`pl-mc` lines, per-token spans and clipped background
+      rects in layout, the `m6-code` 13-language + no-grammar fixture, 6 new goldens; bench within budget,
+      ReleaseSmall 2 649 168 B.)*
 - [ ] Highlighting on workers, cached by (lang, hash). Dev shell provides grammars for the tests.
 
 **Exit:** goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go and diff are

@@ -7,6 +7,8 @@ const std = @import("std");
 const limits = @import("limits");
 const layout = @import("layout");
 const app = @import("app");
+const core = @import("core");
+const highlight = @import("highlight");
 
 const DocumentView = app.document_view.DocumentView;
 const TextSystem = app.document_view.TextSystem;
@@ -41,8 +43,16 @@ pub fn main(init: std.process.Init) !void {
     try system.init();
     defer system.deinit();
     const view = try arena.create(DocumentView);
-    try view.initFromSource(io, source);
+    try view.init();
     defer view.deinit();
+    // Highlight as the app does when the environment names grammars, so a highlighted document's
+    // boxes can be diffed against a plain one (M6): the spans must not move anything.
+    var highlighter: highlight.Highlighter = try .init(io, grammarSearch());
+    defer highlighter.deinit();
+    view.setHighlighter(&highlighter);
+    var parse_arena: core.BoundedArena = try .init(limits.parse_arena_bytes);
+    defer parse_arena.deinit();
+    try view.shown().loadBytes(io, source, &parse_arena);
     _ = try view.ensureLayout(system, width_px, scale);
 
     var buffer: [4096]u8 = undefined;
@@ -51,6 +61,12 @@ pub fn main(init: std.process.Init) !void {
     try out.print("dpr {d} width {d}\n", .{ scale, width_px });
     try layout.dump.write(&view.shown().document, &view.shown().doc, view.page, out);
     try out.flush();
+}
+
+fn grammarSearch() highlight.grammar.Search {
+    const path = if (std.c.getenv("MDR_GRAMMAR_PATH")) |value| std.mem.span(value) else null;
+    const injected = if (std.c.getenv("MDR_GRAMMAR_DIR")) |value| std.mem.span(value) else null;
+    return .init(path, null, injected);
 }
 
 fn usage() noreturn {

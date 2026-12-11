@@ -100,6 +100,19 @@ pub const Options = struct {
     /// ADR-013). Read in `main` before any thread exists; null falls back to the text stack's body
     /// face in `Session.init`.
     svg_font: ?[]const u8 = null,
+    /// DESIGN §11's grammar roots, read from the environment in `main` before any thread.
+    grammars: GrammarPaths = .{},
+};
+
+/// Grammar discovery inputs, in DESIGN §11's order (`grammar.Search` adds the nvim roots only
+/// when `:set nvimgrammars` exists, which is not implemented yet).
+pub const GrammarPaths = struct {
+    /// `$MDR_GRAMMAR_PATH`, colon-separated.
+    path: ?[]const u8 = null,
+    /// `$XDG_DATA_HOME/mdr/grammars` (or `$HOME/.local/share/mdr/grammars`).
+    data: ?[]const u8 = null,
+    /// `$MDR_GRAMMAR_DIR`, the directory the Nix wrapper injects.
+    injected: ?[]const u8 = null,
 };
 
 pub const RenderPng = struct {
@@ -160,7 +173,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
         // Headless has no budget: the startup job runs on this thread.
-        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .session = &session, .layout_at = null };
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null };
         startup.run();
         defer startup.deinit();
         try startup.result;
@@ -185,6 +198,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
             .path = options.path,
             .cache_dir = options.cache_dir,
             .svg_font = options.svg_font,
+            .grammars = options.grammars,
             .session = &session,
             .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
         };
@@ -487,6 +501,9 @@ const Session = struct {
     /// Decoded images shared by every document (M5 task 1c), and the image textures' owner once
     /// the GPU exists (before that, headless planning still works).
     images: images_mod.Store = undefined,
+    /// Syntax highlighting (M6): grammars, compiled queries and the bounded tree-sitter arenas.
+    /// Shared by every document; `fill` is serialized by its mutex.
+    highlighter: highlight.Highlighter = undefined,
     gpu: ?Gpu = null,
     /// Image decode jobs on the workers now; `limits.image_jobs_max` caps them.
     image_jobs_out: u32 = 0,
@@ -540,8 +557,8 @@ const Session = struct {
 
     /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
     /// images' disk cache (null disables it). `svg_font`: `$MDR_SVG_FONT`, read in `main` before
-    /// any thread existed.
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8) Error!void {
+    /// any thread existed. `grammars`: DESIGN §11's search roots, likewise read in `main`.
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths) Error!void {
         session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined, .windows = undefined };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
@@ -568,6 +585,7 @@ const Session = struct {
         errdefer for (session.table.docs[0..reserved]) |*doc| doc.deinit();
         for (&session.table.docs) |*doc| {
             doc.init() catch return error.OutOfMemory;
+            doc.content.setHighlighter(&session.highlighter);
             reserved += 1;
         }
         // Idempotent but not thread-safe (cmark's registry): here, before any worker exists.
@@ -575,6 +593,13 @@ const Session = struct {
         // tree-sitter's allocator callbacks are process-global too: install them before the
         // workers that will enter their bounded arenas (M6, ADR-073).
         highlight.install();
+        // The grammar search roots (DESIGN §11), read from the environment in `main`; queries and
+        // the parser live here for the process.
+        session.highlighter = highlight.Highlighter.init(io, highlight.grammar.Search.init(grammars.path, grammars.data, grammars.injected)) catch |err| {
+            log.err("cannot set up syntax highlighting: {t}", .{err});
+            return error.OutOfMemory;
+        };
+        errdefer session.highlighter.deinit();
         // Startup's own parse arena: the workers bring theirs.
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();
@@ -626,6 +651,7 @@ const Session = struct {
         session.list.deinit(gpa);
         for (&session.table.docs) |*doc| doc.deinit();
         gpa.destroy(session.table);
+        session.highlighter.deinit();
         session.images.deinit();
         session.text.deinit();
         session.* = undefined;
@@ -3020,6 +3046,7 @@ const Startup = struct {
     path: ?[]const u8,
     cache_dir: ?[]const u8 = null,
     svg_font: ?[]const u8 = null,
+    grammars: GrammarPaths = .{},
     session: *Session,
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
@@ -3040,7 +3067,7 @@ const Startup = struct {
     fn work(startup: *Startup) Error!void {
         const begin = std.Io.Timestamp.now(startup.io, .awake);
         assert(!startup.ready); // Runs once.
-        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir, startup.svg_font);
+        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir, startup.svg_font, startup.grammars);
         startup.ready = true;
         const set_up = std.Io.Timestamp.now(startup.io, .awake);
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);

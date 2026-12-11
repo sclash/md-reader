@@ -83,6 +83,74 @@ pub const LinkKind = enum(u8) {
     local_file,
 };
 
+/// GitHub's prettylights syntax classes (DESIGN §11). The highlighter maps a tree-sitter capture
+/// name to one of these; layout maps the class to a `style.theme.Paint` (text and background).
+/// The names mirror the CSS custom properties minus the `--color-prettylights-syntax-` prefix.
+pub const SyntaxClass = enum(u8) {
+    comment,
+    constant,
+    constant_other_reference_link,
+    entity,
+    entity_tag,
+    keyword,
+    markup_bold,
+    markup_changed,
+    markup_deleted,
+    markup_heading,
+    markup_ignored,
+    markup_inserted,
+    markup_italic,
+    markup_list,
+    meta_diff_range,
+    storage_modifier_import,
+    string,
+    string_regexp,
+    variable,
+    invalid_illegal,
+    carriage_return,
+    brackethighlighter_unmatched,
+    brackethighlighter_angle,
+    sublimelinter_gutter_mark,
+
+    /// `.pl-mh`, `.pl-mb` and `.pl-mdr` are bold in the pinned stylesheet.
+    pub fn bold(class: SyntaxClass) bool {
+        return switch (class) {
+            .markup_heading, .markup_bold, .meta_diff_range => true,
+            else => false,
+        };
+    }
+
+    /// `.pl-mi` is italic.
+    pub fn italic(class: SyntaxClass) bool {
+        return class == .markup_italic;
+    }
+
+    /// `.pl-corl` is underlined.
+    pub fn underline(class: SyntaxClass) bool {
+        return class == .constant_other_reference_link;
+    }
+};
+
+/// One highlighted byte range of a code block (DESIGN §11). Sorted by (block, start), covering
+/// only the bytes that have a class: a byte with no span is painted in the block's own colour.
+pub const Highlight = struct {
+    block: u32,
+    start: u32,
+    end: u32,
+    class: SyntaxClass,
+};
+
+/// One block's highlight spans, as three column slices (the `Doc.highlights` SoA).
+pub const HighlightSlice = struct {
+    start: []const u32 = &.{},
+    end: []const u32 = &.{},
+    class: []const SyntaxClass = &.{},
+
+    pub fn len(slice: HighlightSlice) usize {
+        return slice.start.len;
+    }
+};
+
 /// Inline nesting flattened to bits (DESIGN §4.4). A link also sets `Run.link`.
 pub const Style = packed struct(u16) {
     bold: bool = false,
@@ -279,6 +347,9 @@ pub const Doc = struct {
     codes: std.MultiArrayList(CodeAttr) = .{},
     tables: std.MultiArrayList(TableAttr) = .{},
     footnote_defs: std.MultiArrayList(FootnoteDef) = .{},
+    /// Syntax classes per code block, sorted by (block, start) (M6 task 2). Empty when nothing was
+    /// highlighted (no grammar, or no code blocks): every block then renders in its own colour.
+    highlights: std.MultiArrayList(Highlight) = .{},
     table_aligns: std.ArrayList(u8) = .empty,
     /// Byte offset of each line's first byte (line_starts[0] == 0); sourcepos → offsets.
     line_starts: std.ArrayList(u32) = .empty,
@@ -311,10 +382,29 @@ pub const Doc = struct {
         self.codes.deinit(gpa);
         self.tables.deinit(gpa);
         self.footnote_defs.deinit(gpa);
+        self.highlights.deinit(gpa);
         self.table_aligns.deinit(gpa);
         self.line_starts.deinit(gpa);
         self.tops.deinit(gpa);
         self.definitions.deinit(gpa);
+    }
+
+    /// The highlight spans of `block`, a binary search over the (block, start)-sorted table.
+    pub fn highlightRange(self: *const Doc, block: u32) HighlightSlice {
+        const blocks = self.highlights.items(.block);
+        var lo: usize = 0;
+        var hi: usize = blocks.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (blocks[mid] < block) lo = mid + 1 else hi = mid;
+        }
+        var end = lo;
+        while (end < blocks.len and blocks[end] == block) end += 1;
+        return .{
+            .start = self.highlights.items(.start)[lo..end],
+            .end = self.highlights.items(.end)[lo..end],
+            .class = self.highlights.items(.class)[lo..end],
+        };
     }
 
     /// The tables' lengths now, as a mark for a top-level block about to be entered.
@@ -430,6 +520,21 @@ pub const Doc = struct {
 
 fn orderU32(key: u32, item: u32) std.math.Order {
     return std.math.order(key, item);
+}
+
+test "highlightRange: spans are found by block and stay sorted" {
+    var doc: Doc = .{ .source = "", .ir_arena = undefined, .strings = undefined };
+    defer doc.highlights.deinit(std.testing.allocator);
+    try doc.highlights.append(std.testing.allocator, .{ .block = 2, .start = 0, .end = 3, .class = .keyword });
+    try doc.highlights.append(std.testing.allocator, .{ .block = 2, .start = 5, .end = 9, .class = .string });
+    try doc.highlights.append(std.testing.allocator, .{ .block = 7, .start = 1, .end = 2, .class = .comment });
+    const second = doc.highlightRange(2);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 5 }, second.start);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 9 }, second.end);
+    try std.testing.expectEqualSlices(SyntaxClass, &.{ .keyword, .string }, second.class);
+    try std.testing.expectEqual(1, doc.highlightRange(7).len());
+    try std.testing.expectEqual(0, doc.highlightRange(0).len());
+    try std.testing.expectEqual(0, doc.highlightRange(none).len());
 }
 
 test "Style is 16 bits and packs the named flags" {

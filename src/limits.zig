@@ -321,6 +321,31 @@ pub const grammar_arena_bytes: u64 = 1 * 1024 * MiB;
 /// one pathological block's pages go back to the OS instead of being pinned.
 pub const grammar_arena_retain_bytes: u64 = 64 * MiB;
 
+/// Compiled queries kept by the highlighter (one per grammar; `grammars_max` languages exist).
+pub const highlight_queries_max: u32 = 64;
+/// Capture names a query may declare; a larger query is refused (the language stays plain). No
+/// `highlights.scm` in the dev shell's grammars comes near this.
+pub const highlight_captures_max: u32 = 512;
+/// Patterns whose `#set! priority` is kept; a query with more patterns gives the extras priority 0.
+pub const highlight_patterns_max: u32 = 2048;
+/// Captures kept for one code block; past it the rest are dropped (the block is still highlighted,
+/// with the priority of the spans already seen). A 200 KB block is orders of magnitude below it.
+pub const highlight_captures_per_block_max: u32 = 16_384;
+/// A grammar's `highlights.scm` is read up to this size; a larger one leaves the language plain.
+pub const highlight_query_bytes_max: u32 = 1 * 1024 * 1024;
+/// Address space for the highlighter's resident tree-sitter state (queries, parser, cursor). Kept
+/// for the process; queries never move, so a cached `TSQuery` stays valid.
+pub const highlight_resident_bytes: u64 = 64 * MiB;
+/// Address space for one block's syntax tree and the query's match lists; reset after each block
+/// (tree-sitter's `free` is a no-op in the bounded arena).
+pub const highlight_scratch_bytes: u64 = 256 * MiB;
+/// Scratch pages kept touched between blocks, like `grammar_arena_retain_bytes`: a big block's
+/// pages go back to the OS, a small one's are reused by the next (no mmap per block).
+pub const highlight_scratch_retain_bytes: u64 = 8 * MiB;
+/// Bytes of one code block passed to tree-sitter. Blocks are bounded by `doc_bytes_max` anyway; this
+/// is the explicit refusal (the block stays plain) for a pathological one.
+pub const highlight_block_bytes_max: u32 = 32 * MiB;
+
 // Diagnostics.
 /// Spans kept per trace ring (one ring per thread). Oldest spans are overwritten.
 pub const trace_spans_max: u32 = 4096;
@@ -351,6 +376,11 @@ comptime {
     std.debug.assert(grammar_name_bytes_max >= 16);
     std.debug.assert(grammar_roots_max >= 4);
     std.debug.assert(grammar_path_bytes_max >= 256);
+    // The query cache holds one entry per grammar the table can load.
+    std.debug.assert(highlight_queries_max >= grammars_max);
+    std.debug.assert(highlight_scratch_bytes >= highlight_query_bytes_max);
+    std.debug.assert(highlight_scratch_retain_bytes <= highlight_scratch_bytes);
+    std.debug.assert(highlight_captures_per_block_max >= 1024);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);

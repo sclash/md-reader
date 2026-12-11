@@ -121,7 +121,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, out: *std.Io.Writer, source: []
     const relayout_ns = try median(io, &relayout);
     const back = &view.back().document;
     try row(out, "re-layout, one paragraph edited (memo, 1×)", ms(relayout_ns), "ms", try note(arena, "{d} of {d} top-level blocks copied, {d:.0}× faster than whole", .{
-        back.memo_hits,                                                     back.laid_count,
+        back.memo_hits,                                                           back.laid_count,
         @as(f64, @floatFromInt(whole_ns)) / @as(f64, @floatFromInt(relayout_ns)),
     }));
     // M4 task 5d-1 (ADR-060): the same edit in a second layout lane, as a second window at 1.25×
@@ -334,7 +334,7 @@ const LineBreaks = struct {
         var checksum: u64 = 0;
         for (stage.paragraphs) |paragraph| {
             text.line_breaks.find(paragraph, stage.out[0..paragraph.len]);
-            checksum +%= @intFromEnum(stage.out[paragraph.len / 2]);
+            checksum +%= @backingInt(stage.out[paragraph.len / 2]);
         }
         return checksum;
     }
@@ -458,7 +458,7 @@ fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView, faces: *text.F
     for (0..doc.blocks.len) |index| {
         const block = doc.blocks.get(index);
         if (block.run_len == 0) continue;
-        const assembled = inline_text.assemble(doc, block, style, layout.Units.init(1), fonts_in, scratch, 0);
+        const assembled = inline_text.assemble(doc, block, @intCast(index), style, layout.Units.init(1), fonts_in, scratch, 0);
         if (assembled.text.len == 0) continue;
         texts.appendAssumeCapacity(try arena.dupe(u8, assembled.text));
     }

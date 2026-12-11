@@ -17,6 +17,7 @@ const style = @import("style");
 const units = @import("units.zig");
 const decoration = @import("decoration.zig");
 const images = @import("images.zig");
+const syntax = @import("syntax.zig");
 
 const assert = std.debug.assert;
 const lines = text.lines;
@@ -229,8 +230,10 @@ pub const Fonts = struct {
 };
 
 /// Builds `block`'s text from its runs and one span per change of font, size, paint or element.
-/// The text may be empty (an empty heading, an alert's marker paragraph).
-pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f: Fonts, scratch: Scratch, backlinks: u32) Assembled {
+/// The text may be empty (an empty heading, an alert's marker paragraph). `block_index` looks up
+/// the block's syntax classes (M6): a code block's text is split at highlight boundaries, each
+/// piece painted in its class's colour.
+pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style, u: units.Units, f: Fonts, scratch: Scratch, backlinks: u32) Assembled {
     assert(scratch.text.len >= bytesMax(doc, block) + backlinkBytesMax(backlinks));
     var collapse: Collapse = .{};
     var span_count: u32 = 0;
@@ -254,6 +257,11 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
                     // A code block's final line feed ends its last line; it doesn't open another.
                     const last = index + 1 == block.run_start + block.run_len;
                     if (last and bytes.len > 0 and bytes[bytes.len - 1] == '\n') bytes = bytes[0 .. bytes.len - 1];
+                    const highlights = if (block.run_len == 1) doc.highlightRange(block_index) else ir.HighlightSlice{};
+                    if (highlights.len() > 0 and bytes.len > 0) {
+                        emitHighlighted(bytes, highlights, run, @intCast(index), s, u, f, scratch, &collapse, &span_count);
+                        continue;
+                    }
                     collapse.raw(scratch.text, bytes);
                 } else if (run.style.code) {
                     collapse.raw(scratch.text, bytes); // `white-space: break-spaces`
@@ -343,6 +351,39 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, s: Style, u: units.Units, f
 }
 
 const Styled = struct { span: lines.Span, info: Info };
+
+/// Splits `bytes` at the block's highlight spans: each piece becomes its own span, painted in its
+/// class's colour (or the block's when no class covers it). Pieces are cut at token boundaries only,
+/// so a split never separates a grapheme; `push` merges neighbours of the same class again.
+fn emitHighlighted(bytes: []const u8, highlights: ir.HighlightSlice, run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, scratch: Scratch, collapse: *Collapse, span_count: *u32) void {
+    assert(highlights.len() == highlights.class.len and highlights.len() == highlights.end.len);
+    var cursor: usize = 0;
+    for (highlights.start, highlights.end, highlights.class) |start, end, class| {
+        if (start >= bytes.len) break;
+        const from = @max(start, cursor);
+        if (from > cursor) pushPiece(bytes[cursor..from], null, run, run_index, s, u, f, scratch, collapse, span_count);
+        const to = @min(@as(usize, end), bytes.len);
+        if (to > from) pushPiece(bytes[from..to], class, run, run_index, s, u, f, scratch, collapse, span_count);
+        cursor = @max(cursor, to);
+    }
+    if (cursor < bytes.len) pushPiece(bytes[cursor..], null, run, run_index, s, u, f, scratch, collapse, span_count);
+}
+
+fn pushPiece(bytes: []const u8, class: ?ir.SyntaxClass, run: ir.Run, run_index: u32, s: Style, u: units.Units, f: Fonts, scratch: Scratch, collapse: *Collapse, span_count: *u32) void {
+    if (bytes.len == 0) return;
+    assert(span_count.* < scratch.spans.len); // One span per byte at most; `Sizes.longest` bounds it.
+    collapse.raw(scratch.text, bytes);
+    var styled = spanOf(run, run_index, s, u, f, collapse.len);
+    if (class) |value| {
+        styled.span.tag = @backingInt(syntax.paint(value));
+        if (value.bold() or value.italic()) {
+            const bold = s.bold or run.style.bold or value.bold();
+            const italic = run.style.italic or value.italic();
+            styled.span.format.style = fontStyle(bold, italic);
+        }
+    }
+    push(scratch, span_count, styled);
+}
 
 /// Appends a span, merged into the previous one when they look the same.
 fn push(scratch: Scratch, span_count: *u32, styled: Styled) void {

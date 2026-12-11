@@ -7,6 +7,9 @@
 //!   zig build gh-compare -- --scale 1 --theme dark m2-lists
 //!   zig build gh-compare -- --scale 2 --rows 300-420 m2-lists   # composite of CSS rows 300–420 only
 //!
+//! `m6-code` is left out by default: GitHub's `markdown` API returns no highlight spans, so its
+//! reference page has no syntax colours to compare (ADR-074).
+//!
 //! Output per case, in zig-out/compare/: `<case>.mdr.png`, `<case>.chrome.png` and `<case>.cmp.png`
 //! (ours | Chromium | diff: red where a channel is off by > 2, brighter for a larger delta, over a
 //! faded copy of ours). Columns: `diff%` = pixels with a channel off by > 2 (anti-aliasing shows up
@@ -128,6 +131,9 @@ fn fixtureNames(io: std.Io, arena: std.mem.Allocator, fixtures_path: []const u8)
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".md")) continue;
         const name = entry.name[0 .. entry.name.len - 3];
         if (std.mem.eql(u8, name, "empty")) continue;
+        // `gh api markdown` returns no highlight spans, so m6-code has no coloured reference to
+        // compare with (ADR-074); its goldens are reviewed against the pinned `.pl-*` rules.
+        if (std.mem.eql(u8, name, "m6-code")) continue;
         try names.append(arena, try arena.dupe(u8, name));
     }
     std.mem.sortUnstable([]const u8, names.items, {}, lessThan);

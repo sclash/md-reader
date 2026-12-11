@@ -50,7 +50,7 @@ const Modules = struct {
 };
 
 /// Every fixture in tests/fixtures (the md module's differential test edits each one).
-const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md" };
+const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -225,8 +225,10 @@ pub fn build(b: *std.Build) void {
     // format of tools/chrome-boxes.sh, to diff against Chromium's.
     const layout_dump_tool = addTool(b, "layout-dump", "tools/layout_dump.zig", .ReleaseSafe, &.{
         .{ .name = "limits", .module = safe.limits },
+        .{ .name = "core", .module = safe.core },
         .{ .name = "layout", .module = safe.layout },
         .{ .name = "app", .module = safe.app },
+        .{ .name = "highlight", .module = safe.highlight },
     });
     const layout_dump_run = b.addRunArtifact(layout_dump_tool);
     layout_dump_run.addPassthruArgs();
@@ -289,18 +291,6 @@ fn createModules(
     const c_lunasvg = translateLunasvg(b, target, optimize, lunasvg);
     const tree_sitter = vendoredTreeSitter(b, target, optimize, strip);
     const c_ts = translateTreeSitter(b, target, optimize, tree_sitter);
-    const highlight = b.createModule(.{
-        .root_source_file = b.path("src/highlight/highlight.zig"),
-        .target = target,
-        .optimize = optimize,
-        .strip = strip,
-        .link_libc = true, // std.DynLib: dlopen/dlsym for the grammar shared objects.
-        .imports = &.{
-            .{ .name = "limits", .module = limits },
-            .{ .name = "core", .module = core },
-            .{ .name = "c_ts", .module = c_ts },
-        },
-    });
     const md = b.createModule(.{
         .root_source_file = b.path("src/md/md.zig"),
         .target = target,
@@ -324,6 +314,19 @@ fn createModules(
     for (md_fixtures) |name| {
         md.addAnonymousImport(b.fmt("fixture:{s}", .{name}), .{ .root_source_file = b.path(b.fmt("tests/fixtures/{s}", .{name})) });
     }
+    const highlight = b.createModule(.{
+        .root_source_file = b.path("src/highlight/highlight.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true, // std.DynLib: dlopen/dlsym for the grammar shared objects.
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "md", .module = md },
+            .{ .name = "c_ts", .module = c_ts },
+        },
+    });
     const image = b.createModule(.{
         .root_source_file = b.path("src/image/image.zig"),
         .target = target,

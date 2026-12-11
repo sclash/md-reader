@@ -631,5 +631,22 @@ const sdl: Translator = .init(translate_c, .{
 - **[compiled]** `@splat(null)` fills a fixed array of optionals (`[26]?Mark = @splat(null)`, M4 task 7); `std.mem.trim(u8, slice, " \t\r")` and `std.ascii.toLower(byte)` are as before.
 - **[compiled]** A range over a small integer field needs widening: `for (0..@as(usize, entry.level) - 1)` (a `u8` upper bound doesn't coerce when the range would be empty; same narrowing trap as `@min`, above).
 
+- **[compiled]** tree-sitter's C API through `c_ts` (M6 task 2, `src/highlight/pass.zig`): a query is
+  `c.ts_query_new(language, source.ptr, @intCast(source.len), &error_offset, &error_type)` (`error_type`
+  is a `c_uint`, print it directly). `ts_query_capture_count`, `ts_query_pattern_count`,
+  `ts_query_capture_name_for_id(query, id, &name_len)` (returns `[*c]const u8`, slice it) and
+  `ts_query_string_value_for_id` (same) are as documented. A match is
+  `c.TSQueryMatch { id, pattern_index, capture_count, captures }`; `captures[0..match.capture_count]`
+  are `{ node, index }` where `index` is the capture id. `ts_query_cursor_next_match(cursor, &match)`
+  returns `bool`. Predicates: `ts_query_predicates_for_pattern(query, pattern, &step_count)` returns
+  the steps; `.type` compares to `c.TSQueryPredicateStepTypeString` / `…Capture` / `…Done`, and a
+  predicate ends at `Done`. `ts_parser_parse_string(parser, null, text.ptr, @intCast(text.len))`
+  returns `?*c.TSTree`; `ts_parser_set_language` returns `bool` (assign to `_` if unused);
+  `ts_query_cursor_set_match_limit(cursor, 4096)` bounds the pending matches.
+- **[compiled]** A tree-sitter parser keeps its parse stacks in the allocator arena that was current
+  at `ts_parser_parse_string`, not in its own object: resetting that arena while the parser lives
+  corrupts the next parse (`stack_node_retain`'s `ref_count > 0` assertion). Create the parser (and
+  the query cursor, which holds stack nodes) per unit of work and delete them before `reset`.
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

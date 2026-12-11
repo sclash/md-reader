@@ -64,7 +64,11 @@ progress: task 1 is done (ADR-073: tree-sitter 0.26.8 vendored in `vendor/tree-s
 translation unit, the thread-local `BoundedArena` behind `ts_set_allocator` with the cmark
 `JmpScope` fault model, grammar discovery over `MDR_GRAMMAR_PATH`/XDG/injected roots in the nix
 `<lang>/parser` and flat `.so` layouts, fence aliases, the ABI 13–15 check, and a cached 64-entry
-table; ReleaseSmall 2 601 184 B, 86 % of 3 MB). Next: the `highlights.scm` → prettylights pass.
+table; ReleaseSmall 2 601 184 B, 86 % of 3 MB) and task 2 is done (ADR-074: `ir.SyntaxClass` +
+`Doc.highlights`, the `highlights.scm` → capture → prettylights pass with `#eq?`/`#any-of?` and
+`#set! priority`, diff line backgrounds, layout's per-token spans and clipped background rects, the
+`m6-code` fixture with 13 languages plus a no-grammar fallback and 6 goldens; ReleaseSmall
+2 649 168 B, 88 % of 3 MB). Next: highlighting on workers with the (lang, content hash) cache.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -131,7 +135,7 @@ MDR_TRACE=1 zig-out/bin/mdr --daemon # print one `trace:` line (per-stage times)
 zig build size                       # ReleaseSmall + strip, print binary size
 zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)
-zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes + text lines, chrome-boxes format (dev-only)
+zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes + text lines, chrome-boxes format (highlights when the grammar env is set; dev-only)
 zig build gh-compare [-- --scale 1.25 --theme dark --rows 100-300 m2-lists]   # pixel review vs Chromium on GitHub's HTML → zig-out/compare/ (dev-only)
 zig build corpus [-- --network --png --fuzz N]   # every tests/corpus README through the real path, band by band (dev-only)
 tools/fetch_corpus.sh --check                    # verify the pinned corpus hashes offline; --refresh rebuilds it

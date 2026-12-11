@@ -31,6 +31,7 @@ const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
 const fragments = @import("fragments.zig");
 const images = @import("images.zig");
+const syntax = @import("syntax.zig");
 const marker = @import("marker.zig");
 const hints = @import("hints.zig");
 const table = @import("table.zig");
@@ -740,7 +741,7 @@ const Context = struct {
         const text_before = document.counts.texts;
         const content_mark = document.counts;
         if (s.content) |content| {
-            content_64 = try ctx.layoutInline(block, content_x_64, @intCast(content_y_64), content_width_64, content, backlinksAfter(doc, index));
+            content_64 = try ctx.layoutInline(index, block, content_x_64, @intCast(content_y_64), content_width_64, content, backlinksAfter(doc, index));
         } else if (s.fixed_height_64) |fixed_64| {
             content_64 = fixed_64;
             _ = ctx.pushRect(.{ .x_64 = content_x_64, .y_64 = @intCast(content_y_64), .width_64 = content_width_64, .height_64 = fixed_64, .fill = s.fixed_fill });
@@ -750,6 +751,7 @@ const Context = struct {
             content_64 = try ctx.layoutFlow(index, content_x_64, content_y_64, content_width_64, s, depth);
         }
         if (block.kind == .item or block.kind == .footnote_def) content_64 = try ctx.placeMarker(index, ordinal, content_x_64, content_y_64, content_64, s.inherited, content_mark);
+        const content_rect_end = document.counts.rects;
         // `summary` draws Chrome's disclosure marker (a right triangle closed, down open) in the
         // 16.9375 px the list-item marker reserved, centred on its first line.
         if (block.kind == .summary and document.counts.texts > text_before and block.parent != ir.none) {
@@ -768,7 +770,7 @@ const Context = struct {
         const own_text = (s.content != null and document.counts.texts > text_before) or backlink_text;
         const own_index = if (backlink_text) ctx.backlink_text else text_before;
         ctx.backlink_text = ir.none;
-        if (block.kind == .code) ctx.clipTexts(text_before, .{ .x_64 = x_64, .y_64 = y, .width_64 = width_64, .height_64 = height_64, .scroll_width_64 = width_64 }, s);
+        if (block.kind == .code) ctx.clipTexts(text_before, content_mark.rects, content_rect_end, .{ .x_64 = x_64, .y_64 = y, .width_64 = width_64, .height_64 = height_64, .scroll_width_64 = width_64 }, s);
         document.boxes[box_slot] = .{ .block = index, .depth = depth, .x_64 = x_64, .y_64 = y, .width_64 = width_64, .height_64 = height_64, .text = if (own_text) own_index else ir.none };
         return height_64;
     }
@@ -823,7 +825,7 @@ const Context = struct {
             const line_style: inline_.Style = .{ .font_css_px = s.inherited.font_css_px, .line_height = s.inherited.line_height, .family = .body, .paint = s.inherited.paint };
             const empty: ir.Block = .{ .kind = .paragraph, .parent = parent, .first_child = ir.none, .next_sibling = ir.none, .src_start = 0, .src_end = 0, .run_start = 0, .run_len = 0, .attr = ir.none, .key = 0 };
             if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
-            cursor_64 += try ctx.layoutInline(empty, x_64, @intCast(cursor_64), width_64, line_style, count);
+            cursor_64 += try ctx.layoutInline(ir.none, empty, x_64, @intCast(cursor_64), width_64, line_style, count);
             if (ctx.document.counts.texts > text_before) ctx.backlink_text = text_before;
         }
         if (!through_bottom) cursor_64 += previous_bottom_64 orelse 0;
@@ -845,7 +847,7 @@ const Context = struct {
             const s: inline_.Style = .{ .font_css_px = inherited.font_css_px, .line_height = inherited.line_height, .family = .body, .paint = inherited.paint };
             const top_64: i32 = @intCast(cursor_64);
             const text_before = ctx.document.counts.texts;
-            const height_64 = try ctx.layoutInline(block, x_64, top_64, width_64, s, 0);
+            const height_64 = try ctx.layoutInline(@intCast(index), block, x_64, top_64, width_64, s, 0);
             const own_text = ctx.document.counts.texts > text_before;
             ctx.document.boxes[ctx.document.counts.boxes] = .{
                 .block = @intCast(index),
@@ -913,7 +915,7 @@ const Context = struct {
 
     /// Lays out a leaf block's text at (x, y), with its inline boxes and `backlinks` footnote
     /// back-links after it; returns its height (0 without text).
-    fn layoutInline(ctx: *Context, block: ir.Block, x_64: i32, y_64: i32, width_64: i32, s: inline_.Style, backlinks: u32) Document.LayoutError!i32 {
+    fn layoutInline(ctx: *Context, index: u32, block: ir.Block, x_64: i32, y_64: i32, width_64: i32, s: inline_.Style, backlinks: u32) Document.LayoutError!i32 {
         const document = ctx.document;
         const fonts_in: inline_.Fonts = .{
             .faces = ctx.pipeline.faces,
@@ -922,7 +924,7 @@ const Context = struct {
             .image_width_64 = width_64,
             .label = .{ .text = document.label_text, .buffers = &document.lines_scratch, .pipeline = ctx.pipeline },
         };
-        const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, fonts_in, document.inline_scratch, backlinks);
+        const assembled = inline_.assemble(ctx.doc, block, index, s, ctx.units, fonts_in, document.inline_scratch, backlinks);
         if (assembled.text.len == 0) return 0;
         const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
         // `white-space: pre` never wraps: its lines may pass the box (the clip cuts them).
@@ -934,6 +936,7 @@ const Context = struct {
         // A `pre` line wraps only at the width limit: more lines than the text's own.
         if (s.preformatted and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.counts.too_wide += 1;
         lines.alignLines(&document.lines_scratch, laid_out, width_64, s.text_align);
+        if (s.preformatted) ctx.codeBackgrounds(assembled, laid_out, x_64, y_64);
         const counts = &document.counts;
         var t = try ctx.storeText(laid_out, assembled.text, x_64, y_64);
         try fragments.emit(ctx.fragmentContext(assembled, strut, s), laid_out, x_64, y_64, .{
@@ -1130,7 +1133,7 @@ const Context = struct {
                 column += 1;
             }) {
                 const cell_block = doc.blocks.get(cell);
-                const measured = try ctx.measureInline(cell_block, cellStyle(inherited, header, aligns, column, cellOverride(doc, cell_block)));
+                const measured = try ctx.measureInline(cell, cell_block, cellStyle(inherited, header, aligns, column, cellOverride(doc, cell_block)));
                 mins[column] = @max(mins[column], measured.min_64 + frame_x_64);
                 maxes[column] = @max(maxes[column], measured.max_64 + frame_x_64);
             }
@@ -1195,7 +1198,7 @@ const Context = struct {
                 // lines need a positive width, as `layoutBox` gives its blocks (≥ 1 px).
                 const header = doc.blocks.items(.attr)[row] != ir.none;
                 const cell_block = doc.blocks.get(cell);
-                const content_64 = try ctx.layoutInline(cell_block, cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 64), cellStyle(inherited, header, aligns, column, cellOverride(doc, cell_block)), 0);
+                const content_64 = try ctx.layoutInline(cell, cell_block, cell_x_64 + half_64 + padding_x_64, content_y_64, @max(column_widths[column] - frame_x_64, 64), cellStyle(inherited, header, aligns, column, cellOverride(doc, cell_block)), 0);
                 cell_heights[column] = content_64 + frame_y_64;
                 row_height_64 = @max(row_height_64, cell_heights[column]);
                 document.boxes[cell_box] = .{ .block = cell, .depth = depth + 2, .x_64 = cell_x_64, .y_64 = row_y, .width_64 = column_widths[column], .height_64 = 0, .text = if (counts.texts > text_before) text_before else ir.none };
@@ -1264,7 +1267,7 @@ const Context = struct {
     /// A leaf block's min- and max-content inline sizes: its widest line laid out at every break
     /// opportunity (without `break-word`'s grapheme breaks, which CSS leaves out of min-content)
     /// and unbounded. 0 without text.
-    fn measureInline(ctx: *Context, block: ir.Block, s: inline_.Style) Document.LayoutError!Intrinsic {
+    fn measureInline(ctx: *Context, index: u32, block: ir.Block, s: inline_.Style) Document.LayoutError!Intrinsic {
         const document = ctx.document;
         const fonts_in: inline_.Fonts = .{
             .faces = ctx.pipeline.faces,
@@ -1273,7 +1276,7 @@ const Context = struct {
             .image_width_64 = 0,
             .label = .{ .text = document.label_text, .buffers = &document.lines_scratch, .pipeline = ctx.pipeline },
         };
-        const assembled = inline_.assemble(ctx.doc, block, s, ctx.units, fonts_in, document.inline_scratch, 0);
+        const assembled = inline_.assemble(ctx.doc, block, index, s, ctx.units, fonts_in, document.inline_scratch, 0);
         if (assembled.text.len == 0) return .{ .min_64 = 0, .max_64 = 0 };
         const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
         var result: Intrinsic = .{ .min_64 = 0, .max_64 = 0 };
@@ -1418,7 +1421,7 @@ const Context = struct {
         const empty: ir.Block = .{ .kind = .paragraph, .parent = index, .first_child = ir.none, .next_sibling = ir.none, .src_start = 0, .src_end = 0, .run_start = 0, .run_len = 0, .attr = ir.none, .key = 0 };
         const line_mark = document.counts;
         const text_before = document.counts.texts;
-        const line_64 = try ctx.layoutInline(empty, x_64, @intCast(y_64), width_64, line_style, backlinks);
+        const line_64 = try ctx.layoutInline(ir.none, empty, x_64, @intCast(y_64), width_64, line_style, backlinks);
         assert(document.counts.texts == text_before + 1);
         ctx.backlink_text = text_before;
         // A strut taller above the baseline than the list lowers the list with the line.
@@ -1435,7 +1438,7 @@ const Context = struct {
         const s = ctx.boxStyle(index, inherited);
         const own_64 = s.padding_left_64 + s.padding_right_64 + s.border_left_64;
         switch (doc.blocks.items(.kind)[index]) {
-            .paragraph => return own_64 + (try ctx.measureInline(doc.blocks.get(index), s.content.?)).max_64,
+            .paragraph => return own_64 + (try ctx.measureInline(index, doc.blocks.get(index), s.content.?)).max_64,
             .list, .item => {
                 if (depth + 1 >= limits.layout_nesting_max) return null;
                 var widest_64: i32 = 0;
@@ -1490,9 +1493,9 @@ const Context = struct {
         for (document.clips[mark.clips..counts.clips]) |*clip| clip.y_64 += delta_64;
     }
 
-    /// Makes `box` (a scroll container's padding box, with style `s`) the clip of the texts laid
-    /// out since `text_start`, and sets its scroll width from their lines.
-    fn clipTexts(ctx: *Context, text_start: u32, box: Clip, s: BoxStyle) void {
+    /// Makes `box` (a scroll container's padding box, with style `s`) the clip of the texts and
+    /// rects laid out since `text_start`/`rect_start`, and sets its scroll width from their lines.
+    fn clipTexts(ctx: *Context, text_start: u32, rect_start: u32, rect_end: u32, box: Clip, s: BoxStyle) void {
         const document = ctx.document;
         const counts = &document.counts;
         assert(counts.clips < document.clips.len); // `Sizes.clips` counts the code blocks.
@@ -1506,8 +1509,45 @@ const Context = struct {
                 clip.scroll_width_64 = @max(clip.scroll_width_64, right_64);
             }
         }
+        // A code block's line backgrounds scroll with its text too (M6's diff lines).
+        for (document.rects[rect_start..rect_end]) |*rect| {
+            if (rect.clip == Text.no_clip) rect.clip = counts.clips;
+        }
         document.clips[counts.clips] = clip;
         counts.clips += 1;
+    }
+
+    /// A code block's syntax backgrounds (M6): one rect per run whose class paints one, so a diff
+    /// line's `+`/`-` colour covers exactly the line's text—GitHub's `pl-mi1`/`pl-md`. The runs sit
+    /// in their line's content area; the caller clips the rects to the block (`clipTexts`).
+    fn codeBackgrounds(ctx: *Context, assembled: inline_.Assembled, paragraph: lines.Paragraph, x_64: i32, y_64: i32) void {
+        for (paragraph.lines) |line| {
+            const height_64 = line.area_bottom_64 - line.area_top_64;
+            if (height_64 <= 0) continue;
+            var index = line.run_start;
+            while (index < line.run_end) {
+                const span_index = paragraph.runs[index].span;
+                var left_64 = paragraph.runs[index].x_64;
+                var right_64 = left_64 + paragraph.runs[index].width_64;
+                index += 1;
+                // A font fallback splits one span into several runs; they share one background.
+                while (index < line.run_end and paragraph.runs[index].span == span_index) : (index += 1) {
+                    const run = paragraph.runs[index];
+                    left_64 = @min(left_64, run.x_64);
+                    right_64 = @max(right_64, run.x_64 + run.width_64);
+                }
+                const paint: Paint = @fromBackingInt(@intCast(assembled.spans[span_index].tag));
+                const background = syntax.backgroundOfPaint(paint) orelse continue;
+                if (right_64 <= left_64) continue;
+                _ = ctx.pushRect(.{
+                    .x_64 = x_64 + left_64,
+                    .y_64 = y_64 + line.area_top_64,
+                    .width_64 = right_64 - left_64,
+                    .height_64 = height_64,
+                    .fill = background,
+                });
+            }
+        }
     }
 
     fn fragmentContext(ctx: *const Context, assembled: inline_.Assembled, strut: lines.Strut, s: inline_.Style) fragments.Context {
@@ -1909,12 +1949,30 @@ const Sizes = struct {
     /// title), plus a footnote's back-link line when its last child isn't a paragraph (the
     /// footnote also has its marker), plus one label per image.
     texts: u32,
+    /// One rect per highlighted run that paints a background (M6's diff lines; a line is one run
+    /// in a code block, so this is ≤ the number of markup spans).
+    backgrounds: u32,
 
     fn of(doc: *const ir.Doc) Sizes {
-        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = hints.letters_text.len, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)) };
+        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = hints.letters_text.len, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)), .backgrounds = 0 };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
-            if (block.kind == .code) sizes.clips += 1;
+            if (block.kind == .code) {
+                sizes.clips += 1;
+                // Each highlighted line segment paints one background rect (`codeBackgrounds`).
+                if (block.run_len == 1) {
+                    const run = doc.runs.get(block.run_start);
+                    const code_text = doc.str(run.text_start, run.text_len);
+                    const highlights = doc.highlightRange(@intCast(index));
+                    for (highlights.start, highlights.end, highlights.class) |start, end, class| {
+                        if (syntax.background(class) == null) continue;
+                        const from = @min(@as(usize, start), code_text.len);
+                        const to = @min(@as(usize, end), code_text.len);
+                        if (to <= from) continue;
+                        sizes.backgrounds += 1 + @as(u32, @intCast(std.mem.countScalar(u8, code_text[from..to], '\n')));
+                    }
+                }
+            }
             if (block.kind == .table) {
                 sizes.clips += 1;
                 sizes.columns = @max(sizes.columns, doc.tables.items(.columns)[block.attr]);
@@ -1997,7 +2055,7 @@ const Sizes = struct {
     /// A box draws at most a background and two borders, or one fixed fill; a decorated run at
     /// most a code background, an underline, a strike and a kbd's shadow.
     fn rectsMax(sizes: Sizes) usize {
-        return 3 * @as(usize, sizes.blocks) + 4 * sizes.decoratedRunsMax();
+        return 3 * @as(usize, sizes.blocks) + 4 * sizes.decoratedRunsMax() + sizes.backgrounds;
     }
 
     fn reserveBytes(sizes: Sizes) usize {

@@ -9,6 +9,7 @@ const core = @import("core");
 const fonts = @import("fonts");
 const image = @import("image");
 const md = @import("md");
+const highlight = @import("highlight");
 const text = @import("text");
 const layout = @import("layout");
 const render = @import("render");
@@ -241,6 +242,10 @@ pub const Generation = struct {
     made: LaneSet = .empty,
     sized: LaneSet = .empty,
     filled: bool = false,
+    /// Where syntax highlighting comes from (M6 task 2). Null: code blocks stay plain (tools and
+    /// tests that only need the IR). Set once by `Session.init`; shared by every generation, so the
+    /// highlighter serializes its passes.
+    highlighter: ?*highlight.Highlighter = null,
 
     pub const InitError = core.BoundedArena.InitError;
     pub const LoadError = error{ DocumentOpen, DocumentRead, DocumentTooLarge } || ParseError;
@@ -323,6 +328,7 @@ pub const Generation = struct {
                 .spliced => |doc| {
                     generation.doc = doc;
                     errdefer generation.doc.deinit();
+                    if (generation.highlighter) |highlighter| highlighter.fill(&generation.doc);
                     try generation.makeDocument();
                     generation.filled = true;
                     return .window;
@@ -339,6 +345,7 @@ pub const Generation = struct {
         const tree = try md.cmark.parse(io, parse_arena, generation.source);
         generation.doc = try md.bridge.build(&generation.ir_arena, &generation.strings, generation.source, tree);
         errdefer generation.doc.deinit();
+        if (generation.highlighter) |highlighter| highlighter.fill(&generation.doc);
         try generation.makeDocument();
         generation.filled = true;
         return .full;
@@ -507,6 +514,12 @@ pub const DocumentView = struct {
         view.generations[1].deinit();
         view.generations[0].deinit();
         view.* = undefined;
+    }
+
+    /// Points both generations at the process's highlighter (M6 task 2). `Session.init` calls this
+    /// once; `reset` and `clearRetaining` keep it.
+    pub fn setHighlighter(view: *DocumentView, highlighter: ?*highlight.Highlighter) void {
+        for (&view.generations) |*generation| generation.highlighter = highlighter;
     }
 
     /// Empties both generations, gives their pages back and forgets the layout, so the slot can

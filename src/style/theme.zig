@@ -308,6 +308,38 @@ pub const Paint = enum(u8) {
     control_fill,
     control_accent,
     control_check,
+    // The prettylights syntax palette (M6), in `Syntax` declaration order: text colours and the
+    // backgrounds of the markup classes. `layout/syntax.zig` maps a span's class to these.
+    brackethighlighter_angle,
+    brackethighlighter_unmatched,
+    carriage_return_bg,
+    carriage_return_text,
+    comment,
+    constant,
+    constant_other_reference_link,
+    entity,
+    entity_tag,
+    invalid_illegal_bg,
+    invalid_illegal_text,
+    keyword,
+    markup_bold,
+    markup_changed_bg,
+    markup_changed_text,
+    markup_deleted_bg,
+    markup_deleted_text,
+    markup_heading,
+    markup_ignored_bg,
+    markup_ignored_text,
+    markup_inserted_bg,
+    markup_inserted_text,
+    markup_italic,
+    markup_list,
+    meta_diff_range,
+    storage_modifier_import,
+    string,
+    string_regexp,
+    sublimelinter_gutter_mark,
+    variable,
 };
 
 pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
@@ -318,22 +350,31 @@ pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
     const native = controls(scheme);
     var colors: [paint_count]Rgba8 = undefined;
     inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
-        colors[index] = if (@hasField(Controls, name)) @field(native, name) else @field(t, name);
+        colors[index] = if (@hasField(Controls, name))
+            @field(native, name)
+        else if (@hasField(Syntax, name))
+            @field(t.syntax, name)
+        else
+            @field(t, name);
     }
     return colors;
 }
 
 test "Paint names every colour token once" {
-    // Every Tokens field but the syntax palette (M6) is a paint, in declaration order, then
-    // every Controls field.
-    const fields = @typeInfo(Tokens).@"struct".field_names[0 .. @typeInfo(Tokens).@"struct".field_names.len - 1] ++
-        @typeInfo(Controls).@"struct".field_names;
+    // Every Tokens field but the syntax palette, then every Controls field, then the 30 syntax
+    // colours, in declaration order.
+    const token_fields = @typeInfo(Tokens).@"struct".field_names;
+    const fields = token_fields[0 .. token_fields.len - 1] ++
+        @typeInfo(Controls).@"struct".field_names ++
+        @typeInfo(Syntax).@"struct".field_names;
     try std.testing.expectEqual(fields.len, paint_count);
     inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
         try std.testing.expectEqualStrings(fields[index], name);
     }
-    try std.testing.expectEqual(dark_controls.control_accent, palette(.dark)[@intFromEnum(Paint.control_accent)]);
-    try std.testing.expectEqual(dark.fg_muted, palette(.dark)[@intFromEnum(Paint.fg_muted)]);
+    try std.testing.expectEqual(dark_controls.control_accent, palette(.dark)[@backingInt(Paint.control_accent)]);
+    try std.testing.expectEqual(dark.fg_muted, palette(.dark)[@backingInt(Paint.fg_muted)]);
+    try std.testing.expectEqual(dark.syntax.keyword, palette(.dark)[@backingInt(Paint.keyword)]);
+    try std.testing.expectEqual(light.syntax.markup_inserted_bg, palette(.light)[@backingInt(Paint.markup_inserted_bg)]);
 }
 
 /// Resolves the mode to a scheme. `system_scheme` is null when the desktop doesn't report one;

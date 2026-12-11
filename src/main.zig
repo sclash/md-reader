@@ -34,6 +34,13 @@ pub fn main(init: std.process.Init) !void {
     options.cache_dir = cacheDir(arena, init.environ_map);
     // The SVG face: read here, before SDL or any worker thread exists (ADR-013, ADR-018).
     options.svg_font = init.environ_map.get("MDR_SVG_FONT");
+    // Grammar discovery (DESIGN §11): the same "read the environment once" rule. nvim-treesitter's
+    // roots need `:set nvimgrammars`, which does not exist yet.
+    options.grammars = .{
+        .path = init.environ_map.get("MDR_GRAMMAR_PATH"),
+        .data = dataGrammars(arena, init.environ_map),
+        .injected = init.environ_map.get("MDR_GRAMMAR_DIR"),
+    };
     // The bench and headless renders are measurements: they never talk to a running instance.
     const single_instance = options.render_png == null and !options.first_frame_and_exit;
     var absolute: [std.fs.max_path_bytes]u8 = undefined;
@@ -70,6 +77,18 @@ fn cacheDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?
     const home = environ.get("HOME") orelse return null;
     if (!std.fs.path.isAbsolute(home)) return null;
     return std.fmt.allocPrint(arena, "{s}/.cache/mdr/img", .{home}) catch null;
+}
+
+/// `$XDG_DATA_HOME/mdr/grammars`, else `$HOME/.local/share/mdr/grammars`; null when neither is an
+/// absolute path. Allocated once in the process arena (DESIGN §11's second search root).
+fn dataGrammars(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?[]const u8 {
+    if (environ.get("XDG_DATA_HOME")) |base| {
+        if (!std.fs.path.isAbsolute(base)) return null;
+        return std.fmt.allocPrint(arena, "{s}/mdr/grammars", .{base}) catch null;
+    }
+    const home = environ.get("HOME") orelse return null;
+    if (!std.fs.path.isAbsolute(home)) return null;
+    return std.fmt.allocPrint(arena, "{s}/.local/share/mdr/grammars", .{home}) catch null;
 }
 
 /// The document's absolute path with symlinks resolved, so that an instance compares the path
