@@ -59,8 +59,12 @@ pre-scan, `MDR_SVG_FONT` registration, the 9-badge corpus and `m5-svg` goldens).
 (2026-12-10, ADR-072): the pinned 33-README corpus (`tests/corpus/`) renders offline and online
 through the production path with 0 failures, 1 650 corpus mutations are clean, 90/90 goldens and
 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms,
-edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). M6 is next:
-the tree-sitter runtime with a bounded allocator, then grammars and the highlight pass.
+edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). M6 is in
+progress: task 1 is done (ADR-073: tree-sitter 0.26.8 vendored in `vendor/tree-sitter/` as one
+translation unit, the thread-local `BoundedArena` behind `ts_set_allocator` with the cmark
+`JmpScope` fault model, grammar discovery over `MDR_GRAMMAR_PATH`/XDG/injected roots in the nix
+`<lang>/parser` and flat `.so` layouts, fence aliases, the ABI 13–15 check, and a cached 64-entry
+table; ReleaseSmall 2 601 184 B, 86 % of 3 MB). Next: the `highlights.scm` → prettylights pass.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -88,6 +92,8 @@ src/main.zig       CLI, single-instance hand-off, starts App
 src/limits.zig     every capacity limit, as comptime constants
 src/core/          bounded arenas, rings, pools, LRU, hashing, asserts, tracing
 src/c/             one tiny .h per C library, fed to translate-c (nothing else lives here)
+vendor/            in-tree C sources whose release tarball ships an incompatible build.zig
+                   (tree-sitter 0.26.8, ADR-073)
 src/platform/      SDL3 window/input/clipboard/theme, SDL_GPU device/swapchain/offscreen (the only SDL importer),
                    Vulkan driver selection, inotify, IPC socket, fontconfig, xdg-open
 src/md/            cmark-gfm bridge, math/alert/emoji/slug passes, HTML-subset tokenizer, IR

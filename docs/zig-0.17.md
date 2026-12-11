@@ -168,7 +168,15 @@ notes · **[unverified]** inferred, so check it before relying on it.
   `inotify_rm_watch(fd, wd)`.
 - **[compiled]** `std.Io.Dir.cwd().realPathFile(io, sub_path, out: []u8) !usize` (Io/Dir.zig:930): resolves symlinks,
   returns the length written. `std.process.currentPath(io, buffer) !usize` is the cwd.
-- **[src]** `std.Thread.spawn(config: SpawnConfig, comptime function, args) SpawnError!Thread`
+- **[compiled]** `std.DynLib` (std/dynamic_library.zig): `open(path: []const u8) Error!DynLib` (on Linux with
+  libc it is `dlopen`; a missing or unloadable file is `error.FileNotFound`), `lookup(comptime T, name:
+  [:0]const u8) ?T`, `close()`. A grammar exports `const TSLanguage *tree_sitter_x(void)`, so `T` is
+  `*const fn () callconv(.c) *const c.TSLanguage` (M6 task 1, highlight/grammar.zig).
+- **[compiled]** `std.Io.Dir.copyFile(source_dir, source_path, dest_dir, dest_path, io, .{})` (method form:
+  `source_dir.copyFile(source_path, dest_dir, dest_path, io, options)`, Io/Dir.zig:1816) and
+  `dir.createDirPath(io, sub_path)`. `std.testing.tmpDir(.{})` gives `.dir` and `.sub_path`; the latter is
+  relative to the cwd (`.zig-cache/tmp/<name>`), so build a relative path with `bufPrint`.
+- **[compiled]** `std.Thread.spawn(config: SpawnConfig, comptime function, args) SpawnError!Thread`
   (`.{}` for defaults), `thread.join()`. `std.atomic.spinLoopHint()`.
 - **[src]** `std.atomic.Value(T)`: `.init(v)`, `load(order)`, `store(v, order)`, `swap`,
   `fetchAdd`/`fetchSub`/`fetchMin`, `cmpxchgWeak(expected, new, success_order, fail_order) ?T`
@@ -409,12 +417,18 @@ const sdl: Translator = .init(translate_c, .{
   on unknown flags only under `.force`/debug. It parses `-I -L -l -D` and `-Wl,-rpath,DIR`
   (→ RUNPATH), so the binary runs from the dev shell with no LD_LIBRARY_PATH for linked libs.
   Use the **pkg-config name** (`sdl3`, `freetype2`), not the library name.
+- **[compiled]** A `#define NAME 13` integer macro becomes a comptime constant (`c.TREE_SITTER_LANGUAGE_VERSION`),
+  usable with `@intCast`. C function-pointer parameters accept plain Zig `callconv(.c)` functions (tree-sitter's
+  `ts_set_allocator(malloc, calloc, realloc, free)`). A vendored static library is linked with
+  `.linkLibrary(compile)` after `addIncludePath` on the tarball/in-tree tree (M6 task 1).
 - **[compiled]** translate-c turns C enum *constants* into `c_int`, but enum-typed *parameters* into `c_uint`
   (the enum type). A runtime-selected value fails ("expected type 'c_uint', found 'c_int'"), so type it:
   `const mode: c.SDL_GPUPresentMode = if (x) c.SDL_GPU_PRESENTMODE_MAILBOX else c.SDL_GPU_PRESENTMODE_VSYNC;`.
   `switch (raw.type) { c.SDL_EVENT_QUIT => … }` on a `u32` works, because comptime constants coerce.
   C structs: `var info = std.mem.zeroes(c.SDL_GPUTextureCreateInfo);` then set fields. C `bool` returns are
   Zig `bool`, and pointer returns are optional (`orelse`). A `T *const *` parameter takes `&[_]?*T{p}`.
+- **[compiled]** `std.c.getenv("NAME")` returns `?[*:0]u8`; `std.mem.span` turns it into a slice (M6 task 1's
+  dev-shell grammar tests). It is the libc environment, so a test can read the flake's `MDR_GRAMMAR_DIR`.
 - **[src]** `std.c` declares `getenv` but **not** `setenv`/`unsetenv`. Declare them:
   `extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;`
   (in the module that links libc).

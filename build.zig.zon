@@ -37,6 +37,7 @@
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor",
         "tools",
     },
 }

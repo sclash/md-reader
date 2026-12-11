@@ -299,8 +299,27 @@ pub const draw_segments_max: u32 = 1024;
 pub const render_png_width_px_max: u32 = 8192;
 pub const render_png_height_px_max: u32 = 16_384;
 
-// Syntax highlighting.
+// Syntax highlighting (DESIGN §3, §11).
+/// Resident grammars: one table slot per language, loaded on the first code block of it
+/// (the documented lazy-init exception, ADR-010). A full table refuses new languages with a log
+/// line; already-loaded ones keep working.
 pub const grammars_max: u32 = 64;
+/// Bytes of an alias-resolved language key kept in the table ("typescript" is 10, "c_sharp" 7).
+/// Longer keys are truncated and refused: no grammar name in the alias table comes close.
+pub const grammar_name_bytes_max: u32 = 32;
+/// Grammar search roots kept from `MDR_GRAMMAR_PATH` plus `$XDG_DATA_HOME/mdr/grammars`, the
+/// injected dev-shell directory and nvim-treesitter's parser/queries dirs.
+pub const grammar_roots_max: u32 = 16;
+/// One grammar path: a root, `/libtree-sitter-`, the language and `.so`, within a path.
+pub const grammar_path_bytes_max: u32 = std.fs.max_path_bytes;
+/// Address space reserved for one worker's tree-sitter arena (DESIGN §3). A parse of a 200 KB
+/// code block allocates a tree of roughly 10–20× its source; 1 GiB covers that comfortably, while
+/// a pathological 32 MiB block hits the explicit `error.ArenaCapacity` instead of growing. No page
+/// is committed until touched.
+pub const grammar_arena_bytes: u64 = 1 * 1024 * MiB;
+/// Tree-sitter arena bytes a worker keeps touched between parses, like `parse_arena_retain_bytes`:
+/// one pathological block's pages go back to the OS instead of being pinned.
+pub const grammar_arena_retain_bytes: u64 = 64 * MiB;
 
 // Diagnostics.
 /// Spans kept per trace ring (one ring per thread). Oldest spans are overwritten.
@@ -326,6 +345,12 @@ comptime {
     std.debug.assert(image_watches_per_doc_max >= 1);
     std.debug.assert(watches_max >= docs_max + image_watches_per_doc_max);
     std.debug.assert(parse_arena_retain_bytes <= parse_arena_bytes);
+    // Highlighting: the arena keeps its warm pages, the name buffer holds every alias target,
+    // and a grammar path has room for the longest layout (`root/libtree-sitter-<lang>.so`).
+    std.debug.assert(grammar_arena_retain_bytes <= grammar_arena_bytes);
+    std.debug.assert(grammar_name_bytes_max >= 16);
+    std.debug.assert(grammar_roots_max >= 4);
+    std.debug.assert(grammar_path_bytes_max >= 256);
     // The download buffer size is a u32.
     std.debug.assert(@as(u64, render_png_width_px_max) * render_png_height_px_max * 4 <= std.math.maxInt(u32));
     std.debug.assert(image_encoded_bytes_max <= image_cache_bytes);

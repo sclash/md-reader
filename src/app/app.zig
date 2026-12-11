@@ -66,6 +66,7 @@ pub const ipc = @import("ipc.zig");
 pub const incoming = @import("incoming.zig");
 pub const ipc_frame = @import("ipc_frame.zig");
 const md = @import("md");
+const highlight = @import("highlight");
 
 const sdl = platform.sdl;
 const Gpu = platform.gpu.Gpu;
@@ -571,6 +572,9 @@ const Session = struct {
         }
         // Idempotent but not thread-safe (cmark's registry): here, before any worker exists.
         md.cmark.registerExtensions();
+        // tree-sitter's allocator callbacks are process-global too: install them before the
+        // workers that will enter their bounded arenas (M6, ADR-073).
+        highlight.install();
         // Startup's own parse arena: the workers bring theirs.
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();

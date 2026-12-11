@@ -19,6 +19,10 @@ const Modules = struct {
     c_cmark: *std.Build.Module,
     c_stb: *std.Build.Module,
     c_lunasvg: *std.Build.Module,
+    c_ts: *std.Build.Module,
+    /// Data plane: tree-sitter runtime, bounded allocator, grammar discovery (DESIGN §11), the
+    /// only importer of `c_ts`.
+    highlight: *std.Build.Module,
     /// Data plane: image decode and its bounded caches (DESIGN §14), the only importer of `c_stb`
     /// and `c_lunasvg`.
     image: *std.Build.Module,
@@ -72,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .{ "limits", mods.limits },
         .{ "core", mods.core },
         .{ "md", mods.md },
+        .{ "highlight", mods.highlight },
         .{ "image", mods.image },
         .{ "platform", mods.platform },
         .{ "fonts", mods.fonts },
@@ -282,6 +287,20 @@ fn createModules(
     const c_stb = translateStb(b, target, optimize, stb);
     const lunasvg = vendoredLunasvg(b, target, optimize, strip);
     const c_lunasvg = translateLunasvg(b, target, optimize, lunasvg);
+    const tree_sitter = vendoredTreeSitter(b, target, optimize, strip);
+    const c_ts = translateTreeSitter(b, target, optimize, tree_sitter);
+    const highlight = b.createModule(.{
+        .root_source_file = b.path("src/highlight/highlight.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true, // std.DynLib: dlopen/dlsym for the grammar shared objects.
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "core", .module = core },
+            .{ .name = "c_ts", .module = c_ts },
+        },
+    });
     const md = b.createModule(.{
         .root_source_file = b.path("src/md/md.zig"),
         .target = target,
@@ -443,6 +462,7 @@ fn createModules(
             .{ .name = "render", .module = render },
             .{ .name = "fonts", .module = fonts },
             .{ .name = "md", .module = md },
+            .{ .name = "highlight", .module = highlight },
             .{ .name = "text", .module = text },
             .{ .name = "layout", .module = layout },
             .{ .name = "vim", .module = vim },
@@ -468,6 +488,8 @@ fn createModules(
         .c_cmark = c_cmark,
         .c_stb = c_stb,
         .c_lunasvg = c_lunasvg,
+        .c_ts = c_ts,
+        .highlight = highlight,
         .image = image,
         .md = md,
         .platform = platform,
@@ -808,6 +830,72 @@ fn translateLunasvg(
     });
     translator.addIncludePath(b.path("src/c"));
     translator.linkLibrary(lunasvg.lib);
+    return translator.mod;
+}
+
+/// Vendored tree-sitter 0.26.8 (DESIGN §11, ADR-073): the runtime as one translation unit,
+/// `src/lib.c`. `TREE_SITTER_LANGUAGE_VERSION` is 15 and the minimum accepted grammar ABI is 13,
+/// which covers the dev shell's grammars (checked by `src/highlight/grammar.zig`). The runtime is
+/// static: a grammar `.so` is loaded with `dlopen` and resolves against these symbols.
+///
+/// The sources live in `vendor/tree-sitter/` rather than a `build.zig.zon` tarball: the release
+/// tarball ships a `build.zig` for a different Zig API, and Zig's package manager would run it.
+/// `vendor/tree-sitter/README.md` records the version and the update procedure.
+const VendoredTreeSitter = struct {
+    lib: *std.Build.Step.Compile,
+};
+
+fn vendoredTreeSitter(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    strip: ?bool,
+) VendoredTreeSitter {
+    const mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true, // calloc/realloc/free defaults, dl* is only used by us.
+    });
+    mod.addIncludePath(b.path("vendor/tree-sitter/include"));
+    mod.addIncludePath(b.path("vendor/tree-sitter/src"));
+    mod.addIncludePath(b.path("vendor/tree-sitter/src/wasm"));
+    mod.addCSourceFiles(.{
+        .root = b.path("vendor/tree-sitter"),
+        .files = &.{"src/lib.c"},
+        // Mirrors the upstream Makefile's flags (minus the warning set: vendored C is not ours
+        // to clean). `-fPIC` is what grammar shared objects and PIE executables expect.
+        .flags = &.{
+            "-std=c11",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-D_POSIX_C_SOURCE=200112L",
+            "-D_DEFAULT_SOURCE",
+            "-D_BSD_SOURCE",
+            "-D_DARWIN_C_SOURCE",
+        },
+    });
+    return .{
+        .lib = b.addLibrary(.{ .name = "tree-sitter", .root_module = mod, .linkage = .static }),
+    };
+}
+
+/// Like `translateC`, but for the vendored runtime: one include path into the tarball and our
+/// static library instead of a system one. No grammar header is included here: grammars are
+/// loaded at runtime, never linked.
+fn translateTreeSitter(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    tree_sitter: VendoredTreeSitter,
+) *std.Build.Module {
+    const translator: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/c/tree_sitter.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translator.addIncludePath(b.path("vendor/tree-sitter/include"));
+    translator.linkLibrary(tree_sitter.lib);
     return translator.mod;
 }
 
