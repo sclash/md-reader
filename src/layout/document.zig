@@ -1105,7 +1105,10 @@ const Context = struct {
         const u = ctx.units;
         const attr = doc.tables.get(doc.blocks.items(.attr)[index]);
         const columns: u32 = attr.columns;
-        assert(columns > 0 and columns <= document.column_widths.len);
+        // A raw HTML `<table>` with no rows has no columns (the fuzz corpus found one); it is an
+        // empty box, and its margin is all the layout gives it.
+        if (columns == 0) return 0;
+        assert(columns <= document.column_widths.len);
         const aligns = doc.table_aligns.items[attr.aligns_start..][0..attr.aligns_len];
         const half_64 = @divTrunc(u.border(metrics.table.border_px), 2);
         const padding_x_64 = u.length(metrics.table.cell_padding_x_px);

@@ -34,6 +34,9 @@ pub const Status = enum {
 pub const Size = struct {
     width_css_px: f32 = 0,
     height_css_px: f32 = 0,
+    /// `width="50%"`: resolved against the containing block's content width when layout knows it
+    /// (0: no percentage; a pixel or intrinsic width wins, as CSS does).
+    width_percent: u8 = 0,
 };
 
 pub const Entry = struct {
@@ -78,10 +81,26 @@ pub fn resolve(entry: Entry, content_width_64: i32, scale: f32) ?Box {
     assert(scale > 0);
     const intrinsic = entry.intrinsic;
     const attribute = entry.attribute;
+    // `width="50%"` is a share of the containing block's content width (CSS's `width: 50%` for
+    // an inline replaced element). Without a known content width (measuring a table), it falls
+    // back to the intrinsic size rather than to zero.
+    const content_css_px = if (content_width_64 > 0) @as(f32, @floatFromInt(content_width_64)) / (scale * 64) else 0;
+    const attribute_width_css_px = if (attribute.width_percent > 0 and content_css_px > 0)
+        content_css_px * @as(f32, @floatFromInt(attribute.width_percent)) / 100
+    else
+        attribute.width_css_px;
     // An attribute present at all makes the other dimension auto (0) for the intrinsic ratio:
     // `<img width=50>` does not take the image's full intrinsic height.
-    const has_attribute = attribute.width_css_px > 0 or attribute.height_css_px > 0;
-    var width_css_px = if (has_attribute) attribute.width_css_px else intrinsic.width_css_px;
+    const percent_unresolved = attribute.width_percent > 0 and content_css_px <= 0;
+    const has_attribute = attribute_width_css_px > 0 or attribute.height_css_px > 0 or attribute.width_percent > 0;
+    var width_css_px = if (attribute_width_css_px > 0)
+        attribute_width_css_px
+    else if (percent_unresolved and attribute.height_css_px <= 0)
+        intrinsic.width_css_px
+    else if (!has_attribute)
+        intrinsic.width_css_px
+    else
+        0;
     var height_css_px = if (has_attribute) attribute.height_css_px else intrinsic.height_css_px;
     const ratio: f32 = if (intrinsic.width_css_px > 0 and intrinsic.height_css_px > 0)
         intrinsic.height_css_px / intrinsic.width_css_px
@@ -193,6 +212,15 @@ test "resolve: intrinsic size, attributes, ratio and max-width" {
     const overridden = resolve(both, 0, 1).?;
     try testing.expectEqual(@as(i32, 20 * 64), overridden.width_64);
     try testing.expectEqual(@as(i32, 40 * 64), overridden.height_64);
+    // `width="50%"` of an 800 px content box keeps the intrinsic ratio (rust's README logo).
+    const percent: Entry = .{ .status = .ready, .intrinsic = .{ .width_css_px = 200, .height_css_px = 100 }, .attribute = .{ .width_percent = 50 } };
+    const half = resolve(percent, 800 * 64, 1).?;
+    try testing.expectEqual(@as(i32, 400 * 64), half.width_64);
+    try testing.expectEqual(@as(i32, 200 * 64), half.height_64);
+    // Without a known content width (a table's intrinsic measurement) it falls back to intrinsic.
+    const measured = resolve(percent, 0, 1).?;
+    try testing.expectEqual(@as(i32, 200 * 64), measured.width_64);
+    try testing.expectEqual(@as(i32, 100 * 64), measured.height_64);
 }
 
 test "resolve: no known size is null; status doesn't change the box" {

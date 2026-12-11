@@ -205,6 +205,25 @@ test "bridge: an image in a link keeps both (a README badge); a nested image add
     try testing.expectEqual(none, d.runs.items(.link)[nested.run]);
 }
 
+test "bridge: image dimensions take pixels with a unit and percentages" {
+    // The README corpus: rust's logo is `width="50%"`, nixpkgs' is `width="500px"`.
+    var td: TestDoc = undefined;
+    try td.init(
+        \\<img src="px.png" width="500px" height="28">
+        \\<img src="percent.png" width="50%">
+    );
+    defer td.deinit();
+    const d = &td.doc;
+    try testing.expectEqual(@as(usize, 2), d.images.len);
+    const px = d.images.get(0);
+    try testing.expectEqual(@as(u16, 500), px.width_px);
+    try testing.expectEqual(@as(u16, 28), px.height_px);
+    try testing.expectEqual(@as(u8, 0), px.width_percent);
+    const percent = d.images.get(1);
+    try testing.expectEqual(@as(u16, 0), percent.width_px);
+    try testing.expectEqual(@as(u8, 50), percent.width_percent);
+}
+
 test "bridge: HTML subset builds details, picture sources, align and table header cells" {
     var td: TestDoc = undefined;
     try td.init(
@@ -255,6 +274,44 @@ test "bridge: HTML subset builds details, picture sources, align and table heade
             d.blocks.items(.attr)[d.blocks.items(.parent)[index]] == 1) header = true;
     }
     try testing.expect(right and header);
+}
+
+test "bridge: HTML block run spans never overlap a later block's (no image drawn twice)" {
+    // Found by the README corpus (hoppscotch): `<p>` content, a `<br/>` and a second `<p>` in one
+    // HTML block left the first `<p>`'s run span covering runs emitted for the later blocks, so
+    // layout drew the banner twice (and with two image entries in the first shape tried). The
+    // root's span is computed only when it never got one; a closed leaf keeps what it had.
+    var td: TestDoc = undefined;
+    try td.init(
+        \\<div align="center">
+        \\  <a href="https://example.com"><img src="avatar.png" alt="avatar"></a>
+        \\  <h3>Title</h3>
+        \\  <p>
+        \\
+        \\[![badge](b.svg)](https://ci.example)
+        \\
+        \\  </p>
+        \\  <p><sub>Built with ...</sub></p>
+        \\  <br />
+        \\  <p><a href="https://example.com"><picture>
+        \\    <source media="(prefers-color-scheme: dark)" srcset="dark.png">
+        \\    <img alt="banner" src="dark.png"></picture></a></p>
+        \\</div>
+    );
+    defer td.deinit();
+    const d = &td.doc;
+    try testing.expectEqual(@as(usize, 3), d.images.len);
+    // One image run, in exactly one block's run span. An overlapping span would draw it twice.
+    var owners: [3]u32 = @splat(0);
+    for (0..d.blocks.len) |i| {
+        const block = d.blocks.get(@intCast(i));
+        if (block.run_start == none or block.run_len == 0) continue;
+        for (block.run_start..block.run_start + block.run_len) |run| {
+            if (d.runs.items(.kind)[run] != .image) continue;
+            owners[d.imageIndex(@intCast(run))] += 1;
+        }
+    }
+    for (owners) |count| try testing.expectEqual(@as(u32, 1), count);
 }
 
 test "bridge: soft and hard breaks" {

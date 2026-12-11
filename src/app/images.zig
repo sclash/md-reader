@@ -89,6 +89,7 @@ pub const Store = struct {
             entry.attribute = .{
                 .width_css_px = @floatFromInt(image_ir.width_px),
                 .height_css_px = @floatFromInt(image_ir.height_px),
+                .width_percent = image_ir.width_percent,
             };
             // `#gh-dark-mode-only` / `#gh-light-mode-only` is resolved here, per scheme: the
             // layout skips a hidden entry, so it takes no box and is never decoded.
@@ -368,7 +369,8 @@ pub const Store = struct {
     fn sameEntry(a: layout.images.Entry, b: layout.images.Entry) bool {
         return a.status == b.status and a.drawable == b.drawable and
             a.intrinsic.width_css_px == b.intrinsic.width_css_px and a.intrinsic.height_css_px == b.intrinsic.height_css_px and
-            a.attribute.width_css_px == b.attribute.width_css_px and a.attribute.height_css_px == b.attribute.height_css_px;
+            a.attribute.width_css_px == b.attribute.width_css_px and a.attribute.height_css_px == b.attribute.height_css_px and
+            a.attribute.width_percent == b.attribute.width_percent;
     }
 
     fn bump(target: *Generation) void {

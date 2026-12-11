@@ -140,6 +140,28 @@ pub fn build(b: *std.Build) void {
     const fast = createModules(b, target, .ReleaseFast, null, shaders, gemoji);
     const exe_fast = b.addExecutable(.{ .name = "mdr", .root_module = fast.main });
     const bench_window = b.option(bool, "bench-window", "bench: also time cold start with real windows (they flash)") orelse false;
+    const bench_live_only = b.option(bool, "bench-live-only", "bench: only the live open/edit rows (debugging)") orelse false;
+    // zig build corpus [-- --network --png --fuzz N]: every tests/corpus README through the
+    // production draw path, band by band (M5's exit; DESIGN §16, ADR-072). Dev-only.
+    const corpus_tool = addTool(b, "corpus", "tools/corpus.zig", .ReleaseFast, &.{
+        .{ .name = "core", .module = fast.core },
+        .{ .name = "limits", .module = fast.limits },
+        .{ .name = "md", .module = fast.md },
+        .{ .name = "text", .module = fast.text },
+        .{ .name = "fonts", .module = fast.fonts },
+        .{ .name = "layout", .module = fast.layout },
+        .{ .name = "render", .module = fast.render },
+        .{ .name = "platform", .module = fast.platform },
+        .{ .name = "app", .module = fast.app },
+        .{ .name = "image", .module = fast.image },
+    });
+    const corpus_run = b.addRunArtifact(corpus_tool);
+    corpus_run.addArg("tests/corpus");
+    corpus_run.addPassthruArgs();
+    corpus_run.setCwd(b.path("."));
+    corpus_run.has_side_effects = true;
+    b.step("corpus", "Render every tests/corpus README band by band and check nothing is left out").dependOn(&corpus_run.step);
+
     const bench_tool = addTool(b, "bench", "tools/bench.zig", .ReleaseFast, &.{
         .{ .name = "core", .module = fast.core },
         .{ .name = "limits", .module = fast.limits },
@@ -158,6 +180,7 @@ pub fn build(b: *std.Build) void {
     const bench_doc = b.option([]const u8, "bench-doc", "bench: the document to time (default: the 50 KB README)") orelse "tests/bench/nixpkgs-readme.md";
     bench_run.addArg(bench_doc);
     if (bench_window) bench_run.addArg("--window");
+    if (bench_live_only) bench_run.addArg("--live-only");
     bench_run.setCwd(b.path("."));
     bench_run.has_side_effects = true;
     const bench_test = b.addTest(.{ .name = "bench", .root_module = bench_tool.root_module, .filters = test_filters });

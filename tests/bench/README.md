@@ -35,3 +35,20 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+## images-readme.md
+
+50 412 bytes: the M5 exit's bench with images present. It has an 800×600 four-quadrant PNG
+(`width="50%"`), a 64×64 icon and an SVG badge, all base64 `data:` URLs, plus 75 repeated
+sections with paragraphs, a table, a code block, an alert and a task list. The data URLs keep it
+self-contained because `bench_live` writes its document into `.zig-cache/tmp/<random>/`, where
+relative image paths would not resolve.
+
+```sh
+zig build bench -Dbench-doc=tests/bench/images-readme.md
+```
+
+runs every row on it (cold start, frame CPU and the live open/edit rows); since M5's exit
+`-Dbench-doc` feeds the live rows too. The size matches the budget's ~50 KB README so the numbers
+stay comparable. The images are generated flat-colour PNG/SVG payloads, not third-party assets
+(ADR-072).

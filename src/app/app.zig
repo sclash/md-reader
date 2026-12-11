@@ -57,6 +57,9 @@ const routing = @import("routing.zig");
 pub const edit_trace = @import("edit_trace.zig");
 const watcher_mod = @import("watcher.zig");
 const images_mod = @import("images.zig");
+/// Public for `zig build corpus`: its checker plans, decodes and uploads a document's images
+/// without a Session (the same store the app uses).
+pub const images = images_mod;
 const image_jobs_mod = @import("image_jobs.zig");
 /// Public for main.zig: the single-instance claim and the CLI hand-off run before `run`.
 pub const ipc = @import("ipc.zig");

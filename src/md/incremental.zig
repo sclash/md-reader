@@ -454,8 +454,9 @@ fn splice(old: *const ir.Doc, part: *const ir.Doc, window: *const Window, prelud
     const gpa = ir_arena.allocator();
     var doc: ir.Doc = .{ .source = window.source, .ir_arena = ir_arena, .strings = strings };
     errdefer doc.deinit();
-    // The window itself holds no tag (that is a full parse), but the copied blocks may.
-    doc.has_html = old.has_html;
+    // The window itself holds no tag (that is a full parse), but the copied blocks may; keep the
+    // flag conservative (a false positive costs one full parse, a false negative loses a table).
+    doc.has_html = old.has_html or part.has_html;
     assert(part.footnote_defs.len == 0); // `[^` sends the window to a full parse
     assert(part.blocks.len >= 1 and part.blocks.items(.kind)[0] == .document);
     const tops = old.tops.items;
@@ -490,10 +491,11 @@ fn splice(old: *const ir.Doc, part: *const ir.Doc, window: *const Window, prelud
     if (doc.links.len > limits.ir_links_max) return error.DocumentTooComplex;
     try spliceTable(ir.Image, gpa, &doc.images, &old.images, from.images, to.images, &part.images, 0);
     const mid_images = from.images + @as(u32, @intCast(part.images.len));
-    for (doc.images.items(.run)[from.images..], doc.images.items(.src)[from.images..], from.images..) |*run, *src, i| {
+    for (doc.images.items(.run)[from.images..], doc.images.items(.src)[from.images..], doc.images.items(.sources_start)[from.images..], from.images..) |*run, *src, *sources_start, i| {
         const shift = if (i < mid_images) into else by;
         run.* +%= shift.runs;
         src.* +%= shift.links;
+        if (doc.images.items(.sources_len)[i] > 0) sources_start.* +%= shift.image_sources;
     }
     try spliceTable(ir.Heading, gpa, &doc.headings, &old.headings, from.headings, to.headings, &part.headings, 0);
     if (doc.headings.len > limits.ir_headings_max) return error.DocumentTooComplex;
@@ -504,6 +506,14 @@ fn splice(old: *const ir.Doc, part: *const ir.Doc, window: *const Window, prelud
     try spliceTable(ir.ListAttr, gpa, &doc.lists, &old.lists, from.lists, to.lists, &part.lists, 0);
     try spliceTable(ir.CodeAttr, gpa, &doc.codes, &old.codes, from.codes, to.codes, &part.codes, 0);
     try spliceTable(ir.TableAttr, gpa, &doc.tables, &old.tables, from.tables, to.tables, &part.tables, 0);
+    // Raw HTML's side tables: a copied `p`/`div`/`td` block's `attr` indexes `html_attrs`, and a
+    // copied `<picture>` image's `sources_start` indexes `image_sources` (ADR-069).
+    try spliceTable(ir.HtmlAttr, gpa, &doc.html_attrs, &old.html_attrs, from.html_attrs, to.html_attrs, &part.html_attrs, 0);
+    try spliceTable(ir.ImageSource, gpa, &doc.image_sources, &old.image_sources, from.image_sources, to.image_sources, &part.image_sources, 0);
+    const mid_sources = from.image_sources + @as(u32, @intCast(part.image_sources.len));
+    for (doc.image_sources.items(.src)[from.image_sources..], from.image_sources..) |*src, i| {
+        src.* +%= if (i < mid_sources) into.links else by.links;
+    }
     const mid_tables = from.tables + @as(u32, @intCast(part.tables.len));
     for (doc.tables.items(.aligns_start)[from.tables..], from.tables..) |*start, i| {
         start.* +%= if (i < mid_tables) into.table_aligns else by.table_aligns;
@@ -575,7 +585,8 @@ fn moveBlocks(doc: *ir.Doc, lo: u32, hi: u32, shift: ir.TopMark, s: Shift, windo
             .code => shift.codes,
             .table => shift.tables,
             .footnote_def => shift.footnote_defs,
-            else => 0, // `alert` holds its kind, not an index
+            .html_div, .cell => shift.html_attrs,
+            else => 0, // `alert` holds its kind, `.row` a header flag, `.details` an open flag
         };
         // The window's top-level blocks are keyed by `bridge.finishSpliced`; the suffix's keep theirs.
         if (window) b.items(.key)[i] = 0;

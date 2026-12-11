@@ -666,6 +666,7 @@ const Builder = struct {
             .sources_len = if (self.picture_open) self.picture_count else 0,
             .width_px = if (tag.attr("width")) |w| html.dimension(w) else 0,
             .height_px = if (tag.attr("height")) |h| html.dimension(h) else 0,
+            .width_percent = if (tag.attr("width")) |w| html.dimensionPercent(w) else 0,
         });
         self.picture_count = 0;
         self.picture_open = false;
@@ -913,8 +914,12 @@ const Builder = struct {
             }
         }
         // The html block itself may be an inline-only paragraph: its run length covers its runs.
+        // Once a block child took them over, the root owns none: recomputing from the current
+        // runs length would swallow every run the children appended since `run_start`
+        // (regression: a `<div><a><img></a><p><a><picture><img>` duplicated both images, and
+        // layout drew only the children's copy; hoppscotch's README).
         const block = self.doc.blocks.get(index);
-        if (block.kind == .html_div or block.kind == .paragraph) {
+        if ((block.kind == .html_div or block.kind == .paragraph) and block.first_child == none and block.run_len == 0) {
             const start = block.run_start;
             if (start != none) {
                 self.setField(index, .run_len, @as(u32, @intCast(self.doc.runs.len)) - start);

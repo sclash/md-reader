@@ -498,9 +498,25 @@ pub fn srcsetUrl(value: []const u8) []const u8 {
 pub fn dimension(value: []const u8) u16 {
     const trimmed = std.mem.trim(u8, value, " \t\r\n");
     if (trimmed.len == 0) return 0;
-    for (trimmed) |byte| if (byte < '0' or byte > '9') return 0;
-    const number = std.fmt.parseInt(u32, trimmed, 10) catch return 0;
+    // `<img width="500">` and `width="500px"` are pixels; `%` is `dimensionPercent`'s.
+    const digits = if (trimmed.len > 2 and std.ascii.eqlIgnoreCase(trimmed[trimmed.len - 2 ..], "px"))
+        trimmed[0 .. trimmed.len - 2]
+    else
+        trimmed;
+    if (digits.len == 0) return 0;
+    for (digits) |byte| if (byte < '0' or byte > '9') return 0;
+    const number = std.fmt.parseInt(u32, digits, 10) catch return 0;
     return @intCast(@min(number, std.math.maxInt(u16)));
+}
+
+/// `width="50%"` as a whole percent (0 when it isn't one; 100 % caps at 100).
+pub fn dimensionPercent(value: []const u8) u8 {
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[trimmed.len - 1] != '%') return 0;
+    const digits = trimmed[0 .. trimmed.len - 1];
+    for (digits) |byte| if (byte < '0' or byte > '9') return 0;
+    const number = std.fmt.parseInt(u32, digits, 10) catch return 0;
+    return @intCast(@min(number, 100));
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -607,10 +623,16 @@ test "srcset and dimensions" {
     // The comma in a data URL's metadata is not a candidate separator.
     try testing.expectEqualStrings("data:image/png;base64,AAAA", srcsetUrl("data:image/png;base64,AAAA 1x, b.png 2x"));
     try testing.expectEqual(@as(u16, 100), dimension("100"));
+    try testing.expectEqual(@as(u16, 500), dimension("500px"));
+    try testing.expectEqual(@as(u16, 500), dimension("500PX"));
     try testing.expectEqual(@as(u16, 0), dimension("50%"));
     try testing.expectEqual(@as(u16, 0), dimension("-3"));
     try testing.expectEqual(@as(u16, 0), dimension("auto"));
     try testing.expectEqual(@as(u16, 65535), dimension("999999"));
+    try testing.expectEqual(@as(u8, 50), dimensionPercent("50%"));
+    try testing.expectEqual(@as(u8, 100), dimensionPercent(" 150% "));
+    try testing.expectEqual(@as(u8, 0), dimensionPercent("500px"));
+    try testing.expectEqual(@as(u8, 0), dimensionPercent("%"));
 }
 
 test "element names: allowlist, case and unknown" {

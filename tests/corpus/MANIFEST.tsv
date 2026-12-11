@@ -1,0 +1,34 @@
+# repo	commit	slug	license	readme path
+rust-lang/rust	e25a27c333ec51e8c440bb867f8f2995dcca69c3	rust-lang-rust	Apache-2.0 OR MIT	README.md
+golang/go	42157288306830e87cfaf2caeee8fb96422097c1	golang-go	BSD-3-Clause	README.md
+python/cpython	42272183fc27d9aee93fbc4bb0aadca07c660e54	python-cpython	PSF-2.0	README.md
+nodejs/node	9d803ec1fbd2a9b31b1e5faf19f7eb3e4a468153	nodejs-node	MIT	README.md
+microsoft/TypeScript	c567069899acb5d37eaa07276a17f281f8004210	microsoft-typescript	Apache-2.0	README.md
+facebook/react	b5cdbc463b4b45680bad4fec214bf58ccad2323d	facebook-react	MIT	README.md
+vuejs/core	c38f697f17840716c2ce6cdaba26ed7853b1c1e3	vuejs-core	MIT	README.md
+sveltejs/svelte	96f318c31ff3dbc8f75c3c55e38f12de07937e94	sveltejs-svelte	MIT	README.md
+denoland/deno	cb3de597439915974e871b95285fd6cda32e8b79	denoland-deno	MIT	README.md
+oven-sh/bun	fdefac45188dcaa74f733f3a967f08578d000f5d	oven-sh-bun	MIT	README.md
+tauri-apps/tauri	d44c1e4440a2ba216beeeae1e67b9ace241ba6f6	tauri-apps-tauri	Apache-2.0 OR MIT	README.md
+vercel/next.js	f5914ad61ab630969cbd42e6abd9bfd3b1300e31	vercel-next-js	MIT	README.md
+tailwindlabs/tailwindcss	4a74dde2ee972de7f58548ac6f8b626ffc19f002	tailwindlabs-tailwindcss	MIT	README.md
+vitejs/vite	38cc8c97838c2744e3052dbf999025d40243f13b	vitejs-vite	MIT	README.md
+kubernetes/kubernetes	b63bb470f728d1215ebf2aa9c11c91ca3cdcd210	kubernetes-kubernetes	Apache-2.0	README.md
+home-assistant/core	b308f3d041552f63123cce42c568dce9bb369a67	home-assistant-core	Apache-2.0	README.md
+pallets/flask	49943b5a94413a530761350f04e896f76e8d620e	pallets-flask	BSD-3-Clause	README.md
+withastro/astro	3a15f7f0e0aa239b7aefdc9b4e7936370d321a51	withastro-astro	MIT	README.md
+supabase/supabase	585a79191338622959a8b1f50b485223d4e794d8	supabase-supabase	Apache-2.0	README.md
+microsoft/vscode	d9a8d0b4e17efa8160a3a48c8b121ddc8ec45f5d	microsoft-vscode	MIT	README.md
+llvm/llvm-project	9948453a2a28c48e323a93ee12339eeaacd53026	llvm-llvm-project	Apache-2.0 WITH LLVM-exception	README.md
+openssl/openssl	ce7055a506da36e7f5902d23eddd859d26f09056	openssl-openssl	Apache-2.0	README.md
+curl/curl	1c4b6822f358cf3b385cbfa6943bec7329dd80b4	curl-curl	curl	README.md
+BurntSushi/ripgrep	3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f	burntsushi-ripgrep	Unlicense OR MIT	README.md
+NixOS/nixpkgs	447f4bb3975b5e0fa2984b432625785fce0af481	nixos-nixpkgs	MIT	README.md
+jqlang/jq	2fea8e4358d4ec3b126d2ee427149da66280648a	jqlang-jq	MIT	README.md
+godotengine/godot	b05456ca643b6c2cff572a2e25b95a94de5a6b51	godotengine-godot	MIT	README.md
+tmux/tmux	b2e969c4866688682bcf935524476e3e4c4d75a5	tmux-tmux	ISC	.github/README.md
+traefik/traefik	6b49c6ccf77487cdbf05b3ff225d0b0721797d50	traefik-traefik	MIT	README.md
+caddyserver/caddy	23ef0d17ecbf79da414e48e2918886d4d1356d34	caddyserver-caddy	Apache-2.0	README.md
+prisma/prisma	c0b7668b513e83ca13d829ec2d22eb0ab5aa5327	prisma-prisma	Apache-2.0	README.md
+hoppscotch/hoppscotch	f690151d3f262c97305f87ddf141c6c39699b21e	hoppscotch-hoppscotch	MIT	README.md
+postgres/postgres	a5dafd064aab96d46c55ddaea2b9ce84cadd770e	postgres-postgres	PostgreSQL	README.md

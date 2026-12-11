@@ -583,8 +583,9 @@ Layout never reads colours, so a theme change only redraws (§10).
 gets its max; otherwise the spare width above Σmin is shared in proportion to (max − min). If Σmin overflows, the
 grid keeps Σmin and the table box scrolls horizontally (M4: a per-view offset; GitHub uses `overflow: auto`).
 **Code blocks:** no wrapping; horizontal scroll per block (`:set wrap` soft-wraps them).
-**Images:** the box is reserved from `width`/`height` attributes, or from the intrinsic size once known
-(M5 task 1b: `layout/images.zig`, `max-width: 100%` keeps the ratio); until then the placeholder is measured
+**Images:** the box is reserved from `width`/`height` attributes (px, or a whole percent of the content width;
+ADR-072), or from the intrinsic size once known (M5 task 1b: `layout/images.zig`, `max-width: 100%` keeps the
+ratio); until then the placeholder is measured
 from its label (alt text, source and reason) plus 6 px padding, so it never uses an arbitrary default. An image
 is one atomic inline span; its label is a marker text centred and clipped in the box (`fragments.zig` paints the
 `img` fragment and the placeholder rect). §17 `image_placeholder`, `image_broken`; ADR-066.
@@ -1065,6 +1066,12 @@ centred block (very common in READMEs).
 - **Goldens:** `tests/fixtures/` holds commonmark, gfm, tables, alerts, footnotes, code, math, mermaid-*,
   images, html, a set of real-world READMEs (license-compatible), and a generated 1 MB `huge.md` for benches.
   Fonts are pinned by the Nix shell (`FONTCONFIG_FILE`) so renders are reproducible.
+- **Corpus (M5 exit, ADR-072):** `tests/corpus/` holds 33 permissively licensed real READMEs with their local
+  images, pinned by commit (`MANIFEST.tsv`, `SHA256SUMS`, `SOURCES.md`); `tools/fetch_corpus.sh --check` verifies it
+  offline and `--refresh` rebuilds it (dev-only). `zig build corpus` runs every README through the production
+  `DocumentView` path at 900 CSS px/1× and builds the real draw list band by band (2 048 px), failing on a
+  `Shortfall`, an unready local image, an unlaid block or a layout error; `--network`, `--png` and `--fuzz N` add
+  remote images, page PNGs and parse/layout fuzzing.
 - **GitHub references:** `tools/gh-reference.sh` → `gh api markdown -f mode=gfm` → wrapped in the pinned CSS plus the
   ADR-025 overrides (link underline, 1 px hr, 1.25em `g-emoji`, `--bgColor-danger-muted`) on an
   `<html data-a11y-link-underlines="true">` page → screenshot via Playwright MCP (or headless chromium). Differences we accept are listed in §18.
@@ -1090,11 +1097,14 @@ centred block (very common in READMEs).
   against a real `mdr --daemon` over IPC, timed by the per-version stamps it prints under `MDR_TRACE=1`. Since M3
   task 6b-2 (ADR-045) the edit row is enforced without the GPU time queued behind other clients (the kernel's DRM
   fdinfo gives our own engine time); the raw latency is printed beside it.
+  `-Dbench-doc=<file>` runs the live rows on that document too; `tests/bench/images-readme.md` (50 412 B, three
+  data-URL images) is the M5 check that images do not move the budgets. `-Dbench-live-only` runs only the live rows.
   Since M1 (`tools/bench*.zig`, on `tests/bench/nixpkgs-readme.md`): core micro-benchmarks, the text stages
   (graphemes, break opportunities, itemize, shaping uncached and cached, warm layout at 1× and above), frame CPU
   while scrolling at 4K (enforced; the README and, since the M2 review, a 2 000-column code block) with the first
   frame's glyph upload, and cold start (enforced).
-- **Fuzzing:** cmark bridge, HTML tokenizer, TeX parser, Mermaid parsers, IPC frame parser.
+- **Fuzzing:** cmark bridge, HTML tokenizer, TeX parser, Mermaid parsers, IPC frame parser, and (since M5's exit)
+  every corpus README under 1–4 random byte edits (`zig build corpus -- --fuzz N`; 33 × 50 was clean).
 - **Allocation audits:** tests run the frame/input paths with a counting allocator and assert zero allocations.
 
 ---
@@ -1194,6 +1204,9 @@ remote_image_schemes: `http:` images are fetched like `https:` under the one `:s
 Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they are not mistaken for bugs):
 - Raw HTML (M5 task 4, ADR-069): the GitHub allowlist is supported with `align`, `open`, `src/srcset/media`,
   `width/height` and table `thead`/cell `align`; other attributes are ignored (GitHub's sanitizer drops most too).
+  `width`/`height` take CSS px (`500`, `500px`) or a whole percent (`50%`, capped at 100); a percent is of the
+  containing block's content width and keeps the intrinsic ratio (ADR-072). An empty `<table>` has no columns and
+  lays out as an empty box.
   `colspan` is parsed but not laid out, unknown tags keep their text, and a `data:` URL in `srcset` is the one
   place its comma is not a candidate separator. `align="justify"` starts like left (no justified lines yet).
   The `<summary>` marker is three bars, not Chrome's font/path glyph: same 8×8 px shape and position, slightly
@@ -1202,7 +1215,8 @@ Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they a
   headless Chromium; mdr draws GitHub.com's 1 px border. A heading's slug still includes its inline HTML's text,
   as before (GitHub's slug of a heading with tags not measured yet).
 - Images are one run carrying the alt text (its `link` is the enclosing link, ADR-032); the source and title are in
-  `Doc.images`. Since M5 task 1b (ADR-066) an image with a reserved box is an atomic placeholder (U+FFFC) and its
+  `Doc.images`. HTML `width`/`height` attributes (px or percent, ADR-072) win over the intrinsic size; a missing
+  dimension comes from the intrinsic ratio, and `max-width: 100%` still caps the box. Since M5 task 1b (ADR-066) an image with a reserved box is an atomic placeholder (U+FFFC) and its
   alt/source/reason are a marker label: the alt text is drawn but is not in `y` or search. An image with no known
   size is measured from the same label, so its alt text is not in the flow either.
 - Since M5 task 1c (ADR-067) local, `file:` and base64 `data:` images draw, and since task 3 (ADR-068) remote

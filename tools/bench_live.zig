@@ -11,7 +11,7 @@
 //!   finishing the first frame showing it. AGENTS.md budget, enforced (the user's choice: the
 //!   instance's share, nvim's path). `mdr file.md` exec → done is reported, not enforced: that
 //!   process's dynamic loading (≈ 11 ms, ADR-041) is a separate cost.
-//! - **edit-to-photon**: a ≈ 200 KB document (the README repeated), one paragraph typed into at
+//! - **edit-to-photon**: a ≈ 200 KB document (the document repeated), one paragraph typed into at
 //!   nvim's pace (one BUFFER every 16 ms, the plugin's throttle), cursor on it. An edit's latency
 //!   runs from before the client sends its BUFFER to the GPU finishing the first frame showing a
 //!   version that contains it (a coalesced edit counts at the version that folded it in), minus
@@ -56,8 +56,8 @@ pub const Inputs = struct {
     arena: std.mem.Allocator,
     environ: *const std.process.Environ.Map,
     mdr_path: []const u8,
-    /// The README the open row opens; the edit row's document repeats it.
-    readme: []const u8,
+    /// The document the open row opens; the edit row's document repeats it.
+    document: []const u8,
 };
 
 pub fn run(inputs: Inputs, out: *std.Io.Writer, mode: Mode) !Outcome {
@@ -72,7 +72,7 @@ pub fn run(inputs: Inputs, out: *std.Io.Writer, mode: Mode) !Outcome {
     try std.Io.Dir.cwd().createDirPath(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
-    const files: Files = try .write(io, arena, dir, inputs.readme);
+    const files: Files = try .write(io, arena, dir, inputs.document);
     var daemon: Daemon = try .spawn(inputs, dir, mode);
     defer daemon.stop(io);
 
@@ -93,26 +93,26 @@ pub fn run(inputs: Inputs, out: *std.Io.Writer, mode: Mode) !Outcome {
 
 const Files = struct {
     tiny: []const u8,
-    readme: []const u8,
+    document: []const u8,
     big: []const u8,
     big_text: []const u8,
 
-    fn write(io: std.Io, arena: std.mem.Allocator, dir: []const u8, readme: []const u8) !Files {
+    fn write(io: std.Io, arena: std.mem.Allocator, dir: []const u8, document: []const u8) !Files {
         // The README repeated past 200 KB, cut at the first blank line after it.
         var big: std.ArrayList(u8) = .empty;
         while (big.items.len < edit_doc_bytes_min) {
-            try big.appendSlice(arena, readme);
+            try big.appendSlice(arena, document);
             try big.appendSlice(arena, "\n\n");
         }
         const cut = std.mem.indexOfPos(u8, big.items, edit_doc_bytes_min, "\n\n") orelse big.items.len;
         const files: Files = .{
             .tiny = try std.fmt.allocPrint(arena, "{s}/tiny.md", .{dir}),
-            .readme = try std.fmt.allocPrint(arena, "{s}/readme.md", .{dir}),
+            .document = try std.fmt.allocPrint(arena, "{s}/document.md", .{dir}),
             .big = try std.fmt.allocPrint(arena, "{s}/big.md", .{dir}),
             .big_text = big.items[0 .. cut + 1],
         };
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.tiny, .data = "# Tiny\n\nNothing of the README.\n" });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.readme, .data = readme });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.document, .data = document });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.big, .data = files.big_text });
         return files;
     }
@@ -124,6 +124,8 @@ const Daemon = struct {
     stderr_fd: i32,
     buffer: [64 * 1024]u8 = undefined,
     filled: usize = 0,
+    /// `MDR_BENCH_LIVE_DEBUG`: print every daemon line (stamps aside) while debugging a run.
+    debug_lines: bool = false,
 
     fn spawn(inputs: Inputs, dir: []const u8, mode: Mode) !Daemon {
         var environ = try inputs.environ.clone(inputs.arena);
@@ -144,10 +146,16 @@ const Daemon = struct {
             .stdout = .ignore,
             .stderr = .pipe,
         });
-        return .{ .child = child, .stderr_fd = child.stderr.?.handle };
+        return .{ .child = child, .stderr_fd = child.stderr.?.handle, .debug_lines = inputs.environ.get("MDR_BENCH_LIVE_DEBUG") != null };
     }
 
     fn stop(daemon: *Daemon, io: std.Io) void {
+        // Close the read end before killing: a daemon that panicked while its stderr pipe was full
+        // would otherwise sit in an unwritable pipe and the kill's wait would never return.
+        if (daemon.child.stderr) |stderr| {
+            stderr.close(io);
+            daemon.child.stderr = null;
+        }
         daemon.child.kill(io);
     }
 
@@ -159,7 +167,7 @@ const Daemon = struct {
             if (std.mem.indexOfScalar(u8, daemon.buffer[0..daemon.filled], '\n')) |end| {
                 const line = daemon.buffer[0..end];
                 const stamp = Stamp.parse(line);
-                if (stamp == null and (std.mem.startsWith(u8, line, "warning") or std.mem.startsWith(u8, line, "error"))) {
+                if (stamp == null and (daemon.debug_lines or std.mem.startsWith(u8, line, "warning") or std.mem.startsWith(u8, line, "error"))) {
                     std.debug.print("mdr: {s}\n", .{line});
                 }
                 std.mem.copyForwards(u8, daemon.buffer[0 .. daemon.filled - end - 1], daemon.buffer[end + 1 .. daemon.filled]);
@@ -231,7 +239,7 @@ fn openRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client,
         try client.open(files.tiny);
         _ = try daemon.nextOf(io, .open) orelse return failed("the tiny file's OPEN was never shown");
         const sent_ns = core.trace.nowNs(io);
-        try client.open(files.readme);
+        try client.open(files.document);
         const stamp = try daemon.nextOf(io, .open) orelse return failed("the README's OPEN was never shown");
         instance.* = stamp.photonNs();
         total.* = stamp.doneNs() - stamp.vsyncWaitNs() - sent_ns;
@@ -252,7 +260,7 @@ fn openRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client,
         try client.open(files.tiny);
         _ = try daemon.nextOf(io, .open) orelse return failed("the tiny file's OPEN was never shown");
         const spawned_ns = core.trace.nowNs(io);
-        const result = try std.process.run(inputs.arena, io, .{ .argv = &.{ inputs.mdr_path, files.readme }, .environ_map = &environ });
+        const result = try std.process.run(inputs.arena, io, .{ .argv = &.{ inputs.mdr_path, files.document }, .environ_map = &environ });
         if (!result.term.success()) return failed("`mdr file.md` failed to hand the file off");
         const stamp = try daemon.nextOf(io, .open) orelse return failed("the hand-off's OPEN was never shown");
         total.* = stamp.doneNs() - stamp.vsyncWaitNs() - spawned_ns;

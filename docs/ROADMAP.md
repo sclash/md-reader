@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M5's exit: the ~30-README corpus and the M3 budgets with images present. The SVG integration follow-up is done (ADR-071: tarball, C shim, pre-scan caps, font registration, corpus and goldens); SVG fuzzing is clean (mutated badges, 1 500 cases). Task 5 is done (ADR-070: theme-only image suffixes, the image-shader UV fix, and local-image watches). M5 task 4 is done (ADR-069: the HTML tokenizer + allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, and the `kbd`/`sup`/`sub` inline boxes). M5 task 3 is done (ADR-068): one shared `std.http.Client` (system CA bundle, ≤ 5 redirects, `User-Agent mdr/0.0.0`), a `std.Io.Select` request+timer pair for the 10 s budget (cancelling unblocks DNS/connect/TLS/body), the body capped at `image_encoded_bytes_max` while copying, a dedicated 4-thread fetch pool (remote jobs skip the parse/raster workers), a 512 MiB / 16 384-file disk cache at `$XDG_CACHE_HOME/mdr/img/<xxh3(url)>` pruned by mtime, and `:set remoteimages=on|off` re-resolving every shown remote entry (off keeps the measured placeholder). Task 2's SVG spike is done (ADR-013, integration in ADR-071); task 1 is done (1a decode/cache, 1b boxes, 1c draw/textures/jobs; ADR-066/067). M4 is closed (2026-12-09): tasks 1–7 and the exit checklist are done; see the M4 exit note.
+**Next up:** M6 task 1: vendor the tree-sitter runtime with a bounded allocator, then the grammar/query pipeline (§11). M5 is closed (2026-12-10, ADR-072): 33 pinned READMEs (`tests/corpus/`) render offline and online through the production path with 0 failures, 1 650 corpus mutations parse and lay out cleanly, 90/90 goldens and 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms, edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). Start M6 at its first unchecked box. M5 detail: the SVG integration is ADR-071, task 5 ADR-070, task 4 ADR-069 (HTML tokenizer/allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, `kbd`/`sup`/`sub`), task 3 ADR-068 (shared `std.http.Client`, 10 s Select watchdog, 4-thread fetch pool, 512 MiB disk cache, `:set remoteimages=on|off`), task 2 ADR-013/071, task 1 ADR-066/067. M4 closed 2026-12-09.
 passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
 from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
 runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
@@ -558,7 +558,7 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
 `LockedHint=no`: `hyprctl repl 'hl.clear_crashed_lockscreen()'` released it.
 
 ## M5: Images and the HTML subset
-- [ ] Image workers (split 1a/1b/1c, the user's choice):
+- [x] Image workers (split 1a/1b/1c, the user's choice):
   - [x] 1a: vendored `stb_image` (pinned tarball, one impl unit in `src/c/`) + `src/image/decode.zig`
         (RGBA8; PNG/JPEG/GIF first frame/BMP; header check before any pixel allocation; box downscale
         past `image_pixels_max`; a 2× hard cap; fuzz-threshold bytes) and `src/image/cache.zig` (fixed-slot
@@ -639,8 +639,9 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
       per-document state. `kbd`/`sup`/`sub` use ADR-027's spans; `kbd`'s `vertical-align: middle`
       matches Chrome's line height (26 px at 1×), the 1 px border is the only width difference from
       its reference. The `m5-html` fixture, 6 goldens (theme-aware `<picture>` pixel-probed) and a
-      layout test; Chrome boxes checked by hand; incremental reparse falls back to a full parse for
-      any document with HTML and still matches the full parse.*
+      layout test; Chrome boxes checked by hand; incremental reparse falls back to a full parse when
+      the window holds HTML and splices plain-text windows while copying `html_attrs`/`image_sources`
+      (the M5 exit found those tables were dropped).*
 - [x] `#gh-dark-mode-only` / `#gh-light-mode-only`. Watch local images for changes.
       *Done (2026-12-10, ADR-070): `image/source.zig` recognizes GitHub's markers only as case-sensitive URL
       suffixes and treats `#` as a fragment in `data:` URLs; `images.plan` marks the other scheme's entries
@@ -664,6 +665,20 @@ even after moving and fullscreening windows) while `hyprlock` had already exited
 
 **Exit:** a corpus of ~30 real READMEs renders with no missing supported content · fuzzing is clean · M3 budgets
 still hold with images present.
+
+**Closed (2026-12-10, ADR-072):** `tests/corpus/` holds 33 permissively licensed READMEs (pinned commits,
+`MANIFEST.tsv`, `SHA256SUMS`, `SOURCES.md`, 3.8 MB with their local assets); `tools/fetch_corpus.sh` rebuilds or
+checks it, and `zig build corpus` runs every README through the production path at 900 CSS px/1×: parse, image
+plan/decode, GPU textures, layout, then the real draw list for each 2 048-px band. Offline: 33 READMEs × 2 themes,
+0 failures, every local image ready, no `Shortfall`, every top-level block laid out, details open and closed.
+`--network`: 33 READMEs, every remote image fetched and ready, 0 missing/undecodable. `--fuzz 50`: 1 650 mutations,
+0 parse errors, 0 layout errors, no crash. The corpus check found and fixed: a root HTML block taking its
+child/sibling runs' span (duplicate images), `width="500px"`/`width="50%"` being
+ignored, incremental reparse dropping `html_attrs`/`image_sources` (a second OPEN of a document with
+`<p align=center>` panicked in `boxStyle`), and an empty HTML `<table>` asserting on zero columns. Evidence:
+`zig build test` 503/503, `zig build golden` 90/90, `zig build size` 2 470 768 B (2.36 MiB, 82 % of 3 MB), bench
+with `tests/bench/images-readme.md` (50 412 B, three data-URL images): cold start 60.3 ms (budget 100), open
+3.6 ms (30), edit-to-photon p50 3.44 / p99 4.00 ms (8/16), frame CPU p99 0.40–2.46 ms (4), 0 frame allocations.
 
 ## M6: Syntax highlighting
 - [ ] Vendor the tree-sitter runtime with a bounded allocator. Grammar discovery + ABI check (§11).

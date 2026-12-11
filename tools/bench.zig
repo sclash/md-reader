@@ -47,55 +47,59 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len < 3 or args.len > 4 or (args.len == 4 and !std.mem.eql(u8, args[3], "--window"))) {
-        std.debug.print("usage: bench <mdr-exe> <document.md> [--window]\n", .{});
-        std.process.exit(2);
+    if (args.len < 3) usage();
+    var window = false;
+    var live_only = false;
+    for (args[3..]) |arg| {
+        if (std.mem.eql(u8, arg, "--window")) {
+            window = true;
+        } else if (std.mem.eql(u8, arg, "--live-only")) {
+            live_only = true;
+        } else usage();
     }
     var buffer: [1024]u8 = undefined;
     var stdout = std.Io.File.Writer.init(.stdout(), io, &buffer);
     const out = &stdout.interface;
+    const document = std.Io.Dir.cwd().readFileAlloc(io, args[2], arena, .limited(limits.doc_bytes_max)) catch |err| {
+        std.debug.print("bench: cannot read {s}: {t}\n", .{ args[2], err });
+        std.process.exit(2);
+    };
 
     var over_budget: u32 = 0;
-    try out.print("{s:<36} {s:>12} {s:>10}  {s}\n", .{ "bench", "ops", "ns/op", "budget" });
-    for (benches) |bench| {
-        const start_ns = core.trace.nowNs(io);
-        const checksum = bench.run(bench.operations);
-        const elapsed_ns = core.trace.nowNs(io) - start_ns;
-        const ns_per_op = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(bench.operations));
-        const ok = if (bench.ns_per_op_max) |max| ns_per_op <= max else true;
-        if (!ok) over_budget += 1;
-        try out.print("{s:<36} {d:>12} {d:>10.2}  {s} (checksum {x})\n", .{
-            bench.name, bench.operations, ns_per_op, if (bench.ns_per_op_max == null) "-" else if (ok) "ok" else "OVER", checksum,
-        });
-        try out.flush();
-    }
-    const document_path = args[2];
-    const document = std.Io.Dir.cwd().readFileAlloc(io, document_path, arena, .limited(limits.doc_bytes_max)) catch |err| {
-        std.debug.print("bench: cannot read {s}: {t}\n", .{ document_path, err });
-        std.process.exit(2);
-    };
-    try out.print("document: {s} ({d} bytes)\n", .{ document_path, document.len });
-    try bench_parse.run(io, arena, out, document);
-    try bench_text.run(io, arena, out, document);
-    if (try bench_frame.run(io, arena, out, document) == .over_budget) over_budget += 1;
-    const cold_start: ColdStart = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document_path = document_path };
     var failed: u32 = 0;
-    for ([_]ColdStart.Mode{ .offscreen, .window }) |mode| {
-        if (mode == .window and args.len < 4) continue;
-        switch (try cold_start.run(out, mode)) {
-            .ok, .skipped => {},
-            .over_budget => over_budget += 1,
-            .failed => failed += 1,
+    if (!live_only) {
+        try out.print("{s:<36} {s:>12} {s:>10}  {s}\n", .{ "bench", "ops", "ns/op", "budget" });
+        for (benches) |bench| {
+            const start_ns = core.trace.nowNs(io);
+            const checksum = bench.run(bench.operations);
+            const elapsed_ns = core.trace.nowNs(io) - start_ns;
+            const ns_per_op = @as(f64, @floatFromInt(elapsed_ns)) / @as(f64, @floatFromInt(bench.operations));
+            const ok = if (bench.ns_per_op_max) |max| ns_per_op <= max else true;
+            if (!ok) over_budget += 1;
+            try out.print("{s:<36} {d:>12} {d:>10.2}  {s} (checksum {x})\n", .{
+                bench.name, bench.operations, ns_per_op, if (bench.ns_per_op_max == null) "-" else if (ok) "ok" else "OVER", checksum,
+            });
+            try out.flush();
+        }
+        try out.print("document: {s} ({d} bytes)\n", .{ args[2], document.len });
+        try bench_parse.run(io, arena, out, document);
+        try bench_text.run(io, arena, out, document);
+        if (try bench_frame.run(io, arena, out, document) == .over_budget) over_budget += 1;
+        const cold_start: ColdStart = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document_path = args[2] };
+        for ([_]ColdStart.Mode{ .offscreen, .window }) |mode| {
+            if (mode == .window and !window) continue;
+            switch (try cold_start.run(out, mode)) {
+                .ok, .skipped => {},
+                .over_budget => over_budget += 1,
+                .failed => failed += 1,
+            }
         }
     }
-    // The live rows open the README itself (not -Dbench-doc): their budgets are set for it.
-    const live_readme = std.Io.Dir.cwd().readFileAlloc(io, "tests/bench/nixpkgs-readme.md", arena, .limited(limits.doc_bytes_max)) catch |err| {
-        std.debug.print("bench: cannot read the README: {t}\n", .{err});
-        std.process.exit(2);
-    };
-    const live: bench_live.Inputs = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .readme = live_readme };
+    // The live rows run on the same document as the other rows, so `-Dbench-doc` also measures
+    // open and edit-to-photon with that content (e.g. tests/bench/images-readme.md).
+    const live: bench_live.Inputs = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document = document };
     for ([_]bench_live.Mode{ .offscreen, .window }) |mode| {
-        if (mode == .window and (args.len < 4 or init.environ_map.get("WAYLAND_DISPLAY") == null)) continue;
+        if (mode == .window and (!window or init.environ_map.get("WAYLAND_DISPLAY") == null)) continue;
         switch (bench_live.run(live, out, mode) catch |err| blk: {
             std.debug.print("bench (live, {t}): {t}\n", .{ mode, err });
             break :blk .failed;
@@ -109,6 +113,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("bench: {d} over budget, {d} failed to run\n", .{ over_budget, failed });
         std.process.exit(1);
     }
+}
+
+fn usage() noreturn {
+    std.debug.print("usage: bench <mdr-exe> <document.md> [--window] [--live-only]\n", .{});
+    std.process.exit(2);
 }
 
 const ColdStart = struct {

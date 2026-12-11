@@ -163,6 +163,9 @@ pub const Image = struct {
     /// HTML `width`/`height` attributes in CSS px (0: absent). They win over the intrinsic size.
     width_px: u16 = 0,
     height_px: u16 = 0,
+    /// `width="50%"`: a share of the containing block's content width (0: absent). Layout resolves
+    /// it where the content width is known (M5's corpus: rust's 50% logo, nixpkgs' 500px one).
+    width_percent: u8 = 0,
 };
 
 /// One `<picture>` candidate: a link (its `srcset`/`src`) and the media that selects it.

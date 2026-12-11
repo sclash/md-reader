@@ -613,6 +613,17 @@ test "a table column of zero-width text lays out (content width ≥ 1 px)" {
     }
 }
 
+test "an HTML table with no rows lays out (zero columns)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, "<table></table>\n", 900, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    try testing.expectEqual(@as(u32, 1), document.laid_count);
+}
+
 test "a table or code line wider than the layout limit is cut, counted, and the rest laid out" {
     var f: Fixture = undefined;
     try f.init();

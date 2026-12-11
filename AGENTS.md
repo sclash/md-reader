@@ -55,8 +55,12 @@ toggle, one Chromium-matched `kbd`/`sup`/`sub` span style, the `m5-html` fixture
 and a fixed incremental-reparse regression for HTML elsewhere). Task 5 is done (ADR-070:
 `#gh-dark-mode-only` / `#gh-light-mode-only`, the image-shader UV fix, and local-image watches).
 The SVG integration follow-up is done (ADR-071: the lunasvg tarball + C shim, the bounded
-pre-scan, `MDR_SVG_FONT` registration, the 9-badge corpus and `m5-svg` goldens). M5's exit (the
-real-README corpus and budgets with images) is next.
+pre-scan, `MDR_SVG_FONT` registration, the 9-badge corpus and `m5-svg` goldens). M5 is closed
+(2026-12-10, ADR-072): the pinned 33-README corpus (`tests/corpus/`) renders offline and online
+through the production path with 0 failures, 1 650 corpus mutations are clean, 90/90 goldens and
+503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms,
+edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). M6 is next:
+the tree-sitter runtime with a bounded allocator, then grammars and the highlight pass.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -99,7 +103,7 @@ src/diagram/       mermaid parsers, layered graph layout, scene → primitives
 src/image/         decode, SVG raster, remote fetch + disk cache
 shaders/           GLSL sources
 editors/nvim/      Lua plugin (lua/mdr/init.lua)
-tests/             fixtures/*.md · golden/*.png · math/ · mermaid/
+tests/             fixtures/*.md · golden/*.png · math/ · mermaid/ · corpus/ (33 pinned READMEs, ADR-072)
 tools/             gh-reference.sh, bench helpers (dev-only, never shipped)
 ```
 
@@ -123,6 +127,8 @@ zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph a
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)
 zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes + text lines, chrome-boxes format (dev-only)
 zig build gh-compare [-- --scale 1.25 --theme dark --rows 100-300 m2-lists]   # pixel review vs Chromium on GitHub's HTML → zig-out/compare/ (dev-only)
+zig build corpus [-- --network --png --fuzz N]   # every tests/corpus README through the real path, band by band (dev-only)
+tools/fetch_corpus.sh --check                    # verify the pinned corpus hashes offline; --refresh rebuilds it
 zig build nvim-test                  # editors/nvim plugin, headless nvim against the real IPC server (dev-only)
 tools/chrome-boxes.sh --width 1125 --scale 1.25 file.md      # Chromium's boxes for GitHub's HTML (inside nix develop)
 tools/chrome-yank.sh file.md > tests/reference/name.yank.txt  # what Chromium copies of it all, `y`'s reference (inside nix develop)

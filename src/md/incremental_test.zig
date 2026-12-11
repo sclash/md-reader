@@ -191,7 +191,7 @@ test "incremental: the HTML fixture always matches the full parse" {
     try testing.expect(tally.full[1] > 0);
 }
 /// Splices `after` from a full parse of `before` and compares it with a full parse of `after`.
-fn expectSplice(before: []const u8, after: []const u8) !void {
+fn expectSplice(before: []const u8, after: []const u8) !?incremental.Fallback {
     var parse_arena: BoundedArena = try .init(limits.parse_arena_bytes);
     defer parse_arena.deinit();
     var old: Version = undefined;
@@ -206,15 +206,34 @@ fn expectSplice(before: []const u8, after: []const u8) !void {
     try old.setSource(before);
     try old.parseFull(&parse_arena);
     try new.setSource(after);
-    _ = try new.parseFrom(&old, &parse_arena);
+    const reason = try new.parseFrom(&old, &parse_arena);
     try full.setSource(after);
     try full.parseFull(&parse_arena);
     try expectSameIr(&full.doc, &new.doc);
+    return reason;
 }
 
 test "incremental reparse: the new text ends at a cut after a lone CR (M3 review)" {
     // Read one byte past the new text when checking for a split CRLF.
-    try expectSplice("para\r\rnext\r", "para\r\r");
+    _ = try expectSplice("para\r\rnext\r", "para\r\r");
+}
+
+test "incremental: HTML attributes and picture sources outside the window are spliced" {
+    // A plain-text edit between raw HTML blocks: the splice keeps the blocks, and their `attr`
+    // indexes `html_attrs`/`image_sources`; before M5's exit those tables were dropped (layout
+    // then read an empty table and panicked on the second OPEN of such a document).
+    const before =
+        "<p align=\"center\"><img src=\"a.png\" width=\"50%\"></p>\n\n" ++
+        "Plain one.\n\n" ++
+        "<p align=\"right\">Two</p>\n\n" ++
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><img src=\"light.png\" alt=\"a logo\"></picture>\n";
+    const after =
+        "<p align=\"center\"><img src=\"a.png\" width=\"50%\"></p>\n\n" ++
+        "Plain [one](changed).\n\n" ++
+        "<p align=\"right\">Two</p>\n\n" ++
+        "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><img src=\"light.png\" alt=\"a logo\"></picture>\n";
+    const reason = try expectSplice(before, after);
+    try testing.expectEqual(@as(?incremental.Fallback, null), reason);
 }
 
 test "incremental reparse gives the full parse's IR: long chains of edits (M3 review)" {
@@ -291,6 +310,17 @@ fn expectSameIr(want: *const ir.Doc, got: *const ir.Doc) !void {
     }
     try testing.expectEqualSlices(u32, want.images.items(.run), got.images.items(.run));
     try testing.expectEqualSlices(u32, want.images.items(.src), got.images.items(.src));
+    try testing.expectEqualSlices(u32, want.images.items(.sources_start), got.images.items(.sources_start));
+    try testing.expectEqualSlices(u16, want.images.items(.sources_len), got.images.items(.sources_len));
+    try testing.expectEqual(want.image_sources.len, got.image_sources.len);
+    for (0..want.image_sources.len) |i| try testing.expectEqual(want.image_sources.get(i), got.image_sources.get(i));
+    try testing.expectEqual(want.html_attrs.len, got.html_attrs.len);
+    for (0..want.html_attrs.len) |i| try testing.expectEqual(want.html_attrs.get(i), got.html_attrs.get(i));
+    try testing.expectEqualSlices(u32, want.details.items, got.details.items);
+    // `has_html` is a conservative hint: a splice may keep a document flagged after its last tag
+    // was edited out, but it must never lose a flag a full parse has (that would skip a needed
+    // full parse on the next edit).
+    if (want.has_html) try testing.expect(got.has_html);
     try testing.expectEqual(want.headings.len, got.headings.len);
     for (0..want.headings.len) |i| {
         const a = want.headings.get(i);
