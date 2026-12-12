@@ -42,6 +42,13 @@ pub const block = struct {
     pub const margin_bottom_px = 16;
 };
 
+/// Math (DESIGN §12): display math uses the surrounding text's size — `\displaystyle` changes
+/// fractions, limits and spacing, not the glyph size, and GitHub's MathJax container inherits its
+/// font size (KaTeX's CSS `1.21em` is the source of the old 1.2× guess).
+pub const math = struct {
+    pub const display_scale: f32 = 1.0;
+};
+
 /// Weight 600. h6 text is `fg_muted`; h1/h2 have a 1 px `border_muted` rule under their padding.
 pub const heading = struct {
     /// h1 … h6.

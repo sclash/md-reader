@@ -76,7 +76,12 @@ incremental reparse's spliced blocks skip tree-sitter; tests, 96/96 goldens, ben
 ReleaseSmall 2 648 384 B, 88 % of 3 MB). The gate review is done (ADR-076: fence-name validation
 before `dlopen`, a compiled `#match?`/`#lua-match?` subset with a step budget, per-language key
 classes, corrected diff headers and the TypeScript overlay; 574/574 tests, 96/96 goldens,
-ReleaseSmall 2 659 344 B). Start M7 task 7a (math) in a fresh session.
+ReleaseSmall 2 659 344 B). M7 task 7a (math) is done (ADR-077: the `mdr_math` cmark inline
+extension, `src/math/`'s bounded parser and Appendix-G layout over the OpenType MATH table, atomic
+math spans drawn as marker texts and rule rects, error fallback to the caution-coloured source with
+a status-line message when the caret is in it, 8 `tests/math/*.box.txt` snapshots and parser/layout
+fuzzing; `zig build golden` 102/102, ReleaseSmall 2 687 056 B, and the inline-math edit row at p50
+3.45 / p99 6.45 ms, all within budget). Start M7 task 7b (environments and extras).
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -144,6 +149,7 @@ zig build size                       # ReleaseSmall + strip, print binary size
 zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph at 1×/1.25×/2×, print its lines, write atlases + a CPU composite (dev-only)
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)
 zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes + text lines, chrome-boxes format (highlights when the grammar env is set; dev-only)
+zig build math-dump -- tests/math/*.tex       # TeX → box tree (`tests/math/*.box.txt` snapshots; dev-only)
 zig build gh-compare [-- --scale 1.25 --theme dark --rows 100-300 m2-lists]   # pixel review vs Chromium on GitHub's HTML → zig-out/compare/ (dev-only)
 zig build corpus [-- --network --png --fuzz N]   # every tests/corpus README through the real path, band by band (dev-only)
 tools/fetch_corpus.sh --check                    # verify the pinned corpus hashes offline; --refresh rebuilds it

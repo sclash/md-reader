@@ -55,14 +55,123 @@ pub const version_string: []const u8 = c.CMARK_GFM_VERSION_STRING;
 /// The fixed parse options (DESIGN §4.2). Names verified against cmark-gfm.h 0.29.0.gfm.14.
 const options: c_int = c.CMARK_OPT_SOURCEPOS | c.CMARK_OPT_FOOTNOTES | c.CMARK_OPT_VALIDATE_UTF8;
 
-/// The extensions we attach, by their registered names. `mdr_refs` is ours (ADR-044).
-const extension_names = [_][:0]const u8{ "table", "strikethrough", "autolink", "tasklist", "mdr_refs" };
+/// The extensions we attach, by their registered names. `mdr_refs` and `mdr_math` are ours (ADR-044).
+const extension_names = [_][:0]const u8{ "table", "strikethrough", "autolink", "tasklist", "mdr_refs", "mdr_math" };
 
 /// Registers the five core extensions and ours with cmark's global registry. Idempotent, but not
 /// thread-safe inside cmark: call once at startup (see the fault model).
 pub fn registerExtensions() void {
     c.cmark_gfm_core_extensions_ensure_registered();
     if (c.cmark_find_syntax_extension("mdr_refs") == null) c.cmark_register_plugin(registerRefs);
+    if (c.cmark_find_syntax_extension("mdr_math") == null) c.cmark_register_plugin(registerMath);
+}
+
+// --- mdr_math: GitHub's inline and display math (DESIGN §12) ------------------------------
+
+/// `$…$` (the opening `$` is not followed by whitespace; the closing one is not preceded by
+/// whitespace and not followed by a digit), `` $`…`$ `` (code-style escapes), and `$$…$$`.
+/// The node is a `CMARK_NODE_CUSTOM_INLINE` whose literal is the inner TeX and whose `on_enter`
+/// is the marker (`$`, `$`` or `$$`) the bridge reads. Finding no closing delimiter returns null:
+/// the `$` stays text, as GitHub leaves it.
+fn registerMath(plugin: ?*c.cmark_plugin) callconv(.c) c_int {
+    const ext = c.cmark_syntax_extension_new("mdr_math") orelse return 0;
+    const mem = c.cmark_get_default_mem_allocator();
+    var chars: ?*c.cmark_llist = null;
+    chars = c.cmark_llist_append(mem, chars, @ptrFromInt('$'));
+    c.cmark_syntax_extension_set_special_inline_chars(ext, chars);
+    c.cmark_syntax_extension_set_match_inline_func(ext, matchMath);
+    return c.cmark_plugin_register_syntax_extension(plugin, ext);
+}
+
+fn matchMath(ext: ?*c.cmark_syntax_extension, parser: ?*c.cmark_parser, parent: ?*c.cmark_node, character: u8, inline_parser: ?*c.cmark_inline_parser) callconv(.c) ?*c.cmark_node {
+    _ = parent;
+    _ = ext;
+    if (character != '$') return null;
+    const chunk = c.cmark_inline_parser_get_chunk(inline_parser) orelse return null;
+    if (chunk.*.len <= 0) return null;
+    const raw = chunk.*.data orelse return null;
+    const text: []const u8 = raw[0..@intCast(chunk.*.len)];
+    const start: usize = @intCast(c.cmark_inline_parser_get_offset(inline_parser));
+    if (start >= text.len or text[start] != '$') return null;
+
+    const display = start + 1 < text.len and text[start + 1] == '$';
+    const code = !display and start + 1 < text.len and text[start + 1] == '`';
+    var body_start: usize = start + 1;
+    var body_end: usize = 0;
+    var end: usize = 0; // first byte after the closing delimiter
+    if (display) {
+        body_start = start + 2;
+        var i = body_start;
+        while (i + 1 < text.len) : (i += 1) {
+            if (text[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (text[i] == '$' and text[i + 1] == '$') {
+                body_end = i;
+                end = i + 2;
+                break;
+            }
+        }
+        if (end == 0) return null;
+    } else if (code) {
+        body_start = start + 2;
+        var i = body_start;
+        while (i + 1 < text.len) : (i += 1) {
+            if (text[i] == '`' and text[i + 1] == '$') {
+                body_end = i;
+                end = i + 2;
+                break;
+            }
+        }
+        if (end == 0) return null;
+    } else {
+        // Inline math: no whitespace right after the opening `$`.
+        if (body_start == text.len or isSpace(text[body_start])) return null;
+        var i = body_start;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (text[i] != '$') continue;
+            const before_ok = i > body_start and !isSpace(text[i - 1]);
+            const after_ok = i + 1 == text.len or !isAsciiDigit(text[i + 1]);
+            if (!before_ok or !after_ok) continue;
+            body_end = i;
+            end = i + 1;
+            break;
+        }
+        if (end == 0) return null;
+    }
+
+    const mem = parser.?.mem orelse return null;
+    const literal = allocCString(mem, text[body_start..body_end]) orelse return null;
+    const node = c.cmark_node_new_with_mem(c.CMARK_NODE_CUSTOM_INLINE, mem) orelse return null;
+    // A custom inline has no literal (`cmark_node_get_literal` ignores the type): the TeX goes in
+    // its string content, which every node type carries and copies.
+    _ = c.cmark_node_set_string_content(node, literal);
+    const marker: [*:0]const u8 = if (display) "$$" else if (code) "$`" else "$";
+    _ = c.cmark_node_set_on_enter(node, marker);
+    c.cmark_inline_parser_set_offset(inline_parser, @intCast(end));
+    return node;
+}
+
+fn allocCString(mem: *c.cmark_mem, bytes: []const u8) ?[*:0]const u8 {
+    const realloc = mem.realloc orelse return null;
+    const raw = realloc(null, bytes.len + 1) orelse return null;
+    const out: [*]u8 = @ptrCast(raw);
+    @memcpy(out[0..bytes.len], bytes);
+    out[bytes.len] = 0;
+    return @ptrCast(out);
+}
+
+fn isSpace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
+}
+
+fn isAsciiDigit(byte: u8) bool {
+    return byte >= '0' and byte <= '9';
 }
 
 // --- mdr_refs: the link reference definitions of a parse (ADR-044) ------------------------
@@ -306,6 +415,20 @@ pub const Node = struct {
     pub fn literal(self: Node) ?[]const u8 {
         assertAllocScope(); // may allocate (`cmark_chunk_to_cstr`)
         const ptr = c.cmark_node_get_literal(self.raw) orelse return null;
+        return std.mem.span(ptr);
+    }
+
+    /// A custom inline's `on_enter` marker (the math extension stores `$`, `$`` or `$$`), else
+    /// null. Borrows the arena.
+    pub fn onEnter(self: Node) ?[]const u8 {
+        const ptr = c.cmark_node_get_on_enter(self.raw) orelse return null;
+        return std.mem.span(ptr);
+    }
+
+    /// The node's string content (`cmark_node_set_string_content`); the math extension keeps the
+    /// TeX there because a custom inline has no literal. Borrows the arena.
+    pub fn stringContent(self: Node) []const u8 {
+        const ptr = c.cmark_node_get_string_content(self.raw) orelse return "";
         return std.mem.span(ptr);
     }
 

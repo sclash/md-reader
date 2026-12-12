@@ -66,8 +66,8 @@ pub const Font = struct {
 
     /// The glyph's advance before shaping (hmtx, with HVAR for a variable instance), in design
     /// units: what `shape`'s `x_advance` is before GPOS kerning adjusts it. ≈ 10 ns (measured).
-    fn nominalAdvance(font: *const Font, glyph: u32) i32 {
-        return c.hb_font_get_glyph_h_advance(font.font, glyph);
+    fn nominalAdvance(font: *const Font, glyph_index: u32) i32 {
+        return c.hb_font_get_glyph_h_advance(font.font, glyph_index);
     }
 
     /// Horizontal-layout extents in design units: OS/2 typo metrics when the font sets
@@ -90,6 +90,85 @@ pub const Font = struct {
         return position;
     }
 
+    /// The glyph for `cp`, or 0 when the face doesn't map it.
+    pub fn glyph(font: *const Font, cp: u21) u32 {
+        var index: c.hb_codepoint_t = 0;
+        return if (c.hb_font_get_nominal_glyph(font.font, cp, &index) != 0) index else 0;
+    }
+
+    /// A glyph's advance in design units (hmtx, before kerning).
+    pub fn advance(font: *const Font, glyph_index: u32) i32 {
+        return c.hb_font_get_glyph_h_advance(font.font, glyph_index);
+    }
+
+    /// A glyph's ink extents in design units (y up: `y_bearing` is the top, `height` is negative
+    /// going down from it).
+    pub fn glyphExtents(font: *const Font, glyph_index: u32) GlyphExtents {
+        var raw: c.hb_glyph_extents_t = undefined;
+        _ = c.hb_font_get_glyph_extents(font.font, glyph_index, &raw);
+        return .{ .x_bearing = raw.x_bearing, .y_bearing = raw.y_bearing, .width = raw.width, .height = raw.height };
+    }
+
+    /// An OpenType MATH constant in design units (DESIGN §12). Constants the font omits are 0.
+    pub fn mathConstant(font: *const Font, constant: MathConstant) i32 {
+        return c.hb_ot_math_get_constant(font.font, @intFromEnum(constant));
+    }
+
+    /// The italic correction of a glyph in design units (the gap between its ink and its advance
+    /// an upright neighbour or a script needs).
+    pub fn mathItalicCorrection(font: *const Font, glyph_index: u32) i32 {
+        return c.hb_ot_math_get_glyph_italics_correction(font.font, glyph_index);
+    }
+
+    /// Where an accent attaches over a glyph, in design units from its origin (0 when the font
+    /// gives none: callers centre the accent themselves).
+    pub fn mathTopAccentAttachment(font: *const Font, glyph_index: u32) i32 {
+        return c.hb_ot_math_get_glyph_top_accent_attachment(font.font, glyph_index);
+    }
+
+    /// The MATH-table kerning `kern` of a glyph at `correction_height` (design units).
+    pub fn mathKerning(font: *const Font, glyph_index: u32, kern: MathKern, correction_height: i32) i32 {
+        return c.hb_ot_math_get_glyph_kerning(font.font, glyph_index, @intFromEnum(kern), correction_height);
+    }
+
+    /// The font's variants of a glyph, best first, up to `out.len`; returns the filled prefix.
+    /// Advances are design units. The font is scaled to its upem, so a variant's advance is its
+    /// size in design units. Vertical direction: the engine stretches glyphs up and down.
+    pub fn mathVariants(font: *const Font, glyph_index: u32, out: []MathVariant) []MathVariant {
+        var count: c_uint = @intCast(out.len);
+        var raw: [limits.math_variants_max]c.hb_ot_math_glyph_variant_t = undefined;
+        assert(out.len <= raw.len);
+        const total = c.hb_ot_math_get_glyph_variants(font.font, glyph_index, c.HB_DIRECTION_TTB, 0, &count, &raw);
+        const n = @min(@as(usize, count), @min(@as(usize, total), out.len));
+        for (out[0..n], raw[0..n]) |*item, variant| item.* = .{ .glyph = variant.glyph, .advance = variant.advance };
+        return out[0..n];
+    }
+
+    /// The font's assembly for a glyph (the pieces a stretchy glyph is built from), or null when
+    /// the font has none. Parts and the italics correction are design units.
+    pub fn mathAssembly(font: *const Font, glyph_index: u32, parts: []MathPart) ?MathAssembly {
+        var count: c_uint = @intCast(parts.len);
+        var raw: [limits.math_parts_max]c.hb_ot_math_glyph_part_t = undefined;
+        assert(parts.len <= raw.len);
+        var italics: c.hb_position_t = 0;
+        const total = c.hb_ot_math_get_glyph_assembly(font.font, glyph_index, c.HB_DIRECTION_TTB, 0, &count, &raw, &italics);
+        const n = @min(@as(usize, count), @min(@as(usize, total), parts.len));
+        if (n == 0) return null;
+        for (parts[0..n], raw[0..n]) |*item, part| item.* = .{
+            .glyph = part.glyph,
+            .start_connector = part.start_connector_length,
+            .end_connector = part.end_connector_length,
+            .full_advance = part.full_advance,
+            .extender = part.flags & c.HB_OT_MATH_GLYPH_PART_FLAG_EXTENDER != 0,
+        };
+        return .{ .parts = parts[0..n], .italics_correction = italics };
+    }
+
+    /// The minimum overlap of two assembly parts, in design units (0 when the font doesn't say).
+    pub fn mathMinConnectorOverlap(font: *const Font) i32 {
+        return c.hb_ot_math_get_min_connector_overlap(font.font, c.HB_DIRECTION_TTB);
+    }
+
     /// The whole font file, mapped read-only. Valid until `close`.
     pub fn bytes(font: *const Font) []const u8 {
         var len: c_uint = 0;
@@ -104,6 +183,84 @@ pub const Extents = struct {
     ascender: i32,
     descender: i32,
     line_gap: i32,
+};
+
+/// A glyph's ink extents in design units (HarfBuzz's convention: y up, `height` negative below
+/// the bearing).
+pub const GlyphExtents = struct {
+    x_bearing: i32,
+    y_bearing: i32,
+    width: i32,
+    height: i32,
+};
+
+/// OpenType MATH constants the engine reads (DESIGN §12). Names are HarfBuzz's, in snake case.
+pub const MathConstant = enum(u32) {
+    script_percent_scale_down = c.HB_OT_MATH_CONSTANT_SCRIPT_PERCENT_SCALE_DOWN,
+    script_script_percent_scale_down = c.HB_OT_MATH_CONSTANT_SCRIPT_SCRIPT_PERCENT_SCALE_DOWN,
+    delimited_sub_formula_min_height = c.HB_OT_MATH_CONSTANT_DELIMITED_SUB_FORMULA_MIN_HEIGHT,
+    display_operator_min_height = c.HB_OT_MATH_CONSTANT_DISPLAY_OPERATOR_MIN_HEIGHT,
+    math_leading = c.HB_OT_MATH_CONSTANT_MATH_LEADING,
+    axis_height = c.HB_OT_MATH_CONSTANT_AXIS_HEIGHT,
+    accent_base_height = c.HB_OT_MATH_CONSTANT_ACCENT_BASE_HEIGHT,
+    flattened_accent_base_height = c.HB_OT_MATH_CONSTANT_FLATTENED_ACCENT_BASE_HEIGHT,
+    subscript_shift_down = c.HB_OT_MATH_CONSTANT_SUBSCRIPT_SHIFT_DOWN,
+    subscript_top_max = c.HB_OT_MATH_CONSTANT_SUBSCRIPT_TOP_MAX,
+    subscript_baseline_drop_min = c.HB_OT_MATH_CONSTANT_SUBSCRIPT_BASELINE_DROP_MIN,
+    superscript_shift_up = c.HB_OT_MATH_CONSTANT_SUPERSCRIPT_SHIFT_UP,
+    superscript_shift_up_cramped = c.HB_OT_MATH_CONSTANT_SUPERSCRIPT_SHIFT_UP_CRAMPED,
+    superscript_bottom_min = c.HB_OT_MATH_CONSTANT_SUPERSCRIPT_BOTTOM_MIN,
+    superscript_baseline_drop_max = c.HB_OT_MATH_CONSTANT_SUPERSCRIPT_BASELINE_DROP_MAX,
+    sub_superscript_gap_min = c.HB_OT_MATH_CONSTANT_SUB_SUPERSCRIPT_GAP_MIN,
+    superscript_bottom_max_with_subscript = c.HB_OT_MATH_CONSTANT_SUPERSCRIPT_BOTTOM_MAX_WITH_SUBSCRIPT,
+    space_after_script = c.HB_OT_MATH_CONSTANT_SPACE_AFTER_SCRIPT,
+    upper_limit_gap_min = c.HB_OT_MATH_CONSTANT_UPPER_LIMIT_GAP_MIN,
+    upper_limit_baseline_rise_min = c.HB_OT_MATH_CONSTANT_UPPER_LIMIT_BASELINE_RISE_MIN,
+    lower_limit_gap_min = c.HB_OT_MATH_CONSTANT_LOWER_LIMIT_GAP_MIN,
+    lower_limit_baseline_drop_min = c.HB_OT_MATH_CONSTANT_LOWER_LIMIT_BASELINE_DROP_MIN,
+    fraction_numerator_shift_up = c.HB_OT_MATH_CONSTANT_FRACTION_NUMERATOR_SHIFT_UP,
+    fraction_numerator_display_style_shift_up = c.HB_OT_MATH_CONSTANT_FRACTION_NUMERATOR_DISPLAY_STYLE_SHIFT_UP,
+    fraction_denominator_shift_down = c.HB_OT_MATH_CONSTANT_FRACTION_DENOMINATOR_SHIFT_DOWN,
+    fraction_denominator_display_style_shift_down = c.HB_OT_MATH_CONSTANT_FRACTION_DENOMINATOR_DISPLAY_STYLE_SHIFT_DOWN,
+    fraction_numerator_gap_min = c.HB_OT_MATH_CONSTANT_FRACTION_NUMERATOR_GAP_MIN,
+    fraction_num_display_style_gap_min = c.HB_OT_MATH_CONSTANT_FRACTION_NUM_DISPLAY_STYLE_GAP_MIN,
+    fraction_rule_thickness = c.HB_OT_MATH_CONSTANT_FRACTION_RULE_THICKNESS,
+    fraction_denominator_gap_min = c.HB_OT_MATH_CONSTANT_FRACTION_DENOMINATOR_GAP_MIN,
+    fraction_denom_display_style_gap_min = c.HB_OT_MATH_CONSTANT_FRACTION_DENOM_DISPLAY_STYLE_GAP_MIN,
+    radical_vertical_gap = c.HB_OT_MATH_CONSTANT_RADICAL_VERTICAL_GAP,
+    radical_display_style_vertical_gap = c.HB_OT_MATH_CONSTANT_RADICAL_DISPLAY_STYLE_VERTICAL_GAP,
+    radical_rule_thickness = c.HB_OT_MATH_CONSTANT_RADICAL_RULE_THICKNESS,
+    radical_extra_ascender = c.HB_OT_MATH_CONSTANT_RADICAL_EXTRA_ASCENDER,
+    radical_kern_before_degree = c.HB_OT_MATH_CONSTANT_RADICAL_KERN_BEFORE_DEGREE,
+    radical_kern_after_degree = c.HB_OT_MATH_CONSTANT_RADICAL_KERN_AFTER_DEGREE,
+    radical_degree_bottom_raise_percent = c.HB_OT_MATH_CONSTANT_RADICAL_DEGREE_BOTTOM_RAISE_PERCENT,
+};
+
+/// The corner a MATH-table kern applies to (scripts against a base).
+pub const MathKern = enum(u32) {
+    top_right = c.HB_OT_MATH_KERN_TOP_RIGHT,
+    top_left = c.HB_OT_MATH_KERN_TOP_LEFT,
+    bottom_right = c.HB_OT_MATH_KERN_BOTTOM_RIGHT,
+    bottom_left = c.HB_OT_MATH_KERN_BOTTOM_LEFT,
+};
+
+pub const MathVariant = struct {
+    glyph: u32,
+    /// Design units: the glyph's height when stretched vertically.
+    advance: i32,
+};
+
+pub const MathPart = struct {
+    glyph: u32,
+    start_connector: i32,
+    end_connector: i32,
+    full_advance: i32,
+    extender: bool,
+};
+
+pub const MathAssembly = struct {
+    parts: []const MathPart,
+    italics_correction: i32,
 };
 
 /// One shaped glyph, in design units of its font.

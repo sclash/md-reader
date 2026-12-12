@@ -451,6 +451,7 @@ fn leafTexts(arena: std.mem.Allocator, view: *const DocumentView, faces: *text.F
         .text = try arena.alloc(u8, longest),
         .spans = try arena.alloc(text.lines.Span, longest),
         .infos = try arena.alloc(inline_text.Info, longest),
+        .math_errors = try arena.alloc(inline_text.MathErrorRange, 1),
     };
     const fonts_in: inline_text.Fonts = .{ .faces = faces, .positioning = .whole_pixel };
     const style: inline_text.Style = .{ .font_css_px = 16, .line_height = 1.5, .family = .body, .paint = .fg_default };

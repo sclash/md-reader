@@ -3,40 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M6 is closed (2026-12-11, ADR-076; the gate re-review passed). Start M7 task 7a (math) in a fresh session: tokenizer, parser, atoms, TeX Appendix-G layout with `hb_ot_math_*`, inline + display integration, error rendering, box-tree snapshots, fuzzing. M6 task 2 is done (ADR-074): `highlights.scm` → captures → prettylights classes (light/dark), the `#eq?`/`#any-of?` predicates and `#set! priority`, diff line backgrounds (`pl-mdr`/`pl-mi1`/`pl-md`/`pl-mc`), layout's per-token spans and clipped line backgrounds, and the `m6-code` fixture with goldens for zig, c, rust, python, javascript, typescript, bash, json, yaml, toml, lua, go, diff and a no-grammar fallback. M5 is closed (2026-12-10, ADR-072): 33 pinned READMEs (`tests/corpus/`) render offline and online through the production path with 0 failures, 1 650 corpus mutations parse and lay out cleanly, 90/90 goldens and 503/503 tests pass, and the M3 budgets hold with images (cold start 60.3 ms, open 3.6 ms, edit-to-photon p50 3.44 / p99 4.00 ms); ReleaseSmall 2 470 768 B (82 % of 3 MB). Start M6 at its first unchecked box. M5 detail: the SVG integration is ADR-071, task 5 ADR-070, task 4 ADR-069 (HTML tokenizer/allowlist → IR, theme-aware `picture/source`, `details/summary` with `za`, `p/div align`, HTML tables, `kbd`/`sup`/`sub`), task 3 ADR-068 (shared `std.http.Client`, 10 s Select watchdog, 4-thread fetch pool, 512 MiB disk cache, `:set remoteimages=on|off`), task 2 ADR-013/071, task 1 ADR-066/067. M4 closed 2026-12-09.
-passing step's stderr dump (the `app` tests log a deliberate `[view] (warn)`); the Build Summary line is the verdict. 6b-1 is done (ADR-044): incremental reparse, parse 0.30 ms live. Task 6 is done (ADR-043): every version carries an `app/edit_trace.zig` stamp
-from request to frame; `MDR_TRACE=1` waits for the GPU and prints one `trace:` line per shown version; `zig build bench`
-runs `tools/bench_live.zig` against a real `mdr --daemon` (offscreen; `-Dbench-window` adds a window): open in running
-instance 7.7 ms (enforced, 30), edit-to-photon reported OVER but not enforced until 6b (flip `photon_enforced`). Where
-the time goes (window): parse 5.5 ms (cmark 2.4 + bridge/passes 2.7) and the memo layout 1.6 ms, of which 1.38 is copying
-the 738 unchanged blocks (0.37 ms warm in the micro-bench). Seen this session: the windowed cold start was over budget on
-the unchanged code too (median 105 ms, min 73; desktop state?), and one `app` test failure that 25 reruns didn't
-reproduce (as in task 5). Task 5 is done (ADR-042): nvim
-streams BUFFER/CURSOR through `editors/nvim` (`require("mdr").setup{}`; `auto` follows BufEnter), the text goes through
-per-path incoming slots (`app/incoming.zig`), the buffer wins until CLOSE or a disconnect, `:w` costs no parse (hash
-match), and cursor sync is `app/cursor_sync.zig`. `zig build nvim-test` checks the plugin headless; a live check drives
-a headless `nvim --listen` (socket path ≤ 107 bytes: use `$XDG_RUNTIME_DIR`, not the scratchpad) with `--remote-send`.
-Task 4 is done (ADR-041): `mdr file.md` hands off to the
-running instance (an `flock` on `mdr.lock` decides who serves; OPEN replaces the shown document until M4), `mdr --daemon`
-waits warm with a hidden window, `app/ipc_frame.zig` is the fuzzed v1 frame parser, `app/ipc.zig` the claim + server
-thread. Test a hand-off live with `WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000` exported (the Bash env
-lacks both). M3 tasks 1 (workers, rings, coalescing scheduler, `:e`, ADR-038), 2 (inotify watcher, ADR-039) and 3
-(layout memo, scroll anchoring, last good layout, 1/64 px scroll, ADR-040) are done: a save reparses on a worker, the UI re-lays out only the
-changed blocks before swapping (0.34 ms at 200 KB for one paragraph), and the view stays on what it showed. Not anchored
-yet: a resize (the same IR, laid out in place) keeps `scroll_64` as is. M2 is closed (review fixes, ADR-037).
-Follow-ups (1) fallback advances (ADR-033), (2) inline code baseline (ADR-034), (3) run fallback reuse (ADR-035) and
-(4) `del code`'s lines (ADR-036) are done. Which face Chromium draws a string with: `CSS.getPlatformFontsForNode` over `chromium --headless=new
---remote-debugging-pipe` (fds 3/4, NUL-separated JSON; a stdlib Python client is enough, ADR-035). Tasks 5 (5a–5f), runtime theme switching, the spec structure tests
-(ADR-032) and the side-by-side review (`zig build gh-compare`) are done. The check loop for every sub-task: write a fixture, `tools/chrome-boxes.sh --scale S --width
-900·S fixture.md > tests/reference/<name>@Sx.boxes` (inside `nix develop`; after editing a fixture, refresh its cached
-GitHub HTML first: `tools/gh-reference.sh --refresh fixture.md > /dev/null`), add its name to `build.zig`'s fixture list
-and a one-line `expectFixture` test in `src/layout/layout_test.zig`, `zig build layout-dump` to diff by hand, then
-goldens and a pixel diff against a Chromium screenshot of `tools/gh-reference.sh`'s page. Blink's source: `curl
-https://chromium.googlesource.com/chromium/src/+/main/<path>?format=TEXT | base64 -d`. Per-glyph advances in Chromium:
-a page that measures 10 and 20 repeats of a letter (`chromium --headless=new --dump-dom`, ADR-031). Still open: a nested bullet list in a
-footnote's tight item (§18); headless renders stop at
-16 384 px (tiling); M3 items (CJK first-scroll rasterisation, FIFO document path). Live checks on Hyprland: send keys to one window with
-`hl.dispatch(hl.dsp.send_shortcut({mods='SHIFT', key='semicolon', window='address:0x…'}))` (it can type `:`, unlike wtype).
+**Next up:** M7 task 7a is done (2026-12-11, ADR-077: the `mdr_math` inline extension, `src/math/`'s parser and Appendix-G layout, the marker-text/rule render path, errors as caution-coloured source with a status-line message, 8 box-tree snapshots and fuzzing; 102/102 goldens, ReleaseSmall 2 687 056 B, inline-math edit p50 3.45 / p99 6.45 ms). Start M7 task 7b (environments and extras: matrix/pmatrix/bmatrix/vmatrix, cases, aligned, gathered, array, `\overbrace`/`\underbrace`, `\stackrel`, `\color`, `\boxed`, `\newcommand`).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -713,8 +680,12 @@ the other 90 byte-identical), gh-compare dark@1.25x 1.31 % diff / 0.016 % strong
 **M6 closed (2026-12-11).**
 
 ## M7: Math
-- [ ] **7a:** tokenizer, parser, atoms, Appendix-G layout with `hb_ot_math_*`, inline + display integration,
+- [x] **7a:** tokenizer, parser, atoms, Appendix-G layout with `hb_ot_math_*`, inline + display integration,
       error rendering, box-tree snapshots, fuzzing.
+      **Done (2026-12-11, ADR-077):** the engine, IR/bridge integration and rendering are implemented and green
+      (`zig build test`, ReleaseSmall 2 687 056 B, `zig build golden` 102/102, all bench rows within budget). The
+      gallery was reviewed and its 6 goldens are in; a caret on a refused expression shows its error on the status
+      line, and the new inline-math edit row measures p50 3.45 / p99 6.45 ms (budget 8/16).
 - [ ] **7b:** environments and extras (DESIGN §12).
 
 **Exit:** the `tests/fixtures/math.md` gallery is reviewed against the GitHub reference · fuzzing is clean ·

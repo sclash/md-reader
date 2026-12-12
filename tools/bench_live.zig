@@ -18,7 +18,8 @@
 //!   the vsync wait and the GPU time queued behind other clients' work (ADR-045: on a shared GPU,
 //!   such as an iGPU under a terminal that redraws, most of the fence wait is theirs; the kernel's
 //!   DRM statistics give our own share). p50 and p99 enforced; the latency with the queued time
-//!   is printed beside it.
+//!   is printed beside it. A second row repeats the run typing inside an inline `$…$` expression
+//!   at the top of its document (M7 7a: reparse + math relayout of the edited block).
 const std = @import("std");
 const app = @import("app");
 const platform = @import("platform");
@@ -39,6 +40,8 @@ const open_runs = 11;
 const cli_runs = 5;
 /// 4 s of typing at nvim's pace.
 const edits = 250;
+/// Inline math changes less often; 2 s at nvim's pace is enough for p50/p99.
+const math_edits = 125;
 const edit_interval_ns = 16 * std.time.ns_per_ms;
 const edit_doc_bytes_min = 200_000;
 /// How long a version may take to appear before the run is called failed.
@@ -80,22 +83,40 @@ pub fn run(inputs: Inputs, out: *std.Io.Writer, mode: Mode) !Outcome {
     defer socket.close(client.fd);
     try client.send(.{ .hello = .{ .version = app.ipc.protocol_version, .client = .nvim } });
 
+    const big_at = paragraphEnd(files.big_text, files.big_text.len / 2) orelse return .failed;
+
     var over_budget = false;
     try out.print("live ({t}):\n", .{mode});
     if (try openRow(inputs, out, &daemon, client, files, dir)) |ok| {
         if (!ok) over_budget = true;
     } else return .failed;
-    if (try editRow(inputs, out, &daemon, client, files)) |ok| {
+    if (try editRow(inputs, out, &daemon, client, .{ .path = files.big, .text = files.big_text, .at = big_at, .edits = edits, .label = "one paragraph" })) |ok| {
+        if (!ok) over_budget = true;
+    } else return .failed;
+    if (try editRow(inputs, out, &daemon, client, .{ .path = files.math, .text = files.math_text, .at = files.math_at, .edits = math_edits, .label = "one inline-math paragraph" })) |ok| {
         if (!ok) over_budget = true;
     } else return .failed;
     return if (over_budget) .over_budget else .ok;
 }
+
+const EditTarget = struct {
+    path: []const u8,
+    text: []const u8,
+    /// Where the typed keys go (inside the math expression for the math row).
+    at: usize,
+    edits: u32,
+    label: []const u8,
+};
 
 const Files = struct {
     tiny: []const u8,
     document: []const u8,
     big: []const u8,
     big_text: []const u8,
+    /// A ≈ 200 KB document whose first paragraph holds inline math; the edit lands inside it.
+    math: []const u8,
+    math_text: []const u8,
+    math_at: usize,
 
     fn write(io: std.Io, arena: std.mem.Allocator, dir: []const u8, document: []const u8) !Files {
         // The README repeated past 200 KB, cut at the first blank line after it.
@@ -105,15 +126,25 @@ const Files = struct {
             try big.appendSlice(arena, "\n\n");
         }
         const cut = std.mem.indexOfPos(u8, big.items, edit_doc_bytes_min, "\n\n") orelse big.items.len;
+        const math_prefix = "# Math\n\nInline math $x^2 + \\frac{1}{2}$ stays fast.\n\n";
+        var math: std.ArrayList(u8) = .empty;
+        try math.appendSlice(arena, math_prefix);
+        try math.appendSlice(arena, big.items[0 .. cut + 1]);
+        const open = std.mem.indexOfScalar(u8, math_prefix, '$').?;
+        const close = std.mem.indexOfPos(u8, math_prefix, open + 1, "$").?;
         const files: Files = .{
             .tiny = try std.fmt.allocPrint(arena, "{s}/tiny.md", .{dir}),
             .document = try std.fmt.allocPrint(arena, "{s}/document.md", .{dir}),
             .big = try std.fmt.allocPrint(arena, "{s}/big.md", .{dir}),
             .big_text = big.items[0 .. cut + 1],
+            .math = try std.fmt.allocPrint(arena, "{s}/math.md", .{dir}),
+            .math_text = math.items,
+            .math_at = close,
         };
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.tiny, .data = "# Tiny\n\nNothing of the README.\n" });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.document, .data = document });
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.big, .data = files.big_text });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = files.math, .data = files.math_text });
         return files;
     }
 };
@@ -273,52 +304,54 @@ fn openRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client,
     return ok;
 }
 
-fn editRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client, files: Files) !?bool {
+fn editRow(inputs: Inputs, out: *std.Io.Writer, daemon: *Daemon, client: Client, target: EditTarget) !?bool {
     const io = inputs.io;
     const arena = inputs.arena;
-    const text = files.big_text;
-    try client.open(files.big);
+    const text = target.text;
+    const at = target.at;
+    try client.open(target.path);
     _ = try daemon.nextOf(io, .open) orelse return failed("the 200 KB document's OPEN was never shown");
 
-    // Type at the end of a paragraph in the middle of the document, with nvim's cursor on it.
-    const at = paragraphEnd(text, text.len / 2) orelse return failed("no paragraph in the middle of the document");
+    // With nvim's cursor on the edited paragraph.
     const line: u32 = @intCast(std.mem.count(u8, text[0..at], "\n") + 1);
-    try client.send(.{ .cursor = .{ .path = files.big, .line = line, .column = 0 } });
-    const typed = try arena.alloc(u8, text.len + edits);
+    try client.send(.{ .cursor = .{ .path = target.path, .line = line, .column = 0 } });
+    const typed = try arena.alloc(u8, text.len + target.edits);
     @memcpy(typed[0..at], text[0..at]);
 
-    var sent_ns: [edits + 1]u64 = undefined;
-    var latency_ns: [edits + 1]u64 = undefined;
-    var own_ns: [edits + 1]u64 = undefined;
+    const edits_max = edits;
+    std.debug.assert(target.edits <= edits_max);
+    var sent_ns: [edits_max + 1]u64 = undefined;
+    var latency_ns: [edits_max + 1]u64 = undefined;
+    var own_ns: [edits_max + 1]u64 = undefined;
     var stamps: std.ArrayList(Stamp) = .empty;
     var resolved: u32 = 0; // Ticks ≤ this have a latency.
     const start_ns = core.trace.nowNs(io);
-    for (1..edits + 1) |tick| {
+    for (1..target.edits + 1) |tick| {
         // nvim's pace: wait for this edit's turn, reading stamps meanwhile.
         const due_ns = start_ns + (tick - 1) * edit_interval_ns;
         while (true) {
             const now_ns = core.trace.nowNs(io);
             if (now_ns >= due_ns) break;
             const stamp = try daemon.next(io, @intCast(@max(1, (due_ns - now_ns) / std.time.ns_per_ms))) orelse continue;
-            try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], own_ns[0..], &resolved);
+            try note(arena, &stamps, stamp, sent_ns[0 .. target.edits + 1], latency_ns[0 .. target.edits + 1], own_ns[0 .. target.edits + 1], &resolved);
         }
         @memset(typed[at .. at + tick], 'x');
         @memcpy(typed[at + tick .. text.len + tick], text[at..]);
         sent_ns[tick] = core.trace.nowNs(io);
-        try client.send(.{ .buffer = .{ .path = files.big, .changedtick = @intCast(tick), .text = typed[0 .. text.len + tick] } });
+        try client.send(.{ .buffer = .{ .path = target.path, .changedtick = @intCast(tick), .text = typed[0 .. text.len + tick] } });
     }
-    while (resolved < edits) {
+    while (resolved < target.edits) {
         const stamp = try daemon.next(io, wait_ms_max) orelse return failed("the last edits were never shown");
-        try note(arena, &stamps, stamp, sent_ns[0..], latency_ns[0..], own_ns[0..], &resolved);
+        try note(arena, &stamps, stamp, sent_ns[0 .. target.edits + 1], latency_ns[0 .. target.edits + 1], own_ns[0 .. target.edits + 1], &resolved);
     }
 
     // Enforced: without the GPU time queued behind other clients (ADR-045); the raw latency,
     // which includes it, is printed beside it and not bounded.
-    const own = percentiles(own_ns[1 .. edits + 1]);
-    const raw = percentiles(latency_ns[1 .. edits + 1]);
+    const own = percentiles(own_ns[1 .. target.edits + 1]);
+    const raw = percentiles(latency_ns[1 .. target.edits + 1]);
     const within = own.p50_ms <= photon_p50_ms_max and own.p99_ms <= photon_p99_ms_max;
-    try out.print("edit-to-photon, {d} KB doc, one paragraph typed at 16 ms ({d} edits, {d} versions shown): p50 {d:.2} ms, p99 {d:.2}, max {d:.2}; budget p50 {d} / p99 {d} ms {s}\n", .{
-        text.len / 1000, edits, stamps.items.len, own.p50_ms, own.p99_ms, own.max_ms, photon_p50_ms_max, photon_p99_ms_max, if (within) "ok" else "OVER",
+    try out.print("edit-to-photon, {d} KB doc, {s} typed at 16 ms ({d} edits, {d} versions shown): p50 {d:.2} ms, p99 {d:.2}, max {d:.2}; budget p50 {d} / p99 {d} ms {s}\n", .{
+        text.len / 1000, target.label, target.edits, stamps.items.len, own.p50_ms, own.p99_ms, own.max_ms, photon_p50_ms_max, photon_p99_ms_max, if (within) "ok" else "OVER",
     });
     const gpu = gpuShare(stamps.items);
     if (gpu.known == 0) {

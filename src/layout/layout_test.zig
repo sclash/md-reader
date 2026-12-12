@@ -323,6 +323,89 @@ test "containers past the nesting limit are laid out flat" {
     try testing.expectEqual(@as(i32, indent_64), document.texts[0].x_64);
 }
 
+test "math: inline, display and fenced expressions emit marker texts with glyphs" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("# Math\n\nInline $x^2 + \\frac{1}{2}$ and display $$\\sum_{i=1}^{n} i$$.\n\n$$\\int_0^1 x \\, dx$$\n\n```math\n\\sqrt{x}\n```\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    try document.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+
+    var markers: u32 = 0;
+    var glyphs: u32 = 0;
+    for (document.texts[0..document.counts.texts]) |t| {
+        if (!t.marker) continue;
+        markers += 1;
+        glyphs += t.glyph_end - t.glyph_start;
+    }
+    try testing.expectEqual(@as(u32, 4), markers); // inline, two displays and the fence
+    try testing.expect(glyphs >= 10);
+    // The display paragraph's only content is the atomic math box: its line is centred.
+    var centred: u32 = 0;
+    for (document.texts[0..document.counts.texts], 0..) |t, index| {
+        if (t.marker) continue;
+        const paragraph = document.paragraph(@intCast(index));
+        if (paragraph.lines.len == 1 and paragraph.glyphs.len == 1 and paragraph.glyphs[0].id == text.lines.Glyph.hidden) {
+            try testing.expect(paragraph.lines[0].x_64 > 0);
+            centred += 1;
+        }
+    }
+    try testing.expect(centred >= 2); // the $$ paragraph and the fence
+    var math_rules: u32 = 0;
+    for (document.rects[0..document.counts.rects]) |rect| {
+        if (rect.fill == .fg_default and rect.height_64 <= 2 * 64 and rect.width_64 > 0) math_rules += 1;
+    }
+    try testing.expect(math_rules >= 1); // the fraction bar
+}
+
+test "math: memo reuse copies a refused expression's error range" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("Before $\\unknown{x}$ after.\n\nOther paragraph.\n");
+    defer parsed.deinit();
+    var previous: layout.Document = try .init(&parsed.doc);
+    defer previous.deinit();
+    try previous.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+    try testing.expectEqual(@as(u32, 1), previous.counts.math_errors);
+
+    var reused: layout.Document = try .init(&parsed.doc);
+    defer reused.deinit();
+    try reused.layoutReusing(&parsed.doc, f.pipeline(), 900 * 64, 1, &previous);
+    try testing.expect(reused.memo_hits > 0);
+    try testing.expectEqual(previous.counts.math_errors, reused.counts.math_errors);
+    const error_ = reused.math_errors[0];
+    try testing.expectEqual(@as(u32, 0), error_.text);
+    try testing.expectEqual(layout.document.MathErrorKind.parse, reused.mathErrorAt(error_.text, error_.start).?);
+}
+
+test "math: a refused expression renders its source in the caution colour" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("Before $\\unknown{x}$ after.\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    try document.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+    const main = document.texts[0];
+    try testing.expect(main.glyph_end > main.glyph_start); // "Before " and " after." are text
+    var markers: u32 = 0;
+    for (document.texts[0..document.counts.texts]) |t| {
+        if (t.marker) markers += 1;
+    }
+    try testing.expectEqual(@as(u32, 0), markers); // no math box: the source stays in the flow
+    try testing.expect(std.mem.indexOf(u8, document.textBytes(0), "\\unknown{x}") != null);
+    const at = std.mem.indexOf(u8, document.textBytes(0), "\\unknown{x}").?;
+    try testing.expectEqual(layout.document.MathErrorKind.parse, document.mathErrorAt(0, @intCast(at)).?);
+    try testing.expect(document.mathErrorAt(0, 0) == null);
+}
+
 test "images: a reserved box, a label, a broken border and hint targets (M5 task 1b)" {
     var f: Fixture = undefined;
     try f.init();

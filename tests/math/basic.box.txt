@@ -1,0 +1,6 @@
+box w=3015 h=710 d=84
+  glyph U+1D44E size=1024 x=0 y=0
+  glyph U+002B size=1024 x=541 y=0
+  glyph U+1D44F size=1024 x=1337 y=0
+  glyph U+003D size=1024 x=1776 y=0
+  glyph U+1D450 size=1024 x=2572 y=0

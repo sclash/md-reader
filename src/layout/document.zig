@@ -31,10 +31,14 @@ const units_zig = @import("units.zig");
 const inline_ = @import("inline.zig");
 const fragments = @import("fragments.zig");
 const images = @import("images.zig");
+const math_engine = @import("math");
 const syntax = @import("syntax.zig");
 const marker = @import("marker.zig");
 const hints = @import("hints.zig");
 const table = @import("table.zig");
+
+/// Why a math expression was refused (re-exported for the status line's checks).
+pub const MathErrorKind = inline_.MathErrorKind;
 
 const assert = std.debug.assert;
 const lines = text.lines;
@@ -227,6 +231,8 @@ pub const Counts = struct {
     chars: u32 = 0,
     /// Rects `fragments.emit` pushed (code backgrounds, decorations).
     inline_rects: u32 = 0,
+    /// Refused math expressions' source ranges (`Document.math_errors`).
+    math_errors: u32 = 0,
     /// Tables and code blocks wider than `limits.layout_height_px_max` (`too_wide_count`).
     too_wide: u32 = 0,
 
@@ -299,6 +305,10 @@ pub const Details = struct {
 };
 
 pub const Document = struct {
+    /// A refused math expression: its text and the byte range of the source drawn there (`Text`'s
+    /// bytes), for the status line when the caret is in it.
+    pub const MathError = struct { text: u32, start: u32, end: u32, kind: inline_.MathErrorKind };
+
     arena: core.BoundedArena,
     /// The view's `<details>` state this layout was made with (see `Details`).
     details: Details = .{},
@@ -309,6 +319,11 @@ pub const Document = struct {
     /// The label of an image placeholder (M5 task 1b): alt text, source, reason. `inline.assemble`
     /// measures it and `layoutInline` lays it out; `Sizes.longest` bounds it.
     label_text: []u8 = &.{},
+    /// The math engine's scratch (M7): parser nodes reused per expression, and every expression's
+    /// box tree and flat items in the last `assemble`. `layoutInline` fills it, `placeMath` reads it.
+    math_scratch: inline_.MathScratch,
+    /// Refused math expressions of the shown layout, in walk order (`Counts.math_errors` of them).
+    math_errors: []MathError,
     /// The image sizes of the last layout; the app fills it (M5 tasks 1c and 3).
     images: images.Table = .{},
     /// `images.generation` at the last layout: a layout reuses another's blocks only at the same
@@ -411,9 +426,17 @@ pub const Document = struct {
                 .text = allocator.alloc(u8, sizes.longest) catch return error.ArenaCapacity,
                 .spans = allocator.alloc(lines.Span, sizes.longest) catch return error.ArenaCapacity,
                 .infos = allocator.alloc(inline_.Info, sizes.longest) catch return error.ArenaCapacity,
+                .math_errors = allocator.alloc(inline_.MathErrorRange, @max(sizes.math_boxes, 1)) catch return error.ArenaCapacity,
             },
             .lines_scratch = lines.Buffers.init(allocator, sizes.longest, sizes.paragraphGlyphsMax()) catch return error.ArenaCapacity,
             .label_text = allocator.alloc(u8, sizes.longest) catch return error.ArenaCapacity,
+            .math_scratch = .{
+                .nodes = allocator.alloc(math_engine.parser.Node, limits.math_nodes_max) catch return error.ArenaCapacity,
+                .items = allocator.alloc(math_engine.Item, @max(sizes.math_items, 1)) catch return error.ArenaCapacity,
+                .boxes = allocator.alloc(math_engine.Result, @max(sizes.math_boxes, 1)) catch return error.ArenaCapacity,
+                .math_errors = allocator.alloc(inline_.MathErrorRange, @max(sizes.math_boxes, 1)) catch return error.ArenaCapacity,
+            },
+            .math_errors = allocator.alloc(MathError, @max(sizes.math_boxes, 1)) catch return error.ArenaCapacity,
             .boxes = allocator.alloc(Box, sizes.boxesMax()) catch return error.ArenaCapacity,
             .rects = allocator.alloc(Rect, sizes.rectsMax()) catch return error.ArenaCapacity,
             .texts = allocator.alloc(Text, sizes.texts) catch return error.ArenaCapacity,
@@ -474,6 +497,8 @@ pub const Document = struct {
         document.width_64 = width_64;
         document.memo_hits = 0;
         document.image_generation = document.images.generation;
+        document.math_scratch.box_count = 0;
+        document.math_scratch.item_count = 0;
         @memset(document.memo_slots, 0);
         defer document.too_wide_count = document.counts.too_wide;
         if (builtin.is_test and document.test_failures > 0) {
@@ -593,13 +618,15 @@ pub const Document = struct {
             end.chars > document.chars.len or end.fragments > document.fragments.len or end.rects > document.rects.len or end.inline_rects > document.inline_rects_max)
             return error.TooManyGlyphs;
         // Exact bounds (one per block, per code block or table): the same subtree fits again.
-        assert(end.boxes <= document.boxes.len and end.texts <= document.texts.len and end.clips <= document.clips.len);
+        assert(end.boxes <= document.boxes.len and end.texts <= document.texts.len and end.clips <= document.clips.len and end.math_errors <= document.math_errors.len);
         const boxes = document.boxes[start.boxes..end.boxes];
         const rects = document.rects[start.rects..end.rects];
         const texts = document.texts[start.texts..end.texts];
+        const errors = document.math_errors[start.math_errors..end.math_errors];
         @memcpy(boxes, previous.boxes[old.from.boxes..old.to.boxes]);
         @memcpy(rects, previous.rects[old.from.rects..old.to.rects]);
         @memcpy(texts, previous.texts[old.from.texts..old.to.texts]);
+        @memcpy(errors, previous.math_errors[old.from.math_errors..old.to.math_errors]);
         // Glyphs, runs and lines index their own paragraph's; fragments their paragraph's spans;
         // clips nothing: plain copies.
         @memcpy(document.glyphs[start.glyphs..end.glyphs], previous.glyphs[old.from.glyphs..old.to.glyphs]);
@@ -639,6 +666,7 @@ pub const Document = struct {
             if (t.box != ir.none) t.box +%= start.boxes -% old.from.boxes;
             if (t.clip != Text.no_clip) t.clip +%= clip_shift;
         }
+        for (errors) |*error_| error_.text +%= text_shift;
         document.counts = end;
         return .{ .block = block, .key = old.key, .top_64 = 0, .height_64 = old.height_64, .from = start, .to = end, .links_base = top_mark.links, .runs_base = top_mark.runs, .images_base = top_mark.images };
     }
@@ -686,6 +714,14 @@ pub const Document = struct {
         const t = document.texts[index];
         assert(t.char_start <= t.char_end and t.char_end <= document.counts.chars);
         return document.chars[t.char_start..t.char_end];
+    }
+
+    /// The refusal covering `byte` of text `index` (a caret's cluster), if any.
+    pub fn mathErrorAt(document: *const Document, index: u32, byte: u32) ?inline_.MathErrorKind {
+        for (document.math_errors[0..document.counts.math_errors]) |error_| {
+            if (error_.text == index and byte >= error_.start and byte < error_.end) return error_.kind;
+        }
+        return null;
     }
 
     /// The first laid top-level block whose bottom is below `y_64` (or `laid_count`): blocks are
@@ -923,6 +959,7 @@ const Context = struct {
             .images = document.images,
             .image_width_64 = width_64,
             .label = .{ .text = document.label_text, .buffers = &document.lines_scratch, .pipeline = ctx.pipeline },
+            .math = &document.math_scratch,
         };
         const assembled = inline_.assemble(ctx.doc, block, index, s, ctx.units, fonts_in, document.inline_scratch, backlinks);
         if (assembled.text.len == 0) return 0;
@@ -949,8 +986,119 @@ const Context = struct {
         });
         t.fragment_end = counts.fragments;
         document.pushText(t);
-        try ctx.placeImageLabels(assembled, counts.texts - 1, x_64, y_64);
+        const main_text = counts.texts - 1;
+        try ctx.placeImageLabels(assembled, main_text, x_64, y_64);
+        try ctx.placeMath(assembled, main_text, x_64, y_64);
+        for (assembled.math_errors) |range| {
+            if (counts.math_errors == document.math_errors.len) break; // `Sizes.math_boxes` bounds it
+            document.math_errors[counts.math_errors] = .{ .text = main_text, .start = range.start, .end = range.end, .kind = range.kind };
+            counts.math_errors += 1;
+        }
         return laid_out.height_64;
+    }
+
+    /// Emits each math expression's glyphs and rules as a marker text and its rects (M7), placed
+    /// where its atomic span sits on the paragraph's line. Works on the stored paragraph, so a
+    /// math expression draws after (and independently of) the block's text.
+    fn placeMath(ctx: *Context, assembled: inline_.Assembled, text_index: u32, x_64: i32, y_64: i32) Document.LayoutError!void {
+        const document = ctx.document;
+        const counts = &document.counts;
+        const paragraph = document.paragraph(text_index);
+        const math = &document.math_scratch;
+        for (paragraph.lines) |line| {
+            for (paragraph.runs[line.run_start..line.run_end]) |run| {
+                const info = assembled.infos[run.span];
+                const minfo = info.math orelse continue;
+                const stored = math.boxes[minfo.index];
+                const box = minfo.box;
+                const items = math.items[stored.start..][0..stored.len];
+                var glyphs: u32 = 0;
+                for (items) |item| {
+                    if (item.kind == .glyph) glyphs += 1;
+                }
+                if (counts.glyphs + glyphs > document.glyphs.len) return error.TooManyGlyphs;
+                const left_64 = x_64 + run.x_64;
+                const baseline_64 = y_64 + line.baseline_64 + assembled.spans[run.span].shift_64;
+                const top_64 = baseline_64 - box.height_64;
+                const glyph_start = counts.glyphs;
+                const run_start = counts.runs;
+                var glyph_index = counts.glyphs;
+                var item_index: usize = 0;
+                while (item_index < items.len) {
+                    const item = items[item_index];
+                    if (item.kind == .rule) {
+                        _ = ctx.pushRect(.{
+                            .x_64 = left_64 + item.x_64,
+                            .y_64 = top_64 + box.height_64 + item.y_64,
+                            .width_64 = item.width_64,
+                            .height_64 = item.height_64,
+                            .fill = .fg_default,
+                        });
+                        item_index += 1;
+                        continue;
+                    }
+                    const size_64 = item.size_64;
+                    const first = glyph_index;
+                    while (item_index < items.len and items[item_index].kind == .glyph and items[item_index].size_64 == size_64) {
+                        assert(glyph_index < document.glyphs.len and counts.runs < document.runs.len);
+                        document.glyphs[glyph_index] = .{ .id = items[item_index].glyph, .cluster = 0, .x_64 = items[item_index].x_64, .y_64 = items[item_index].y_64 };
+                        glyph_index += 1;
+                        item_index += 1;
+                    }
+                    document.runs[counts.runs] = .{
+                        .glyph_start = first - glyph_start,
+                        .glyph_end = glyph_index - glyph_start,
+                        .size_64 = size_64,
+                        .tag = @backingInt(style.theme.Paint.fg_default),
+                        .face = fonts.FontSet.math_id,
+                        .fallback = false,
+                        .generated = false,
+                        .span = run.span,
+                        .x_64 = 0,
+                        .width_64 = box.width_64,
+                        .inset_start_64 = 0,
+                        .inset_end_64 = 0,
+                        .snap_top_64 = 0,
+                    };
+                    counts.runs += 1;
+                }
+                counts.glyphs = glyph_index;
+                if (counts.lines == document.lines.len) return error.TooManyGlyphs;
+                document.lines[counts.lines] = .{
+                    .glyph_start = 0,
+                    .glyph_end = glyph_index - glyph_start,
+                    .run_start = 0,
+                    .run_end = counts.runs - run_start,
+                    .byte_start = 0,
+                    .byte_end = 0,
+                    .x_64 = 0,
+                    .width_64 = box.width_64,
+                    .top_64 = 0,
+                    .height_64 = box.height_64 + box.depth_64,
+                    .baseline_64 = box.height_64,
+                    .area_top_64 = 0,
+                    .area_bottom_64 = box.height_64 + box.depth_64,
+                };
+                counts.lines += 1;
+                const t: Text = .{
+                    .x_64 = left_64,
+                    .y_64 = top_64,
+                    .glyph_start = glyph_start,
+                    .glyph_end = glyph_index,
+                    .run_start = run_start,
+                    .run_end = counts.runs,
+                    .line_start = counts.lines - 1,
+                    .line_end = counts.lines,
+                    .height_64 = box.height_64 + box.depth_64,
+                    .fragment_start = counts.fragments,
+                    .fragment_end = counts.fragments,
+                    .char_start = counts.chars,
+                    .char_end = counts.chars,
+                    .marker = true,
+                };
+                document.pushText(t);
+            }
+        }
     }
 
     /// Draws each image's label inside its reserved box (M5 task 1b): a marker text (search and
@@ -1586,7 +1734,11 @@ const Context = struct {
                     .{ .top_64 = 0, .bottom_64 = 0 }
                 else
                     .{ .top_64 = u.length(metrics.list.paragraph_margin_top_px), .bottom_64 = paragraph_margin_64 };
-                break :blk .{ .margin_top_64 = margins.top_64, .margin_bottom_64 = margins.bottom_64, .inherited = inherited, .content = body_text };
+                var content = body_text;
+                // A paragraph that is one display expression (`$$…$$`) is centred, as GitHub's
+                // `math-renderer[display=block]` is.
+                if (displayMathOnly(doc, index)) content.text_align = .center;
+                break :blk .{ .margin_top_64 = margins.top_64, .margin_bottom_64 = margins.bottom_64, .inherited = inherited, .content = content };
             },
             .heading => blk: {
                 const level = doc.headings.items(.level)[block.attr];
@@ -1715,7 +1867,13 @@ const Context = struct {
                     .content = content,
                 };
             },
-            .document, .row, .math, .diagram, .image_block => .{
+            // A ```math fence: a display expression, centred (M7).
+            .math => blk: {
+                var content = body_text;
+                content.text_align = .center;
+                break :blk .{ .margin_bottom_64 = paragraph_margin_64, .inherited = inherited, .content = content };
+            },
+            .document, .row, .diagram, .image_block => .{
                 .inherited = inherited,
                 .content = if (block.run_len > 0) body_text else null,
             },
@@ -1824,6 +1982,14 @@ fn backlinkLine(doc: *const ir.Doc, index: u32) ?u32 {
     if (last != ir.none and doc.blocks.items(.kind)[last] == .paragraph) return null;
     const count = doc.footnote_defs.items(.ref_count)[doc.blocks.items(.attr)[index]];
     return if (count > 0) count else null;
+}
+
+/// A paragraph that is one display-math run (`$$…$$`): GitHub centres it as a block.
+fn displayMathOnly(doc: *const ir.Doc, index: u32) bool {
+    const block = doc.blocks.get(index);
+    if (block.run_len != 1) return false;
+    const run = doc.runs.get(block.run_start);
+    return run.kind == .math_inline and run.style.math_display;
 }
 
 /// A paragraph directly in an item of a tight list: cmark renders its text without `<p>`, so it
@@ -1947,14 +2113,17 @@ const Sizes = struct {
     columns: u32,
     /// Text fragments: one per block at most (a leaf's lines, an item's marker, an alert's
     /// title), plus a footnote's back-link line when its last child isn't a paragraph (the
-    /// footnote also has its marker), plus one label per image.
+    /// footnote also has its marker), plus one label per image and one marker text per math box.
     texts: u32,
+    /// Math expressions in the document (one marker text each) and the item bound of all of them.
+    math_boxes: u32,
+    math_items: u32,
     /// One rect per highlighted run that paints a background (M6's diff lines; a line is one run
     /// in a code block, so this is ≤ the number of markup spans).
     backgrounds: u32,
 
     fn of(doc: *const ir.Doc) Sizes {
-        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = hints.letters_text.len, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)), .backgrounds = 0 };
+        var sizes: Sizes = .{ .blocks = @intCast(@max(doc.blocks.len, 1)), .bytes = 0, .longest = hints.letters_text.len, .decorated = 0, .clips = 1, .alerts = 0, .columns = 1, .texts = @intCast(@max(doc.blocks.len, 1)), .math_boxes = 0, .math_items = 0, .backgrounds = 0 };
         for (0..doc.blocks.len) |index| {
             const block = doc.blocks.get(index);
             if (block.kind == .code) {
@@ -2009,12 +2178,17 @@ const Sizes = struct {
             const lens = doc.runs.items(.text_len)[block.run_start..][0..block.run_len];
             const label_extra: u32 = 2 + images.source_bytes_max + 2 + "undecodable".len;
             for (kinds, lens) |kind, len| {
-                if (kind != .image) continue;
-                sizes.bytes += len + label_extra;
-                sizes.longest = @max(sizes.longest, len + label_extra);
-                sizes.decorated += len + label_extra;
-                sizes.texts += 1;
-                sizes.clips += 1;
+                if (kind == .image) {
+                    sizes.bytes += len + label_extra;
+                    sizes.longest = @max(sizes.longest, len + label_extra);
+                    sizes.decorated += len + label_extra;
+                    sizes.texts += 1;
+                    sizes.clips += 1;
+                } else if (kind == .math_inline) {
+                    sizes.math_boxes += 1;
+                    sizes.math_items += math_engine.itemsBound(len);
+                    sizes.texts += 1;
+                }
             }
         }
         return sizes;
@@ -2044,7 +2218,7 @@ const Sizes = struct {
     }
 
     fn glyphsMax(sizes: Sizes) usize {
-        return @intCast(2 * sizes.bytes + limits.shape_glyphs_max);
+        return @intCast(2 * sizes.bytes + limits.shape_glyphs_max + sizes.math_items);
     }
 
     /// Runs are pieces (≤ one per byte) cut by lines (≤ one per glyph).
@@ -2055,7 +2229,7 @@ const Sizes = struct {
     /// A box draws at most a background and two borders, or one fixed fill; a decorated run at
     /// most a code background, an underline, a strike and a kbd's shadow.
     fn rectsMax(sizes: Sizes) usize {
-        return 3 * @as(usize, sizes.blocks) + 4 * sizes.decoratedRunsMax() + sizes.backgrounds;
+        return 3 * @as(usize, sizes.blocks) + 4 * sizes.decoratedRunsMax() + sizes.backgrounds + sizes.math_items;
     }
 
     fn reserveBytes(sizes: Sizes) usize {
@@ -2067,7 +2241,11 @@ const Sizes = struct {
         const per_block = @as(usize, @intCast(sizes.bytes)) + @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
             @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Counts)) + @sizeOf(Counts);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
-            sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment);
+            sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment) +
+            @as(usize, sizes.math_items) * @sizeOf(math_engine.Item) +
+            @as(usize, sizes.math_boxes) * @sizeOf(math_engine.Result) +
+            @as(usize, sizes.math_boxes) * (@sizeOf(Document.MathError) + @sizeOf(inline_.MathErrorRange)) +
+            @as(usize, limits.math_nodes_max) * @sizeOf(math_engine.parser.Node);
         // Each array's alignment padding, and the pages the reservation rounds up to.
         return scratch + per_block + output + 64 * 1024;
     }

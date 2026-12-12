@@ -167,6 +167,25 @@ pub const shape_glyphs_max: u32 = 2 * shape_item_bytes_max;
 /// words. The 57 KB nixpkgs README needs 2 567 entries, 0.75 MiB (measured). Reserved, committed on touch.
 pub const shape_cache_bytes: u64 = 8 * MiB;
 
+// Math (DESIGN §12).
+/// MATH-table variants one glyph may report (a font's chain of larger sizes: < 10 in practice).
+pub const math_variants_max: u32 = 32;
+/// Parts of one MATH-table glyph assembly (a bracket's extension pieces: ≈ 3–7).
+pub const math_parts_max: u32 = 32;
+/// Nodes (atoms, groups, scripts) one parsed expression may hold. A README's inline formula is
+/// a handful; `\begin{aligned}` with hundreds of rows is M7b. Past it the expression renders as
+/// its TeX source (the error path), never silently truncated.
+pub const math_nodes_max: u32 = 4096;
+/// Glyph/rule items one expression's box tree flattens to. A glyph is one item; the bound is
+/// generous for a display formula (fractions, radicals, big delimiters) at script sizes.
+pub const math_items_max: u32 = 8192;
+/// Recursion depth of the parser and the box layout (`\frac{\frac{…}}`, nested radicals). Past
+/// it the expression is an error, so a pathological input can't exhaust the stack.
+pub const math_depth_max: u32 = 64;
+/// Bytes of one expression's TeX (inline or display). Longer input is refused (its source still
+/// shows in the caution colour), never silently truncated.
+pub const math_tex_bytes_max: u32 = 16 * 1024;
+
 // Markdown parse (cmark-gfm).
 /// Address space reserved for one parse arena (cmark's nodes, buffers and maps; DESIGN §3).
 /// An exhausted arena is a clean `error.ArenaCapacity` from `md.cmark.parse` (longjmp fault

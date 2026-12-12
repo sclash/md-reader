@@ -35,6 +35,8 @@ const Modules = struct {
     fonts: *std.Build.Module,
     /// Data plane: font fallback, shaping, line breaking, glyph atlases (DESIGN §5).
     text: *std.Build.Module,
+    /// Data plane: the TeX parser and Appendix-G layout over the MATH table (DESIGN §12).
+    math: *std.Build.Module,
     /// Data plane: theme tokens and typography. Pure, imports nothing of ours.
     style: *std.Build.Module,
     /// Control-plane input: the pure key → command machine and command-line parser. Imports `style`.
@@ -50,7 +52,10 @@ const Modules = struct {
 };
 
 /// Every fixture in tests/fixtures (the md module's differential test edits each one).
-const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md" };
+const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "math.md" };
+
+/// The math engine's box-tree snapshots (`tests/math/<case>.tex` → `.box.txt`).
+const math_cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -81,6 +86,7 @@ pub fn build(b: *std.Build) void {
         .{ "platform", mods.platform },
         .{ "fonts", mods.fonts },
         .{ "text", mods.text },
+        .{ "math", mods.math },
         .{ "style", mods.style },
         .{ "render", mods.render },
         .{ "layout", mods.layout },
@@ -220,6 +226,19 @@ pub fn build(b: *std.Build) void {
     ir_dump_run.setCwd(b.path("."));
     ir_dump_run.has_side_effects = true;
     b.step("ir-dump", "Parse + bridge a document and print its IR dump or debug HTML (dev-only)").dependOn(&ir_dump_run.step);
+
+    // zig build math-dump -- <file.tex>…: dev-only box-tree dump of the math engine.
+    const math_dump_tool = addTool(b, "math-dump", "tools/math_dump.zig", .ReleaseSafe, &.{
+        .{ .name = "limits", .module = safe.limits },
+        .{ .name = "fonts", .module = safe.fonts },
+        .{ .name = "text", .module = safe.text },
+        .{ .name = "math", .module = safe.math },
+    });
+    const math_dump_run = b.addRunArtifact(math_dump_tool);
+    math_dump_run.addPassthruArgs();
+    math_dump_run.setCwd(b.path("."));
+    math_dump_run.has_side_effects = true;
+    b.step("math-dump", "Lay out TeX and print its box tree (dev-only)").dependOn(&math_dump_run.step);
 
     // zig build layout-dump -- <file.md> [--width 900] [--scale 1]: dev-only, our boxes in the
     // format of tools/chrome-boxes.sh, to diff against Chromium's.
@@ -378,6 +397,22 @@ fn createModules(
         .optimize = optimize,
         .strip = strip,
     });
+    const math = b.createModule(.{
+        .root_source_file = b.path("src/math/math.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{
+            .{ .name = "limits", .module = limits },
+            .{ .name = "fonts", .module = fonts },
+            .{ .name = "text", .module = text },
+        },
+    });
+    // Test-only: the box-tree snapshots (`tests/math/<case>.tex` and `.box.txt`).
+    for (math_cases) |name| {
+        math.addAnonymousImport(b.fmt("case:{s}.tex", .{name}), .{ .root_source_file = b.path(b.fmt("tests/math/{s}.tex", .{name})) });
+        math.addAnonymousImport(b.fmt("case:{s}.box.txt", .{name}), .{ .root_source_file = b.path(b.fmt("tests/math/{s}.box.txt", .{name})) });
+    }
     // The pinned github-markdown-css, `@embedFile`d only by tests (src/style/pinned_css.zig), which
     // check the token and metric tables against it. Nothing in `mdr` references it.
     style.addAnonymousImport("github-markdown.css", .{
@@ -395,6 +430,7 @@ fn createModules(
             .{ .name = "fonts", .module = fonts },
             .{ .name = "text", .module = text },
             .{ .name = "style", .module = style },
+            .{ .name = "math", .module = math },
         },
     });
     // Test-only: each fixture, Chromium's boxes for it at 1×, 1.25× and 2× and what Chromium copies
@@ -498,6 +534,7 @@ fn createModules(
         .platform = platform,
         .fonts = fonts,
         .text = text,
+        .math = math,
         .style = style,
         .vim = vim,
         .render = render,

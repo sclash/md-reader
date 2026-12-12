@@ -1,0 +1,9 @@
+box w=3185 h=1282 d=209
+  glyph U+1D465 size=1024 x=0 y=0
+  glyph U+02C6 size=1024 x=80 y=-554
+  glyph U+002B size=1024 x=585 y=0
+  glyph U+1D463 size=1024 x=1381 y=0
+  glyph U+20D7 size=1024 x=1682 y=-554
+  glyph U+002B size=1024 x=1877 y=0
+  glyph U+1D466 size=1024 x=2673 y=0
+  glyph U+00AF size=1024 x=2728 y=-554

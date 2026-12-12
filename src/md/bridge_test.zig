@@ -66,6 +66,39 @@ test "bridge: heading + paragraph with nested inline styles" {
     }
 }
 
+test "bridge: GitHub's math delimiters become math runs (M7)" {
+    var td: TestDoc = undefined;
+    try td.init("Inline $x^2$ and $`a_b`$ and $$\\frac{1}{2}$$.\n\n```math\n\\mathbb{R}\n```\n\nNot math: \\$5, $ 6$.\n");
+    defer td.deinit();
+    const d = &td.doc;
+    try testing.expectEqualSlices(ir.BlockKind, &.{ .document, .paragraph, .math, .paragraph }, td.kinds());
+    const p = d.blocks.get(1);
+    try testing.expectEqual(@as(u32, 7), p.run_len);
+    const texts = [_][]const u8{ "Inline ", "x^2", " and ", "a_b", " and ", "\\frac{1}{2}", "." };
+    for (0..7) |i| {
+        const r = d.runs.get(p.run_start + @as(u32, @intCast(i)));
+        if (i % 2 == 0) {
+            try testing.expectEqual(ir.RunKind.text, r.kind);
+        } else {
+            try testing.expectEqual(ir.RunKind.math_inline, r.kind);
+        }
+        try testing.expectEqualStrings(texts[i], d.runText(p.run_start + @as(u32, @intCast(i))));
+    }
+    // `$$…$$` is display; the fence is a `math` block whose one run is display too.
+    try testing.expect(!d.runs.get(p.run_start + 1).style.math_display);
+    try testing.expect(d.runs.get(p.run_start + 5).style.math_display);
+    const block = d.blocks.get(2);
+    try testing.expectEqual(ir.RunKind.math_inline, d.runs.get(block.run_start).kind);
+    try testing.expect(d.runs.get(block.run_start).style.math_display);
+    // `\$5` and `$ 6$` (a space after the opener) are text.
+    const tail = d.blocks.get(3);
+    var math_runs: u32 = 0;
+    for (tail.run_start..tail.run_start + tail.run_len) |r| {
+        if (d.runs.items(.kind)[r] == .math_inline) math_runs += 1;
+    }
+    try testing.expectEqual(@as(u32, 0), math_runs);
+}
+
 test "bridge: nested lists carry depth, tightness, start" {
     var td: TestDoc = undefined;
     try td.init("3. one\n   - sub\n4. two\n");

@@ -673,6 +673,19 @@ const Session = struct {
         return &session.table.docs[id].content;
     }
 
+    /// The status message when the caret is in a refused math expression's source (M7): the
+    /// expression is drawn as its TeX in the caution colour, and this says why.
+    fn mathErrorNote(session: *Session, win: *const Window) ?[]const u8 {
+        const pos = win.state.view.caret.pos orelse return null;
+        const view = session.viewIn(win);
+        if (win.state.view.caret.layout_serial != view.layout_serial) return null;
+        const kind = view.shownConst().document.mathErrorAt(pos.text, pos.byte) orelse return null;
+        return switch (kind) {
+            .parse => "E: math parse error (showing the TeX source)",
+            .too_complex => "E: math expression too complex (showing the TeX source)",
+        };
+    }
+
     /// The document window `win` shows, with that window's layout lane selected (ADR-060): every
     /// read of its layout fields goes through here (or follows a `selectLane` of its own).
     fn viewIn(session: *Session, win: *const Window) *DocumentView {
@@ -1455,6 +1468,7 @@ const Session = struct {
             .hint = win.hint_note,
             .command = win.command_note,
             .buffer = if (win.buffer_note) |*note| note else null,
+            .math_error = session.mathErrorNote(win),
             .listing = win.listing_open,
             .outline_filter = if (win.outline.isOpen()) win.outline.filterText() else null,
             .path = session.docPath(id),

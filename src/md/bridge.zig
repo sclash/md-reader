@@ -253,7 +253,11 @@ const Builder = struct {
     }
 
     fn enter(self: *Builder, kind: cmark.Kind, node: cmark.Node) !void {
-        if (blockKind(kind)) |bk| return self.enterBlock(bk, kind, node);
+        if (blockKind(kind)) |base| {
+            var bk = base;
+            if (bk == .code and kind == .code_block and isMathFence(node)) bk = .math;
+            return self.enterBlock(bk, kind, node);
+        }
         try self.enterInline(kind, node);
     }
 
@@ -401,6 +405,8 @@ const Builder = struct {
             }
             if (bk == .code) {
                 try self.emitLeafContent(node);
+            } else if (bk == .math) {
+                try self.emitMath(node);
             } else if (bk == .html) {
                 if (self.html_enabled) {
                     try self.emitHtmlBlock(index, self.pending_html, self.pending_html_offset);
@@ -512,6 +518,13 @@ const Builder = struct {
         const text = node.literal() orelse "";
         const ref = try self.copyStrings(text);
         try self.appendRun(.{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = .{}, .link = none });
+    }
+
+    /// A ```math fence (DESIGN §12): a display-math run holding the fence's literal.
+    fn emitMath(self: *Builder, node: cmark.Node) !void {
+        const text = node.literal() orelse "";
+        const ref = try self.copyStrings(text);
+        try self.appendRun(.{ .kind = .math_inline, .text_start = ref.start, .text_len = ref.len, .style = .{ .math_display = true }, .link = none });
     }
 
     // --- raw HTML (M5 task 4) -------------------------------------------------------------
@@ -1432,7 +1445,7 @@ const Builder = struct {
                     try self.emitRun(.html_inline, text, self.cur_style);
                 }
             },
-            .text, .code, .custom_inline => {
+            .text, .code => {
                 const text = node.literal() orelse "";
                 if (self.alt) |*alt| {
                     try alt.appendSlice(self.gpa, text);
@@ -1445,6 +1458,23 @@ const Builder = struct {
                     if (style.strike) style.code_parent = self.cur_parent;
                 }
                 try self.emitText(text, style);
+            },
+            // `mdr_math`'s custom inline: its `on_enter` marker says which delimiter pair it was;
+            // the TeX is the node's string content (a custom inline has no literal).
+            .custom_inline => {
+                const text = node.stringContent();
+                if (self.alt) |*alt| {
+                    try alt.appendSlice(self.gpa, text);
+                    return;
+                }
+                const marker = node.onEnter() orelse "";
+                if (marker.len == 0 or marker[0] != '$') {
+                    try self.emitText(text, self.cur_style);
+                    return;
+                }
+                var style = self.withHtmlStyle(self.cur_style);
+                style.math_display = marker.len == 2 and marker[1] == '$';
+                try self.emitRun(.math_inline, text, style);
             },
             .soft_break => {
                 if (self.alt) |*alt| {
@@ -1797,7 +1827,14 @@ fn blockKind(kind: cmark.Kind) ?ir.BlockKind {
 }
 
 fn isLeafText(bk: ir.BlockKind) bool {
-    return bk == .paragraph or bk == .heading or bk == .cell or bk == .code or bk == .html;
+    return bk == .paragraph or bk == .heading or bk == .cell or bk == .code or bk == .math or bk == .html;
+}
+
+/// A fenced code block whose info string names `math`: the bridge makes it a display-math block.
+fn isMathFence(node: cmark.Node) bool {
+    const info = node.fenceInfo();
+    const lang = std.mem.sliceTo(info, ' ');
+    return std.mem.eql(u8, lang, "math");
 }
 
 /// cmark's iterator emits ENTER without EXIT for these block leaves (iterator.c S_is_leaf).

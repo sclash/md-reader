@@ -85,6 +85,8 @@ pub const Sources = struct {
     command: ?CommandError = null,
     /// A buffer command's message or the document table's (M4 task 5b).
     buffer: ?*const docs.Message = null,
+    /// The caret is in a refused math expression's source: the message to show (M7).
+    math_error: ?[]const u8 = null,
     /// `:ls`'s rows are over the page: the left part is Vim's hit-enter prompt.
     listing: bool = false,
     /// `gO` is open: its typed filter (null: closed). Shown in place of the mode message.
@@ -156,6 +158,10 @@ fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Wr
     if (sources.command) |err| {
         content.left_paint = style.status.error_text;
         return out.writeAll(commandMessage(err));
+    }
+    if (sources.math_error) |message| {
+        content.left_paint = style.status.error_text;
+        return out.writeAll(message);
     }
     // Entering a mode replaces the last search's message, as in Vim.
     const mode_message = switch (machine.mode) {
@@ -250,7 +256,7 @@ pub const Line = struct {
     fn hashOf(input: layout.status.Input, width_px: u32, scale: f32) u64 {
         var hasher: std.hash.Wyhash = .init(0);
         hasher.update(input.left);
-        hasher.update(&.{ 0, @intFromEnum(input.left_paint), @intFromBool(input.left_tail) });
+        hasher.update(&.{ 0, @backingInt(input.left_paint), @intFromBool(input.left_tail) });
         hasher.update(input.right);
         hasher.update(std.mem.asBytes(&width_px));
         hasher.update(std.mem.asBytes(&scale));
@@ -334,7 +340,8 @@ pub fn composeMarks(out: *std.Io.Writer, entries: []const MarkEntry) std.Io.Writ
 
 const mark_text_bytes_max = 80;
 
-fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {    const dir = home orelse "";
+fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {
+    const dir = home orelse "";
     const inside_home = dir.len > 1 and std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/';
     const tail = if (inside_home) path[dir.len..] else path;
     var shown = tail;
@@ -498,6 +505,13 @@ test "compose: notes newest first, errors painted as Vim's ErrorMsg, the mode me
     machine.mode = .normal;
     content = composed(.{ .machine = &machine });
     try testing.expectEqualStrings("", content.input().left);
+}
+
+test "compose: a caret on a refused math expression shows its error" {
+    var machine: vim.machine.Machine = .{};
+    const content = composed(.{ .machine = &machine, .math_error = "E: math parse error (showing the TeX source)" });
+    try testing.expectEqualStrings("E: math parse error (showing the TeX source)", content.input().left);
+    try testing.expectEqual(style.status.error_text, content.left_paint);
 }
 
 test "compose: the right part's path and flags" {

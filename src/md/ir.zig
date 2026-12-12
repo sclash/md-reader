@@ -172,7 +172,9 @@ pub const Style = packed struct(u16) {
     /// inherits its own decoration lines from. `.other` (no lines) when its parent is `strong` or
     /// `em` (`text-decoration` isn't inherited, so they pass on none) or when no `del` encloses it.
     code_parent: CodeParent = .other,
-    _pad: u2 = 0,
+    /// A display-math run (`$$…$$`, a ```math block): laid out at display size and centred.
+    math_display: bool = false,
+    _pad: u1 = 0,
 
     pub const CodeParent = enum(u2) { other, del, link };
 };

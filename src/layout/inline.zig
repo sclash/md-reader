@@ -10,10 +10,12 @@
 //! White space follows CSS `white-space: normal` (`Collapse`): cmark keeps runs of spaces inside a
 //! text node and gives soft breaks as their own runs, and GitHub's HTML leaves both to the browser.
 const std = @import("std");
+const limits = @import("limits");
 const md = @import("md");
 const text = @import("text");
 const fonts = @import("fonts");
 const style = @import("style");
+const math_engine = @import("math");
 const units = @import("units.zig");
 const decoration = @import("decoration.zig");
 const images = @import("images.zig");
@@ -97,7 +99,14 @@ pub fn bytesMax(doc: *const ir.Doc, block: ir.Block) u32 {
     var bytes: u32 = 0;
     const kinds = doc.runs.items(.kind)[block.run_start..][0..block.run_len];
     const lens = doc.runs.items(.text_len)[block.run_start..][0..block.run_len];
-    for (kinds, lens) |kind, len| bytes += len + generatedBytes(kind);
+    for (kinds, lens) |kind, len| {
+        // A math run writes its atomic placeholder, or its TeX source when layout fails.
+        if (kind == .math_inline) {
+            bytes += @max(len, lines.Span.atomic_text.len);
+            continue;
+        }
+        bytes += len + generatedBytes(kind);
+    }
     return bytes;
 }
 
@@ -156,6 +165,9 @@ pub const Info = struct {
     /// An image (M5 task 1b): its atomic box (or, when the label couldn't be measured, the alt
     /// text in the flow). `fragments.zig` draws the placeholder, its border and its fragment.
     image: ?Image = null,
+    /// A math expression (M7): its atomic box and its box-tree scratch index. The glyphs and
+    /// rules are drawn as a marker text `document.zig` emits after the paragraph (`placeMath`).
+    math: ?Math = null,
 
     pub const Checkbox = struct {
         checked: bool,
@@ -173,6 +185,13 @@ pub const Info = struct {
         status: images.Status,
         /// A texture exists (M5 task 1c): no placeholder and no label under the image.
         drawable: bool = false,
+    };
+
+    pub const Math = struct {
+        /// Into `MathScratch.boxes`.
+        index: u32,
+        box: math_engine.Box,
+        display: bool,
     };
 
     /// Footnote references key their `a` apart from links (`Run.link` indexes footnote defs).
@@ -200,6 +219,7 @@ pub const Scratch = struct {
     text: []u8,
     spans: []lines.Span,
     infos: []Info,
+    math_errors: []MathErrorRange,
 };
 
 /// The text and spans of a block, slices of the scratch; `infos[i]` describes `spans[i]`.
@@ -207,10 +227,12 @@ pub const Assembled = struct {
     text: []const u8,
     spans: []const lines.Span,
     infos: []const Info,
+    /// Refused expressions' byte ranges in `text` (the source drawn in the caution colour).
+    math_errors: []const MathErrorRange,
 };
 
 /// What `assemble` needs besides the IR: the units and the fonts the inline boxes are made of,
-/// plus the image sizes and label scratch (M5 task 1b).
+/// plus the image sizes and label scratch (M5 task 1b), and the math engine's scratch (M7).
 pub const Fonts = struct {
     faces: *text.FaceTable,
     positioning: lines.Positioning,
@@ -221,6 +243,9 @@ pub const Fonts = struct {
     /// The scratch an unmeasured image's label is shaped with to size its placeholder. Null: the
     /// alt text stays in the flow (the fallback when there is no room to measure).
     label: ?Label = null,
+    /// The math engine's bounded arrays. Null: math renders as its TeX source in the caution
+    /// colour (no scratch to lay it out with).
+    math: ?*MathScratch = null,
 
     pub const Label = struct {
         text: []u8,
@@ -228,6 +253,25 @@ pub const Fonts = struct {
         pipeline: lines.Pipeline,
     };
 };
+
+/// The math engine's per-layout scratch: the parser nodes of one expression (reused), and the box
+/// trees and flat items of every expression in the block being assembled. Counts grow as
+/// `assemble` meets math runs; `document.zig` reads a box by its `Info.Math.index`.
+pub const MathScratch = struct {
+    nodes: []math_engine.parser.Node,
+    items: []math_engine.Item,
+    boxes: []math_engine.Result,
+    /// Refused expressions' byte ranges in the assembled text (one per math run at most).
+    math_errors: []MathErrorRange,
+    box_count: u32 = 0,
+    item_count: u32 = 0,
+};
+
+/// Why a math expression was refused (shown on the status line when the caret is in its source).
+pub const MathErrorKind = enum(u8) { parse, too_complex };
+
+/// The byte range (in the block's assembled text) a refused expression was drawn as its source.
+pub const MathErrorRange = struct { start: u32, end: u32, kind: MathErrorKind };
 
 /// Builds `block`'s text from its runs and one span per change of font, size, paint or element.
 /// The text may be empty (an empty heading, an alert's marker paragraph). `block_index` looks up
@@ -237,6 +281,7 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
     assert(scratch.text.len >= bytesMax(doc, block) + backlinkBytesMax(backlinks));
     var collapse: Collapse = .{};
     var span_count: u32 = 0;
+    var math_error_count: u32 = 0;
     if (s.leading_box) |leading| {
         // Like a checkbox: a placeholder, and the white space after it doesn't collapse.
         collapse.raw(scratch.text, lines.Span.atomic_text);
@@ -251,7 +296,29 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
         const run = doc.runs.get(index);
         const start = collapse.len;
         switch (run.kind) {
-            .text, .emoji, .math_inline, .html_inline => { // html_inline: as text until M5
+            // Math (M7): an atomic box sized by the engine's box tree; its glyphs and rules are
+            // drawn as a marker text `document.zig` emits after the paragraph. A parse/layout
+            // failure falls back to the TeX source in the caution colour, never a crash.
+            .math_inline => {
+                const attempt = assembleMath(doc, run, s, u, f, scratch, &collapse, &span_count);
+                if (attempt == .ok) continue;
+                const source_start = collapse.len;
+                collapse.append(scratch.text, doc.str(run.text_start, run.text_len));
+                if (collapse.len == source_start) continue;
+                if (attempt != .unavailable and math_error_count < scratch.math_errors.len) {
+                    scratch.math_errors[math_error_count] = .{
+                        .start = source_start,
+                        .end = collapse.len,
+                        .kind = if (attempt == .parse) .parse else .too_complex,
+                    };
+                    math_error_count += 1;
+                }
+                var styled = spanOf(run, @intCast(index), s, u, f, collapse.len);
+                styled.span.tag = @backingInt(style.theme.Paint.fg_danger);
+                push(scratch, &span_count, styled);
+                continue;
+            },
+            .text, .emoji, .html_inline => { // html_inline: as text until M5
                 var bytes = doc.str(run.text_start, run.text_len);
                 if (s.preformatted) {
                     // A code block's final line feed ends its last line; it doesn't open another.
@@ -347,10 +414,52 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
         push(scratch, &span_count, supSpan(s, u, f, collapse.len, key));
     }
     assert(span_count == 0 or scratch.spans[span_count - 1].end == collapse.len);
-    return .{ .text = scratch.text[0..collapse.len], .spans = scratch.spans[0..span_count], .infos = scratch.infos[0..span_count] };
+    return .{ .text = scratch.text[0..collapse.len], .spans = scratch.spans[0..span_count], .infos = scratch.infos[0..span_count], .math_errors = scratch.math_errors[0..math_error_count] };
 }
 
 const Styled = struct { span: lines.Span, info: Info };
+
+/// Lays one math run out into the scratch and pushes its atomic span. On refusal the caller writes
+/// the TeX source in the caution colour and records the range.
+fn assembleMath(doc: *const ir.Doc, run: ir.Run, s: Style, u: units.Units, f: Fonts, scratch: Scratch, collapse: *Collapse, span_count: *u32) MathAttempt {
+    const math = f.math orelse return .unavailable;
+    const tex = doc.str(run.text_start, run.text_len);
+    if (tex.len == 0) return .parse;
+    if (tex.len > limits.math_tex_bytes_max) return .too_complex;
+    const display = run.style.math_display;
+    const size_css_px = if (display) s.font_css_px * style.metrics.math.display_scale else s.font_css_px;
+    const size_64 = u.glyphSize(size_css_px);
+    if (math.box_count == math.boxes.len) return .too_complex;
+    const room = math.items[math.item_count..];
+    const result = math_engine.layOut(tex, f.faces.font(fonts.FontSet.math_id), size_64, display, math.nodes, room) catch |err| return switch (err) {
+        error.Parse => .parse,
+        error.TooComplex => .too_complex,
+    };
+    const index = math.box_count;
+    var stored = result;
+    stored.start += math.item_count;
+    math.boxes[index] = stored;
+    math.box_count += 1;
+    math.item_count += result.len;
+    collapse.raw(scratch.text, lines.Span.atomic_text);
+    var styled = spanOf(run, 0, s, u, f, collapse.len);
+    const height_64 = result.box.height_64;
+    const depth_64 = result.box.depth_64;
+    styled.span.size_64 = size_64;
+    styled.span.box = .{
+        .line_height_64 = height_64 + depth_64,
+        .baseline_64 = height_64,
+        .area = .{ .ascent_64 = height_64, .descent_64 = depth_64 },
+    };
+    styled.span.atomic_advance_64 = result.box.width_64;
+    styled.info.math = .{ .index = index, .box = result.box, .display = display };
+    push(scratch, span_count, styled);
+    return .ok;
+}
+
+/// What `assembleMath` did: `.unavailable` is no scratch (a caller that can't lay math out), not an
+/// expression error, so it is not recorded for the status line.
+const MathAttempt = enum { ok, unavailable, parse, too_complex };
 
 /// Splits `bytes` at the block's highlight spans: each piece becomes its own span, painted in its
 /// class's colour (or the block's when no class covers it). Pieces are cut at token boundaries only,

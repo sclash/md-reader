@@ -620,6 +620,21 @@ const sdl: Translator = .init(translate_c, .{
 
 - **[compiled]** `std.Io.Duration.fromNanoseconds(x: i96) Duration` (std/Io.zig:1093; also `fromMicroseconds(i64)`),
   for `io.sleep(.fromNanoseconds(ns), .awake)` until a deadline (`tools/bench_frame.zig`, the 60 Hz rows).
+- **[compiled]** MATH (M7 7a): `hb_ot_math_get_glyph_variants(font, glyph, direction, 0, &count, out)` and
+  `..._get_glyph_assembly(...)` take the *vertical* direction (`HB_DIRECTION_TTB`) for stretchy delimiters and
+  radicals; with `HB_DIRECTION_LTR` HarfBuzz returns no variants (the engine silently fell back to the base glyph).
+  With the font scaled to its upem, a variant's `advance` and a part's `full_advance` are design units, and an
+  assembly's glyph origins sit at the **bottom** of each `full_advance` band (place part i at the running sum, not
+  at the band's top). `hb_ot_math_get_constant(font, HB_OT_MATH_CONSTANT_AXIS_HEIGHT)` etc. and
+  `hb_ot_math_get_glyph_italics_correction`/`..._top_accent_attachment` are design units too (`hb-ot-math.h`).
+- **[compiled]** cmark-gfm custom nodes (M7): `cmark_node_get_literal`/`set_literal` ignore
+  `CMARK_NODE_CUSTOM_INLINE` (node.c's switch has no case for it, so the TeX would silently vanish);
+  `cmark_node_set_string_content`/`get_string_content` do work for it and copy through the arena.
+  A plugin's `match_inline` may allocate its NUL-terminated copy with `parser->mem.realloc(null, len + 1)`
+  (`cmark_mem` has no context; `parser.h` exposes `struct cmark_parser.mem`).
+- **[compiled]** `std.Random.DefaultPrng.init(seed)` then `prng.random()` gives a `std.Random`; `random.bytes(buf)`
+  and `random.uintLessThan(usize, n)` drive the parser/layout fuzz tests. `std.Io.Writer.fixed(&buffer)` writes into a
+  caller buffer and `writer.buffered()` returns what was written (snapshot dumps).
 
 - **[compiled]** `std.mem.lastIndexOfScalar(comptime T, slice, value) ?usize` and `std.mem.indexOfScalarPos(T, slice,
   start, value) ?usize`: a span widened to whole lines (`layout/yank.zig` `wholeLines`, M4 task 4b).

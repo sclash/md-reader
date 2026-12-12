@@ -1,0 +1,8 @@
+box w=3820 h=1451 d=413
+  glyph U+1D465 size=1024 x=1080 y=0
+  glyph U+0032 size=716 x=1665 y=-371
+  glyph U+002B size=1024 x=2080 y=0
+  glyph U+1D466 size=1024 x=2876 y=0
+  glyph U+0032 size=716 x=3405 y=-371
+  glyph #3082 size=1024 x=0 y=-274
+  rule x=1080 y=-1451 w=2740 h=40
