@@ -159,6 +159,9 @@ pub const Glyph = struct {
     pub const hidden: u32 = std.math.maxInt(u32);
 };
 
+/// An explicit run colour (math `\color`), overriding the palette `Run.tag`.
+pub const Color = extern struct { r: u8, g: u8, b: u8, a: u8 = 255 };
+
 /// Consecutive glyphs of one line with one face, size and span.
 pub const Run = struct {
     glyph_start: u32,
@@ -166,6 +169,8 @@ pub const Run = struct {
     size_64: u32,
     /// The `Span.tag` of the glyphs.
     tag: u32,
+    /// A colour outside the theme palette (math `\color`); null: `tag`.
+    color: ?Color = null,
     face: fonts.FaceId,
     /// Its face is a system fallback for its span (`FontSet.inStack`): Chrome draws it at whole
     /// pixels (no subpixel bins), as it advances it (ADR-033).

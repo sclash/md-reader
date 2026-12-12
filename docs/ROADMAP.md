@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M7 task 7a is done (2026-12-11, ADR-077: the `mdr_math` inline extension, `src/math/`'s parser and Appendix-G layout, the marker-text/rule render path, errors as caution-coloured source with a status-line message, 8 box-tree snapshots and fuzzing; 102/102 goldens, ReleaseSmall 2 687 056 B, inline-math edit p50 3.45 / p99 6.45 ms). Start M7 task 7b (environments and extras: matrix/pmatrix/bmatrix/vmatrix, cases, aligned, gathered, array, `\overbrace`/`\underbrace`, `\stackrel`, `\color`, `\boxed`, `\newcommand`).
+**Next up:** M7 task 7b is done (2026-12-12, ADR-078: environments, macros and extras; 6 new box snapshots, 102/102 goldens, ReleaseSmall 2 699 376 B, inline-math edit p50 3.41 / p99 3.86 ms). Next: the M7 exit review — look at the `math` gallery against the GitHub reference (`zig build gh-compare -- --scale 1 --theme light math`: 8.48 % diff / 4.07 % strong, recorded in the 7b entry) and close M7 if it holds; then start M8 task 8a (scene infrastructure, flowchart parser and layered layout).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -686,7 +686,15 @@ the other 90 byte-identical), gh-compare dark@1.25x 1.31 % diff / 0.016 % strong
       (`zig build test`, ReleaseSmall 2 687 056 B, `zig build golden` 102/102, all bench rows within budget). The
       gallery was reviewed and its 6 goldens are in; a caret on a refused expression shows its error on the status
       line, and the new inline-math edit row measures p50 3.45 / p99 6.45 ms (budget 8/16).
-- [ ] **7b:** environments and extras (DESIGN §12).
+- [x] **7b:** environments and extras (DESIGN §12).
+      **Done (2026-12-12, ADR-078):** `matrix`/`pmatrix`/`bmatrix`/`Bmatrix`/`vmatrix`/`Vmatrix`, `cases`,
+      `aligned`/`align*`/`split`, `gathered`/`gather*`, `array` (`l`/`c`/`r`/`|`), `\overbrace`/`\underbrace`
+      (LTR MATH variants/assemblies), `\stackrel`, `\boxed`/`\fbox`, `\color`/`\textcolor` (named and hex), and
+      `\newcommand`/`\renewcommand`/`\providecommand`/`\def` with parameters, expanded into a shared text pool.
+      Six new box-tree snapshots, parser/layout tests, the expanded gallery (102/102 goldens), `zig build test`
+      green, ReleaseSmall 2 699 376 B (89 % of 3 MB), bench all within budget (inline-math edit p50 3.41 /
+      p99 3.86 ms). The `math.light@1x` GitHub reference compare is the open exit step (8.48 % diff, 4.07 %
+      strong; MathJax's boxes/fonts differ from ours), to be reviewed visually before closing M7.
 
 **Exit:** the `tests/fixtures/math.md` gallery is reviewed against the GitHub reference · fuzzing is clean ·
 editing inline math stays within the edit-to-photon budget.

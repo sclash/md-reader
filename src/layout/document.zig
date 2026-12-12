@@ -72,6 +72,8 @@ pub const Rect = struct {
     width_64: i32,
     height_64: i32,
     fill: Paint,
+    /// A colour outside the theme palette (a math rule under `\color`); null: `fill`.
+    fill_color: ?style.theme.Rgba8 = null,
     /// Clamped to half the shorter side when drawn, so a large radius makes an ellipse (a disc).
     radius_64: i32 = 0,
     /// Which corners `radius_64` rounds (a wrapped code span's fragments are square inside).
@@ -433,6 +435,7 @@ pub const Document = struct {
             .math_scratch = .{
                 .nodes = allocator.alloc(math_engine.parser.Node, limits.math_nodes_max) catch return error.ArenaCapacity,
                 .items = allocator.alloc(math_engine.Item, @max(sizes.math_items, 1)) catch return error.ArenaCapacity,
+                .text = allocator.alloc(u8, limits.math_text_bytes_max) catch return error.ArenaCapacity,
                 .boxes = allocator.alloc(math_engine.Result, @max(sizes.math_boxes, 1)) catch return error.ArenaCapacity,
                 .math_errors = allocator.alloc(inline_.MathErrorRange, @max(sizes.math_boxes, 1)) catch return error.ArenaCapacity,
             },
@@ -1033,13 +1036,15 @@ const Context = struct {
                             .width_64 = item.width_64,
                             .height_64 = item.height_64,
                             .fill = .fg_default,
+                            .fill_color = mathFill(item.rgb),
                         });
                         item_index += 1;
                         continue;
                     }
                     const size_64 = item.size_64;
+                    const rgb = item.rgb;
                     const first = glyph_index;
-                    while (item_index < items.len and items[item_index].kind == .glyph and items[item_index].size_64 == size_64) {
+                    while (item_index < items.len and items[item_index].kind == .glyph and items[item_index].size_64 == size_64 and items[item_index].rgb == rgb) {
                         assert(glyph_index < document.glyphs.len and counts.runs < document.runs.len);
                         document.glyphs[glyph_index] = .{ .id = items[item_index].glyph, .cluster = 0, .x_64 = items[item_index].x_64, .y_64 = items[item_index].y_64 };
                         glyph_index += 1;
@@ -1050,6 +1055,7 @@ const Context = struct {
                         .glyph_end = glyph_index - glyph_start,
                         .size_64 = size_64,
                         .tag = @backingInt(style.theme.Paint.fg_default),
+                        .color = mathRunColor(rgb),
                         .face = fonts.FontSet.math_id,
                         .fallback = false,
                         .generated = false,
@@ -1099,6 +1105,18 @@ const Context = struct {
                 document.pushText(t);
             }
         }
+    }
+
+    /// A math item's `\color` (0xRRGGBBAA) as a rect fill, or null for the theme's default.
+    fn mathFill(rgb: u32) ?style.theme.Rgba8 {
+        if (rgb == 0) return null;
+        return .{ .r = @truncate(rgb >> 24), .g = @truncate(rgb >> 16), .b = @truncate(rgb >> 8), .a = @truncate(rgb) };
+    }
+
+    /// A math item's `\color` as a run colour, or null for the run's palette tag.
+    fn mathRunColor(rgb: u32) ?lines.Color {
+        if (rgb == 0) return null;
+        return .{ .r = @truncate(rgb >> 24), .g = @truncate(rgb >> 16), .b = @truncate(rgb >> 8), .a = @truncate(rgb) };
     }
 
     /// Draws each image's label inside its reserved box (M5 task 1b): a marker text (search and
@@ -2245,7 +2263,8 @@ const Sizes = struct {
             @as(usize, sizes.math_items) * @sizeOf(math_engine.Item) +
             @as(usize, sizes.math_boxes) * @sizeOf(math_engine.Result) +
             @as(usize, sizes.math_boxes) * (@sizeOf(Document.MathError) + @sizeOf(inline_.MathErrorRange)) +
-            @as(usize, limits.math_nodes_max) * @sizeOf(math_engine.parser.Node);
+            @as(usize, limits.math_nodes_max) * @sizeOf(math_engine.parser.Node) +
+            @as(usize, limits.math_text_bytes_max);
         // Each array's alignment padding, and the pages the reservation rounds up to.
         return scratch + per_block + output + 64 * 1024;
     }

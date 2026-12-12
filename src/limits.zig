@@ -185,6 +185,24 @@ pub const math_depth_max: u32 = 64;
 /// Bytes of one expression's TeX (inline or display). Longer input is refused (its source still
 /// shows in the caution colour), never silently truncated.
 pub const math_tex_bytes_max: u32 = 16 * 1024;
+/// `\newcommand` definitions one expression may hold (`\def`, `\renewcommand` and
+/// `\providecommand` share the table). TeX treats them as global for the expression.
+pub const math_macros_max: u32 = 32;
+/// Bytes of one macro's stored body (the replacement text, `#1` placeholders included).
+pub const math_macro_body_max: u32 = 256;
+/// A macro name (without the backslash) is at most this long; longer is a parse error.
+pub const math_macro_name_max: u32 = 31;
+/// The expression's expanded text pool: the source copied at offset 0, then every macro expansion
+/// appended. Parser nodes and layout both address this one buffer, so an expanded run's offsets
+/// stay valid after `parse` returns. Past it the expression is `TooComplex`.
+pub const math_text_bytes_max: u32 = 32 * 1024;
+/// Nested macro expansions (`\a` expanding to `\a` stops here): a cycle is a `TooComplex` error.
+pub const math_macro_depth_max: u32 = 8;
+/// Cells of one aligned/matrix/array environment (rows × columns), and its row cap. More is
+/// `TooComplex`.
+pub const math_env_cells_max: u32 = 256;
+/// Columns of one environment; the array alignment spec has one entry per column.
+pub const math_env_columns_max: u32 = 16;
 
 // Markdown parse (cmark-gfm).
 /// Address space reserved for one parse arena (cmark's nodes, buffers and maps; DESIGN §3).

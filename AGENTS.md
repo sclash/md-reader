@@ -81,7 +81,12 @@ extension, `src/math/`'s bounded parser and Appendix-G layout over the OpenType 
 math spans drawn as marker texts and rule rects, error fallback to the caution-coloured source with
 a status-line message when the caret is in it, 8 `tests/math/*.box.txt` snapshots and parser/layout
 fuzzing; `zig build golden` 102/102, ReleaseSmall 2 687 056 B, and the inline-math edit row at p50
-3.45 / p99 6.45 ms, all within budget). Start M7 task 7b (environments and extras).
+3.45 / p99 6.45 ms, all within budget).
+M7 task 7b (environments and extras) is done (ADR-078: `matrix`/`pmatrix`/`bmatrix`/`Bmatrix`/`vmatrix`/
+`Vmatrix`, `cases`, `aligned`/`align*`, `gathered`, `array` with bars, `\overbrace`/`\underbrace`, `\stackrel`,
+`\boxed`, `\color`/`\textcolor`, and `\newcommand`/`\def` with a shared expanded-text pool; 6 new box snapshots,
+102/102 goldens, ReleaseSmall 2 699 376 B, inline-math edit p50 3.41 / p99 3.86 ms). The M7 exit review against
+the GitHub reference is the open step.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

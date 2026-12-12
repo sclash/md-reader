@@ -11,6 +11,8 @@ pub const Result = layout.Result;
 /// The engine's entry point (`layout.zig`'s `layout`; re-exported under a name that doesn't
 /// collide with the module).
 pub const layOut = layout.layout;
+/// `layOut` with the caller's source+expansion text pool (`limits.math_text_bytes_max` bytes).
+pub const layOutInto = layout.layoutInto;
 
 /// Upper bound of the glyph/rule items one expression can produce, from its TeX length: a glyph
 /// per visible character plus rules and stretched pieces. Past `math_items_max` the expression

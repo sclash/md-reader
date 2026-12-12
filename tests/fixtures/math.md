@@ -30,6 +30,18 @@ A fenced display block:
 \mathbb{R}^n \to \mathbb{R}^m, \quad x \mapsto A x
 ```
 
+Environments (M7 task 7b):
+
+$$\begin{pmatrix} a & b \\ c & d \end{pmatrix} \quad \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix} \quad \begin{vmatrix} x & y \\ z & w \end{vmatrix}$$
+
+$$f(x) = \begin{cases} x & x \ge 0 \\ -x & x < 0 \end{cases}$$
+
+$$\begin{aligned} f(x) &= x^2 + 1 \\ g(x) &= 2x \end{aligned} \qquad \begin{array}{c|cc} 1 & 2 & 3 \\ 4 & 5 & 6 \end{array}$$
+
+Extras: $\overbrace{a+b}^{n}$, $\underbrace{x+y}_{m}$, $\stackrel{def}{=}$, $\boxed{E=mc^2}$, $\color{red}{x+y}$, $\textcolor{#36f}{z}$.
+
+Macros: $\newcommand{\R}{\mathbb{R}} \R^n + \R^m$.
+
 An expression the parser refuses renders as its source in the caution colour: $\unknown{x}$.
 
 Escaped dollar: \$5 and \$10 are not math.

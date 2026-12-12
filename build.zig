@@ -55,7 +55,7 @@ const Modules = struct {
 const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "math.md" };
 
 /// The math engine's box-tree snapshots (`tests/math/<case>.tex` → `.box.txt`).
-const math_cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text" };
+const math_cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text", "environments", "env-cases", "env-aligned", "env-array", "extras", "macros" };
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

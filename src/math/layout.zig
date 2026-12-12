@@ -35,6 +35,8 @@ pub const Item = struct {
     /// A glyph's ink above and below its baseline (what centring a delimiter needs).
     ascent_64: i32 = 0,
     descent_64: i32 = 0,
+    /// `\color`'s colour as 0xRRGGBBAA (0: the surrounding paint, as for every uncoloured item).
+    rgb: u32 = 0,
 
     pub const Kind = enum(u8) { glyph, rule };
 };
@@ -55,11 +57,18 @@ pub const Result = struct {
 /// Lays `tex` out at `size_64` (glyph size, physical 1/64 px). `display` selects display style
 /// (centred limits, display fractions); the 1.2× display size is the caller's choice.
 pub fn layout(tex: []const u8, font: *const hb.Font, size_64: u32, display: bool, nodes: []parser.Node, items: []Item) Error!Result {
-    assert(size_64 > 0 and nodes.len > 0 and items.len > 0);
-    const head = try parser.parse(tex, nodes);
-    var engine: Engine = .{ .tex = tex, .font = font, .nodes = nodes, .items = items };
+    var pool: [limits.math_text_bytes_max]u8 = undefined;
+    return layoutInto(tex, font, size_64, display, nodes, items, &pool);
+}
+
+/// `layout` with the caller's text pool (source + macro expansions). A caller that lays many
+/// expressions out reuses one pool; the result's items are self-contained once returned.
+pub fn layoutInto(tex: []const u8, font: *const hb.Font, size_64: u32, display: bool, nodes: []parser.Node, items: []Item, pool: []u8) Error!Result {
+    assert(size_64 > 0 and nodes.len > 0 and items.len > 0 and pool.len >= tex.len);
+    const parsed = try parser.parseInto(tex, nodes, pool);
+    var engine: Engine = .{ .tex = parsed.text, .font = font, .nodes = nodes, .items = items };
     const style: Style = .{ .size_64 = size_64, .display = display, .level = .display, .alphabet = .math };
-    const ref = try engine.layoutList(head, style);
+    const ref = try engine.layoutList(parsed.head, style);
     return .{ .box = .{ .width_64 = ref.width_64, .height_64 = ref.height_64, .depth_64 = ref.depth_64 }, .start = ref.start, .len = ref.len };
 }
 
@@ -99,6 +108,16 @@ const Stretched = struct {
     descent_64: i32,
 };
 
+/// A table column's alignment (`array`'s `l`/`c`/`r`; the other environments fix it by kind).
+const Alignment = enum(u2) { center, left, right };
+
+/// One laid-out environment cell, placed after every width and row height is known.
+const CellInfo = struct {
+    ref: Ref,
+    row: u16,
+    col: u8,
+};
+
 const Engine = struct {
     tex: []const u8,
     font: *const hb.Font,
@@ -106,6 +125,8 @@ const Engine = struct {
     items: []Item,
     count: u32 = 0,
     depth: u32 = 0,
+    /// The colour `\color` set for the items being emitted (0: the default paint).
+    rgb: u32 = 0,
     variants: [limits.math_variants_max]hb.MathVariant = undefined,
     parts: [limits.math_parts_max]hb.MathPart = undefined,
 
@@ -169,6 +190,12 @@ const Engine = struct {
             },
             .left_right => engine.layoutLeftRight(node, style),
             .space => .{ .start = engine.count, .len = 0, .width_64 = scaleMu(node.mu, style.size_64), .height_64 = 0, .depth_64 = 0 },
+            .table => engine.layoutTable(node, style),
+            .row, .cell => engine.layoutList(node.a, style),
+            .frame => engine.layoutFrame(node, style),
+            .stack => engine.layoutStack(node, style),
+            .brace => engine.layoutBrace(node, style),
+            .color => engine.layoutColor(node, style),
         };
     }
 
@@ -404,12 +431,282 @@ const Engine = struct {
         };
     }
 
+    /// An environment (`matrix`, `cases`, `aligned`, `gathered`, `array`): cells laid out first,
+    /// then placed on a shared grid of column widths and row baselines and centred on the axis.
+    /// Two passes of cells would double nested work, so the laid-out cells are kept in a bounded
+    /// local array and moved once the grid is known.
+    fn layoutTable(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
+        const start = engine.count;
+        var columns: u32 = 0;
+        var rows: u32 = 0;
+        var row = node.a;
+        while (row != parser.none) : (row = engine.nodes[row].next) {
+            var cells: u32 = 0;
+            var cell = engine.nodes[row].a;
+            while (cell != parser.none) : (cell = engine.nodes[cell].next) cells += 1;
+            if (cells > limits.math_env_columns_max) return error.TooComplex;
+            columns = @max(columns, cells);
+            rows += 1;
+        }
+        if (columns == 0 or rows == 0) return emptyRef(engine.count);
+        if (rows > limits.math_env_cells_max or rows * columns > limits.math_env_cells_max) return error.TooComplex;
+
+        var alignments: [limits.math_env_columns_max]Alignment = undefined;
+        var bar_before: [limits.math_env_columns_max]bool = undefined;
+        var init_index: usize = 0;
+        while (init_index < alignments.len) : (init_index += 1) {
+            alignments[init_index] = .center;
+            bar_before[init_index] = false;
+        }
+        var bar_after = false;
+        switch (node.env) {
+            .aligned => for (0..columns) |column| {
+                alignments[@intCast(column)] = if (column % 2 == 0) .right else .left;
+            },
+            .cases => for (0..columns) |column| {
+                alignments[@intCast(column)] = .left;
+            },
+            .array => {
+                const spec = engine.tex[node.text_start..][0..node.text_len];
+                var column: u32 = 0;
+                var pending_bar = false;
+                for (spec) |byte| switch (byte) {
+                    ' ', '\t', '\r', '\n' => {},
+                    '|' => pending_bar = true,
+                    'l', 'c', 'r' => {
+                        if (column == columns) return error.Parse; // more entries than cells
+                        if (column < columns) bar_before[@intCast(column)] = pending_bar;
+                        alignments[@intCast(column)] = switch (byte) {
+                            'l' => .left,
+                            'r' => .right,
+                            else => .center,
+                        };
+                        pending_bar = false;
+                        column += 1;
+                    },
+                    else => return error.Parse,
+                };
+                if (column != columns) return error.Parse;
+                bar_after = pending_bar;
+            },
+            else => {},
+        }
+
+        var cells: [limits.math_env_cells_max]CellInfo = undefined;
+        var cell_count: u32 = 0;
+        var column_width: [limits.math_env_columns_max]i32 = undefined;
+        var row_height: [limits.math_env_cells_max]i32 = undefined;
+        var row_depth: [limits.math_env_cells_max]i32 = undefined;
+        @memset(&column_width, 0);
+        @memset(&row_height, 0);
+        @memset(&row_depth, 0);
+        var row_index: u32 = 0;
+        // TeX sets array cells in text style: display-style fractions and limits do not apply
+        // inside a matrix, only to the expression around it.
+        var cell_style = style;
+        cell_style.display = false;
+        if (cell_style.level == .display) cell_style.level = .text;
+        row = node.a;
+        while (row != parser.none) : (row = engine.nodes[row].next) {
+            var cell = engine.nodes[row].a;
+            var column: u32 = 0;
+            while (cell != parser.none) : (cell = engine.nodes[cell].next) {
+                if (cell_count == cells.len) return error.TooComplex;
+                const ref = try engine.layoutList(engine.nodes[cell].a, cell_style);
+                const row_slot: usize = @intCast(row_index);
+                const column_slot: usize = @intCast(column);
+                cells[@intCast(cell_count)] = .{ .ref = ref, .row = @intCast(row_index), .col = @intCast(column) };
+                cell_count += 1;
+                column_width[column_slot] = @max(column_width[column_slot], ref.width_64);
+                row_height[row_slot] = @max(row_height[row_slot], ref.height_64);
+                row_depth[row_slot] = @max(row_depth[row_slot], ref.depth_64);
+                column += 1;
+            }
+            row_index += 1;
+        }
+
+        // Each column keeps `\arraycolsep` (5 pt = 5/12 em at this size) on both sides.
+        const size: i32 = @intCast(style.size_64);
+        const separator = @max(@divTrunc(size * 5, 12), 1);
+        var column_x: [limits.math_env_columns_max]i32 = undefined;
+        @memset(&column_x, 0);
+        var pen_64: i32 = separator;
+        for (0..columns) |column| {
+            const index: usize = @intCast(column);
+            column_x[index] = pen_64;
+            pen_64 += column_width[index] + 2 * separator;
+        }
+        const width_64 = pen_64;
+
+        // Baselines, with a 0.2 em gap between rows (TeX's arrays use \baselineskip; this keeps
+        // the same look without needing the surrounding line metrics).
+        const row_gap = @max(@divTrunc(size, 5), 1);
+        var baseline: [limits.math_env_cells_max]i32 = undefined;
+        @memset(&baseline, 0);
+        var body_pen: i32 = 0;
+        for (0..rows) |index| {
+            const slot: usize = @intCast(index);
+            baseline[slot] = body_pen + row_height[slot];
+            body_pen = baseline[slot] + row_depth[slot] + row_gap;
+        }
+        const body_height_64 = body_pen - row_gap;
+
+        for (cells[0..@intCast(cell_count)]) |cell| {
+            const column: usize = cell.col;
+            const ref = cell.ref;
+            var dx = column_x[column];
+            dx += switch (alignments[column]) {
+                .center => @divTrunc(column_width[column] - ref.width_64, 2),
+                .right => column_width[column] - ref.width_64,
+                .left => 0,
+            };
+            engine.shift(ref.start, ref.len, dx, baseline[cell.row]);
+        }
+        const thickness = @max(@divTrunc(size, 240), 1); // \arrayrulewidth (0.4 pt)
+        if (node.env == .array) {
+            for (0..columns) |column| {
+                const slot: usize = @intCast(column);
+                if (bar_before[slot]) {
+                    try engine.pushRule(column_x[slot] - @divTrunc(separator, 2), 0, thickness, body_height_64);
+                }
+            }
+            if (bar_after) try engine.pushRule(width_64 - @divTrunc(separator, 2), 0, thickness, body_height_64);
+        }
+
+        // Centre the grid on the math axis, as TeX's \vcenter does.
+        const axis_64 = engine.constant(.axis_height, style.size_64);
+        const dy = -axis_64 - @divTrunc(body_height_64, 2);
+        engine.shift(start, engine.count - start, 0, dy);
+        const body: Ref = .{
+            .start = start,
+            .len = engine.count - start,
+            .width_64 = width_64,
+            .height_64 = @max(@divTrunc(body_height_64, 2) + axis_64, 0),
+            .depth_64 = @max(body_height_64 - @divTrunc(body_height_64, 2) - axis_64, 0),
+        };
+        const delimiters: struct { open: u21, close: u21 } = switch (node.env) {
+            .pmatrix => .{ .open = '(', .close = ')' },
+            .bmatrix => .{ .open = '[', .close = ']' },
+            .bmatrix_double => .{ .open = '{', .close = '}' },
+            .vmatrix => .{ .open = '|', .close = '|' },
+            .vmatrix_double => .{ .open = 0x2016, .close = 0x2016 },
+            .cases => .{ .open = '{', .close = 0 },
+            else => .{ .open = 0, .close = 0 },
+        };
+        return engine.wrapDelimiters(start, body, delimiters.open, delimiters.close, style);
+    }
+
+    /// Delimiters stretched around a body (the shared part of `\left…\right` and the matrix-like
+    /// environments), both centred on the math axis.
+    fn wrapDelimiters(engine: *Engine, start: u32, body: Ref, open_cp: u21, close_cp: u21, style: Style) Error!Ref {
+        if (open_cp == 0 and close_cp == 0) {
+            return .{ .start = start, .len = body.len, .width_64 = body.width_64, .height_64 = body.height_64, .depth_64 = body.depth_64 };
+        }
+        const gap: i32 = @intCast(@max(style.size_64 / 10, 1)); // TeX's delimiter shortfall (≈ 0.1 em)
+        const target = @max(body.height_64 + body.depth_64 + gap, engine.constant(.delimited_sub_formula_min_height, style.size_64));
+        const open: Stretched = if (open_cp != 0)
+            try engine.stretchVertical(open_cp, target, style.size_64)
+        else
+            .{ .start = engine.count, .len = 0, .width_64 = 0, .ascent_64 = 0, .descent_64 = 0 };
+        const body_x = open.width_64;
+        engine.shift(body.start, body.len, body_x, 0);
+        const close: Stretched = if (close_cp != 0)
+            try engine.stretchVertical(close_cp, target, style.size_64)
+        else
+            .{ .start = engine.count, .len = 0, .width_64 = 0, .ascent_64 = 0, .descent_64 = 0 };
+        engine.shift(close.start, close.len, body_x + body.width_64, 0);
+        const axis = engine.constant(.axis_height, style.size_64);
+        const top_glyph = @min(-open.ascent_64, -close.ascent_64);
+        const bottom_glyph = @max(open.descent_64, close.descent_64);
+        const center_shift = -axis - @divTrunc(top_glyph + bottom_glyph, 2);
+        engine.shift(open.start, open.len, 0, center_shift);
+        engine.shift(close.start, close.len, 0, center_shift);
+        return .{
+            .start = start,
+            .len = engine.count - start,
+            .width_64 = body_x + body.width_64 + close.width_64,
+            .height_64 = @max(body.height_64, -(top_glyph + center_shift)),
+            .depth_64 = @max(body.depth_64, bottom_glyph + center_shift),
+        };
+    }
+
+    /// `\boxed{…}`: TeX's `\fbox` around the body (3 pt padding, 0.4 pt rules).
+    fn layoutFrame(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
+        const start = engine.count;
+        const body = try engine.layoutList(node.a, style);
+        const size: i32 = @intCast(style.size_64);
+        const padding = @max(@divTrunc(size * 3, 12), 1); // 3 pt
+        const thickness = @max(@divTrunc(size, 240), 1); // 0.4 pt
+        const width_64 = body.width_64 + 2 * (padding + thickness);
+        const inner_height = body.height_64 + body.depth_64 + 2 * padding;
+        engine.shift(body.start, body.len, padding + thickness, 0);
+        try engine.pushRule(0, -(body.height_64 + padding + thickness), width_64, thickness);
+        try engine.pushRule(0, body.depth_64 + padding, width_64, thickness);
+        try engine.pushRule(0, -(body.height_64 + padding), thickness, inner_height);
+        try engine.pushRule(width_64 - thickness, -(body.height_64 + padding), thickness, inner_height);
+        return .{
+            .start = start,
+            .len = engine.count - start,
+            .width_64 = width_64,
+            .height_64 = body.height_64 + padding + thickness,
+            .depth_64 = body.depth_64 + padding + thickness,
+        };
+    }
+
+    /// `\stackrel{top}{bottom}`: the top centred over the bottom, like a limit.
+    fn layoutStack(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
+        const start = engine.count;
+        const top = try engine.layoutList(node.a, style);
+        const bottom = try engine.layoutList(node.b, style);
+        const width_64 = @max(top.width_64, bottom.width_64);
+        const gap: i32 = @intCast(@max(style.size_64 / 10, 1));
+        const top_y = -(bottom.height_64 + gap + top.depth_64);
+        engine.shift(top.start, top.len, @divTrunc(width_64 - top.width_64, 2), top_y);
+        engine.shift(bottom.start, bottom.len, @divTrunc(width_64 - bottom.width_64, 2), 0);
+        return .{
+            .start = start,
+            .len = engine.count - start,
+            .width_64 = width_64,
+            .height_64 = @max(bottom.height_64 + gap + top.height_64, 0),
+            .depth_64 = bottom.depth_64,
+        };
+    }
+
+    /// `\overbrace`/`\underbrace`: a horizontally stretched brace over or under the body.
+    fn layoutBrace(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
+        const start = engine.count;
+        const body = try engine.layoutList(node.a, style);
+        const brace = try engine.stretchHorizontal(node.cp, body.width_64, style.size_64);
+        const gap: i32 = @intCast(@max(style.size_64 / 10, 1));
+        const under = node.cp == 0x23DF;
+        const y_64: i32 = if (under)
+            body.depth_64 + gap + brace.ascent_64
+        else
+            -(body.height_64 + gap + brace.descent_64);
+        engine.shift(brace.start, brace.len, @divTrunc(body.width_64 - brace.width_64, 2), y_64);
+        return .{
+            .start = start,
+            .len = engine.count - start,
+            .width_64 = @max(body.width_64, brace.width_64),
+            .height_64 = if (under) body.height_64 else @max(-y_64 + brace.ascent_64, body.height_64),
+            .depth_64 = if (under) @max(y_64 + brace.descent_64, body.depth_64) else body.depth_64,
+        };
+    }
+
+    fn layoutColor(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
+        if (node.a == parser.none) return emptyRef(engine.count); // a switch that coloured nothing
+        const saved = engine.rgb;
+        engine.rgb = node.rgb;
+        defer engine.rgb = saved;
+        return engine.layoutList(node.a, style);
+    }
+
     /// A vertically stretched glyph (a delimiter or the radical): the smallest variant tall
     /// enough, else an assembly of extenders, else the base glyph.
     fn stretchVertical(engine: *Engine, cp: u21, target_64: i32, size_64: u32) Error!Stretched {
         const base = engine.font.glyph(cp);
         if (base == 0) return .{ .start = engine.count, .len = 0, .width_64 = 0, .ascent_64 = 0, .descent_64 = 0 };
-        const variants = engine.font.mathVariants(base, &engine.variants);
+        const variants = engine.font.mathVariants(base, .ttb, &engine.variants);
         var chosen: u32 = base;
         var chosen_advance = engine.scaled(engine.font.advance(base), size_64);
         if (chosen_advance < target_64) {
@@ -427,7 +724,7 @@ const Engine = struct {
             }
         }
         if (chosen_advance < target_64) {
-            if (engine.font.mathAssembly(base, &engine.parts)) |assembly| {
+            if (engine.font.mathAssembly(base, .ttb, &engine.parts)) |assembly| {
                 return engine.layoutAssembly(assembly, target_64, size_64);
             }
         }
@@ -458,7 +755,7 @@ const Engine = struct {
         // box top. `ascent_64 = 0`: the items already start at the top.
         var y: i32 = 0;
         var width_64: i32 = 0;
-        const overlap = engine.scaled(engine.font.mathMinConnectorOverlap(), size_64);
+        const overlap = engine.scaled(engine.font.mathMinConnectorOverlap(.ttb), size_64);
         var placed: u32 = 0;
         for (assembly.parts) |part| {
             const advance = engine.scaled(part.full_advance, size_64);
@@ -472,6 +769,79 @@ const Engine = struct {
             }
         }
         return .{ .start = start, .len = engine.count - start, .width_64 = width_64, .ascent_64 = 0, .descent_64 = @max(y, 0) };
+    }
+
+    /// A horizontally stretched glyph (an over/under brace): the smallest variant wide enough,
+    /// else an assembly of extenders, else the base glyph.
+    fn stretchHorizontal(engine: *Engine, cp: u21, target_64: i32, size_64: u32) Error!Stretched {
+        const base = engine.font.glyph(cp);
+        if (base == 0) return .{ .start = engine.count, .len = 0, .width_64 = 0, .ascent_64 = 0, .descent_64 = 0 };
+        const variants = engine.font.mathVariants(base, .ltr, &engine.variants);
+        var chosen: u32 = base;
+        var chosen_advance = engine.scaled(engine.font.advance(base), size_64);
+        if (chosen_advance < target_64) {
+            for (variants) |variant| {
+                const advance = engine.scaled(variant.advance, size_64);
+                if (advance >= target_64) {
+                    chosen = variant.glyph;
+                    chosen_advance = advance;
+                    break;
+                }
+                if (advance > chosen_advance) {
+                    chosen = variant.glyph;
+                    chosen_advance = advance;
+                }
+            }
+        }
+        if (chosen_advance < target_64) {
+            if (engine.font.mathAssembly(base, .ltr, &engine.parts)) |assembly| {
+                return engine.layoutAssemblyHorizontal(assembly, target_64, size_64);
+            }
+        }
+        const start = engine.count;
+        const metrics = try engine.pushGlyphId(chosen, size_64, 0, 0);
+        return .{ .start = start, .len = engine.count - start, .width_64 = metrics.advance_64, .ascent_64 = metrics.height_64, .descent_64 = metrics.depth_64 };
+    }
+
+    /// A horizontal assembly: parts laid left to right, their origins at the left of each
+    /// `full_advance` band, overlapping by the font's minimum connector overlap.
+    fn layoutAssemblyHorizontal(engine: *Engine, assembly: hb.MathAssembly, target_64: i32, size_64: u32) Error!Stretched {
+        const start = engine.count;
+        var fixed_total: i32 = 0;
+        var extender_advance: i32 = 0;
+        var extenders: u32 = 0;
+        for (assembly.parts) |part| {
+            const advance = engine.scaled(part.full_advance, size_64);
+            if (part.extender) {
+                extender_advance += advance;
+                extenders += 1;
+            } else fixed_total += advance;
+        }
+        var repeats: u32 = 1;
+        if (extenders > 0 and extender_advance > 0 and fixed_total < target_64) {
+            repeats = @intCast(@divTrunc(target_64 - fixed_total + extender_advance - 1, extender_advance));
+            repeats = @max(repeats, 1);
+        }
+        const overlap = engine.scaled(engine.font.mathMinConnectorOverlap(.ltr), size_64);
+        var x_64: i32 = 0;
+        var width_64: i32 = 0;
+        var ascent_64: i32 = 0;
+        var descent_64: i32 = 0;
+        var placed: u32 = 0;
+        for (assembly.parts) |part| {
+            const advance = engine.scaled(part.full_advance, size_64);
+            var count: u32 = if (part.extender) repeats else 1;
+            while (count > 0) : (count -= 1) {
+                if (placed > 0) x_64 -= overlap;
+                const metrics = try engine.pushGlyphId(part.glyph, size_64, x_64, 0);
+                width_64 = @max(width_64, x_64 + metrics.advance_64);
+                ascent_64 = @max(ascent_64, metrics.height_64);
+                descent_64 = @max(descent_64, metrics.depth_64);
+                x_64 += advance;
+                placed += 1;
+            }
+        }
+        return .{ .start = start, .len = engine.count - start, .width_64 = width_64, .ascent_64 = ascent_64, .descent_64 = descent_64 };
     }
 
     fn pushGlyph(engine: *Engine, cp: u21, size_64: u32, x_64: i32, y_64: i32) Error!GlyphMetrics {
@@ -488,7 +858,7 @@ const Engine = struct {
         const extents = engine.font.glyphExtents(glyph);
         const height: i32 = @max(engine.scaled(extents.y_bearing, size_64), 0);
         const depth: i32 = @max(engine.scaled(-(extents.y_bearing + extents.height), size_64), 0);
-        engine.items[engine.count] = .{ .kind = .glyph, .x_64 = x_64, .y_64 = y_64, .glyph = glyph, .size_64 = size_64, .ascent_64 = height, .descent_64 = depth };
+        engine.items[engine.count] = .{ .kind = .glyph, .x_64 = x_64, .y_64 = y_64, .glyph = glyph, .size_64 = size_64, .ascent_64 = height, .descent_64 = depth, .rgb = engine.rgb };
         engine.count += 1;
         return .{ .advance_64 = advance, .height_64 = height, .depth_64 = depth };
     }
@@ -496,7 +866,7 @@ const Engine = struct {
     fn pushRule(engine: *Engine, x_64: i32, y_64: i32, width_64: i32, height_64: i32) Error!void {
         if (width_64 <= 0 or height_64 <= 0) return;
         if (engine.count == engine.items.len) return error.TooComplex;
-        engine.items[engine.count] = .{ .kind = .rule, .x_64 = x_64, .y_64 = y_64, .width_64 = width_64, .height_64 = height_64 };
+        engine.items[engine.count] = .{ .kind = .rule, .x_64 = x_64, .y_64 = y_64, .width_64 = width_64, .height_64 = height_64, .rgb = engine.rgb };
         engine.count += 1;
     }
 
@@ -560,8 +930,10 @@ fn classOf(nodes: []const parser.Node, index: u32) symbols.Class {
         .operatorname => .op,
         .fraction, .left_right => .inner,
         .scripts => if (node.a == parser.none) .ord else classOf(nodes, node.a),
-        .alphabet, .group => if (node.a == parser.none) .ord else classOfLast(nodes, node.a),
+        .alphabet, .group, .frame, .color => if (node.a == parser.none) .ord else classOfLast(nodes, node.a),
         .list => classOfLast(nodes, node.a),
+        .table => .inner,
+        .stack => .rel,
         else => .ord,
     };
 }
@@ -580,7 +952,7 @@ fn limitsOf(nodes: []const parser.Node, index: u32) bool {
         .symbol => node.limits,
         .operatorname => node.limits,
         .scripts => if (node.a == parser.none) false else limitsOf(nodes, node.a),
-        .alphabet, .group => if (node.a == parser.none) false else limitsOfLast(nodes, node.a),
+        .alphabet, .group, .frame, .color => if (node.a == parser.none) false else limitsOfLast(nodes, node.a),
         else => false,
     };
 }
@@ -602,11 +974,19 @@ pub fn writeDump(result: Result, items: []const Item, out: *std.Io.Writer) !void
     try out.print("box w={d} h={d} d={d}\n", .{ result.box.width_64, result.box.height_64, result.box.depth_64 });
     for (items[result.start..][0..result.len]) |item| {
         switch (item.kind) {
-            .glyph => if (item.cp != 0)
-                try out.print("  glyph U+{X:0>4} size={d} x={d} y={d}\n", .{ item.cp, item.size_64, item.x_64, item.y_64 })
-            else
-                try out.print("  glyph #{d} size={d} x={d} y={d}\n", .{ item.glyph, item.size_64, item.x_64, item.y_64 }),
-            .rule => try out.print("  rule x={d} y={d} w={d} h={d}\n", .{ item.x_64, item.y_64, item.width_64, item.height_64 }),
+            .glyph => {
+                if (item.cp != 0)
+                    try out.print("  glyph U+{X:0>4} size={d} x={d} y={d}", .{ item.cp, item.size_64, item.x_64, item.y_64 })
+                else
+                    try out.print("  glyph #{d} size={d} x={d} y={d}", .{ item.glyph, item.size_64, item.x_64, item.y_64 });
+                if (item.rgb != 0) try out.print(" rgb={X:0>8}", .{item.rgb});
+                try out.writeByte('\n');
+            },
+            .rule => {
+                try out.print("  rule x={d} y={d} w={d} h={d}", .{ item.x_64, item.y_64, item.width_64, item.height_64 });
+                if (item.rgb != 0) try out.print(" rgb={X:0>8}", .{item.rgb});
+                try out.writeByte('\n');
+            },
         }
     }
 }
@@ -665,6 +1045,48 @@ test "layout: bad TeX is an error and \text is upright" {
     try testing.expect(txt.box.width_64 > 0);
 }
 
+test "layout: environments, extras and colours lay out" {
+    var t: TestFonts = undefined;
+    try t.init();
+    defer t.deinit();
+    const font = t.table.font(@import("fonts").FontSet.math_id);
+    var nodes: [512]parser.Node = undefined;
+    var items: [1024]Item = undefined;
+
+    const matrix = try layout("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(matrix.box.width_64 > 0 and matrix.box.height_64 > 0 and matrix.box.depth_64 > 0);
+    try testing.expect(matrix.len >= 6); // four cells plus the delimiters
+
+    const cases = try layout("\\begin{cases} x & x>0 \\\\ -x & x<0 \\end{cases}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(cases.box.width_64 > 0);
+
+    const array = try layout("\\begin{array}{c|c} 1 & 2 \\end{array}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(array.len >= 3); // two glyphs and the vertical rule
+
+    const aligned = try layout("\\begin{aligned} f(x) &= x^2 \\\\ g(x) &= 2x \\end{aligned}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(aligned.box.height_64 > @divTrunc(matrix.box.height_64, 2));
+
+    const braced = try layout("\\overbrace{a+b}^{n}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(braced.box.width_64 > 0 and braced.box.height_64 > 0);
+    const under = try layout("\\underbrace{x+y}_{m}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(under.box.depth_64 > 0);
+
+    const stack = try layout("\\stackrel{def}{=}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(stack.box.height_64 > 0);
+
+    const frame = try layout("\\boxed{E=mc^2}", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(frame.len >= 5); // the body's glyphs and four rules
+
+    const colored = try layout("\\color{red}{x}", font, 16 * 64, true, &nodes, &items);
+    try testing.expectEqual(@as(u32, 0xFF0000FF), items[colored.start].rgb);
+
+    const macro = try layout("\\newcommand{\\R}{\\mathbb{R}}\\R^n", font, 16 * 64, true, &nodes, &items);
+    try testing.expect(macro.box.width_64 > 0);
+
+    try testing.expectError(error.Parse, layout("\\begin{matrix} a", font, 16 * 64, true, &nodes, &items));
+    try testing.expectError(error.Parse, layout("\\begin{array}{cx} a \\end{array}", font, 16 * 64, true, &nodes, &items));
+}
+
 // The box-tree snapshots (`tests/math/*.box.txt`, `zig build math-dump` regenerates a dump for
 // review; a diff here is a rendering change). All cases use display style at 16 px.
 test "layout: box-tree snapshots" {
@@ -672,7 +1094,7 @@ test "layout: box-tree snapshots" {
     try t.init();
     defer t.deinit();
     const font = t.table.font(@import("fonts").FontSet.math_id);
-    const cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text" };
+    const cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text", "environments", "env-cases", "env-aligned", "env-array", "extras", "macros" };
     inline for (cases) |name| {
         const tex = @embedFile("case:" ++ name ++ ".tex");
         const expected = @embedFile("case:" ++ name ++ ".box.txt");

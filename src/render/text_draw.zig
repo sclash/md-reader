@@ -77,7 +77,7 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
         for (paragraph.runs[line.run_start..line.run_end]) |run| {
             assert(run.tag < colors.len);
             if (run.x_64 + @as(i64, run.width_64) < lo_64 or run.x_64 > hi_64) continue;
-            const color = colors[run.tag];
+            const color: draw_list.Rgba8 = if (run.color) |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } else colors[run.tag];
             // Blink moves the text by its box's rounding (`Run.snap_top_64`), then rounds the baseline.
             const box_top_64 = top_64 + run.snap_top_64;
             const snap_64 = roundDiv64(box_top_64) * 64 - box_top_64;

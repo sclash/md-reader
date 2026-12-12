@@ -1,0 +1,28 @@
+box w=16370 h=1716 d=925
+  glyph U+1D44E size=1024 x=0 y=0
+  glyph U+002B size=1024 x=541 y=0
+  glyph U+1D44F size=1024 x=1337 y=0
+  glyph #2425 size=1024 x=-133 y=-812
+  glyph U+1D45B size=716 x=2043 y=-1400
+  glyph U+002B size=1024 x=2529 y=0
+  glyph U+1D465 size=1024 x=3325 y=0
+  glyph U+002B size=1024 x=3910 y=0
+  glyph U+1D466 size=1024 x=4706 y=0
+  glyph #2426 size=1024 x=3245 y=311
+  glyph U+1D45A size=716 x=5368 y=918
+  glyph U+1D451 size=1024 x=7077 y=-686
+  glyph U+1D452 size=1024 x=7609 y=-686
+  glyph U+1D453 size=1024 x=8086 y=-686
+  glyph U+003D size=1024 x=7434 y=0
+  glyph U+1D438 size=1024 x=9871 y=0
+  glyph U+003D size=1024 x=10626 y=0
+  glyph U+1D45A size=1024 x=11422 y=0
+  glyph U+1D450 size=1024 x=12321 y=0
+  glyph U+0032 size=716 x=12789 y=-440
+  rule x=9611 y=-1176 w=3853 h=4
+  rule x=9611 y=508 w=3853 h=4
+  rule x=9611 y=-1172 w=4 h=1680
+  rule x=13460 y=-1172 w=4 h=1680
+  glyph U+1D465 size=1024 x=14488 y=0 rgb=FF0000FF
+  glyph U+002B size=1024 x=15073 y=0 rgb=FF0000FF
+  glyph U+1D466 size=1024 x=15869 y=0 rgb=FF0000FF

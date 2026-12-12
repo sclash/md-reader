@@ -226,6 +226,67 @@ pub fn spacingCommand(name: []const u8) ?i16 {
     return null;
 }
 
+/// `\color`'s specification to 0xRRGGBBAA: a standard name or `#RGB`/`#RRGGBB`. Null: unknown
+/// (a parse error, so the expression shows its source rather than a wrong colour).
+pub fn color(spec: []const u8) ?u32 {
+    const name = std.mem.trim(u8, spec, " \t\r\n");
+    if (name.len > 0 and name[0] == '#') {
+        var rgb: u32 = 0;
+        if (name.len == 4) {
+            for (name[1..]) |digit| {
+                const value = hexDigit(digit) orelse return null;
+                rgb = (rgb << 4) | value;
+                rgb = (rgb << 4) | value;
+            }
+            return rgb << 8 | 0xFF;
+        }
+        if (name.len == 7) {
+            for (name[1..]) |digit| rgb = (rgb << 4) | (hexDigit(digit) orelse return null);
+            return rgb << 8 | 0xFF;
+        }
+        return null;
+    }
+    const ColorName = struct { name: []const u8, rgb: u32 };
+    const entries = [_]ColorName{
+        .{ .name = "black", .rgb = 0x000000 },
+        .{ .name = "white", .rgb = 0xFFFFFF },
+        .{ .name = "red", .rgb = 0xFF0000 },
+        .{ .name = "green", .rgb = 0x00FF00 },
+        .{ .name = "blue", .rgb = 0x0000FF },
+        .{ .name = "cyan", .rgb = 0x00FFFF },
+        .{ .name = "magenta", .rgb = 0xFF00FF },
+        .{ .name = "yellow", .rgb = 0xFFFF00 },
+        .{ .name = "gray", .rgb = 0x808080 },
+        .{ .name = "grey", .rgb = 0x808080 },
+        .{ .name = "darkgray", .rgb = 0xA9A9A9 },
+        .{ .name = "lightgray", .rgb = 0xD3D3D3 },
+        .{ .name = "orange", .rgb = 0xFF8000 },
+        .{ .name = "purple", .rgb = 0x800080 },
+        .{ .name = "brown", .rgb = 0xBF4040 },
+        .{ .name = "lime", .rgb = 0xBFFF00 },
+        .{ .name = "olive", .rgb = 0x808000 },
+        .{ .name = "teal", .rgb = 0x008080 },
+        .{ .name = "violet", .rgb = 0x8000FF },
+        .{ .name = "pink", .rgb = 0xFFC0CB },
+        .{ .name = "navy", .rgb = 0x000080 },
+        .{ .name = "maroon", .rgb = 0x800000 },
+        .{ .name = "aqua", .rgb = 0x00FFFF },
+        .{ .name = "fuchsia", .rgb = 0xFF00FF },
+        .{ .name = "silver", .rgb = 0xC0C0C0 },
+    };
+    for (entries) |entry| if (std.mem.eql(u8, name, entry.name)) return entry.rgb << 8 | 0xFF;
+    return null;
+}
+
+fn hexDigit(byte: u8) ?u32 {
+    return switch (byte) {
+        '0'...'9' => byte - '0',
+        'a'...'f' => byte - 'a' + 10,
+        'A'...'F' => byte - 'A' + 10,
+        else => null,
+    };
+}
+
 /// The math alphabet a run of letters is set in (`\mathbf`, `\mathrm`, …). `.math` is TeX's
 /// default: ASCII letters map to the math italic codepoints, digits stay upright.
 pub const Alphabet = enum(u8) { math, bold, upright, italic, blackboard, calligraphic, sans, mono };

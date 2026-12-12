@@ -131,14 +131,19 @@ pub const Font = struct {
         return c.hb_ot_math_get_glyph_kerning(font.font, glyph_index, @intFromEnum(kern), correction_height);
     }
 
+    /// The direction a stretchy glyph grows in: `ttb` for delimiters and radicals, `ltr` for an
+    /// over/under brace. HarfBuzz queries variants and assemblies per direction.
+    pub const MathDirection = enum(u8) { ttb, ltr };
+
     /// The font's variants of a glyph, best first, up to `out.len`; returns the filled prefix.
     /// Advances are design units. The font is scaled to its upem, so a variant's advance is its
-    /// size in design units. Vertical direction: the engine stretches glyphs up and down.
-    pub fn mathVariants(font: *const Font, glyph_index: u32, out: []MathVariant) []MathVariant {
+    /// size in design units. Vertical direction: the engine stretches glyphs up and down;
+    /// horizontal: left and right.
+    pub fn mathVariants(font: *const Font, glyph_index: u32, direction: MathDirection, out: []MathVariant) []MathVariant {
         var count: c_uint = @intCast(out.len);
         var raw: [limits.math_variants_max]c.hb_ot_math_glyph_variant_t = undefined;
         assert(out.len <= raw.len);
-        const total = c.hb_ot_math_get_glyph_variants(font.font, glyph_index, c.HB_DIRECTION_TTB, 0, &count, &raw);
+        const total = c.hb_ot_math_get_glyph_variants(font.font, glyph_index, cDirection(direction), 0, &count, &raw);
         const n = @min(@as(usize, count), @min(@as(usize, total), out.len));
         for (out[0..n], raw[0..n]) |*item, variant| item.* = .{ .glyph = variant.glyph, .advance = variant.advance };
         return out[0..n];
@@ -146,12 +151,12 @@ pub const Font = struct {
 
     /// The font's assembly for a glyph (the pieces a stretchy glyph is built from), or null when
     /// the font has none. Parts and the italics correction are design units.
-    pub fn mathAssembly(font: *const Font, glyph_index: u32, parts: []MathPart) ?MathAssembly {
+    pub fn mathAssembly(font: *const Font, glyph_index: u32, direction: MathDirection, parts: []MathPart) ?MathAssembly {
         var count: c_uint = @intCast(parts.len);
         var raw: [limits.math_parts_max]c.hb_ot_math_glyph_part_t = undefined;
         assert(parts.len <= raw.len);
         var italics: c.hb_position_t = 0;
-        const total = c.hb_ot_math_get_glyph_assembly(font.font, glyph_index, c.HB_DIRECTION_TTB, 0, &count, &raw, &italics);
+        const total = c.hb_ot_math_get_glyph_assembly(font.font, glyph_index, cDirection(direction), 0, &count, &raw, &italics);
         const n = @min(@as(usize, count), @min(@as(usize, total), parts.len));
         if (n == 0) return null;
         for (parts[0..n], raw[0..n]) |*item, part| item.* = .{
@@ -165,8 +170,15 @@ pub const Font = struct {
     }
 
     /// The minimum overlap of two assembly parts, in design units (0 when the font doesn't say).
-    pub fn mathMinConnectorOverlap(font: *const Font) i32 {
-        return c.hb_ot_math_get_min_connector_overlap(font.font, c.HB_DIRECTION_TTB);
+    pub fn mathMinConnectorOverlap(font: *const Font, direction: MathDirection) i32 {
+        return c.hb_ot_math_get_min_connector_overlap(font.font, cDirection(direction));
+    }
+
+    fn cDirection(direction: MathDirection) c.hb_direction_t {
+        return switch (direction) {
+            .ttb => c.HB_DIRECTION_TTB,
+            .ltr => c.HB_DIRECTION_LTR,
+        };
     }
 
     /// The whole font file, mapped read-only. Valid until `close`.

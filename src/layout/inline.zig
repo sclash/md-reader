@@ -260,6 +260,8 @@ pub const Fonts = struct {
 pub const MathScratch = struct {
     nodes: []math_engine.parser.Node,
     items: []math_engine.Item,
+    /// The source + macro expansion text one expression addresses (reused per expression).
+    text: []u8,
     boxes: []math_engine.Result,
     /// Refused expressions' byte ranges in the assembled text (one per math run at most).
     math_errors: []MathErrorRange,
@@ -431,7 +433,7 @@ fn assembleMath(doc: *const ir.Doc, run: ir.Run, s: Style, u: units.Units, f: Fo
     const size_64 = u.glyphSize(size_css_px);
     if (math.box_count == math.boxes.len) return .too_complex;
     const room = math.items[math.item_count..];
-    const result = math_engine.layOut(tex, f.faces.font(fonts.FontSet.math_id), size_64, display, math.nodes, room) catch |err| return switch (err) {
+    const result = math_engine.layOutInto(tex, f.faces.font(fonts.FontSet.math_id), size_64, display, math.nodes, room, math.text) catch |err| return switch (err) {
         error.Parse => .parse,
         error.TooComplex => .too_complex,
     };

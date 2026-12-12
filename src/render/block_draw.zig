@@ -235,8 +235,9 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             const y1 = roundDiv64(y_64 + rect.height_64);
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
+            const fill: draw_list.Rgba8 = if (rect.fill_color) |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } else colors[@backingInt(rect.fill)];
             switch (rect.shape) {
-                .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), colors[@backingInt(rect.fill)], .{
+                .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{
                     .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
                     .corners = @bitCast(rect.corners),
                     .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
@@ -244,7 +245,7 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 }),
                 .ring => {
                     const half_px = @as(f32, @floatFromInt(rect.border_64)) / 128;
-                    var clear = colors[@backingInt(rect.fill)];
+                    var clear = fill;
                     clear.a = 0;
                     try target.list.rect(@as(f32, @floatFromInt(x0)) - half_px, @as(f32, @floatFromInt(y0)) - half_px, @as(f32, @floatFromInt(x1 - x0)) + 2 * half_px, @as(f32, @floatFromInt(y1 - y0)) + 2 * half_px, clear, .{
                         .radius_px = @as(f32, @floatFromInt(@max(x1 - x0, y1 - y0))),
