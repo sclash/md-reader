@@ -245,15 +245,19 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
             const fill: draw_list.Rgba8 = if (rect.fill_color) |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } else colors[@backingInt(rect.fill)];
+            var fill_scaled = fill;
+            fill_scaled.a = @intCast(@as(u32, fill.a) * rect.fill_alpha / 255);
+            var border_scaled = borderColor(rect, colors);
+            border_scaled.a = @intCast(@as(u32, border_scaled.a) * rect.border_alpha / 255);
             switch (rect.shape) {
-                .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{
+                .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill_scaled, .{
                     .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
                     .corners = @bitCast(rect.corners),
                     .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
-                    .border_color = borderColor(rect, colors),
+                    .border_color = border_scaled,
                     .rotation = rect.rotation,
                 }),
-                .diagram_diamond, .diagram_hexagon, .diagram_parallelogram, .diagram_parallelogram_alt, .diagram_trapezoid, .diagram_trapezoid_alt, .diagram_ellipse, .diagram_triangle => {
+                .diagram_diamond, .diagram_hexagon, .diagram_parallelogram, .diagram_parallelogram_alt, .diagram_trapezoid, .diagram_trapezoid_alt, .diagram_ellipse, .diagram_triangle, .diagram_sector => {
                     const kind: draw_list.Kind = switch (rect.shape) {
                         .diagram_diamond => .diamond,
                         .diagram_hexagon => .hexagon,
@@ -263,15 +267,28 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                         .diagram_trapezoid_alt => .trapezoid_alt,
                         .diagram_ellipse => .ellipse,
                         .diagram_triangle => .triangle,
+                        .diagram_sector => .sector,
                         else => unreachable,
+                    };
+                    const angle_units = struct {
+                        fn of(radians: f32) u16 {
+                            const turns = @mod(radians, 2.0 * std.math.pi) / (2.0 * std.math.pi);
+                            return @intFromFloat(@round(turns * 65535.0));
+                        }
+                        fn sweep(radians: f32) u16 {
+                            if (radians >= 2.0 * std.math.pi - 1e-5) return 65535;
+                            return of(radians);
+                        }
                     };
                     try target.list.push(.{
                         .x_px = @floatFromInt(x0),
                         .y_px = @floatFromInt(y0),
                         .width_px = @floatFromInt(x1 - x0),
                         .height_px = @floatFromInt(y1 - y0),
-                        .color = fill,
-                        .border_color = borderColor(rect, colors),
+                        .texel_x = if (rect.shape == .diagram_sector) angle_units.of(rect.arc_start) else 0,
+                        .texel_y = if (rect.shape == .diagram_sector) angle_units.sweep(rect.arc_sweep) else 0,
+                        .color = fill_scaled,
+                        .border_color = border_scaled,
                         .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
                         .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
                         .kind = kind,
@@ -280,12 +297,12 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 },
                 .ring => {
                     const half_px = @as(f32, @floatFromInt(rect.border_64)) / 128;
-                    var clear = fill;
+                    var clear = fill_scaled;
                     clear.a = 0;
                     try target.list.rect(@as(f32, @floatFromInt(x0)) - half_px, @as(f32, @floatFromInt(y0)) - half_px, @as(f32, @floatFromInt(x1 - x0)) + 2 * half_px, @as(f32, @floatFromInt(y1 - y0)) + 2 * half_px, clear, .{
                         .radius_px = @as(f32, @floatFromInt(@max(x1 - x0, y1 - y0))),
                         .border_px = 2 * half_px,
-                        .border_color = colors[@backingInt(rect.border_paint)],
+                        .border_color = border_scaled,
                     });
                 },
                 // Blink rounds a checkbox's origin and size on their own (`ThemePainter::

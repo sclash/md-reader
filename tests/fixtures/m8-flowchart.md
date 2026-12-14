@@ -17,8 +17,8 @@ flowchart TD
 An unsupported diagram shows its source:
 
 ```mermaid
-sequenceDiagram
- Alice->>Bob: Hello
+classDiagram
+ A <|-- B
 ```
 
 Every common flowchart shape:

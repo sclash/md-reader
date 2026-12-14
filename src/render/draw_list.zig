@@ -44,6 +44,10 @@ pub const Kind = enum(u32) {
     trapezoid_alt = 11,
     ellipse = 12,
     triangle = 13,
+    /// A pie sector (M8 task 8b). The quad is the circle's bounding box; `radius_px` is the
+    /// sector's radius and `texel_x`/`texel_y` encode the start and sweep as 1/65535 turns
+    /// (clockwise from 12 o'clock). `border_px` is the slice's stroke, centred on the arc.
+    sector = 14,
 };
 
 /// An sRGB-encoded colour with straight alpha (same bytes as `style.theme.Rgba8`).

@@ -16,6 +16,7 @@ const uint kind_trapezoid = 10u;
 const uint kind_trapezoid_alt = 11u;
 const uint kind_ellipse = 12u;
 const uint kind_triangle = 13u;
+const uint kind_sector = 14u;
 
 layout(location = 0) in vec2 in_local_px;
 layout(location = 1) in vec2 in_texel;
@@ -24,6 +25,7 @@ layout(location = 3) flat in vec4 in_border_color;
 layout(location = 4) flat in vec4 in_size_shape_px;
 layout(location = 5) flat in uint in_kind;
 layout(location = 6) flat in uint in_corners;
+layout(location = 7) flat in vec2 in_angles;   // sector start, sweep (radians clockwise from 12 o'clock)
 
 // SDL_GPU's SPIR-V convention: fragment samplers live in set 2.
 layout(set = 2, binding = 0) uniform sampler2D mask_atlas;   // R8 coverage
@@ -180,6 +182,46 @@ vec4 diagramShape() {
     return mix(in_border_color, in_color, inner) * outer;
 }
 
+// --- Mermaid pie sectors (M8 task 8b): an annular sector centred on the quad ---
+
+const float TAU = 6.28318530718;
+
+// Signed distance to a sector of `radius`, from `start` clockwise for `sweep` radians. Exact
+// along the arc and the two radial edges; the corner where they meet reads as the farther edge.
+float sectorDistance(vec2 p, float radius, float start, float sweep) {
+    float r = length(p);
+    float arc = r - radius;
+    if (sweep >= TAU - 0.0001) return arc;
+    float phi = atan(p.x, -p.y);
+    if (phi < 0.0) phi += TAU;
+    float delta = mod(phi - start + TAU, TAU);
+    // Signed: inside the wedge the nearer radial edge is a negative distance.
+    float angular = (delta <= sweep)
+        ? -min(delta, sweep - delta) * r
+        : min(delta - sweep, TAU - delta) * r;
+    return max(arc, angular);
+}
+
+vec4 diagramSector() {
+    vec2 half_size = 0.5 * in_size_shape_px.xy;
+    vec2 p = in_local_px - half_size;
+    float border = in_size_shape_px.w;
+    float radius = in_size_shape_px.z > 0.0 ? in_size_shape_px.z : half_size.x;
+    float start = in_angles.x;
+    float sweep = in_angles.y;
+    float half_stroke = 0.5 * border;
+    // The stroke straddles the path: the outer edge reaches radius + border/2 with the radial
+    // bounds widened by the same perpendicular distance, the fill stops at radius - border/2.
+    float outer_radius = radius + half_stroke;
+    float widen = (sweep >= TAU - 0.0001) ? 0.0 : half_stroke / max(radius, 1.0);
+    float outer = clamp(0.5 - sectorDistance(p, outer_radius, start - widen, sweep + 2.0 * widen), 0.0, 1.0);
+    if (border <= 0.0) return in_color * outer;
+    float inner_radius = max(radius - half_stroke, 0.5);
+    float narrow = (sweep >= TAU - 0.0001) ? 0.0 : half_stroke / max(inner_radius, 1.0);
+    float inner = clamp(0.5 - sectorDistance(p, inner_radius, start + narrow, max(sweep - 2.0 * narrow, 0.0)), 0.0, 1.0);
+    return mix(in_border_color, in_color, inner) * outer;
+}
+
 void main() {
     uint kind = in_kind;
     // Glyphs are drawn at 1:1 on whole pixels, so the interpolated texel coordinate is a texel
@@ -199,6 +241,8 @@ void main() {
         // The decoded bitmap stores straight alpha; the blend wants premultiplied encoded values.
         vec4 texel = texture(image_texture, in_texel);
         out_color = vec4(texel.rgb * texel.a, texel.a);
+    } else if (kind == kind_sector) {
+        out_color = diagramSector();
     } else if (kind >= kind_diamond) {
         out_color = diagramShape();
     } else {

@@ -11,6 +11,8 @@ const limits = @import("limits");
 pub const parser = @import("parser.zig");
 pub const layered = @import("layered.zig");
 pub const scene = @import("scene.zig");
+pub const sequence = @import("sequence.zig");
+pub const pie = @import("pie.zig");
 
 pub const Graph = parser.Graph;
 pub const Node = parser.Node;
@@ -24,12 +26,15 @@ pub const Rgba8 = parser.Rgba8;
 
 pub const Point = struct { x: f64, y: f64 };
 pub const Size = struct { width: f64, height: f64 };
+pub const LabelBox = @import("label.zig").LabelBox;
 
 /// Every scratch array a document needs for diagram layout, carved once by `Document.init`.
 pub const Workspace = struct {
     parser: parser.Scratch,
     layered: layered.Scratch,
     scene: scene.Scratch,
+    sequence: sequence.Scratch,
+    pie: pie.Scratch,
 
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!Workspace {
         return .{
@@ -43,6 +48,8 @@ pub const Workspace = struct {
             },
             .layered = try layered.Scratch.init(allocator),
             .scene = try scene.Scratch.init(allocator),
+            .sequence = try sequence.Scratch.init(allocator),
+            .pie = try pie.Scratch.init(allocator),
         };
     }
 
@@ -55,6 +62,8 @@ pub const Workspace = struct {
         allocator.free(workspace.parser.link_styles);
         workspace.layered.deinit(allocator);
         workspace.scene.deinit(allocator);
+        workspace.sequence.deinit(allocator);
+        workspace.pie.deinit(allocator);
         workspace.* = undefined;
     }
 };
@@ -74,8 +83,45 @@ pub const metrics = struct {
     pub const edge_label_max_width: f64 = 200;
 };
 
+/// Which diagram the fence's first keyword names. `other` is drawn as its source, as DESIGN §13
+/// says (a later diagram type, or a misspelling).
+pub const Header = enum { flowchart, sequence, pie, other };
+
+/// The first non-empty, non-comment line's keyword. Mermaid's `%%{init:…}%%` directives start
+/// with a comment marker and are skipped too.
+pub fn headerKind(source: []const u8) Header {
+    var offset: usize = 0;
+    while (offset < source.len) {
+        const end = std.mem.indexOfScalarPos(u8, source, offset, '\n') orelse source.len;
+        const raw = source[offset..end];
+        offset = end + 1;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or (line.len >= 2 and line[0] == '%' and line[1] == '%')) continue;
+        var word_end: usize = 0;
+        while (word_end < line.len and line[word_end] != ' ' and line[word_end] != '\t') word_end += 1;
+        const word = line[0..word_end];
+        if (std.ascii.eqlIgnoreCase(word, "flowchart") or std.ascii.eqlIgnoreCase(word, "graph")) return .flowchart;
+        if (std.ascii.eqlIgnoreCase(word, "sequenceDiagram")) return .sequence;
+        if (std.ascii.eqlIgnoreCase(word, "pie")) return .pie;
+        return .other;
+    }
+    return .other;
+}
+
+test "diagram: the fence's first keyword selects the parser" {
+    const testing = std.testing;
+    try testing.expectEqual(Header.flowchart, headerKind("flowchart TD\nA-->B\n"));
+    try testing.expectEqual(Header.flowchart, headerKind("graph LR\nA-->B\n"));
+    try testing.expectEqual(Header.sequence, headerKind("\n%%{init: {}}%%\nsequenceDiagram\nA->>B: x\n"));
+    try testing.expectEqual(Header.pie, headerKind("pie showData\n\"A\": 1\n"));
+    try testing.expectEqual(Header.other, headerKind("classDiagram\nA <|-- B\n"));
+    try testing.expectEqual(Header.other, headerKind(""));
+}
+
 test {
     _ = parser;
     _ = layered;
     _ = scene;
+    _ = sequence;
+    _ = pie;
 }

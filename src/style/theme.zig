@@ -283,8 +283,10 @@ pub fn tokens(scheme: Scheme) *const Tokens {
 /// A colour role as layout names it (DESIGN §6: layout never reads colours, so a theme switch
 /// only redraws). One tag per `Tokens` colour field, then one per `Controls` field, same names;
 /// `palette` resolves them.
-/// Mermaid's classic `default` (light) and `dark` flowchart theme variables (DESIGN §13): node
-/// fill/stroke, edge and label colours, and the cluster colours task 8d uses.
+/// Mermaid's classic `default` (light) and `dark` theme variables with `look: classic` (DESIGN
+/// §13): the flowchart, sequence and pie colours. Task 8b added the sequence and pie sets; the
+/// slice colours keep their full opacity because the legend uses them solid (a slice's 0.7
+/// opacity is a `Rect.fill_alpha`, not a colour).
 pub const Diagram = struct {
     diagram_node_fill: Rgba8,
     diagram_node_stroke: Rgba8,
@@ -293,9 +295,45 @@ pub const Diagram = struct {
     diagram_edge_label_bg: Rgba8,
     diagram_cluster_fill: Rgba8,
     diagram_cluster_stroke: Rgba8,
+    // Sequence diagrams (themeVariables: actorBkg/actorBorder/…).
+    diagram_sequence_actor_fill: Rgba8,
+    diagram_sequence_actor_stroke: Rgba8,
+    diagram_sequence_actor_text: Rgba8,
+    diagram_sequence_lifeline: Rgba8,
+    diagram_sequence_signal: Rgba8,
+    diagram_sequence_signal_text: Rgba8,
+    diagram_sequence_label_fill: Rgba8,
+    diagram_sequence_label_stroke: Rgba8,
+    diagram_sequence_label_text: Rgba8,
+    diagram_sequence_loop_line: Rgba8,
+    diagram_sequence_note_fill: Rgba8,
+    diagram_sequence_note_stroke: Rgba8,
+    diagram_sequence_note_text: Rgba8,
+    diagram_sequence_activation_fill: Rgba8,
+    diagram_sequence_activation_stroke: Rgba8,
+    diagram_sequence_number_fill: Rgba8,
+    diagram_sequence_number_text: Rgba8,
+    // Pie charts (pie1..pie12, the title/label/legend and stroke colours).
+    diagram_pie_stroke: Rgba8,
+    diagram_pie_outer_stroke: Rgba8,
+    diagram_pie_title: Rgba8,
+    diagram_pie_slice_text: Rgba8,
+    diagram_pie_legend_text: Rgba8,
+    diagram_pie1: Rgba8,
+    diagram_pie2: Rgba8,
+    diagram_pie3: Rgba8,
+    diagram_pie4: Rgba8,
+    diagram_pie5: Rgba8,
+    diagram_pie6: Rgba8,
+    diagram_pie7: Rgba8,
+    diagram_pie8: Rgba8,
+    diagram_pie9: Rgba8,
+    diagram_pie10: Rgba8,
+    diagram_pie11: Rgba8,
+    diagram_pie12: Rgba8,
 };
 
-/// Mermaid 12's `default`/`dark` theme variables with `look: classic` (the GitHub look).
+/// Mermaid 12's `default` theme variables with `look: classic` (the GitHub look).
 pub const diagram_light: Diagram = .{
     .diagram_node_fill = hex(0xECECFF),
     .diagram_node_stroke = hex(0x9370DB),
@@ -304,6 +342,40 @@ pub const diagram_light: Diagram = .{
     .diagram_edge_label_bg = hexa(0xE8E8E8CC),
     .diagram_cluster_fill = hex(0xFFFFDE),
     .diagram_cluster_stroke = hex(0xAAAA33),
+    .diagram_sequence_actor_fill = hex(0xECECFF),
+    .diagram_sequence_actor_stroke = hex(0x9370DB),
+    .diagram_sequence_actor_text = hex(0x000000),
+    .diagram_sequence_lifeline = hex(0x9370DB),
+    .diagram_sequence_signal = hex(0x333333),
+    .diagram_sequence_signal_text = hex(0x333333),
+    .diagram_sequence_label_fill = hex(0xECECFF),
+    .diagram_sequence_label_stroke = hex(0x9370DB),
+    .diagram_sequence_label_text = hex(0x000000),
+    .diagram_sequence_loop_line = hex(0x9370DB),
+    .diagram_sequence_note_fill = hex(0xFFF5AD),
+    .diagram_sequence_note_stroke = hex(0xAAAA33),
+    .diagram_sequence_note_text = hex(0x000000),
+    .diagram_sequence_activation_fill = hex(0xF4F4F4),
+    .diagram_sequence_activation_stroke = hex(0x666666),
+    .diagram_sequence_number_fill = hex(0x333333),
+    .diagram_sequence_number_text = hex(0xFFFFFF),
+    .diagram_pie_stroke = hex(0x000000),
+    .diagram_pie_outer_stroke = hex(0x000000),
+    .diagram_pie_title = hex(0x000000),
+    .diagram_pie_slice_text = hex(0x333333),
+    .diagram_pie_legend_text = hex(0x000000),
+    .diagram_pie1 = hex(0xECECFF),
+    .diagram_pie2 = hex(0xFFFFDE),
+    .diagram_pie3 = hex(0xB5FF20),
+    .diagram_pie4 = hex(0xB9B9FF),
+    .diagram_pie5 = hex(0xFFFF45),
+    .diagram_pie6 = hex(0xD7FF86),
+    .diagram_pie7 = hex(0xFF86FF),
+    .diagram_pie8 = hex(0x20FFFF),
+    .diagram_pie9 = hex(0xFF2020),
+    .diagram_pie10 = hex(0xFF20FF),
+    .diagram_pie11 = hex(0x20FF8F),
+    .diagram_pie12 = hex(0xFF5353),
 };
 
 pub const diagram_dark: Diagram = .{
@@ -314,6 +386,41 @@ pub const diagram_dark: Diagram = .{
     .diagram_edge_label_bg = hexa(0x585858FF),
     .diagram_cluster_fill = hex(0x474949),
     .diagram_cluster_stroke = hexa(0xFFFFFF40),
+    .diagram_sequence_actor_fill = hex(0x1F2020),
+    .diagram_sequence_actor_stroke = hex(0xCCCCCC),
+    .diagram_sequence_actor_text = hex(0xD3D3D3),
+    .diagram_sequence_lifeline = hex(0xCCCCCC),
+    .diagram_sequence_signal = hex(0xD3D3D3),
+    .diagram_sequence_signal_text = hex(0xD3D3D3),
+    .diagram_sequence_label_fill = hex(0x1F2020),
+    .diagram_sequence_label_stroke = hex(0xCCCCCC),
+    .diagram_sequence_label_text = hex(0xD3D3D3),
+    .diagram_sequence_loop_line = hex(0xCCCCCC),
+    .diagram_sequence_note_fill = hex(0x474949),
+    .diagram_sequence_note_stroke = hex(0x2F2F2F),
+    .diagram_sequence_note_text = hex(0xB8B6B6),
+    .diagram_sequence_activation_fill = hex(0x474949),
+    .diagram_sequence_activation_stroke = hex(0xCCCCCC),
+    .diagram_sequence_number_fill = hex(0xD3D3D3),
+    .diagram_sequence_number_text = hex(0x000000),
+    .diagram_pie_stroke = hex(0x000000),
+    .diagram_pie_outer_stroke = hex(0x000000),
+    .diagram_pie_title = hex(0xD3D3D3),
+    .diagram_pie_slice_text = hex(0xCCCCCC),
+    .diagram_pie_legend_text = hex(0xD3D3D3),
+    .diagram_pie1 = hex(0x0B0000),
+    .diagram_pie2 = hex(0x4D1037),
+    .diagram_pie3 = hex(0x3F5258),
+    .diagram_pie4 = hex(0x4F2F1B),
+    .diagram_pie5 = hex(0x6E0A0A),
+    .diagram_pie6 = hex(0x3B0048),
+    .diagram_pie7 = hex(0x995A01),
+    .diagram_pie8 = hex(0x154706),
+    .diagram_pie9 = hex(0x161722),
+    .diagram_pie10 = hex(0x00296F),
+    .diagram_pie11 = hex(0x01629C),
+    // Mermaid's dark theme has no pie12, so its 12th slice falls back to SVG's black fill.
+    .diagram_pie12 = hex(0x000000),
 };
 
 pub fn diagram(scheme: Scheme) *const Diagram {
@@ -321,6 +428,20 @@ pub fn diagram(scheme: Scheme) *const Diagram {
         .light => &diagram_light,
         .dark => &diagram_dark,
     };
+}
+
+/// A pie section's palette entry: Mermaid's `pie1`…`pie12`, wrapping after 12 (the legend uses
+/// the same token as its slice).
+pub fn piePaint(index: u32) Paint {
+    return @fromBackingInt(@intCast(@as(u8, @intCast(@backingInt(Paint.diagram_pie1) + index % 12))));
+}
+
+test "piePaint: the palette wraps after twelve" {
+    const testing = std.testing;
+    try testing.expectEqual(Paint.diagram_pie1, piePaint(0));
+    try testing.expectEqual(Paint.diagram_pie12, piePaint(11));
+    try testing.expectEqual(Paint.diagram_pie1, piePaint(12));
+    try testing.expectEqual(Paint.diagram_pie4, piePaint(15));
 }
 
 pub const Paint = enum(u8) {
@@ -388,6 +509,40 @@ pub const Paint = enum(u8) {
     diagram_edge_label_bg,
     diagram_cluster_fill,
     diagram_cluster_stroke,
+    diagram_sequence_actor_fill,
+    diagram_sequence_actor_stroke,
+    diagram_sequence_actor_text,
+    diagram_sequence_lifeline,
+    diagram_sequence_signal,
+    diagram_sequence_signal_text,
+    diagram_sequence_label_fill,
+    diagram_sequence_label_stroke,
+    diagram_sequence_label_text,
+    diagram_sequence_loop_line,
+    diagram_sequence_note_fill,
+    diagram_sequence_note_stroke,
+    diagram_sequence_note_text,
+    diagram_sequence_activation_fill,
+    diagram_sequence_activation_stroke,
+    diagram_sequence_number_fill,
+    diagram_sequence_number_text,
+    diagram_pie_stroke,
+    diagram_pie_outer_stroke,
+    diagram_pie_title,
+    diagram_pie_slice_text,
+    diagram_pie_legend_text,
+    diagram_pie1,
+    diagram_pie2,
+    diagram_pie3,
+    diagram_pie4,
+    diagram_pie5,
+    diagram_pie6,
+    diagram_pie7,
+    diagram_pie8,
+    diagram_pie9,
+    diagram_pie10,
+    diagram_pie11,
+    diagram_pie12,
 };
 
 pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
@@ -399,20 +554,8 @@ pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
     const mermaid = diagram(scheme);
     var colors: [paint_count]Rgba8 = undefined;
     inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
-        colors[index] = if (comptime std.mem.eql(u8, name, "diagram_node_fill"))
-            mermaid.diagram_node_fill
-        else if (comptime std.mem.eql(u8, name, "diagram_node_stroke"))
-            mermaid.diagram_node_stroke
-        else if (comptime std.mem.eql(u8, name, "diagram_edge"))
-            mermaid.diagram_edge
-        else if (comptime std.mem.eql(u8, name, "diagram_text"))
-            mermaid.diagram_text
-        else if (comptime std.mem.eql(u8, name, "diagram_edge_label_bg"))
-            mermaid.diagram_edge_label_bg
-        else if (comptime std.mem.eql(u8, name, "diagram_cluster_fill"))
-            mermaid.diagram_cluster_fill
-        else if (comptime std.mem.eql(u8, name, "diagram_cluster_stroke"))
-            mermaid.diagram_cluster_stroke
+        colors[index] = if (comptime @hasField(Diagram, name))
+            @field(mermaid, name)
         else if (@hasField(Controls, name))
             @field(native, name)
         else if (@hasField(Syntax, name))

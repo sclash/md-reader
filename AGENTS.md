@@ -105,6 +105,12 @@ flowchart parser, dagre steps 1–7 (50 px spacing, label-rank dummy, `curveBasi
 path in `src/diagram/`, Mermaid's classic light/dark `theme.Diagram`, the `m8-flowchart` fixture and six goldens,
 `tests/mermaid/{flowchart,shapes}.mmd` with `tools/mermaid-ref.sh`, and a 50-node parse+layout bench row (101.3 µs against the
 5 ms budget). 108/108 goldens, tests green, ReleaseSmall 2 856 832 B (95 % of 3 MB).
+M8 8b is done (2026-12-14, ADR-083): the bounded sequence parser and Mermaid 12's classic layout
+(participants/actors, all ten arrow kinds, activations, notes, `loop`/`alt`/`opt`/`par`, autonumber),
+the pie parser/layout (fixed 450 px chart, right legend, `showData`), a sector SDF kind (with
+`Rect.arc_start`/`arc_sweep` and `fill_alpha`), Mermaid's sequence and pie palettes as 34 theme tokens,
+the `m8-sequence`/`m8-pie` fixtures, 12 goldens (120/120) and 11 tests with parser mutation fuzzing. ReleaseSmall
+2 898 656 B (96 % of 3 MB); bench within every budget.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

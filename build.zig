@@ -54,7 +54,7 @@ const Modules = struct {
 };
 
 /// Every fixture in tests/fixtures (the md module's differential test edits each one).
-const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "m8-flowchart.md", "math.md" };
+const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "m8-flowchart.md", "m8-sequence.md", "m8-pie.md", "math.md" };
 
 /// The math engine's box-tree snapshots (`tests/math/<case>.tex` → `.box.txt`).
 const math_cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text", "environments", "env-cases", "env-aligned", "env-array", "extras", "macros" };

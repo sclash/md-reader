@@ -667,5 +667,13 @@ const sdl: Translator = .init(translate_c, .{
   corrupts the next parse (`stack_node_retain`'s `ref_count > 0` assertion). Create the parser (and
   the query cursor, which holds stack nodes) per unit of work and delete them before `reset`.
 
+- **[compiled]** `std.ascii.startsWithIgnoreCase(slice, prefix) bool` and `std.ascii.eqlIgnoreCase(a, b) bool`
+  (M8 task 8b's keyword lexer), `std.fmt.parseFloat(f64, text) !f64` for pie values and autonumber steps,
+  and `std.fmt.bufPrint` for the legend and sequence-number strings. `std.mem.indexOfScalarPos` and
+  `std.mem.indexOfScalar` locate the line ends and the `:`/operator split.
+- **[compiled]** A `u16` instance field can carry shader data: the pie sector encodes its start and sweep
+  angles in `Instance.texel_x`/`texel_y` (1/65535 of a turn) and the vertex shader exports them as a new
+  flat varying, exactly as `Kind.image` reuses `texel_x` for its texture slot (ADR-083).
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

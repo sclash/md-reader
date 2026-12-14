@@ -353,6 +353,19 @@ pub const diagram_rects_max: u32 = 16_384;
 /// document's arena, only when the IR has a `mermaid` fence).
 pub const diagram_workspace_bytes_max: usize = 16 * 1024 * 1024;
 
+/// One Mermaid sequence diagram (M8 task 8b): participants, events (messages, notes, activation
+/// markers and block starts/sections/ends), block nesting, and every measured label. A diagram
+/// past any cap is refused (drawn as its source), never truncated.
+pub const diagram_sequence_actors_max: u32 = 64;
+pub const diagram_sequence_events_max: u32 = 1024;
+pub const diagram_sequence_blocks_max: u32 = diagram_sequence_events_max;
+pub const diagram_sequence_nesting_max: u32 = 16;
+pub const diagram_sequence_labels_max: u32 = diagram_sequence_actors_max + diagram_sequence_events_max + 1;
+/// One Mermaid pie chart's sections (labels and values); the palette wraps after 12, as Mermaid's
+/// does. `diagram_pie_labels_max` covers the legend labels (one per section) and the title.
+pub const diagram_pie_sections_max: u32 = 64;
+pub const diagram_pie_labels_max: u32 = diagram_pie_sections_max + 1;
+
 // Rendering.
 /// Device pixel ratio, from the desktop or `--scale`. Below 1/4 a 16 px body would be under 4 px
 /// (the glyph cache needs ≥ 1 px); above 4, glyph sizes stay under the atlas's 1023 px cap.

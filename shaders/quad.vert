@@ -24,6 +24,7 @@ layout(location = 3) flat out vec4 out_border_color;
 layout(location = 4) flat out vec4 out_size_shape_px;     // width, height, radius, border
 layout(location = 5) flat out uint out_kind;
 layout(location = 6) flat out uint out_corners;
+layout(location = 7) flat out vec2 out_angles;          // sector start, sweep (1/65535 turns)
 
 // Colours stay sRGB-encoded: the target is UNORM, so blending happens on encoded values, as in
 // Chrome (ADR-021).
@@ -60,4 +61,5 @@ void main() {
     out_size_shape_px = vec4(in_rect_px.zw, in_shape_px);
     out_kind = in_kind;
     out_corners = in_corners;
+    out_angles = vec2(in_texel.xy) * (6.28318530718 / 65535.0);
 }

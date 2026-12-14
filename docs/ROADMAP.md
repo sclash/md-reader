@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M8 task 8a is done (2026-12-14, ADR-082): the flowchart parser, dagre steps 1–7, the scene quads, themes and the mermaid reference tool. Start 8b — sequence and pie diagrams (`docs/DESIGN.md` §13) — in a fresh session.
+**Next up:** M8 task 8b is done (2026-12-14, ADR-083): sequence and pie parsers and layouts, the pie-sector SDF, Mermaid's light/dark sequence and pie palettes, 12 new goldens (120/120), and the mermaid reference fixtures. Start 8c — class, state (v2) and ER (`docs/DESIGN.md` §13) — in a fresh session.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -735,7 +735,8 @@ and editing inline math stays within the edit-to-photon budget (p50 3.66 / p99 6
 ## M8: Mermaid
 - [x] **8a:** Scene infrastructure + flowchart parser + layered layout (dagre port, §13 steps 1–7) + themes.
       *Done 2026-12-14, ADR-082: 426×609.376 scene matches mermaid-cli dagre/classic; 50-node parse+layout 101.3 µs; 108/108 goldens; ReleaseSmall 2 856 832 B (95 % of 3 MB).*
-- [ ] **8b:** sequence + pie.
+- [x] **8b:** sequence + pie.
+      *Done 2026-12-14, ADR-083: Mermaid 12 classic sequence geometry (650×1109 and 550×571 references), pie 612×450 with the sector SDF, 34 theme tokens, 12 goldens (120/120), 11 new tests and parser fuzzing; ReleaseSmall 2 898 656 B (96 % of 3 MB).*
 - [ ] **8c:** class, state (v2), ER.
 - [ ] **8d:** gantt, subgraphs (compound layout), wider `classDef`/`style` coverage.
 - [ ] Diagram pan/zoom mode (from hint mode).

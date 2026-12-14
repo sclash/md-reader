@@ -82,11 +82,19 @@ pub const Rect = struct {
     /// A border inside the edge (`.ring`: centred on it), in `border_paint`.
     border_64: i32 = 0,
     border_paint: Paint = .border_default,
-    /// A colour outside the theme palette (a diagram class/style): overrides `border_paint`.
+    /// A colour outside the theme palette (a Mermaid class/style): overrides `border_paint`.
     border_color: ?style.theme.Rgba8 = null,
+    /// Multiplies the resolved fill's alpha (a pie slice's 0.7 opacity; 255 keeps it).
+    fill_alpha: u8 = 255,
+    /// Multiplies the resolved border's alpha.
+    border_alpha: u8 = 255,
     /// A diagram edge or arrowhead, rotated about its box's center (radians, y down). Zero for
     /// every other rect.
     rotation: f32 = 0,
+    /// A pie sector: its start and sweep (radians, clockwise from 12 o'clock) within the quad's
+    /// inscribed circle (`radius_64`).
+    arc_start: f32 = 0,
+    arc_sweep: f32 = 0,
     shape: Shape = .box,
     /// The scroll container that clips it (`Document.clips`), or `Text.no_clip`: a table's
     /// backgrounds, borders and inline rects.
@@ -124,6 +132,8 @@ pub const Shape = enum(u8) {
     diagram_trapezoid_alt,
     diagram_ellipse,
     diagram_triangle,
+    /// A pie sector (M8 task 8b): `Rect.arc_start`/`arc_sweep`, painted by the shader's sector SDF.
+    diagram_sector,
 
     pub fn icon(of: text.octicons.Icon) Shape {
         return @fromBackingInt(@intCast(@backingInt(Shape.icon_info) + @backingInt(of)));
@@ -1102,23 +1112,27 @@ const Context = struct {
     }
 
     fn layoutDiagramText(ctx: *Context, bytes: []const u8, wrap_css: f64) lines.Error!lines.Paragraph {
+        return ctx.layoutDiagramTextStyled(bytes, wrap_css, diagram.metrics.font_css_px, 1.5, .diagram_text);
+    }
+
+    fn layoutDiagramTextStyled(ctx: *Context, bytes: []const u8, wrap_css: f64, font_css: f64, line_height: f64, paint: Paint) lines.Error!lines.Paragraph {
         const u = ctx.units;
-        const s: inline_.Style = .{ .font_css_px = diagram.metrics.font_css_px, .line_height = 1.5, .family = .body, .paint = .diagram_text };
+        const s: inline_.Style = .{ .font_css_px = @floatCast(font_css), .line_height = @floatCast(line_height), .family = .body, .paint = paint };
         const strut = inline_.strut(ctx.pipeline.faces, s, u, ctx.positioning);
         const spans = [1]lines.Span{.{
             .end = @intCast(bytes.len),
             .format = .{ .family = .body, .style = .regular },
-            .size_64 = u.glyphSize(diagram.metrics.font_css_px),
-            .tag = @backingInt(Paint.diagram_text),
+            .size_64 = u.glyphSize(@floatCast(font_css)),
+            .tag = @backingInt(paint),
         }};
         const wrap_64: i32 = if (wrap_css >= 1_000_000) unbounded_width_64 else u.length(@floatCast(wrap_css));
         return lines.layout(ctx.pipeline, &ctx.document.lines_scratch, bytes, &spans, wrap_64, strut, ctx.positioning);
     }
 
-    /// Lays out one Mermaid fence (M8, DESIGN §13): parse, measure labels, dagre's layered layout,
-    /// then the scene's node shapes, edge curves and labels as rects and texts. The scene is
-    /// scaled down to the content width (Mermaid's `useMaxWidth`), never up. Anything the parser
-    /// or the layout refuses is drawn as its fence source, like a code block.
+    /// Lays out one Mermaid fence (M8, DESIGN §13): the header picks the diagram parser. The
+    /// flowchart path measures labels, runs dagre, then emits its scene; sequence and pie (8b)
+    /// have their own functions. Anything the parser or the layout refuses is drawn as its fence
+    /// source, like a code block.
     fn layoutDiagram(ctx: *Context, index: u32, x_64: i32, y_64: i32, width_64: i32) Document.LayoutError!i32 {
         const document = ctx.document;
         const doc = ctx.doc;
@@ -1129,6 +1143,18 @@ const Context = struct {
         document.diagram_count += 1;
         const workspace = if (document.diagram_workspace) |*w| w else unreachable;
         const source = doc.runText(block.run_start);
+        return switch (diagram.headerKind(source)) {
+            .flowchart => ctx.layoutFlowchart(index, source, workspace, x_64, y_64, width_64),
+            .sequence => ctx.layoutSequence(index, source, workspace, x_64, y_64, width_64),
+            .pie => ctx.layoutPie(index, source, workspace, x_64, y_64, width_64),
+            .other => ctx.layoutDiagramSource(index, x_64, y_64, width_64),
+        };
+    }
+
+    /// The flowchart path: cmark's fence text through the flowchart parser, Mermaid's measured
+    /// labels through dagre's layered layout, then the scene's node shapes, edge curves and labels.
+    /// The scene is scaled down to the content width (Mermaid's `useMaxWidth`), never up.
+    fn layoutFlowchart(ctx: *Context, index: u32, source: []const u8, workspace: *diagram.Workspace, x_64: i32, y_64: i32, width_64: i32) Document.LayoutError!i32 {
         const graph = diagram.parser.parse(source, workspace.parser) catch {
             return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
         };
@@ -1180,6 +1206,434 @@ const Context = struct {
             try ctx.emitDiagramLabel(index, bytes, edge.label_x, edge.label_y, edge.label_width, edge.label_height, diagram.metrics.edge_label_max_width, source_edge.style.color, x_64, y_64, fit);
         }
         return height_64;
+    }
+
+    /// A diagram primitive in CSS px (sequence and pie): floats converted at `fit` when emitted.
+    const CssRect = struct {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        fill: Paint,
+        fill_color: ?style.theme.Rgba8 = null,
+        fill_alpha: u8 = 255,
+        border: Paint = .border_default,
+        border_css: f64 = 0,
+        border_alpha: u8 = 255,
+        radius_css: f64 = 0,
+        shape: Shape = .box,
+        rotation: f32 = 0,
+        arc_start: f32 = 0,
+        arc_sweep: f32 = 0,
+    };
+
+    fn emitDiagramCssRect(ctx: *Context, css: CssRect, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const u = ctx.units;
+        try ctx.emitDiagramRect(.{
+            .x_64 = diagramAt(ctx, x_64, css.x, fit),
+            .y_64 = diagramAt(ctx, y_64, css.y, fit),
+            .width_64 = diagramLength(ctx, css.width, fit),
+            .height_64 = diagramLength(ctx, css.height, fit),
+            .fill = css.fill,
+            .fill_color = css.fill_color,
+            .fill_alpha = css.fill_alpha,
+            .radius_64 = if (css.radius_css > 0) u.length(@floatCast(css.radius_css)) else 0,
+            .border_64 = if (css.border_css > 0) @max(u.border(@floatCast(css.border_css)), 64) else 0,
+            .border_paint = css.border,
+            .border_alpha = css.border_alpha,
+            .shape = css.shape,
+            .rotation = css.rotation,
+            .arc_start = css.arc_start,
+            .arc_sweep = css.arc_sweep,
+        });
+    }
+
+    fn emitCssLine(ctx: *Context, a: diagram.scene.Point, b: diagram.scene.Point, width_css: f64, dash_css: f64, paint: Paint, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const thickness_64 = @max(ctx.units.length(@floatCast(width_css)), 32);
+        var phase: f64 = 0;
+        try ctx.emitDiagramLinePaint(a, b, thickness_64, null, dash_css, &phase, paint, x_64, y_64, fit);
+    }
+
+    /// Measures a sequence/pie label that never wraps (Mermaid's `wrap: false`).
+    fn measureStyledLabel(ctx: *Context, bytes: []const u8, font_css: f64, line_height: f64, paint: Paint) Document.LayoutError!diagram.LabelBox {
+        if (bytes.len == 0) return .{};
+        const laid = ctx.layoutDiagramTextStyled(bytes, 1e9, font_css, line_height, paint) catch |err| switch (err) {
+            error.ParagraphTooTall => return error.DocumentTooTall,
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        if (laid.lines.len == 0) return .{};
+        var width_64: i32 = 0;
+        for (laid.lines) |line| width_64 = @max(width_64, line.width_64);
+        return .{
+            .width = unitToCss(ctx, width_64),
+            .height = unitToCss(ctx, laid.height_64),
+            .lines = @intCast(laid.lines.len),
+        };
+    }
+
+    fn emitSequenceText(ctx: *Context, index: u32, bytes: []const u8, center_x: f64, center_y: f64, box_width: f64, box_height: f64, label_style: DiagramLabelStyle, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        if (bytes.len == 0) return;
+        try ctx.emitDiagramLabelStyled(index, bytes, center_x, center_y, box_width, box_height, 1e9, null, label_style, x_64, y_64, fit);
+    }
+
+    /// Lays out a sequence diagram (M8 task 8b): the parser's bounded line model, every label
+    /// measured with our shaper, Mermaid's classic sequence layout, then lifelines, blocks,
+    /// activations, notes, messages and the mirrored actor row.
+    fn layoutSequence(ctx: *Context, index: u32, source: []const u8, workspace: *diagram.Workspace, x_64: i32, y_64: i32, width_64: i32) Document.LayoutError!i32 {
+        const model = diagram.sequence.parse(source, workspace.sequence) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        if (model.labels.len > workspace.sequence.label_boxes.len) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        for (model.labels, 0..) |ref, i| {
+            const bytes = model.text[ref.start..][0..ref.len];
+            workspace.sequence.label_boxes[i] = try ctx.measureStyledLabel(bytes, diagram.sequence.metrics.font_css_px, diagram.sequence.metrics.line_height, .diagram_sequence_signal_text);
+        }
+        const scene = diagram.sequence.layout(model, workspace.sequence.label_boxes[0..model.labels.len], &workspace.sequence) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        if (scene.width <= 0 or scene.height <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        const available_css = @as(f64, @floatFromInt(width_64)) / 64.0 / @as(f64, ctx.units.scale);
+        const fit: f64 = @min(1.0, available_css / scene.width);
+        const height_64: i32 = @intFromFloat(@ceil(scene.height * fit * @as(f64, ctx.units.scale) * 64.0));
+        if (height_64 <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        try ctx.emitSequenceScene(index, model, scene, x_64, y_64, fit);
+        return height_64;
+    }
+
+    fn emitSequenceScene(ctx: *Context, index: u32, model: diagram.sequence.Model, scene: diagram.sequence.Scene, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const point = struct {
+            fn at(x: f64, y: f64) diagram.scene.Point {
+                return .{ .x = x, .y = y };
+            }
+        }.at;
+        // Mermaid paints the lifelines below every other element.
+        for (scene.actors) |actor| {
+            const center = actor.x + actor.width / 2;
+            try ctx.emitCssLine(point(center, actor.lifeline_top), point(center, actor.footer_y), 0.5, 0, .diagram_sequence_lifeline, x_64, y_64, fit);
+        }
+        for (scene.blocks) |block| {
+            try ctx.emitBlockOutline(index, model, block, x_64, y_64, fit);
+        }
+        for (scene.sections) |section| {
+            const block = scene.blocks[section.block];
+            try ctx.emitCssLine(point(block.x1, section.y), point(block.x2, section.y), 2, 3, .diagram_sequence_loop_line, x_64, y_64, fit);
+            if (section.label_index != diagram.sequence.none) {
+                const bytes = model.text[model.labels[section.label_index].start..][0..model.labels[section.label_index].len];
+                try ctx.emitSequenceText(index, bytes, (block.x1 + block.x2) / 2, section.y + 18, @max(block.x2 - block.x1, 1), 0, .{ .paint = .diagram_sequence_label_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+            }
+        }
+        for (scene.actors) |actor| {
+            try ctx.emitSequenceActorBox(model, actor, false, x_64, y_64, fit);
+        }
+        for (scene.activations) |activation| {
+            try ctx.emitDiagramCssRect(.{
+                .x = activation.x,
+                .y = activation.top,
+                .width = diagram.sequence.metrics.activation_width,
+                .height = @max(activation.bottom - activation.top, 1),
+                .fill = .diagram_sequence_activation_fill,
+                .border = .diagram_sequence_activation_stroke,
+                .border_css = 1,
+            }, x_64, y_64, fit);
+        }
+        for (scene.notes) |note| {
+            try ctx.emitDiagramCssRect(.{
+                .x = note.x,
+                .y = note.y,
+                .width = note.width,
+                .height = note.height,
+                .fill = .diagram_sequence_note_fill,
+                .border = .diagram_sequence_note_stroke,
+                .border_css = 1,
+            }, x_64, y_64, fit);
+            const event = model.events[note.event];
+            const bytes = if (event.label_index != diagram.sequence.none) model.text[model.labels[event.label_index].start..][0..model.labels[event.label_index].len] else "";
+            try ctx.emitSequenceText(index, bytes, note.x + note.width / 2, note.y + note.height / 2, note.width, note.height, .{ .paint = .diagram_sequence_note_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+        }
+        for (scene.messages) |message| {
+            try ctx.emitSequenceMessage(index, model, message, x_64, y_64, fit);
+        }
+        for (scene.actors) |actor| {
+            try ctx.emitSequenceActorBox(model, actor, true, x_64, y_64, fit);
+            const center = actor.x + actor.width / 2;
+            const label_y = if (model.actors[actor.actor].kind == .actor) actor.y + 67.5 else actor.y + actor.height / 2;
+            const footer_y = if (model.actors[actor.actor].kind == .actor) actor.footer_y + 67.5 else actor.footer_y + actor.height / 2;
+            const bytes = model.text[model.actors[actor.actor].label.start..][0..model.actors[actor.actor].label.len];
+            try ctx.emitSequenceText(index, bytes, center, label_y, actor.width, actor.height, .{ .paint = .diagram_sequence_actor_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+            try ctx.emitSequenceText(index, bytes, center, footer_y, actor.width, actor.height, .{ .paint = .diagram_sequence_actor_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+        }
+        if (scene.title_index != diagram.sequence.none) {
+            const bytes = model.text[model.labels[scene.title_index].start..][0..model.labels[scene.title_index].len];
+            const box = ctx.measureStyledLabel(bytes, diagram.sequence.metrics.font_css_px, diagram.sequence.metrics.line_height, .diagram_sequence_signal_text) catch diagram.LabelBox{};
+            try ctx.emitSequenceText(index, bytes, scene.title_x, scene.title_y + box.height / 2, 0, box.height, .{ .paint = .diagram_sequence_signal_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+        }
+    }
+
+    fn emitBlockOutline(ctx: *Context, index: u32, model: diagram.sequence.Model, block: diagram.sequence.PlacedBlock, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const point = struct {
+            fn at(x: f64, y: f64) diagram.scene.Point {
+                return .{ .x = x, .y = y };
+            }
+        }.at;
+        try ctx.emitCssLine(point(block.x1, block.y1), point(block.x2, block.y1), 2, 2, .diagram_sequence_loop_line, x_64, y_64, fit);
+        try ctx.emitCssLine(point(block.x2, block.y1), point(block.x2, block.y2), 2, 2, .diagram_sequence_loop_line, x_64, y_64, fit);
+        try ctx.emitCssLine(point(block.x1, block.y2), point(block.x2, block.y2), 2, 2, .diagram_sequence_loop_line, x_64, y_64, fit);
+        try ctx.emitCssLine(point(block.x1, block.y1), point(block.x1, block.y2), 2, 2, .diagram_sequence_loop_line, x_64, y_64, fit);
+        const label_width = diagram.sequence.metrics.label_box_width;
+        const label_height = diagram.sequence.metrics.label_box_height;
+        try ctx.emitDiagramCssRect(.{
+            .x = block.x1,
+            .y = block.y1,
+            .width = label_width,
+            .height = label_height,
+            .fill = .diagram_sequence_label_fill,
+            .border = .diagram_sequence_label_stroke,
+            .border_css = 1,
+        }, x_64, y_64, fit);
+        const kind_name = switch (block.kind) {
+            .loop => "loop",
+            .alt => "alt",
+            .opt => "opt",
+            .par => "par",
+        };
+        try ctx.emitSequenceText(index, kind_name, block.x1 + label_width / 2, block.y1 + label_height / 2, label_width, label_height, .{ .paint = .diagram_sequence_label_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+        if (block.title_index != diagram.sequence.none) {
+            const bytes = model.text[model.labels[block.title_index].start..][0..model.labels[block.title_index].len];
+            try ctx.emitSequenceText(index, bytes, (block.x1 + block.x2) / 2 + label_width / 2, block.y1 + 18, @max(block.x2 - block.x1 - label_width, 1), 0, .{ .paint = .diagram_sequence_label_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+        }
+    }
+
+    fn emitSequenceActorBox(ctx: *Context, model: diagram.sequence.Model, actor: diagram.sequence.PlacedActor, footer: bool, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const y = if (footer) actor.footer_y else actor.y;
+        const center = actor.x + actor.width / 2;
+        if (model.actors[actor.actor].kind == .actor) {
+            // Mermaid's classic stick figure: head r = 15 at +10, arms at +33, legs to +60.
+            try ctx.emitDiagramCssRect(.{
+                .x = center - 15,
+                .y = y + 10 - 15,
+                .width = 30,
+                .height = 30,
+                .fill = .diagram_sequence_actor_text,
+                .fill_color = .{ .r = 0, .g = 0, .b = 0, .a = 255 },
+                .border = .diagram_sequence_actor_stroke,
+                .border_css = 1,
+                .shape = .diagram_ellipse,
+            }, x_64, y_64, fit);
+            const point = struct {
+                fn at(px: f64, py: f64) diagram.scene.Point {
+                    return .{ .x = px, .y = py };
+                }
+            }.at;
+            try ctx.emitCssLine(point(center, y + 25), point(center, y + 45), 1, 0, .diagram_sequence_actor_stroke, x_64, y_64, fit);
+            try ctx.emitCssLine(point(center - 18, y + 33), point(center + 18, y + 33), 1, 0, .diagram_sequence_actor_stroke, x_64, y_64, fit);
+            try ctx.emitCssLine(point(center - 18, y + 60), point(center, y + 45), 1, 0, .diagram_sequence_actor_stroke, x_64, y_64, fit);
+            try ctx.emitCssLine(point(center, y + 45), point(center + 16, y + 60), 1, 0, .diagram_sequence_actor_stroke, x_64, y_64, fit);
+            return;
+        }
+        try ctx.emitDiagramCssRect(.{
+            .x = actor.x,
+            .y = y,
+            .width = actor.width,
+            .height = actor.height,
+            .fill = .diagram_sequence_actor_fill,
+            .border = .diagram_sequence_actor_stroke,
+            .border_css = 1,
+            .radius_css = 3,
+        }, x_64, y_64, fit);
+    }
+
+    fn emitSequenceMessage(ctx: *Context, index: u32, model: diagram.sequence.Model, message: diagram.sequence.PlacedMessage, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const point = struct {
+            fn at(x: f64, y: f64) diagram.scene.Point {
+                return .{ .x = x, .y = y };
+            }
+        }.at;
+        const event = model.events[message.event];
+        const rightward = message.x1 <= message.x2;
+        const direction: f64 = if (rightward) 1 else -1;
+        const bidirectional = event.arrow.startHead() != .none;
+        const line_x1 = if (message.numbered) message.x1 + (if (bidirectional and rightward) @as(f64, 12) else 6) else message.x1;
+        const dash: f64 = if (event.arrow.dotted()) 3 else 0;
+        const thickness: f64 = 1.5;
+        if (event.from == event.to) {
+            // Mermaid's cubic self-call: out 60 px, down 20 px, back to the lifeline.
+            const start_x = if (message.numbered) message.x1 + 6 else message.x1;
+            const p0 = point(start_x, message.y);
+            const p1 = point(start_x + 60, message.y - 10);
+            const p2 = point(start_x + 60, message.y + 30);
+            const p3 = point(start_x, message.y + 20);
+            var previous = p0;
+            var step: u32 = 1;
+            while (step <= 12) : (step += 1) {
+                const t = @as(f64, @floatFromInt(step)) / 12;
+                const u = 1 - t;
+                const current = point(
+                    u * u * u * p0.x + 3 * u * u * t * p1.x + 3 * u * t * t * p2.x + t * t * t * p3.x,
+                    u * u * u * p0.y + 3 * u * u * t * p1.y + 3 * u * t * t * p2.y + t * t * t * p3.y,
+                );
+                try ctx.emitCssLine(previous, current, thickness, dash, .diagram_sequence_signal, x_64, y_64, fit);
+                previous = current;
+            }
+            try ctx.emitSequenceHead(p3, point(-0.986, -0.164), event.arrow.endHead(), x_64, y_64, fit);
+        } else {
+            try ctx.emitCssLine(point(line_x1, message.y), point(message.x2, message.y), thickness, dash, .diagram_sequence_signal, x_64, y_64, fit);
+            try ctx.emitSequenceHead(point(message.x2, message.y), point(direction, 0), event.arrow.endHead(), x_64, y_64, fit);
+            try ctx.emitSequenceHead(point(line_x1, message.y), point(-direction, 0), event.arrow.startHead(), x_64, y_64, fit);
+        }
+        if (message.numbered) {
+            try ctx.emitDiagramCssRect(.{
+                .x = message.number_x - 6,
+                .y = message.y - 6,
+                .width = 12,
+                .height = 12,
+                .fill = .diagram_sequence_number_fill,
+                .shape = .diagram_ellipse,
+            }, x_64, y_64, fit);
+            var buffer: [24]u8 = undefined;
+            const label_text = formatNumber(&buffer, event.number);
+            try ctx.emitSequenceText(index, label_text, message.number_x, message.y, 0, 12, .{ .font_css_px = 12, .line_height = 1.0, .paint = .diagram_sequence_number_text }, x_64, y_64, fit);
+        }
+        const bytes = if (event.label_index != diagram.sequence.none) model.text[model.labels[event.label_index].start..][0..model.labels[event.label_index].len] else "";
+        try ctx.emitSequenceText(index, bytes, message.text_x, message.text_y, message.text_width, message.text_height, .{ .paint = .diagram_sequence_signal_text, .line_height = diagram.sequence.metrics.line_height }, x_64, y_64, fit);
+    }
+
+    fn emitSequenceHead(ctx: *Context, tip: diagram.scene.Point, direction: diagram.scene.Point, head: diagram.sequence.Arrow.Head, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const len = @sqrt(direction.x * direction.x + direction.y * direction.y);
+        if (len < 1e-9) return;
+        const dx = direction.x / len;
+        const dy = direction.y / len;
+        const tip_x = tip.x + dx * 2;
+        const tip_y = tip.y + dy * 2;
+        const angle: f32 = @floatCast(std.math.atan2(dy, dx));
+        switch (head) {
+            .none => {},
+            .filled => {
+                const center = diagram.scene.Point{ .x = tip_x - dx * 5.5, .y = tip_y - dy * 5.5 };
+                try ctx.emitDiagramCssRect(.{
+                    .x = center.x - 5.5,
+                    .y = center.y - 5,
+                    .width = 11,
+                    .height = 10,
+                    .fill = .diagram_sequence_signal,
+                    .shape = .diagram_triangle,
+                    .rotation = angle,
+                }, x_64, y_64, fit);
+            },
+            .open => {
+                const back = diagram.scene.Point{ .x = tip_x - dx * 9, .y = tip_y - dy * 9 };
+                const px = -dy * 5;
+                const py = dx * 5;
+                try ctx.emitCssLine(.{ .x = tip_x, .y = tip_y }, .{ .x = back.x + px, .y = back.y + py }, 1.5, 0, .diagram_sequence_signal, x_64, y_64, fit);
+                try ctx.emitCssLine(.{ .x = tip_x, .y = tip_y }, .{ .x = back.x - px, .y = back.y - py }, 1.5, 0, .diagram_sequence_signal, x_64, y_64, fit);
+            },
+            .cross => {
+                const center = diagram.scene.Point{ .x = tip.x, .y = tip.y };
+                const arm = 5.0;
+                for ([_]f64{ std.math.pi / 4.0, -std.math.pi / 4.0 }) |a| {
+                    const ax = @cos(a) * arm;
+                    const ay = @sin(a) * arm;
+                    try ctx.emitCssLine(.{ .x = center.x - ax, .y = center.y - ay }, .{ .x = center.x + ax, .y = center.y + ay }, 1.5, 0, .diagram_sequence_signal, x_64, y_64, fit);
+                }
+            },
+        }
+    }
+
+    fn formatNumber(buffer: []u8, value: f64) []const u8 {
+        if (value == @floor(value) and @abs(value) < 1e15) {
+            return std.fmt.bufPrint(buffer, "{d}", .{@as(i64, @intFromFloat(value))}) catch buffer[0..0];
+        }
+        return std.fmt.bufPrint(buffer, "{d}", .{value}) catch buffer[0..0];
+    }
+
+    /// Lays out a Mermaid pie chart (M8 task 8b): sections, a title, the 450 px chart and the
+    /// right-hand legend. Slice and legend colours come from the theme's `pie1`…`pie12` tokens.
+    fn layoutPie(ctx: *Context, index: u32, source: []const u8, workspace: *diagram.Workspace, x_64: i32, y_64: i32, width_64: i32) Document.LayoutError!i32 {
+        const model = diagram.pie.parse(source, workspace.pie) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        if (model.labels.len > workspace.pie.label_boxes.len or model.sections.len > workspace.pie.legend_boxes.len) {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        }
+        for (model.labels, 0..) |ref, i| {
+            const bytes = model.text[ref.start..][0..ref.len];
+            const font = if (i == model.title_index) diagram.pie.metrics.title_css_px else diagram.pie.metrics.legend_text_css_px;
+            workspace.pie.label_boxes[i] = try ctx.measureStyledLabel(bytes, font, 1.2, .diagram_pie_legend_text);
+        }
+        var buffer: [limits.diagram_label_bytes_max + 24]u8 = undefined;
+        for (model.sections, 0..) |_, i| {
+            const legend = diagram.pie.composeLegend(model, @intCast(i), &buffer);
+            workspace.pie.legend_boxes[i] = try ctx.measureStyledLabel(legend, diagram.pie.metrics.legend_text_css_px, 1.2, .diagram_pie_legend_text);
+        }
+        const scene = diagram.pie.layout(model, workspace.pie.label_boxes[0..model.labels.len], workspace.pie.legend_boxes[0..model.sections.len], &workspace.pie) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        const available_css = @as(f64, @floatFromInt(width_64)) / 64.0 / @as(f64, ctx.units.scale);
+        const fit: f64 = @min(1.0, available_css / scene.width);
+        const height_64: i32 = @intFromFloat(@ceil(scene.height * fit * @as(f64, ctx.units.scale) * 64.0));
+        if (height_64 <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        try ctx.emitPieScene(index, model, scene, x_64, y_64, fit);
+        return height_64;
+    }
+
+    fn emitPieScene(ctx: *Context, index: u32, model: diagram.pie.Model, scene: diagram.pie.Scene, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        // Mermaid strokes the outer circle centred on r = radius + stroke/2; our SDF's border is
+        // inset, so the quad reaches one more stroke width to put the ring's outside at 187.
+        const outer = scene.radius + diagram.pie.metrics.outer_stroke_width;
+        try ctx.emitDiagramCssRect(.{
+            .x = scene.center_x - outer,
+            .y = scene.center_y - outer,
+            .width = 2 * outer,
+            .height = 2 * outer,
+            .fill = .diagram_pie_stroke,
+            .fill_alpha = 0,
+            .border = .diagram_pie_outer_stroke,
+            .border_css = diagram.pie.metrics.outer_stroke_width,
+            .shape = .diagram_ellipse,
+        }, x_64, y_64, fit);
+        const extent = scene.radius + diagram.pie.metrics.outer_stroke_width / 2;
+        for (scene.slices) |slice| {
+            try ctx.emitDiagramCssRect(.{
+                .x = scene.center_x - extent,
+                .y = scene.center_y - extent,
+                .width = 2 * extent,
+                .height = 2 * extent,
+                .fill = style.theme.piePaint(slice.section),
+                .fill_alpha = diagram.pie.metrics.slice_opacity,
+                .border = .diagram_pie_stroke,
+                .border_css = diagram.pie.metrics.outer_stroke_width,
+                .border_alpha = diagram.pie.metrics.slice_opacity,
+                .radius_css = scene.radius,
+                .shape = .diagram_sector,
+                .arc_start = @floatCast(slice.start),
+                .arc_sweep = @floatCast(slice.sweep),
+            }, x_64, y_64, fit);
+            var buffer: [8]u8 = undefined;
+            const label_text = std.fmt.bufPrint(&buffer, "{d}%", .{slice.percent}) catch "";
+            try ctx.emitSequenceText(index, label_text, slice.label_x, slice.label_y + diagram.pie.metrics.slice_label_center_offset, 0, 0, .{ .font_css_px = diagram.pie.metrics.slice_text_css_px, .line_height = 1.2, .paint = .diagram_pie_slice_text }, x_64, y_64, fit);
+        }
+        if (scene.title_index != diagram.sequence.none) {
+            const bytes = model.text[model.labels[scene.title_index].start..][0..model.labels[scene.title_index].len];
+            const box = ctx.measurePieTitle(bytes) catch diagram.LabelBox{};
+            try ctx.emitSequenceText(index, bytes, scene.title_x, scene.title_y, box.width, box.height, .{ .font_css_px = diagram.pie.metrics.title_css_px, .line_height = 1.2, .paint = .diagram_pie_title }, x_64, y_64, fit);
+        }
+        var buffer: [limits.diagram_label_bytes_max + 24]u8 = undefined;
+        for (scene.legends) |legend| {
+            try ctx.emitDiagramCssRect(.{
+                .x = legend.x,
+                .y = legend.y,
+                .width = diagram.pie.metrics.legend_rect_size,
+                .height = diagram.pie.metrics.legend_rect_size,
+                .fill = style.theme.piePaint(legend.section),
+            }, x_64, y_64, fit);
+            const legend_text = diagram.pie.composeLegend(model, legend.section, &buffer);
+            const box = ctx.measureStyledLabel(legend_text, diagram.pie.metrics.legend_text_css_px, 1.2, .diagram_pie_legend_text) catch diagram.LabelBox{};
+            try ctx.emitSequenceText(index, legend_text, legend.x + 22 + box.width / 2, legend.y + 8, box.width, box.height, .{ .font_css_px = diagram.pie.metrics.legend_text_css_px, .line_height = 1.2, .paint = .diagram_pie_legend_text }, x_64, y_64, fit);
+        }
+    }
+
+    /// Measures a pie title (the document's general label measurer, at the title's 25 px).
+    fn measurePieTitle(ctx: *Context, bytes: []const u8) Document.LayoutError!diagram.LabelBox {
+        return ctx.measureStyledLabel(bytes, diagram.pie.metrics.title_css_px, 1.2, .diagram_pie_title);
     }
 
     fn emitDiagramNode(ctx: *Context, index: u32, node: diagram.scene.PlacedNode, graph: diagram.parser.Graph, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
@@ -1302,6 +1756,10 @@ const Context = struct {
     }
 
     fn emitDiagramLine(ctx: *Context, a: diagram.scene.Point, b: diagram.scene.Point, thickness_64: i32, color: ?style.theme.Rgba8, dash_css: f64, phase: *f64, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        return ctx.emitDiagramLinePaint(a, b, thickness_64, color, dash_css, phase, .diagram_edge, x_64, y_64, fit);
+    }
+
+    fn emitDiagramLinePaint(ctx: *Context, a: diagram.scene.Point, b: diagram.scene.Point, thickness_64: i32, color: ?style.theme.Rgba8, dash_css: f64, phase: *f64, paint: Paint, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const len = @sqrt(dx * dx + dy * dy);
@@ -1311,14 +1769,14 @@ const Context = struct {
         var pos: f64 = 0;
         while (pos < len) {
             if (on <= 0) {
-                try ctx.emitDiagramDash(a, dx, dy, len, pos, len - pos, thickness_64, color, x_64, y_64, fit);
+                try ctx.emitDiagramDash(a, dx, dy, len, pos, len - pos, thickness_64, color, paint, x_64, y_64, fit);
                 break;
             }
             const cycle = on + off;
             const in_cycle = @mod(phase.*, cycle);
             if (in_cycle < on) {
                 const take = @min(on - in_cycle, len - pos);
-                try ctx.emitDiagramDash(a, dx, dy, len, pos, take, thickness_64, color, x_64, y_64, fit);
+                try ctx.emitDiagramDash(a, dx, dy, len, pos, take, thickness_64, color, paint, x_64, y_64, fit);
                 pos += take;
                 phase.* += take;
             } else {
@@ -1329,7 +1787,7 @@ const Context = struct {
         }
     }
 
-    fn emitDiagramDash(ctx: *Context, a: diagram.scene.Point, dx: f64, dy: f64, len: f64, pos: f64, take: f64, thickness_64: i32, color: ?style.theme.Rgba8, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+    fn emitDiagramDash(ctx: *Context, a: diagram.scene.Point, dx: f64, dy: f64, len: f64, pos: f64, take: f64, thickness_64: i32, color: ?style.theme.Rgba8, paint: Paint, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
         if (take <= 0.01) return;
         const center_x = a.x + dx * (pos + take / 2) / len;
         const center_y = a.y + dy * (pos + take / 2) / len;
@@ -1339,13 +1797,17 @@ const Context = struct {
             .y_64 = diagramAt(ctx, y_64, center_y, fit) - @divTrunc(thickness_64, 2),
             .width_64 = @max(length_64, 1),
             .height_64 = thickness_64,
-            .fill = .diagram_edge,
+            .fill = paint,
             .fill_color = color,
             .rotation = @floatCast(std.math.atan2(dy, dx)),
         });
     }
 
     fn emitDiagramMarker(ctx: *Context, point: diagram.scene.Point, toward: diagram.scene.Point, arrow: diagram.parser.Arrow, thickness_64: i32, color: ?style.theme.Rgba8, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        return ctx.emitDiagramMarkerPaint(point, toward, arrow, thickness_64, color, .diagram_edge, x_64, y_64, fit);
+    }
+
+    fn emitDiagramMarkerPaint(ctx: *Context, point: diagram.scene.Point, toward: diagram.scene.Point, arrow: diagram.parser.Arrow, thickness_64: i32, color: ?style.theme.Rgba8, paint: Paint, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
         const dx = point.x - toward.x;
         const dy = point.y - toward.y;
         const len = @sqrt(dx * dx + dy * dy);
@@ -1361,7 +1823,7 @@ const Context = struct {
                     .y_64 = diagramAt(ctx, y_64, point.y, fit) - @divTrunc(size_64, 2),
                     .width_64 = size_64,
                     .height_64 = size_64,
-                    .fill = .diagram_edge,
+                    .fill = paint,
                     .fill_color = color,
                     .rotation = angle,
                     .shape = .diagram_triangle,
@@ -1376,7 +1838,7 @@ const Context = struct {
                     .y_64 = diagramAt(ctx, y_64, center_y, fit) - @divTrunc(size_64, 2),
                     .width_64 = size_64,
                     .height_64 = size_64,
-                    .fill = .diagram_edge,
+                    .fill = paint,
                     .fill_color = color,
                     .shape = .diagram_ellipse,
                 });
@@ -1392,7 +1854,7 @@ const Context = struct {
                         .y_64 = cy - @divTrunc(width, 2),
                         .width_64 = 2 * half_64,
                         .height_64 = width,
-                        .fill = .diagram_edge,
+                        .fill = paint,
                         .fill_color = color,
                         .rotation = a,
                     });
@@ -1401,18 +1863,35 @@ const Context = struct {
         }
     }
 
+    /// The font a diagram label is drawn with (a Mermaid diagram kind has its own size and colour
+    /// token; the layout stays theme-independent because `paint` is a palette tag).
+    const DiagramLabelStyle = struct {
+        font_css_px: f64 = diagram.metrics.font_css_px,
+        line_height: f64 = 1.5,
+        paint: Paint = .diagram_text,
+    };
+
     fn emitDiagramLabel(ctx: *Context, index: u32, bytes: []const u8, center_x: f64, center_y: f64, box_width: f64, box_height: f64, wrap_css: f64, color: ?diagram.Rgba8, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        return ctx.emitDiagramLabelStyled(index, bytes, center_x, center_y, box_width, box_height, wrap_css, color, .{}, x_64, y_64, fit);
+    }
+
+    fn emitDiagramLabelStyled(ctx: *Context, index: u32, bytes: []const u8, center_x: f64, center_y: f64, box_width: f64, box_height: f64, wrap_css: f64, color: ?diagram.Rgba8, label_style: DiagramLabelStyle, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
         const document = ctx.document;
         const counts = &document.counts;
-        const laid = ctx.layoutDiagramText(bytes, @max(wrap_css, box_width)) catch |err| switch (err) {
+        const laid = ctx.layoutDiagramTextStyled(bytes, @max(wrap_css, box_width), label_style.font_css_px, label_style.line_height, label_style.paint) catch |err| switch (err) {
             error.ParagraphTooTall => return error.DocumentTooTall,
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
-        const width_64 = diagramLength(ctx, if (box_width > 0) box_width else unitToCss(ctx, maxLineWidth(laid)), fit);
+        const natural_width_css = unitToCss(ctx, maxLineWidth(laid));
+        const used_width = if (box_width > 0) box_width else natural_width_css;
+        const width_64 = diagramLength(ctx, used_width, fit);
         lines.alignLines(&document.lines_scratch, laid, width_64, .center);
-        const left_64 = diagramAt(ctx, x_64, center_x - box_width / 2, fit);
+        const left_64 = diagramAt(ctx, x_64, center_x - used_width / 2, fit);
         const box_height_64 = diagramLength(ctx, box_height, fit);
-        const top_64 = diagramAt(ctx, y_64, center_y - box_height / 2, fit) + @max(@divTrunc(box_height_64 - laid.height_64, 2), 0);
+        const top_64 = if (box_height > 0)
+            diagramAt(ctx, y_64, center_y - box_height / 2, fit) + @max(@divTrunc(box_height_64 - laid.height_64, 2), 0)
+        else
+            diagramAt(ctx, y_64, center_y, fit) - @divTrunc(laid.height_64, 2);
         if (counts.texts == document.texts.len) return error.TooManyGlyphs;
         var stored = try ctx.storeText(laid, bytes, left_64, top_64);
         stored.box = index;

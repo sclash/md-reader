@@ -1,0 +1,13 @@
+sequenceDiagram
+    participant Web
+    participant API
+    Note left of Web: client
+    Web->API: open
+    API-->Web: dotted open
+    Web->>API: GET /items
+    activate API
+    API-->>Web: 200 OK
+    deactivate API
+    Web->>Web: retry
+    Web<<->>API: sync
+    Web-xAPI: abandoned
