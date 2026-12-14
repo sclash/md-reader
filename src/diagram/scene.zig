@@ -373,40 +373,46 @@ test "scene: the reference flowchart's nodes, labels and curves" {
 
 /// Samples a routed edge with d3's `curveBasis` (Mermaid's default flowchart curve).
 fn flatten(scratch: *Scratch, points: []const Point) layered.Error!void {
+    return flattenRoute(scratch.points, &scratch.point_len, points);
+}
+
+/// The curve sampler itself, over any caller-owned point buffer (the class, state and ER
+/// scenes share it; the flowchart's `flatten` is a wrapper over its own scratch).
+pub fn flattenRoute(out: []Point, out_len: *u32, points: []const Point) layered.Error!void {
     if (points.len == 0) return;
     if (points.len == 1) {
-        try push(scratch, points[0]);
+        try push(out, out_len, points[0]);
         return;
     }
-    try push(scratch, points[0]);
+    try push(out, out_len, points[0]);
     if (points.len == 2) {
-        try push(scratch, points[1]);
+        try push(out, out_len, points[1]);
         return;
     }
     const p0 = points[0];
     const p1 = points[1];
-    try push(scratch, .{ .x = (5 * p0.x + p1.x) / 6, .y = (5 * p0.y + p1.y) / 6 });
+    try push(out, out_len, .{ .x = (5 * p0.x + p1.x) / 6, .y = (5 * p0.y + p1.y) / 6 });
     // The cubic from the first basis point to the next.
     var current = sampledPoint(points, 0, 1, 2);
-    try sampleCubic(scratch, .{ .x = (5 * p0.x + p1.x) / 6, .y = (5 * p0.y + p1.y) / 6 }, control1(points, 0, 1), control2(points, 0, 1), current);
+    try sampleCubic(out, out_len, .{ .x = (5 * p0.x + p1.x) / 6, .y = (5 * p0.y + p1.y) / 6 }, control1(points, 0, 1), control2(points, 0, 1), current);
     var i: usize = 3;
     while (i < points.len) : (i += 1) {
         const next = sampledPoint(points, i - 2, i - 1, i);
-        try sampleCubic(scratch, current, control1(points, i - 2, i - 1), control2(points, i - 2, i - 1), next);
+        try sampleCubic(out, out_len, current, control1(points, i - 2, i - 1), control2(points, i - 2, i - 1), next);
         current = next;
     }
     // lineEnd's last basis segment then the final line.
     const last = points[points.len - 1];
     const prev = points[points.len - 2];
     const end = Point{ .x = (prev.x + 5 * last.x) / 6, .y = (prev.y + 5 * last.y) / 6 };
-    try sampleCubic(scratch, current, control1(points, points.len - 2, points.len - 1), control2(points, points.len - 2, points.len - 1), end);
-    try push(scratch, last);
+    try sampleCubic(out, out_len, current, control1(points, points.len - 2, points.len - 1), control2(points, points.len - 2, points.len - 1), end);
+    try push(out, out_len, last);
 }
 
-fn push(scratch: *Scratch, point: Point) layered.Error!void {
-    if (scratch.point_len == scratch.points.len) return error.TooComplex;
-    scratch.points[scratch.point_len] = point;
-    scratch.point_len += 1;
+fn push(out: []Point, out_len: *u32, point: Point) layered.Error!void {
+    if (out_len.* == out.len) return error.TooComplex;
+    out[out_len.*] = point;
+    out_len.* += 1;
 }
 
 fn sampledPoint(points: []const Point, a: usize, b: usize, c: usize) Point {
@@ -424,12 +430,12 @@ fn control2(points: []const Point, a: usize, b: usize) Point {
     return .{ .x = (points[a].x + 2 * points[b].x) / 3, .y = (points[a].y + 2 * points[b].y) / 3 };
 }
 
-fn sampleCubic(scratch: *Scratch, from: Point, c1: Point, c2: Point, to: Point) layered.Error!void {
+fn sampleCubic(out: []Point, out_len: *u32, from: Point, c1: Point, c2: Point, to: Point) layered.Error!void {
     const steps: u32 = 8;
     var i: u32 = 1;
     while (i <= steps) : (i += 1) {
         const t = @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(steps));
-        try push(scratch, bezier(from, c1, c2, to, t));
+        try push(out, out_len, bezier(from, c1, c2, to, t));
     }
 }
 

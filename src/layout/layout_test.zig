@@ -1208,3 +1208,39 @@ test "tab_bar: labels packed left, the active item underlined; too many tabs mov
         try testing.expectEqual(first.x_64, bar.x_64);
     }
 }
+
+test "layout: a diagram wider than the column gets a scroll clip" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init(
+        \\```mermaid
+        \\flowchart LR
+        \\A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta] --> E[Epsilon]
+        \\E --> F[Zeta] --> G[Eta] --> H[Theta] --> I[Iota] --> J[Kappa]
+        \\```
+        \\
+    );
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    var scrolled = false;
+    for (document.clips[0..document.counts.clips]) |clip| {
+        if (clip.scrollMax64() > 0) {
+            scrolled = true;
+            try testing.expect(clip.scroll_width_64 > clip.width_64);
+        }
+    }
+    try testing.expect(scrolled);
+    var clipped_text = false;
+    for (document.texts[0..document.counts.texts]) |t| {
+        if (t.clip != layout.document.Text.no_clip) {
+            clipped_text = true;
+            break;
+        }
+    }
+    try testing.expect(clipped_text);
+}

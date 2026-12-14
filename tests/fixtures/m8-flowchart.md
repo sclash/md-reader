@@ -17,8 +17,8 @@ flowchart TD
 An unsupported diagram shows its source:
 
 ```mermaid
-classDiagram
- A <|-- B
+sankey-beta
+A,B,10
 ```
 
 Every common flowchart shape:

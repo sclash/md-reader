@@ -365,6 +365,22 @@ pub const diagram_sequence_labels_max: u32 = diagram_sequence_actors_max + diagr
 /// does. `diagram_pie_labels_max` covers the legend labels (one per section) and the title.
 pub const diagram_pie_sections_max: u32 = 64;
 pub const diagram_pie_labels_max: u32 = diagram_pie_sections_max + 1;
+/// One Mermaid class diagram (M8 task 8c): classes, their member/method rows (both classes
+/// share the two arrays), relations, notes and every measured label. A diagram past any cap is
+/// refused (drawn as its source), never truncated.
+pub const diagram_struct_nodes_max: u32 = diagram_nodes_max;
+pub const diagram_struct_edges_max: u32 = diagram_edges_max;
+pub const diagram_struct_rows_max: u32 = 4096;
+pub const diagram_struct_notes_max: u32 = 256;
+pub const diagram_struct_labels_max: u32 = 8192;
+/// One Mermaid ER diagram's entities, attribute rows, relationships and labels (`entities`
+/// and `labels` are shared with class/state: the layouts run one at a time).
+pub const diagram_er_attributes_max: u32 = diagram_struct_rows_max;
+/// The primitive boxes, lines and texts one structured diagram (class, state or ER) emits. A
+/// diagram past any of these is refused (`error.TooComplex`), never truncated.
+pub const diagram_boxes_max: u32 = 8192;
+pub const diagram_box_lines_max: u32 = 16_384;
+pub const diagram_box_texts_max: u32 = 8192;
 
 // Rendering.
 /// Device pixel ratio, from the desktop or `--scale`. Below 1/4 a 16 px body would be under 4 px

@@ -331,6 +331,12 @@ pub const Diagram = struct {
     diagram_pie10: Rgba8,
     diagram_pie11: Rgba8,
     diagram_pie12: Rgba8,
+    /// Class and state text (`classText`, Mermaid's #131300 light / #E0DFDF dark).
+    diagram_class_text: Rgba8,
+    /// ER attribute row backgrounds (Mermaid's `rowEven` is the light alternate, `rowOdd` the
+    /// white/black first row).
+    diagram_er_row_even: Rgba8,
+    diagram_er_row_odd: Rgba8,
 };
 
 /// Mermaid 12's `default` theme variables with `look: classic` (the GitHub look).
@@ -376,6 +382,9 @@ pub const diagram_light: Diagram = .{
     .diagram_pie10 = hex(0xFF20FF),
     .diagram_pie11 = hex(0x20FF8F),
     .diagram_pie12 = hex(0xFF5353),
+    .diagram_class_text = hex(0x131300),
+    .diagram_er_row_even = hex(0xF1F1FF),
+    .diagram_er_row_odd = hex(0xFFFFFF),
 };
 
 pub const diagram_dark: Diagram = .{
@@ -421,6 +430,9 @@ pub const diagram_dark: Diagram = .{
     .diagram_pie11 = hex(0x01629C),
     // Mermaid's dark theme has no pie12, so its 12th slice falls back to SVG's black fill.
     .diagram_pie12 = hex(0x000000),
+    .diagram_class_text = hex(0xE0DFDF),
+    .diagram_er_row_even = hex(0x2C2D2D),
+    .diagram_er_row_odd = hex(0x060606),
 };
 
 pub fn diagram(scheme: Scheme) *const Diagram {
@@ -543,6 +555,9 @@ pub const Paint = enum(u8) {
     diagram_pie10,
     diagram_pie11,
     diagram_pie12,
+    diagram_class_text,
+    diagram_er_row_even,
+    diagram_er_row_odd,
 };
 
 pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;

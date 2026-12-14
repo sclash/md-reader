@@ -1,0 +1,7 @@
+stateDiagram-v2
+    direction LR
+    state "Waiting for input" as Wait
+    [*] --> Wait
+    Wait --> Busy : submit
+    Busy --> Wait : reset
+    note right of Busy : keeps the queue moving

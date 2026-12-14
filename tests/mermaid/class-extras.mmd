@@ -1,0 +1,15 @@
+classDiagram
+    direction TB
+    class Shape {
+        <<interface>>
+        +area() double
+    }
+    class Point {
+        +int x
+        +int y
+    }
+    class Named {
+        <<abstract>>
+    }
+    Shape <|.. Point
+    Named <|-- Point

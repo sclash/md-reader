@@ -1,0 +1,17 @@
+classDiagram
+    class Animal {
+        +String name
+        +int age
+        +makeSound() void
+    }
+    class Dog {
+        +String breed
+        +bark()
+    }
+    class Cat
+    Animal <|-- Dog
+    Animal <|-- Cat
+    Dog *-- Tail : has
+    Animal o-- Food : eats
+    Cat "1" -- "many" Dog : chases
+    note for Cat "independent"

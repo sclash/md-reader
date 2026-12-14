@@ -13,6 +13,10 @@ pub const layered = @import("layered.zig");
 pub const scene = @import("scene.zig");
 pub const sequence = @import("sequence.zig");
 pub const pie = @import("pie.zig");
+pub const primitive = @import("primitive.zig");
+pub const class = @import("class.zig");
+pub const state = @import("state.zig");
+pub const er = @import("er.zig");
 
 pub const Graph = parser.Graph;
 pub const Node = parser.Node;
@@ -35,6 +39,10 @@ pub const Workspace = struct {
     scene: scene.Scratch,
     sequence: sequence.Scratch,
     pie: pie.Scratch,
+    primitive: primitive.Scratch,
+    class: class.Scratch,
+    state: state.Scratch,
+    er: er.Scratch,
 
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!Workspace {
         return .{
@@ -50,6 +58,10 @@ pub const Workspace = struct {
             .scene = try scene.Scratch.init(allocator),
             .sequence = try sequence.Scratch.init(allocator),
             .pie = try pie.Scratch.init(allocator),
+            .primitive = try primitive.Scratch.init(allocator),
+            .class = try class.Scratch.init(allocator),
+            .state = try state.Scratch.init(allocator),
+            .er = try er.Scratch.init(allocator),
         };
     }
 
@@ -64,6 +76,10 @@ pub const Workspace = struct {
         workspace.scene.deinit(allocator);
         workspace.sequence.deinit(allocator);
         workspace.pie.deinit(allocator);
+        workspace.primitive.deinit(allocator);
+        workspace.class.deinit(allocator);
+        workspace.state.deinit(allocator);
+        workspace.er.deinit(allocator);
         workspace.* = undefined;
     }
 };
@@ -85,7 +101,7 @@ pub const metrics = struct {
 
 /// Which diagram the fence's first keyword names. `other` is drawn as its source, as DESIGN §13
 /// says (a later diagram type, or a misspelling).
-pub const Header = enum { flowchart, sequence, pie, other };
+pub const Header = enum { flowchart, sequence, pie, class, state, er, other };
 
 /// The first non-empty, non-comment line's keyword. Mermaid's `%%{init:…}%%` directives start
 /// with a comment marker and are skipped too.
@@ -103,6 +119,9 @@ pub fn headerKind(source: []const u8) Header {
         if (std.ascii.eqlIgnoreCase(word, "flowchart") or std.ascii.eqlIgnoreCase(word, "graph")) return .flowchart;
         if (std.ascii.eqlIgnoreCase(word, "sequenceDiagram")) return .sequence;
         if (std.ascii.eqlIgnoreCase(word, "pie")) return .pie;
+        if (std.ascii.eqlIgnoreCase(word, "classDiagram") or std.ascii.eqlIgnoreCase(word, "classDiagram-v2")) return .class;
+        if (std.ascii.eqlIgnoreCase(word, "stateDiagram") or std.ascii.eqlIgnoreCase(word, "stateDiagram-v2")) return .state;
+        if (std.ascii.eqlIgnoreCase(word, "erDiagram")) return .er;
         return .other;
     }
     return .other;
@@ -114,7 +133,12 @@ test "diagram: the fence's first keyword selects the parser" {
     try testing.expectEqual(Header.flowchart, headerKind("graph LR\nA-->B\n"));
     try testing.expectEqual(Header.sequence, headerKind("\n%%{init: {}}%%\nsequenceDiagram\nA->>B: x\n"));
     try testing.expectEqual(Header.pie, headerKind("pie showData\n\"A\": 1\n"));
-    try testing.expectEqual(Header.other, headerKind("classDiagram\nA <|-- B\n"));
+    try testing.expectEqual(Header.class, headerKind("classDiagram\nA <|-- B\n"));
+    try testing.expectEqual(Header.class, headerKind("classDiagram-v2\n"));
+    try testing.expectEqual(Header.state, headerKind("stateDiagram-v2\n[*] --> A\n"));
+    try testing.expectEqual(Header.state, headerKind("stateDiagram\n"));
+    try testing.expectEqual(Header.er, headerKind("erDiagram\nA ||--|| B : x\n"));
+    try testing.expectEqual(Header.other, headerKind("gantt\n"));
     try testing.expectEqual(Header.other, headerKind(""));
 }
 
@@ -124,4 +148,8 @@ test {
     _ = scene;
     _ = sequence;
     _ = pie;
+    _ = primitive;
+    _ = class;
+    _ = state;
+    _ = er;
 }

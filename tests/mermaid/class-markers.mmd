@@ -1,0 +1,15 @@
+classDiagram
+    class Service {
+        +run()
+    }
+    class Plugin {
+        +start()
+    }
+    class Cache {
+        +get()
+    }
+    Service ()-- Plugin : implements
+    Service ..> Cache : uses
+    Cache --* Plugin : owns
+    classDef hot fill:#ffe0e0,stroke:#c00000,color:#900000
+    class Service:::hot

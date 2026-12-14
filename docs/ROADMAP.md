@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M8 task 8b is done (2026-12-14, ADR-083): sequence and pie parsers and layouts, the pie-sector SDF, Mermaid's light/dark sequence and pie palettes, 12 new goldens (120/120), and the mermaid reference fixtures. Start 8c — class, state (v2) and ER (`docs/DESIGN.md` §13) — in a fresh session.
+**Next up:** M8 task 8c is done (2026-12-14, ADR-084): class, state (v2) and ER parsers and layouts over one shared primitive scene, Mermaid 12's structured geometry and markers, three theme tokens, 18 new goldens (138/138), and the mermaid reference fixtures. Start 8d — gantt, subgraphs (compound layout) and wider `classDef`/`style` coverage (`docs/DESIGN.md` §13) — in a fresh session.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -737,7 +737,8 @@ and editing inline math stays within the edit-to-photon budget (p50 3.66 / p99 6
       *Done 2026-12-14, ADR-082: 426×609.376 scene matches mermaid-cli dagre/classic; 50-node parse+layout 101.3 µs; 108/108 goldens; ReleaseSmall 2 856 832 B (95 % of 3 MB).*
 - [x] **8b:** sequence + pie.
       *Done 2026-12-14, ADR-083: Mermaid 12 classic sequence geometry (650×1109 and 550×571 references), pie 612×450 with the sector SDF, 34 theme tokens, 12 goldens (120/120), 11 new tests and parser fuzzing; ReleaseSmall 2 898 656 B (96 % of 3 MB).*
-- [ ] **8c:** class, state (v2), ER.
+- [x] **8c:** class, state (v2), ER.
+      *Done 2026-12-14, ADR-084: Mermaid 12 class boxes/markers/multiplicities, state pseudo-states and notes, ER columns/cardinalities; the class/state/ER heights match the references (718/360/542, 412, 602.75); 18 goldens (138/138); bench rows 163/156/179 µs; ReleaseSmall 2 956 256 B (98 % of 3 MB). Wide diagrams keep 1× text in an h-scroll clip instead of shrinking (ADR-085). Known differences: Noto metrics, compact state notes, and one disconnected-component rank ordering.*
 - [ ] **8d:** gantt, subgraphs (compound layout), wider `classDef`/`style` coverage.
 - [ ] Diagram pan/zoom mode (from hint mode).
 

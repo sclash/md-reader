@@ -111,6 +111,11 @@ the pie parser/layout (fixed 450 px chart, right legend, `showData`), a sector S
 `Rect.arc_start`/`arc_sweep` and `fill_alpha`), Mermaid's sequence and pie palettes as 34 theme tokens,
 the `m8-sequence`/`m8-pie` fixtures, 12 goldens (120/120) and 11 tests with parser mutation fuzzing. ReleaseSmall
 2 898 656 B (96 % of 3 MB); bench within every budget.
+M8 8c is done (2026-12-14, ADR-084): bounded class, state-v2 and ER parsers over one shared primitive scene and the
+existing dagre port; Mermaid 12's class boxes, markers and multiplicities, state pseudo-states/notes, and ER columns and
+cardinalities; three theme tokens; `m8-class`/`m8-state`/`m8-er` fixtures and 18 goldens (138/138); wide diagrams keep 1× text in an h-scroll clip (ADR-085). Heights match the
+references (class 718/360/542, state 412, ER 602.75); bench rows 163/156/179 µs (5 ms each); ReleaseSmall
+2 956 256 B (98 % of 3 MB). Known differences: Noto metrics, compact state notes, one disconnected-component rank order.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

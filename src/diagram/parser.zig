@@ -528,6 +528,12 @@ const StatementCall = struct {
     }
 };
 
+/// A `classDef`/`style` declaration's properties. Shared with the class, state and ER parsers,
+/// which use the same Mermaid style subset as flowcharts.
+pub fn parseStyleList(s: []const u8) Error!Style {
+    return Parser.parseStyleList(s);
+}
+
 /// Parses one Mermaid diagram's source into `scratch`. The returned `Graph` borrows the scratch
 /// arrays; a parse error leaves them partially written but never read.
 pub fn parse(source: []const u8, scratch: Scratch) Error!Graph {
