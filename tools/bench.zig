@@ -23,6 +23,7 @@ const bench_text = @import("bench_text.zig");
 const bench_frame = @import("bench_frame.zig");
 const bench_parse = @import("bench_parse.zig");
 const bench_live = @import("bench_live.zig");
+const bench_diagram = @import("bench_diagram.zig");
 
 const Bench = struct {
     name: []const u8,
@@ -50,11 +51,14 @@ pub fn main(init: std.process.Init) !void {
     if (args.len < 3) usage();
     var window = false;
     var live_only = false;
+    var diagram_only = false;
     for (args[3..]) |arg| {
         if (std.mem.eql(u8, arg, "--window")) {
             window = true;
         } else if (std.mem.eql(u8, arg, "--live-only")) {
             live_only = true;
+        } else if (std.mem.eql(u8, arg, "--diagram-only")) {
+            diagram_only = true;
         } else usage();
     }
     var buffer: [1024]u8 = undefined;
@@ -67,6 +71,11 @@ pub fn main(init: std.process.Init) !void {
 
     var over_budget: u32 = 0;
     var failed: u32 = 0;
+    if (diagram_only) {
+        if (try bench_diagram.run(io, arena, out) == .over_budget) over_budget += 1;
+        if (over_budget > 0) std.process.exit(1);
+        return;
+    }
     if (!live_only) {
         try out.print("{s:<36} {s:>12} {s:>10}  {s}\n", .{ "bench", "ops", "ns/op", "budget" });
         for (benches) |bench| {
@@ -84,6 +93,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print("document: {s} ({d} bytes)\n", .{ args[2], document.len });
         try bench_parse.run(io, arena, out, document);
         try bench_text.run(io, arena, out, document);
+        if (try bench_diagram.run(io, arena, out) == .over_budget) over_budget += 1;
         if (try bench_frame.run(io, arena, out, document) == .over_budget) over_budget += 1;
         const cold_start: ColdStart = .{ .io = io, .arena = arena, .environ = init.environ_map, .mdr_path = args[1], .document_path = args[2] };
         for ([_]ColdStart.Mode{ .offscreen, .window }) |mode| {
@@ -116,7 +126,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage() noreturn {
-    std.debug.print("usage: bench <mdr-exe> <document.md> [--window] [--live-only]\n", .{});
+    std.debug.print("usage: bench <mdr-exe> <document.md> [--window] [--live-only] [--diagram-only]\n", .{});
     std.process.exit(2);
 }
 
@@ -162,7 +172,7 @@ const ColdStart = struct {
         const median_ms = totals_ms[cold_start_runs / 2];
         const ok = median_ms <= cold_start_ms_max;
         try out.print("cold start → first frame ({t}, {d} runs): median {d:.1} ms, min {d:.1}, max {d:.1}; budget {d} ms {s}\n", .{
-            mode,                     cold_start_runs,                       median_ms, totals_ms[0],
+            mode,                         cold_start_runs,   median_ms,                totals_ms[0],
             totals_ms[totals_ms.len - 1], cold_start_ms_max, if (ok) "ok" else "OVER",
         });
         try out.flush();

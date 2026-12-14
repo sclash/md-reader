@@ -636,6 +636,10 @@ const sdl: Translator = .init(translate_c, .{
   and `random.uintLessThan(usize, n)` drive the parser/layout fuzz tests. `std.Io.Writer.fixed(&buffer)` writes into a
   caller buffer and `writer.buffered()` returns what was written (snapshot dumps).
 
+- **[compiled]** Mermaid/bench (M8 8a): `std.mem.sort(f64, items, {}, std.sort.asc(f64))` sorts a caller array in
+  place; `std.fmt.bufPrint(buffer[len..], "N{d}[Step {d}] --> N{d}\n", .{ i, i, i + 1 })` returns the written slice;
+  `std.Random.DefaultPrng` and `random.intRangeAtMost(u8, 0, @typeInfo(E).@"enum".field_names.len - 1)` build the
+  random shape/edge graphs in `scene.zig`'s fuzz test (`fields` is not the 0.17 field; `field_names` is).
 - **[compiled]** `std.mem.lastIndexOfScalar(comptime T, slice, value) ?usize` and `std.mem.indexOfScalarPos(T, slice,
   start, value) ?usize`: a span widened to whole lines (`layout/yank.zig` `wholeLines`, M4 task 4b).
 

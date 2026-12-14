@@ -100,7 +100,11 @@ padding; phantom script extents that made `\boxed` too tall; TeX's 4/5 mu binary
 are classed now); and op limits placed by the font's italic correction with the sub tuck capped at 1/3 em
 (ADR-080). The math face is New Computer Modern Math (ADR-081), with Latin Modern as fallback; the remaining
 difference is MathJax's own error rendering and its SVG font's slightly different optical metrics. The user's visual pass
-on the composite passed on 2026-12-14, closing M7.
+on the composite passed on 2026-12-14, closing M7. M8 8a is done (2026-12-14, ADR-082): the bounded Mermaid
+flowchart parser, dagre steps 1–7 (50 px spacing, label-rank dummy, `curveBasis`), the parser→scene→rotated-SDF-quad
+path in `src/diagram/`, Mermaid's classic light/dark `theme.Diagram`, the `m8-flowchart` fixture and six goldens,
+`tests/mermaid/{flowchart,shapes}.mmd` with `tools/mermaid-ref.sh`, and a 50-node parse+layout bench row (101.3 µs against the
+5 ms budget). 108/108 goldens, tests green, ReleaseSmall 2 856 832 B (95 % of 3 MB).
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

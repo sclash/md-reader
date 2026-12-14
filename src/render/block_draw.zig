@@ -198,6 +198,12 @@ fn drawCaret(target: text_draw.Target, cell: layout.caret.Cell, x_64: i32, top_6
     try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill, .{});
 }
 
+/// A rect's border colour: an explicit diagram class/style colour, or the palette paint.
+fn borderColor(rect: layout.document.Rect, colors: []const draw_list.Rgba8) draw_list.Rgba8 {
+    if (rect.border_color) |c| return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
+    return colors[@backingInt(rect.border_paint)];
+}
+
 /// Draws the blocks of `document` that meet the target, with the document's content box at
 /// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up),
 /// each scroll container's content moved left by its offset in `scrolls`. Returns how many glyphs a full atlas page left out.
@@ -244,8 +250,34 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                     .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
                     .corners = @bitCast(rect.corners),
                     .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
-                    .border_color = colors[@backingInt(rect.border_paint)],
+                    .border_color = borderColor(rect, colors),
+                    .rotation = rect.rotation,
                 }),
+                .diagram_diamond, .diagram_hexagon, .diagram_parallelogram, .diagram_parallelogram_alt, .diagram_trapezoid, .diagram_trapezoid_alt, .diagram_ellipse, .diagram_triangle => {
+                    const kind: draw_list.Kind = switch (rect.shape) {
+                        .diagram_diamond => .diamond,
+                        .diagram_hexagon => .hexagon,
+                        .diagram_parallelogram => .parallelogram,
+                        .diagram_parallelogram_alt => .parallelogram_alt,
+                        .diagram_trapezoid => .trapezoid,
+                        .diagram_trapezoid_alt => .trapezoid_alt,
+                        .diagram_ellipse => .ellipse,
+                        .diagram_triangle => .triangle,
+                        else => unreachable,
+                    };
+                    try target.list.push(.{
+                        .x_px = @floatFromInt(x0),
+                        .y_px = @floatFromInt(y0),
+                        .width_px = @floatFromInt(x1 - x0),
+                        .height_px = @floatFromInt(y1 - y0),
+                        .color = fill,
+                        .border_color = borderColor(rect, colors),
+                        .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
+                        .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
+                        .kind = kind,
+                        .rotation = rect.rotation,
+                    });
+                },
                 .ring => {
                     const half_px = @as(f32, @floatFromInt(rect.border_64)) / 128;
                     var clear = fill;

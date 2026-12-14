@@ -319,6 +319,40 @@ pub const layout_height_px_max: u32 = 1 << 24;
 /// ≈ 0.5 KB). cmark puts no limit on `>` nesting.
 pub const layout_nesting_max: u32 = 64;
 
+// Diagrams (DESIGN §13).
+/// Nodes and edges of one Mermaid flowchart. A diagram past either is refused (drawn as its
+/// source, like a parse error), never truncated.
+pub const diagram_nodes_max: u32 = 1024;
+pub const diagram_edges_max: u32 = 2048;
+/// Diagram sources per document that get a layout; later `mermaid` fences render as code.
+/// Each block reserves the label bounds below, so this is the document-wide memory bound.
+pub const diagrams_per_doc_max: u32 = 32;
+/// A node or edge label's bytes, lines, and every label's bytes in one diagram. Node labels
+/// wrap at Mermaid's 120 px; edge labels fit one line (`<br>` splits lines).
+pub const diagram_label_bytes_max: u32 = 2048;
+pub const diagram_label_lines_max: u32 = 16;
+pub const diagram_text_bytes_max: u32 = 64 * 1024;
+/// One diagram's node ids, class names and style declarations (the parser's own text apart).
+pub const diagram_id_bytes_max: u32 = 256;
+pub const diagram_classes_max: u32 = 64;
+pub const diagram_class_bytes_max: u32 = 2048;
+pub const diagram_styles_max: u32 = 256;
+/// The layered layout graph, after dummy nodes split long edges: dagre's node and edge arrays.
+pub const diagram_dagre_nodes_max: u32 = 4096;
+pub const diagram_dagre_edges_max: u32 = 8192;
+/// Routed edge points (CSS px) and the flattened curves drawn from them.
+pub const diagram_points_max: u32 = 65_536;
+/// Flattened curve samples per edge (a long edge through many dummy nodes is sampled at most
+/// this many times; the curve stays smooth at the sizes a README shows).
+pub const diagram_curve_segments_max: u32 = 2048;
+/// Quad instances one diagram may emit: node shapes, their details, and the dashes, markers and
+/// label backgrounds of its edges. A larger diagram is refused (`error.TooManyGlyphs`), never
+/// silently truncated.
+pub const diagram_rects_max: u32 = 16_384;
+/// The parser, dagre and scene scratch one document's diagrams share (allocated once, from the
+/// document's arena, only when the IR has a `mermaid` fence).
+pub const diagram_workspace_bytes_max: usize = 16 * 1024 * 1024;
+
 // Rendering.
 /// Device pixel ratio, from the desktop or `--scale`. Below 1/4 a 16 px body would be under 4 px
 /// (the glyph cache needs ≥ 1 px); above 4, glyph sizes stay under the atlas's 1023 px cap.

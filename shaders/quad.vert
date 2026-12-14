@@ -10,6 +10,7 @@ layout(location = 3) in vec4 in_border_color;  // sRGB-encoded, straight alpha
 layout(location = 4) in vec2 in_shape_px;      // corner radius, border width
 layout(location = 5) in uint in_kind;
 layout(location = 6) in uint in_corners;        // bits: top-left, top-right, bottom-right, bottom-left
+layout(location = 7) in float in_rotation;      // radians, clockwise about the quad's center
 
 // SDL_GPU's SPIR-V convention: vertex uniform buffers live in set 1.
 layout(set = 1, binding = 0) uniform Frame {
@@ -37,11 +38,16 @@ void main() {
     // whose centre is inside the quad. Whole-pixel edges give the pad zero coverage.
     float pad_px = (in_kind == 0u || in_kind == 3u) ? 1.0 : 0.0; // rects and gradients
     vec2 extent_px = in_rect_px.zw + 2.0 * pad_px;
-    vec2 position_px = in_rect_px.xy - pad_px + corner * extent_px;
+    vec2 local_px = corner * extent_px - pad_px;
+    vec2 centered = local_px - 0.5 * in_rect_px.zw;
+    float s = sin(in_rotation);
+    float c = cos(in_rotation);
+    vec2 rotated = vec2(centered.x * c - centered.y * s, centered.x * s + centered.y * c);
+    vec2 position_px = in_rect_px.xy + 0.5 * in_rect_px.zw + rotated;
     // SDL_GPU's NDC has y up: the window's top edge is +1.
     vec2 ndc = position_px / frame.viewport_px * 2.0 - 1.0;
     gl_Position = vec4(ndc.x, -ndc.y, 0.0, 1.0);
-    out_local_px = corner * extent_px - pad_px;
+    out_local_px = local_px;
     // Glyphs sample 1:1 at their atlas rectangle; an image's unit extent gives UV 0..1. An
     // image's `texel_x` is only the slot of its per-instance texture binding (`quad.zig`), not
     // a UV origin: adding it would make every image after the first sample the right edge.

@@ -8,6 +8,14 @@ const uint kind_color_glyph = 2u;
 const uint kind_gradient = 3u;
 const uint kind_shadow = 4u;
 const uint kind_image = 5u;
+const uint kind_diamond = 6u;
+const uint kind_hexagon = 7u;
+const uint kind_parallelogram = 8u;
+const uint kind_parallelogram_alt = 9u;
+const uint kind_trapezoid = 10u;
+const uint kind_trapezoid_alt = 11u;
+const uint kind_ellipse = 12u;
+const uint kind_triangle = 13u;
 
 layout(location = 0) in vec2 in_local_px;
 layout(location = 1) in vec2 in_texel;
@@ -77,6 +85,101 @@ vec4 shadow() {
     return in_color * (0.5 - 0.5 * erfApprox(distance_px / (sigma * 1.4142136)));
 }
 
+// --- Mermaid flowchart shapes (M8, DESIGN §13): SDFs from the border box ---
+
+float diamondDistance(vec2 p, vec2 half_size) {
+    vec2 q = abs(p);
+    // Exact distance to a rhombus (Quilez): (a*|x| + b*|y| - a*b) / sqrt(a² + b²), clamped.
+    float d = (q.x * half_size.y + q.y * half_size.x - half_size.x * half_size.y) / length(half_size);
+    return d;
+}
+
+float ellipseDistance(vec2 p, vec2 half_size) {
+    vec2 q = p / half_size;
+    return (length(q) - 1.0) * min(half_size.x, half_size.y);
+}
+
+// A convex polygon's SDF, for a small vertex array (Quilez's polygon distance).
+float polygonDistance(vec2 p, vec2[6] v, int count) {
+    float d = dot(p - v[0], p - v[0]);
+    float s = 1.0;
+    int j = count - 1;
+    for (int i = 0; i < 6; ++i) {
+        if (i >= count) break;
+        vec2 e = v[j] - v[i];
+        vec2 w = p - v[i];
+        vec2 b = w - e * clamp(dot(w, e) / dot(e, e), 0.0, 1.0);
+        d = min(d, dot(b, b));
+        bvec3 c = bvec3(p.y >= v[i].y, p.y < v[j].y, e.x * w.y > e.y * w.x);
+        if (all(c) || all(not(c))) s *= -1.0;
+        j = i;
+    }
+    return s * sqrt(d);
+}
+
+float shapeDistance(uint kind, vec2 p, vec2 half_size) {
+    if (kind == kind_diamond) return diamondDistance(p, half_size);
+    if (kind == kind_ellipse) return ellipseDistance(p, half_size);
+    vec2 v[6];
+    int count = 0;
+    if (kind == kind_hexagon) {
+        float m = half_size.y / 2.0;
+        v[0] = vec2(-half_size.x + m, -half_size.y);
+        v[1] = vec2(half_size.x - m, -half_size.y);
+        v[2] = vec2(half_size.x, 0.0);
+        v[3] = vec2(half_size.x - m, half_size.y);
+        v[4] = vec2(-half_size.x + m, half_size.y);
+        v[5] = vec2(-half_size.x, 0.0);
+        count = 6;
+    } else if (kind == kind_parallelogram) {
+        float s = half_size.y / 2.0;
+        v[0] = vec2(-half_size.x + s, -half_size.y);
+        v[1] = vec2(half_size.x, -half_size.y);
+        v[2] = vec2(half_size.x - s, half_size.y);
+        v[3] = vec2(-half_size.x, half_size.y);
+        count = 4;
+    } else if (kind == kind_parallelogram_alt) {
+        float s = half_size.y / 2.0;
+        v[0] = vec2(-half_size.x, -half_size.y);
+        v[1] = vec2(half_size.x - s, -half_size.y);
+        v[2] = vec2(half_size.x, half_size.y);
+        v[3] = vec2(-half_size.x + s, half_size.y);
+        count = 4;
+    } else if (kind == kind_trapezoid) {
+        float s = half_size.y / 2.0;
+        v[0] = vec2(-half_size.x + s, -half_size.y);
+        v[1] = vec2(half_size.x - s, -half_size.y);
+        v[2] = vec2(half_size.x, half_size.y);
+        v[3] = vec2(-half_size.x, half_size.y);
+        count = 4;
+    } else if (kind == kind_trapezoid_alt) {
+        float s = half_size.y / 2.0;
+        v[0] = vec2(-half_size.x, -half_size.y);
+        v[1] = vec2(half_size.x, -half_size.y);
+        v[2] = vec2(half_size.x - s, half_size.y);
+        v[3] = vec2(-half_size.x + s, half_size.y);
+        count = 4;
+    } else if (kind == kind_triangle) {
+        v[0] = vec2(-half_size.x, -half_size.y);
+        v[1] = vec2(half_size.x, 0.0);
+        v[2] = vec2(-half_size.x, half_size.y);
+        count = 3;
+    }
+    return polygonDistance(p, v, count);
+}
+
+vec4 diagramShape() {
+    vec2 size = in_size_shape_px.xy;
+    vec2 half_size = 0.5 * size;
+    vec2 p = in_local_px - half_size;
+    float border = in_size_shape_px.w;
+    float outer = clamp(0.5 - shapeDistance(in_kind, p, half_size), 0.0, 1.0);
+    if (border <= 0.0) return in_color * outer;
+    vec2 inner_half = max(half_size - vec2(border), vec2(0.001));
+    float inner = clamp(0.5 - shapeDistance(in_kind, p, inner_half), 0.0, 1.0);
+    return mix(in_border_color, in_color, inner) * outer;
+}
+
 void main() {
     uint kind = in_kind;
     // Glyphs are drawn at 1:1 on whole pixels, so the interpolated texel coordinate is a texel
@@ -96,6 +199,8 @@ void main() {
         // The decoded bitmap stores straight alpha; the blend wants premultiplied encoded values.
         vec4 texel = texture(image_texture, in_texel);
         out_color = vec4(texel.rgb * texel.a, texel.a);
+    } else if (kind >= kind_diamond) {
+        out_color = diagramShape();
     } else {
         out_color = rect();
     }

@@ -35,6 +35,15 @@ pub const Kind = enum(u32) {
     /// that texture for this instance), not a UV origin; the shader turns the quad's corner into
     /// UV 0..1 (`texel_width`/`texel_height` are 1).
     image = 5,
+    /// Mermaid flowchart shapes (M8, DESIGN §13), painted by the fragment shader's SDF branches.
+    diamond = 6,
+    hexagon = 7,
+    parallelogram = 8,
+    parallelogram_alt = 9,
+    trapezoid = 10,
+    trapezoid_alt = 11,
+    ellipse = 12,
+    triangle = 13,
 };
 
 /// An sRGB-encoded colour with straight alpha (same bytes as `style.theme.Rgba8`).
@@ -61,13 +70,16 @@ pub const Instance = extern struct {
     /// Which corners `radius_px` rounds: bit 0 top-left, 1 top-right, 2 bottom-right, 3
     /// bottom-left (a wrapped inline code background is square where it continues).
     corners: u32 = 0b1111,
+    /// A rotated shape (a diagram edge/arrowhead), radians clockwise about the quad's center.
+    rotation: f32 = 0,
 
     comptime {
-        assert(@sizeOf(Instance) == 48);
+        assert(@sizeOf(Instance) == 52);
         assert(@offsetOf(Instance, "texel_x") == 16);
         assert(@offsetOf(Instance, "color") == 24);
         assert(@offsetOf(Instance, "radius_px") == 32);
         assert(@offsetOf(Instance, "kind") == 40);
+        assert(@offsetOf(Instance, "rotation") == 48);
     }
 };
 
@@ -205,6 +217,7 @@ pub const DrawList = struct {
             .border_px = options.border_px,
             .kind = .rect,
             .corners = options.corners,
+            .rotation = options.rotation,
         });
     }
 
@@ -214,6 +227,7 @@ pub const DrawList = struct {
         corners: u4 = 0b1111,
         border_px: f32 = 0,
         border_color: Rgba8 = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        rotation: f32 = 0,
     };
 };
 

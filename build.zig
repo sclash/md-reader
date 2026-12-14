@@ -37,6 +37,8 @@ const Modules = struct {
     text: *std.Build.Module,
     /// Data plane: the TeX parser and Appendix-G layout over the MATH table (DESIGN §12).
     math: *std.Build.Module,
+    /// Data plane: Mermaid's flowchart parser and dagre's layered layout (DESIGN §13).
+    diagram: *std.Build.Module,
     /// Data plane: theme tokens and typography. Pure, imports nothing of ours.
     style: *std.Build.Module,
     /// Control-plane input: the pure key → command machine and command-line parser. Imports `style`.
@@ -52,7 +54,7 @@ const Modules = struct {
 };
 
 /// Every fixture in tests/fixtures (the md module's differential test edits each one).
-const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "math.md" };
+const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "m8-flowchart.md", "math.md" };
 
 /// The math engine's box-tree snapshots (`tests/math/<case>.tex` → `.box.txt`).
 const math_cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text", "environments", "env-cases", "env-aligned", "env-array", "extras", "macros" };
@@ -87,6 +89,7 @@ pub fn build(b: *std.Build) void {
         .{ "fonts", mods.fonts },
         .{ "text", mods.text },
         .{ "math", mods.math },
+        .{ "diagram", mods.diagram },
         .{ "style", mods.style },
         .{ "render", mods.render },
         .{ "layout", mods.layout },
@@ -200,6 +203,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "render", .module = fast.render },
         .{ .name = "platform", .module = fast.platform },
         .{ .name = "app", .module = fast.app },
+        .{ .name = "diagram", .module = fast.diagram },
     });
     const bench_run = b.addRunArtifact(bench_tool);
     bench_run.addArtifactArg(exe_fast);
@@ -404,6 +408,13 @@ fn createModules(
             .{ .name = "c_ft", .module = c_ft },
         },
     });
+    const diagram = b.createModule(.{
+        .root_source_file = b.path("src/diagram/diagram.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .imports = &.{.{ .name = "limits", .module = limits }},
+    });
     const style = b.createModule(.{
         .root_source_file = b.path("src/style/style.zig"),
         .target = target,
@@ -444,6 +455,7 @@ fn createModules(
             .{ .name = "text", .module = text },
             .{ .name = "style", .module = style },
             .{ .name = "math", .module = math },
+            .{ .name = "diagram", .module = diagram },
         },
     });
     // Test-only: each fixture, Chromium's boxes for it at 1×, 1.25× and 2× and what Chromium copies
@@ -548,6 +560,7 @@ fn createModules(
         .fonts = fonts,
         .text = text,
         .math = math,
+        .diagram = diagram,
         .style = style,
         .vim = vim,
         .render = render,

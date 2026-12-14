@@ -256,6 +256,7 @@ const Builder = struct {
         if (blockKind(kind)) |base| {
             var bk = base;
             if (bk == .code and kind == .code_block and isMathFence(node)) bk = .math;
+            if (bk == .code and kind == .code_block and isMermaidFence(node)) bk = .diagram;
             return self.enterBlock(bk, kind, node);
         }
         try self.enterInline(kind, node);
@@ -403,7 +404,7 @@ const Builder = struct {
                     try self.appendRun(.{ .kind = .text, .text_start = ref.start, .text_len = ref.len, .style = .{}, .link = none });
                 }
             }
-            if (bk == .code) {
+            if (bk == .code or bk == .diagram) {
                 try self.emitLeafContent(node);
             } else if (bk == .math) {
                 try self.emitMath(node);
@@ -469,7 +470,7 @@ const Builder = struct {
                 try self.doc.lists.append(self.gpa, .{ .start = info.start, .tight = info.tight, .ordered = info.ordered, .delim = info.delim, .depth = depth });
                 break :blk a;
             },
-            .code => blk: {
+            .code, .diagram => blk: {
                 const a: u32 = @intCast(self.doc.codes.len);
                 try self.doc.codes.append(self.gpa, try self.codeAttr(node, index));
                 break :blk a;
@@ -1602,7 +1603,6 @@ const Builder = struct {
 
     // --- helpers ---
 
-
     /// The `[ ] ` / `[x] ` marker cmark consumed before block `index`'s text, from the source:
     /// the bytes from the `[` on the same line up to the block's start, or null if not found.
     fn taskMarker(self: *Builder, index: u32) ?[]const u8 {
@@ -1769,7 +1769,7 @@ fn blockKey(doc: *const ir.Doc, index: u32) u64 {
     // Keys come before the passes, so a full parse keys an alert as the quote it was parsed as;
     // a spliced IR keys its unchanged alerts again (ADR-044). Alert-ness is in the span anyway.
     const kind: ir.BlockKind = if (block.kind == .alert) .quote else block.kind;
-    h.update(&[_]u8{@intFromEnum(kind)});
+    h.update(&[_]u8{@backingInt(kind)});
     h.update(doc.source[block.src_start..@min(block.src_end, @as(u32, @intCast(doc.source.len)))]);
     if (block.kind == .list and block.attr != none) {
         const la = doc.lists.get(block.attr);
@@ -1785,7 +1785,7 @@ fn blockKey(doc: *const ir.Doc, index: u32) u64 {
         for (blocks.items(.run_start)[index..end], blocks.items(.run_len)[index..end]) |run_start, run_len| {
             for (run_start..run_start + run_len) |r| {
                 const run = doc.runs.get(r);
-                h.update(&[_]u8{@intFromEnum(run.kind)});
+                h.update(&[_]u8{@backingInt(run.kind)});
                 h.update(doc.str(run.text_start, run.text_len));
             }
         }
@@ -1827,7 +1827,7 @@ fn blockKind(kind: cmark.Kind) ?ir.BlockKind {
 }
 
 fn isLeafText(bk: ir.BlockKind) bool {
-    return bk == .paragraph or bk == .heading or bk == .cell or bk == .code or bk == .math or bk == .html;
+    return bk == .paragraph or bk == .heading or bk == .cell or bk == .code or bk == .diagram or bk == .math or bk == .html;
 }
 
 /// A fenced code block whose info string names `math`: the bridge makes it a display-math block.
@@ -1835,6 +1835,13 @@ fn isMathFence(node: cmark.Node) bool {
     const info = node.fenceInfo();
     const lang = std.mem.sliceTo(info, ' ');
     return std.mem.eql(u8, lang, "math");
+}
+
+/// A fenced code block whose info string names `mermaid`: a diagram block (M8).
+fn isMermaidFence(node: cmark.Node) bool {
+    const info = node.fenceInfo();
+    const lang = std.mem.sliceTo(info, ' ');
+    return std.mem.eql(u8, lang, "mermaid");
 }
 
 /// cmark's iterator emits ENTER without EXIT for these block leaves (iterator.c S_is_leaf).

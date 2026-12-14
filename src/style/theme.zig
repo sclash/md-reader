@@ -283,6 +283,46 @@ pub fn tokens(scheme: Scheme) *const Tokens {
 /// A colour role as layout names it (DESIGN §6: layout never reads colours, so a theme switch
 /// only redraws). One tag per `Tokens` colour field, then one per `Controls` field, same names;
 /// `palette` resolves them.
+/// Mermaid's classic `default` (light) and `dark` flowchart theme variables (DESIGN §13): node
+/// fill/stroke, edge and label colours, and the cluster colours task 8d uses.
+pub const Diagram = struct {
+    diagram_node_fill: Rgba8,
+    diagram_node_stroke: Rgba8,
+    diagram_edge: Rgba8,
+    diagram_text: Rgba8,
+    diagram_edge_label_bg: Rgba8,
+    diagram_cluster_fill: Rgba8,
+    diagram_cluster_stroke: Rgba8,
+};
+
+/// Mermaid 12's `default`/`dark` theme variables with `look: classic` (the GitHub look).
+pub const diagram_light: Diagram = .{
+    .diagram_node_fill = hex(0xECECFF),
+    .diagram_node_stroke = hex(0x9370DB),
+    .diagram_edge = hex(0x333333),
+    .diagram_text = hex(0x333333),
+    .diagram_edge_label_bg = hexa(0xE8E8E8CC),
+    .diagram_cluster_fill = hex(0xFFFFDE),
+    .diagram_cluster_stroke = hex(0xAAAA33),
+};
+
+pub const diagram_dark: Diagram = .{
+    .diagram_node_fill = hex(0x1F2020),
+    .diagram_node_stroke = hex(0xCCCCCC),
+    .diagram_edge = hex(0xD3D3D3),
+    .diagram_text = hex(0xCCCCCC),
+    .diagram_edge_label_bg = hexa(0x585858FF),
+    .diagram_cluster_fill = hex(0x474949),
+    .diagram_cluster_stroke = hexa(0xFFFFFF40),
+};
+
+pub fn diagram(scheme: Scheme) *const Diagram {
+    return switch (scheme) {
+        .light => &diagram_light,
+        .dark => &diagram_dark,
+    };
+}
+
 pub const Paint = enum(u8) {
     bg_attention_muted,
     bg_default,
@@ -340,6 +380,14 @@ pub const Paint = enum(u8) {
     string_regexp,
     sublimelinter_gutter_mark,
     variable,
+    // Mermaid's classic theme (M8, DESIGN §13), in `Diagram` declaration order.
+    diagram_node_fill,
+    diagram_node_stroke,
+    diagram_edge,
+    diagram_text,
+    diagram_edge_label_bg,
+    diagram_cluster_fill,
+    diagram_cluster_stroke,
 };
 
 pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
@@ -348,9 +396,24 @@ pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
 pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
     const t = tokens(scheme);
     const native = controls(scheme);
+    const mermaid = diagram(scheme);
     var colors: [paint_count]Rgba8 = undefined;
     inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
-        colors[index] = if (@hasField(Controls, name))
+        colors[index] = if (comptime std.mem.eql(u8, name, "diagram_node_fill"))
+            mermaid.diagram_node_fill
+        else if (comptime std.mem.eql(u8, name, "diagram_node_stroke"))
+            mermaid.diagram_node_stroke
+        else if (comptime std.mem.eql(u8, name, "diagram_edge"))
+            mermaid.diagram_edge
+        else if (comptime std.mem.eql(u8, name, "diagram_text"))
+            mermaid.diagram_text
+        else if (comptime std.mem.eql(u8, name, "diagram_edge_label_bg"))
+            mermaid.diagram_edge_label_bg
+        else if (comptime std.mem.eql(u8, name, "diagram_cluster_fill"))
+            mermaid.diagram_cluster_fill
+        else if (comptime std.mem.eql(u8, name, "diagram_cluster_stroke"))
+            mermaid.diagram_cluster_stroke
+        else if (@hasField(Controls, name))
             @field(native, name)
         else if (@hasField(Syntax, name))
             @field(t.syntax, name)
@@ -366,7 +429,8 @@ test "Paint names every colour token once" {
     const token_fields = @typeInfo(Tokens).@"struct".field_names;
     const fields = token_fields[0 .. token_fields.len - 1] ++
         @typeInfo(Controls).@"struct".field_names ++
-        @typeInfo(Syntax).@"struct".field_names;
+        @typeInfo(Syntax).@"struct".field_names ++
+        @typeInfo(Diagram).@"struct".field_names;
     try std.testing.expectEqual(fields.len, paint_count);
     inline for (@typeInfo(Paint).@"enum".field_names, 0..) |name, index| {
         try std.testing.expectEqualStrings(fields[index], name);
