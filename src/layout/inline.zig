@@ -429,7 +429,15 @@ fn assembleMath(doc: *const ir.Doc, run: ir.Run, s: Style, u: units.Units, f: Fo
     if (tex.len == 0) return .parse;
     if (tex.len > limits.math_tex_bytes_max) return .too_complex;
     const display = run.style.math_display;
-    const size_css_px = if (display) s.font_css_px * style.metrics.math.display_scale else s.font_css_px;
+    // GitHub's MathJax runs with `matchFontHeight`: the math font is scaled until its x-height
+    // matches the surrounding text's. Both faces are measured, so the body font's metrics decide;
+    // the em is still the surrounding size, which is why display and inline math share it.
+    const parent_font = f.faces.font(fonts.FontSet.primaryId(s.family, fontStyle(s.bold, false)));
+    const math_font = f.faces.font(fonts.FontSet.math_id);
+    const x_height_ratio = @as(f32, @floatFromInt(parent_font.xHeight())) * @as(f32, @floatFromInt(math_font.upem)) /
+        (@as(f32, @floatFromInt(parent_font.upem)) * @as(f32, @floatFromInt(math_font.xHeight())));
+    const match_height = std.math.clamp(x_height_ratio, style.metrics.math.x_height_ratio_min, style.metrics.math.x_height_ratio_max);
+    const size_css_px = s.font_css_px * match_height * (if (display) style.metrics.math.display_scale else 1.0);
     const size_64 = u.glyphSize(size_css_px);
     if (math.box_count == math.boxes.len) return .too_complex;
     const room = math.items[math.item_count..];
@@ -448,10 +456,19 @@ fn assembleMath(doc: *const ir.Doc, run: ir.Run, s: Style, u: units.Units, f: Fo
     const height_64 = result.box.height_64;
     const depth_64 = result.box.depth_64;
     styled.span.size_64 = size_64;
+    // MathJax's display container carries `padding: .3em` (of the surrounding text size) above and
+    // below; without it every display equation sits ~10 px tighter than GitHub's (ADR-080).
+    var box_height_64 = height_64;
+    var box_depth_64 = depth_64;
+    if (display) {
+        const pad_64: i32 = @intCast(@max(u.glyphSize(s.font_css_px * style.metrics.math.display_padding_em), 1));
+        box_height_64 += pad_64;
+        box_depth_64 += pad_64;
+    }
     styled.span.box = .{
-        .line_height_64 = height_64 + depth_64,
-        .baseline_64 = height_64,
-        .area = .{ .ascent_64 = height_64, .descent_64 = depth_64 },
+        .line_height_64 = box_height_64 + box_depth_64,
+        .baseline_64 = box_height_64,
+        .area = .{ .ascent_64 = box_height_64, .descent_64 = box_depth_64 },
     };
     styled.span.atomic_advance_64 = result.box.width_64;
     styled.info.math = .{ .index = index, .box = result.box, .display = display };

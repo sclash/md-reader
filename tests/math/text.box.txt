@@ -1,12 +1,12 @@
-box w=5507 h=765 d=253
+box w=6643 h=765 d=253
   glyph U+1D453 size=1024 x=0 y=0
   glyph U+0028 size=1024 x=501 y=0
   glyph U+1D465 size=1024 x=899 y=0
   glyph U+0029 size=1024 x=1484 y=0
-  glyph U+003D size=1024 x=1882 y=0
-  glyph U+0069 size=1024 x=2678 y=0
-  glyph U+0066 size=1024 x=2962 y=0
-  glyph U+00A0 size=1024 x=3275 y=0
-  glyph U+1D465 size=1024 x=3614 y=0
-  glyph U+003E size=1024 x=4199 y=0
-  glyph U+0030 size=1024 x=4995 y=0
+  glyph U+003D size=1024 x=2166 y=0
+  glyph U+0069 size=1024 x=3246 y=0
+  glyph U+0066 size=1024 x=3530 y=0
+  glyph U+00A0 size=1024 x=3843 y=0
+  glyph U+1D465 size=1024 x=4182 y=0
+  glyph U+003E size=1024 x=5051 y=0
+  glyph U+0030 size=1024 x=6131 y=0

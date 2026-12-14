@@ -243,6 +243,18 @@ const Parser = struct {
                 byte == '&' or byte == '#' or byte == '$' or byte == ']' or byte == '[') break;
             const len = utf8Len(byte);
             if (parser.pos + len > parser.tex.len) return error.Parse;
+            const cp = std.unicode.utf8Decode(parser.tex[parser.pos..][0..len]) catch return error.Parse;
+            const class = symbols.charClass(cp);
+            if (class != .ord) {
+                // Operators, relations and punctuation are atoms of their own: a run like
+                // `a+b=c` must not be laid out as ord text, or the spacing table never sees
+                // the binary/relation classes.
+                if (parser.pos == start) {
+                    parser.pos += len;
+                    return parser.add(.{ .kind = .run, .text_start = @intCast(parser.base + start), .text_len = @intCast(len), .class = class });
+                }
+                break;
+            }
             parser.pos += len;
         }
         if (parser.pos == start) return error.Parse;
@@ -972,19 +984,19 @@ test "parser: environments, extras and macros" {
         try dump("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}", &nodes, &buffer),
     );
     try testing.expectEqualStrings(
-        "table:cases([run],[run];[run],[run])",
+        "table:cases([run],[run run run];[run run],[run run run])",
         try dump("\\begin{cases} x & x>0 \\\\ -x & x<0 \\end{cases}", &nodes, &buffer),
     );
     try testing.expectEqualStrings(
         "table:array([run],[run])",
         try dump("\\begin{array}{c|c} 1 & 2 \\end{array}", &nodes, &buffer),
     );
-    try testing.expectEqualStrings("scripts(brace:23DE(run)^(run))", try dump("\\overbrace{a+b}^{n}", &nodes, &buffer));
+    try testing.expectEqualStrings("scripts(brace:23DE(run run run)^(run))", try dump("\\overbrace{a+b}^{n}", &nodes, &buffer));
     try testing.expectEqualStrings("stack(run;run)", try dump("\\stackrel{def}{=}", &nodes, &buffer));
     try testing.expectEqualStrings("frame(run)", try dump("\\boxed{x}", &nodes, &buffer));
     try testing.expectEqualStrings("color:FF0000FF(group(run))", try dump("\\color{red}{x}", &nodes, &buffer));
     try testing.expectEqualStrings("alphabet:blackboard(run)", try dump("\\newcommand{\\R}{\\mathbb{R}}\\R", &nodes, &buffer));
-    try testing.expectEqualStrings("run", try dump("\\def\\pair#1#2{(#1,#2)}\\pair{a}{b}", &nodes, &buffer));
+    try testing.expectEqualStrings("run run run run run", try dump("\\def\\pair#1#2{(#1,#2)}\\pair{a}{b}", &nodes, &buffer));
     try testing.expectEqualStrings("color:3366FFFF(run)", try dump("\\textcolor{#36f}{z}", &nodes, &buffer));
 }
 

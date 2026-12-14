@@ -98,6 +98,13 @@ const GlyphMetrics = struct {
     advance_64: i32,
     height_64: i32,
     depth_64: i32,
+    /// Ink bottom relative to the baseline, **up-positive** (negative below it). The clamped
+    /// `depth_64` cannot express a glyph that lives entirely above the baseline; accents must be
+    /// positioned by their ink, so they need the signed value (M7 exit review).
+    ink_bottom_64: i32,
+    /// Rightmost ink x relative to the glyph origin (the advance can be wider than the ink; the
+    /// radical's overbar must start at the ink edge so it connects to the surd).
+    ink_right_64: i32,
 };
 
 const Stretched = struct {
@@ -106,6 +113,12 @@ const Stretched = struct {
     width_64: i32,
     ascent_64: i32,
     descent_64: i32,
+    /// Ink bottom relative to the emitted origin, up-positive (negative below it). A horizontal
+    /// brace lives entirely above its baseline, so `descent_64` (clamped at 0) cannot place it by
+    /// ink; the signed value can (ADR-080).
+    ink_bottom_64: i32 = 0,
+    /// Rightmost ink x of the stretched glyph or assembly.
+    ink_right_64: i32 = 0,
 };
 
 /// A table column's alignment (`array`'s `l`/`c`/`r`; the other environments fix it by kind).
@@ -176,7 +189,7 @@ const Engine = struct {
         return switch (node.kind) {
             .list, .group => engine.layoutList(node.a, style),
             .run => engine.layoutRun(node, style),
-            .symbol => engine.layoutSymbol(node, style),
+            .symbol => engine.layoutSymbol(node, style, classOf(engine.nodes, index) == .op),
             .fraction => engine.layoutFraction(node, style),
             .radical => engine.layoutRadical(node, style),
             .scripts => engine.layoutScripts(node, style),
@@ -222,9 +235,19 @@ const Engine = struct {
         return .{ .start = start, .len = engine.count - start, .width_64 = pen_64, .height_64 = height_64, .depth_64 = depth_64, .glyph = last_glyph };
     }
 
-    fn layoutSymbol(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
+    fn layoutSymbol(engine: *Engine, node: parser.Node, style: Style, is_op: bool) Error!Ref {
         const start = engine.count;
-        const metrics = try engine.pushGlyph(node.cp, style.size_64, 0, 0);
+        var glyph = engine.font.glyph(node.cp);
+        // A large operator has a display-size variant (Latin Modern Math: the integral is 2×, the
+        // sum 1.4×). TeX draws the display form in display style; the size variants are sorted
+        // smallest first, so the last non-base one is the display form.
+        if (is_op and style.display and glyph != 0) {
+            const variants = engine.font.mathVariants(glyph, .ttb, &engine.variants);
+            if (variants.len > 0 and variants[variants.len - 1].glyph != glyph) glyph = variants[variants.len - 1].glyph;
+        }
+        if (glyph == 0) return .{ .start = start, .len = 0, .width_64 = 0, .height_64 = 0, .depth_64 = 0 };
+        const metrics = try engine.pushGlyphId(glyph, style.size_64, 0, 0);
+        engine.items[start].cp = node.cp;
         const len = engine.count - start;
         return .{ .start = start, .len = len, .width_64 = metrics.advance_64, .height_64 = metrics.height_64, .depth_64 = metrics.depth_64, .glyph = if (len == 1) engine.items[start].glyph else 0 };
     }
@@ -262,24 +285,45 @@ const Engine = struct {
     fn layoutRadical(engine: *Engine, node: parser.Node, style: Style) Error!Ref {
         const start = engine.count;
         const radicand = try engine.layoutList(node.a, style);
-        const gap = if (style.display) engine.constant(.radical_display_style_vertical_gap, style.size_64) else engine.constant(.radical_vertical_gap, style.size_64);
+        const gap_font = if (style.display) engine.constant(.radical_display_style_vertical_gap, style.size_64) else engine.constant(.radical_vertical_gap, style.size_64);
+        // The OpenType gap is measured to the radicand's box; NewCM's short glyphs (`2`, `x`) have
+        // no top bearing, so the bar lands only 2–3 px above the ink, while MathJax's newcm SVG face
+        // leaves 5–6 px (the svg digits' bearing). Add 0.17 em of visual bearing: the bar then sits
+        // 6 px above a digit, 5 px above a math italic x and 3 px above a superscript, matching the
+        // reference within 1 px and putting a root index back in the surd's crook (ADR-081).
+        const bearing = @divTrunc(@as(i32, @intCast(style.size_64)) * 17, 100);
+        const gap = gap_font + bearing;
         const thickness = @max(engine.constant(.radical_rule_thickness, style.size_64), 1);
+        // The surd must be tall enough to reach below a descender, so the stretch target includes the
+        // radicand depth; the overbar, however, sits `gap` above the radicand's height only. Placing
+        // the bar at the stretch target pushed it up by the depth (y²'s tail) (ADR-080).
         const target = radicand.height_64 + radicand.depth_64 + gap + thickness;
+        const rule_top_64 = radicand.height_64 + gap + thickness;
         const radical = try engine.stretchVertical(0x221A, target, style.size_64);
         const degree: Ref = if (node.b != parser.none)
             try engine.layoutList(node.b, engine.scriptStyle(style, false))
         else
             emptyRef(engine.count);
-        const height_64 = @max(target, radical.ascent_64);
+        const height_64 = rule_top_64;
         // The radical's ink top meets the overbar's top; its baseline follows from its ascent.
         const radical_y = -height_64 + radical.ascent_64;
         engine.shift(radical.start, radical.len, 0, radical_y);
         const body_x = radical.width_64 + scaleMu(1, style.size_64);
         engine.shift(radicand.start, radicand.len, body_x, 0);
-        const degree_x = -degree.width_64 - engine.constant(.radical_kern_before_degree, style.size_64);
-        const degree_y = -height_64 + @as(i32, @intCast(style.size_64 / 2));
+        // MathJax's mroot puts the index at the root's left edge (it sits in the surd's upper-left
+        // crook, not wholly to its left); placing it at `-width` left it outside the box and too
+        // far left (ADR-080). It also sits 2 px higher than the half-em rule: with the newcm
+        // OpenType face the n otherwise lands level with the radicand's x and crowds its top
+        // (ADR-081).
+        const degree_x = @as(i32, @intCast(style.size_64 / 8));
+        const degree_y = -height_64 + @as(i32, @intCast(style.size_64 / 2)) + @as(i32, @intCast(style.size_64 / 16)) - @as(i32, @intCast(style.size_64 / 10));
         engine.shift(degree.start, degree.len, degree_x, degree_y);
-        try engine.pushRule(body_x, -height_64, radicand.width_64, thickness);
+        // The surd's advance is wider than its ink, so starting the overbar at the advance leaves
+        // a visible gap; MathJax's surd, bar and radicand are one connected component. Start at
+        // the ink edge instead (ADR-080).
+        const rule_end_64 = body_x + radicand.width_64;
+        const rule_x_64 = if (radical.ink_right_64 > 0 and radical.ink_right_64 < rule_end_64) radical.ink_right_64 else body_x;
+        try engine.pushRule(rule_x_64, -height_64, @max(rule_end_64 - rule_x_64, 1), thickness);
         return .{
             .start = start,
             .len = engine.count - start,
@@ -294,13 +338,29 @@ const Engine = struct {
         const base: Ref = if (node.a == parser.none) emptyRef(engine.count) else try engine.layoutNode(node.a, style);
         const base_class = if (node.a == parser.none) symbols.Class.ord else classOf(engine.nodes, node.a);
         const base_limits = node.a != parser.none and limitsOf(engine.nodes, node.a);
-        const stacked = base_class == .op and base_limits and style.display;
+        // TeX centres an `\overbrace`/`\underbrace` label over/under the brace in every style, not
+        // as a side script; the brace is not an operator atom, so it needs this case (ADR-080).
+        const is_brace = node.a != parser.none and engine.nodes[node.a].kind == .brace;
+        const stacked = is_brace or (base_class == .op and base_limits and style.display);
         const sup: Ref = if (node.b != parser.none) try engine.layoutList(node.b, engine.scriptStyle(style, style.cramped)) else emptyRef(engine.count);
         const sub: Ref = if (node.c != parser.none) try engine.layoutList(node.c, engine.scriptStyle(style, true)) else emptyRef(engine.count);
         if (stacked) return engine.stackLimits(start, base, sup, sub, style);
-        const correction = if (base.glyph != 0) engine.scaled(engine.font.mathItalicCorrection(base.glyph), style.size_64) else 0;
+        const correction = if (base.glyph != 0 and base_class != .op) engine.scaled(engine.font.mathItalicCorrection(base.glyph), style.size_64) else 0;
+        // MathJax's msubsup for a single-character base puts the subscript at
+        // `advance - italic correction` and the superscript at
+        // `advance + 0.05 * italic correction + 0.05 em` (`getAdjustedIc`), not both at the
+        // advance: an operator's limits tuck the sub under the glyph's overhang.
+        const italic: i32 = if (base_class == .op and base.glyph != 0)
+            engine.scaled(engine.font.mathItalicCorrection(base.glyph), style.size_64)
+        else
+            0;
+        const sup_x = if (italic != 0)
+            base.width_64 + @divTrunc(italic, 20) + @divTrunc(@as(i32, @intCast(style.size_64)), 20)
+        else
+            base.width_64 + correction;
+        const sub_x = if (italic != 0) base.width_64 - @min(italic, @divTrunc(@as(i32, @intCast(style.size_64)), 3)) else base.width_64 + correction;
         const after_script = engine.constant(.space_after_script, style.size_64);
-        const script_x = base.width_64 + correction;
+        const script_end = @max(sup_x + sup.width_64, sub_x + sub.width_64);
         const sup_shift = @max(
             engine.constant(if (style.cramped) .superscript_shift_up_cramped else .superscript_shift_up, style.size_64),
             base.height_64 - engine.constant(.superscript_baseline_drop_max, style.size_64),
@@ -315,14 +375,16 @@ const Engine = struct {
             if (overlap < gap_min) sub_shift += gap_min - overlap;
         }
         engine.shift(base.start, base.len, 0, 0);
-        engine.shift(sup.start, sup.len, script_x, -sup_shift);
-        engine.shift(sub.start, sub.len, script_x, sub_shift);
+        engine.shift(sup.start, sup.len, sup_x, -sup_shift);
+        engine.shift(sub.start, sub.len, sub_x, sub_shift);
         return .{
             .start = start,
             .len = engine.count - start,
-            .width_64 = script_x + @max(sup.width_64, sub.width_64) + after_script,
-            .height_64 = @max(base.height_64, sup_shift + sup.height_64),
-            .depth_64 = @max(base.depth_64, sub_shift + sub.depth_64),
+            .width_64 = @max(base.width_64, script_end) + after_script,
+            // Only a script that exists contributes its side: a superscript-only node used to
+            // report the unused subscript shift as depth (a phantom 0.25 em under `\boxed{E=mc^2}`).
+            .height_64 = if (sup.len > 0) @max(base.height_64, sup_shift + sup.height_64) else base.height_64,
+            .depth_64 = if (sub.len > 0) @max(base.depth_64, sub_shift + sub.depth_64) else base.depth_64,
         };
     }
 
@@ -360,7 +422,7 @@ const Engine = struct {
             const attachment = engine.scaled(engine.font.mathTopAccentAttachment(base.glyph), style.size_64);
             if (attachment != 0) accent_x = attachment - @divTrunc(accent.advance_64, 2);
         }
-        const accent_y = -(base.height_64 + gap + accent.depth_64);
+        const accent_y = -(base.height_64 + gap) + accent.ink_bottom_64;
         engine.shift(engine.count - 1, 1, accent_x, accent_y);
         return .{
             .start = start,
@@ -525,31 +587,51 @@ const Engine = struct {
             row_index += 1;
         }
 
-        // Each column keeps `\arraycolsep` (5 pt = 5/12 em at this size) on both sides.
+        // MathJax's mtable has no outer padding: only a gap between columns, with a table's
+        // delimiters and the neighbouring math sitting against the first and last column. TeX's
+        // `\arraycolsep` edges made every table ~16 px too wide, and pushed `\qquad` gaps out.
+        // `aligned`'s `&` is an alignment point, not a column separator: its two halves are one
+        // relation apart (5 mu), not a full em (the old 1 em left a 22 px hole before `=`).
         const size: i32 = @intCast(style.size_64);
-        const separator = @max(@divTrunc(size * 5, 12), 1);
+        const column_gap = switch (node.env) {
+            .aligned => scaleMu(5, style.size_64),
+            .gathered => 0,
+            else => @max(size, 1),
+        };
         var column_x: [limits.math_env_columns_max]i32 = undefined;
         @memset(&column_x, 0);
-        var pen_64: i32 = separator;
+        var pen_64: i32 = 0;
         for (0..columns) |column| {
             const index: usize = @intCast(column);
+            if (index > 0) pen_64 += column_gap;
             column_x[index] = pen_64;
-            pen_64 += column_width[index] + 2 * separator;
+            pen_64 += column_width[index];
         }
         const width_64 = pen_64;
 
-        // Baselines, with a 0.2 em gap between rows (TeX's arrays use \baselineskip; this keeps
-        // the same look without needing the surrounding line metrics).
-        const row_gap = @max(@divTrunc(size, 5), 1);
+        // MathJax's mtable puts matrix baselines 1.4 em apart (its SVG's `mtr` transforms are
+        // ±700/1000 em) but `cases` rows 1.2 em apart (±600/1000 em); TeX's arrays use
+        // \baselineskip, and a row taller than the pitch pushes the next by \lineskip. The old
+        // 0.2 em gap made every matrix ~25 % shorter than the reference.
+        const baseline_numerator: i32 = if (node.env == .cases) 6 else 7;
+        const baseline_skip = @max(@divTrunc(size * baseline_numerator, 5), 1);
+        const line_skip = @max(@divTrunc(size, 96), 1);
         var baseline: [limits.math_env_cells_max]i32 = undefined;
         @memset(&baseline, 0);
-        var body_pen: i32 = 0;
+        var previous_baseline: i32 = 0;
+        var previous_depth: i32 = 0;
         for (0..rows) |index| {
             const slot: usize = @intCast(index);
-            baseline[slot] = body_pen + row_height[slot];
-            body_pen = baseline[slot] + row_depth[slot] + row_gap;
+            if (index == 0) {
+                baseline[slot] = row_height[slot];
+            } else {
+                const pitch = @max(baseline_skip, previous_depth + row_height[slot] + line_skip);
+                baseline[slot] = previous_baseline + pitch;
+            }
+            previous_baseline = baseline[slot];
+            previous_depth = row_depth[slot];
         }
-        const body_height_64 = body_pen - row_gap;
+        const body_height_64 = if (rows == 0) 0 else previous_baseline + previous_depth;
 
         for (cells[0..@intCast(cell_count)]) |cell| {
             const column: usize = cell.col;
@@ -562,15 +644,16 @@ const Engine = struct {
             };
             engine.shift(ref.start, ref.len, dx, baseline[cell.row]);
         }
-        const thickness = @max(@divTrunc(size, 240), 1); // \arrayrulewidth (0.4 pt)
+        const thickness = @max(@divTrunc(size, 30), 1); // \arrayrulewidth: 0.4 pt = 0.533 px at 96 dpi
         if (node.env == .array) {
             for (0..columns) |column| {
                 const slot: usize = @intCast(column);
                 if (bar_before[slot]) {
-                    try engine.pushRule(column_x[slot] - @divTrunc(separator, 2), 0, thickness, body_height_64);
+                    const bar_x: i32 = if (slot == 0) 0 else column_x[slot] - @divTrunc(column_gap, 2);
+                    try engine.pushRule(bar_x, 0, thickness, body_height_64);
                 }
             }
-            if (bar_after) try engine.pushRule(width_64 - @divTrunc(separator, 2), 0, thickness, body_height_64);
+            if (bar_after) try engine.pushRule(@max(width_64 - thickness, 0), 0, thickness, body_height_64);
         }
 
         // Centre the grid on the math axis, as TeX's \vcenter does.
@@ -636,7 +719,7 @@ const Engine = struct {
         const body = try engine.layoutList(node.a, style);
         const size: i32 = @intCast(style.size_64);
         const padding = @max(@divTrunc(size * 3, 12), 1); // 3 pt
-        const thickness = @max(@divTrunc(size, 240), 1); // 0.4 pt
+        const thickness = @max(@divTrunc(size, 30), 1); // 0.4 pt = 0.533 px at 96 dpi
         const width_64 = body.width_64 + 2 * (padding + thickness);
         const inner_height = body.height_64 + body.depth_64 + 2 * padding;
         engine.shift(body.start, body.len, padding + thickness, 0);
@@ -679,10 +762,12 @@ const Engine = struct {
         const brace = try engine.stretchHorizontal(node.cp, body.width_64, style.size_64);
         const gap: i32 = @intCast(@max(style.size_64 / 10, 1));
         const under = node.cp == 0x23DF;
+        // An overbrace's ink lives above its own baseline (`descent` is 0), so place it by its
+        // signed ink bottom, as with accents; an underbrace is placed by its ink top (ascent).
         const y_64: i32 = if (under)
             body.depth_64 + gap + brace.ascent_64
         else
-            -(body.height_64 + gap + brace.descent_64);
+            -(body.height_64 + gap) + brace.ink_bottom_64;
         engine.shift(brace.start, brace.len, @divTrunc(body.width_64 - brace.width_64, 2), y_64);
         return .{
             .start = start,
@@ -730,7 +815,7 @@ const Engine = struct {
         }
         const start = engine.count;
         const metrics = try engine.pushGlyphId(chosen, size_64, 0, 0);
-        return .{ .start = start, .len = engine.count - start, .width_64 = metrics.advance_64, .ascent_64 = metrics.height_64, .descent_64 = metrics.depth_64 };
+        return .{ .start = start, .len = engine.count - start, .width_64 = metrics.advance_64, .ascent_64 = metrics.height_64, .descent_64 = metrics.depth_64, .ink_bottom_64 = metrics.ink_bottom_64, .ink_right_64 = metrics.ink_right_64 };
     }
 
     fn layoutAssembly(engine: *Engine, assembly: hb.MathAssembly, target_64: i32, size_64: u32) Error!Stretched {
@@ -755,6 +840,7 @@ const Engine = struct {
         // box top. `ascent_64 = 0`: the items already start at the top.
         var y: i32 = 0;
         var width_64: i32 = 0;
+        var ink_right_64: i32 = 0;
         const overlap = engine.scaled(engine.font.mathMinConnectorOverlap(.ttb), size_64);
         var placed: u32 = 0;
         for (assembly.parts) |part| {
@@ -765,10 +851,12 @@ const Engine = struct {
                 y += advance;
                 const metrics = try engine.pushGlyphId(part.glyph, size_64, 0, y);
                 width_64 = @max(width_64, metrics.advance_64);
+                ink_right_64 = @max(ink_right_64, metrics.ink_right_64);
                 placed += 1;
             }
         }
-        return .{ .start = start, .len = engine.count - start, .width_64 = width_64, .ascent_64 = 0, .descent_64 = @max(y, 0) };
+        const descent_64: i32 = @max(y, 0);
+        return .{ .start = start, .len = engine.count - start, .width_64 = width_64, .ascent_64 = 0, .descent_64 = descent_64, .ink_bottom_64 = -descent_64, .ink_right_64 = ink_right_64 };
     }
 
     /// A horizontally stretched glyph (an over/under brace): the smallest variant wide enough,
@@ -800,7 +888,7 @@ const Engine = struct {
         }
         const start = engine.count;
         const metrics = try engine.pushGlyphId(chosen, size_64, 0, 0);
-        return .{ .start = start, .len = engine.count - start, .width_64 = metrics.advance_64, .ascent_64 = metrics.height_64, .descent_64 = metrics.depth_64 };
+        return .{ .start = start, .len = engine.count - start, .width_64 = metrics.advance_64, .ascent_64 = metrics.height_64, .descent_64 = metrics.depth_64, .ink_bottom_64 = metrics.ink_bottom_64, .ink_right_64 = metrics.ink_right_64 };
     }
 
     /// A horizontal assembly: parts laid left to right, their origins at the left of each
@@ -827,6 +915,7 @@ const Engine = struct {
         var width_64: i32 = 0;
         var ascent_64: i32 = 0;
         var descent_64: i32 = 0;
+        var ink_right_64: i32 = 0;
         var placed: u32 = 0;
         for (assembly.parts) |part| {
             const advance = engine.scaled(part.full_advance, size_64);
@@ -835,18 +924,19 @@ const Engine = struct {
                 if (placed > 0) x_64 -= overlap;
                 const metrics = try engine.pushGlyphId(part.glyph, size_64, x_64, 0);
                 width_64 = @max(width_64, x_64 + metrics.advance_64);
+                ink_right_64 = @max(ink_right_64, x_64 + metrics.ink_right_64);
                 ascent_64 = @max(ascent_64, metrics.height_64);
                 descent_64 = @max(descent_64, metrics.depth_64);
                 x_64 += advance;
                 placed += 1;
             }
         }
-        return .{ .start = start, .len = engine.count - start, .width_64 = width_64, .ascent_64 = ascent_64, .descent_64 = descent_64 };
+        return .{ .start = start, .len = engine.count - start, .width_64 = width_64, .ascent_64 = ascent_64, .descent_64 = descent_64, .ink_bottom_64 = -descent_64, .ink_right_64 = ink_right_64 };
     }
 
     fn pushGlyph(engine: *Engine, cp: u21, size_64: u32, x_64: i32, y_64: i32) Error!GlyphMetrics {
         const glyph = engine.font.glyph(cp);
-        if (glyph == 0) return .{ .advance_64 = 0, .height_64 = 0, .depth_64 = 0 };
+        if (glyph == 0) return .{ .advance_64 = 0, .height_64 = 0, .depth_64 = 0, .ink_bottom_64 = 0, .ink_right_64 = 0 };
         const metrics = try engine.pushGlyphId(glyph, size_64, x_64, y_64);
         engine.items[engine.count - 1].cp = cp;
         return metrics;
@@ -858,9 +948,11 @@ const Engine = struct {
         const extents = engine.font.glyphExtents(glyph);
         const height: i32 = @max(engine.scaled(extents.y_bearing, size_64), 0);
         const depth: i32 = @max(engine.scaled(-(extents.y_bearing + extents.height), size_64), 0);
+        const ink_bottom: i32 = engine.scaled(extents.y_bearing + extents.height, size_64);
+        const ink_right: i32 = engine.scaled(extents.x_bearing + extents.width, size_64);
         engine.items[engine.count] = .{ .kind = .glyph, .x_64 = x_64, .y_64 = y_64, .glyph = glyph, .size_64 = size_64, .ascent_64 = height, .descent_64 = depth, .rgb = engine.rgb };
         engine.count += 1;
-        return .{ .advance_64 = advance, .height_64 = height, .depth_64 = depth };
+        return .{ .advance_64 = advance, .height_64 = height, .depth_64 = depth, .ink_bottom_64 = ink_bottom, .ink_right_64 = ink_right };
     }
 
     fn pushRule(engine: *Engine, x_64: i32, y_64: i32, width_64: i32, height_64: i32) Error!void {
@@ -934,6 +1026,7 @@ fn classOf(nodes: []const parser.Node, index: u32) symbols.Class {
         .list => classOfLast(nodes, node.a),
         .table => .inner,
         .stack => .rel,
+        .run => node.class,
         else => .ord,
     };
 }

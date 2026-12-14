@@ -85,8 +85,22 @@ fuzzing; `zig build golden` 102/102, ReleaseSmall 2 687 056 B, and the inline-ma
 M7 task 7b (environments and extras) is done (ADR-078: `matrix`/`pmatrix`/`bmatrix`/`Bmatrix`/`vmatrix`/
 `Vmatrix`, `cases`, `aligned`/`align*`, `gathered`, `array` with bars, `\overbrace`/`\underbrace`, `\stackrel`,
 `\boxed`, `\color`/`\textcolor`, and `\newcommand`/`\def` with a shared expanded-text pool; 6 new box snapshots,
-102/102 goldens, ReleaseSmall 2 699 376 B, inline-math edit p50 3.41 / p99 3.86 ms). The M7 exit review against
-the GitHub reference is the open step.
+102/102 goldens, ReleaseSmall 2 699 376 B, inline-math edit p50 3.41 / p99 3.86 ms). M7 is closed (2026-12-14);
+its exit review has a real MathJax reference (2026-12-13, ADR-079/080): `tools/math_spans.zig` feeds our
+parser's 43 exact spans to a pinned MathJax 4.1.3 page (`gh-reference.sh --mathjax`), so `gh-compare math`
+measures glyphs against glyphs (light@1× 4.49 % diff / 1.721 % strong; the remaining diff is metrics/positions). The review
+fixed the rule thickness/sub-pixel bugs (ADR-079); the ~20 % small variables (math now matches the text face's
+x-height like MathJax's `matchFontHeight`, ≈1.24×); accents and overbraces placed by ink; display operator
+variants (∫ 2×, ∑ 1.4×); limits placed by advance, not italic correction; the 1.4 em matrix baseline pitch and
+1.2 em cases pitch; table columns with a 1 em gap and no outer padding, and `aligned`'s `&` on a 5 mu
+alignment gap; the radical overbar above the height, not
+the depth, starting at the surd's ink so the root is one connected shape, with a 0.17 em visual bearing for the
+newcm OpenType face's short glyphs and the index raised into the crook; stacked brace labels; display
+padding; phantom script extents that made `\boxed` too tall; TeX's 4/5 mu binary/relation spacing (literal atoms
+are classed now); and op limits placed by the font's italic correction with the sub tuck capped at 1/3 em
+(ADR-080). The math face is New Computer Modern Math (ADR-081), with Latin Modern as fallback; the remaining
+difference is MathJax's own error rendering and its SVG font's slightly different optical metrics. The user's visual pass
+on the composite passed on 2026-12-14, closing M7.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -95,7 +109,7 @@ the GitHub reference is the open step.
 | Language | Zig **0.17.1** (nixpkgs `zig_0_17`) |
 | Engine | Own layout + GPU renderer. **No webview, no Electron, no JS/Rust at runtime** |
 | Window/input/GPU | SDL3 + SDL_GPU (Vulkan on Linux), GLSL → SPIR-V at build time (`glslang`) |
-| Text | fontconfig + HarfBuzz + FreeType + libunibreak (system libs, dynamically linked) |
+| Text | fontconfig + HarfBuzz + FreeType + libunibreak (system libs, dynamically linked); math face New Computer Modern Math (ADR-081), Latin Modern fallback |
 | Markdown parse | vendored `cmark-gfm` (GitHub's parser) → converted at once into **our flat IR** |
 | Math | own Zig TeX engine using the OpenType MATH table via `hb_ot_math_*` |
 | Diagrams | own Zig Mermaid parsers (flowchart, sequence, pie, class, state, ER, gantt) + Zig port of dagre layout |
@@ -155,6 +169,7 @@ zig build atlas-dump -- /tmp/x --width 360   # lay out + rasterise a paragraph a
 zig build ir-dump -- file.md [--html]        # parse + bridge a document, print its IR text dump or debug HTML (dev-only)
 zig build layout-dump -- file.md --width 1125 --scale 1.25   # our block boxes + text lines, chrome-boxes format (highlights when the grammar env is set; dev-only)
 zig build math-dump -- tests/math/*.tex       # TeX → box tree (`tests/math/*.box.txt` snapshots; dev-only)
+zig build math-spans -- file.md               # every math run's TeX, in document order, as JSON (dev-only)
 zig build gh-compare [-- --scale 1.25 --theme dark --rows 100-300 m2-lists]   # pixel review vs Chromium on GitHub's HTML → zig-out/compare/ (dev-only)
 zig build corpus [-- --network --png --fuzz N]   # every tests/corpus README through the real path, band by band (dev-only)
 tools/fetch_corpus.sh --check                    # verify the pinned corpus hashes offline; --refresh rebuilds it

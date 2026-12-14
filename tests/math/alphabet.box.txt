@@ -1,4 +1,4 @@
-box w=2063 h=701 d=7
+box w=2066 h=722 d=22
   glyph U+211D size=1024 x=0 y=0
-  glyph U+2112 size=1024 x=654 y=0
-  glyph U+1D42F size=1024 x=1442 y=0
+  glyph U+2112 size=1024 x=739 y=0
+  glyph U+1D42F size=1024 x=1445 y=0

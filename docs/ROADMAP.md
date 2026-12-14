@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M7 task 7b is done (2026-12-12, ADR-078: environments, macros and extras; 6 new box snapshots, 102/102 goldens, ReleaseSmall 2 699 376 B, inline-math edit p50 3.41 / p99 3.86 ms). Next: the M7 exit review — look at the `math` gallery against the GitHub reference (`zig build gh-compare -- --scale 1 --theme light math`: 8.48 % diff / 4.07 % strong, recorded in the 7b entry) and close M7 if it holds; then start M8 task 8a (scene infrastructure, flowchart parser and layered layout).
+**Next up:** M7 is closed (2026-12-14, ADR-077–081; the user's visual pass on the composite passed). Start M8 task 8a in a fresh session — scene infrastructure, the flowchart parser and the layered layout (`docs/DESIGN.md` §13) — per the one-milestone-per-session rule.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -693,11 +693,44 @@ the other 90 byte-identical), gh-compare dark@1.25x 1.31 % diff / 0.016 % strong
       `\newcommand`/`\renewcommand`/`\providecommand`/`\def` with parameters, expanded into a shared text pool.
       Six new box-tree snapshots, parser/layout tests, the expanded gallery (102/102 goldens), `zig build test`
       green, ReleaseSmall 2 699 376 B (89 % of 3 MB), bench all within budget (inline-math edit p50 3.41 /
-      p99 3.86 ms). The `math.light@1x` GitHub reference compare is the open exit step (8.48 % diff, 4.07 %
-      strong; MathJax's boxes/fonts differ from ours), to be reviewed visually before closing M7.
+      p99 3.86 ms). (The M7 exit review later replaced the grid's 5 pt outer edges / 0.2 em rows with no outer
+      padding, a 1 em column gap, 1.4 em matrix rows and 1.2 em `cases` rows; ADR-080.)
 
 **Exit:** the `tests/fixtures/math.md` gallery is reviewed against the GitHub reference · fuzzing is clean ·
 editing inline math stays within the edit-to-photon budget.
+**M7 exit review (2026-12-13, ADR-079/080):** the reference is no longer the API's raw-TeX page. `tools/math_spans.zig`
+feeds our parser's 43 exact spans (37 inline, 6 display) to a MathJax 4.1.3 page (`gh-reference.sh --mathjax`,
+pinned in the dev shell), and `gh-compare math` measures glyphs against glyphs. The review found and fixed, in
+order: (a) `\arrayrulewidth`/`\fbox` rules ten times too thin and sub-pixel rects collapsing to zero at some
+phases (ADR-079); (b) variables ~20 % too small because GitHub's MathJax matches the text face's x-height, not
+its em — our math is now scaled by the two faces' x-height ratio (≈1.24×) (ADR-080); (c) top accents ~10 px too
+high because spacing accents were placed by their baseline instead of their ink (ADR-080); (d) `\int`/`\sum`
+drew the text-size glyphs instead of the MATH table's display variants (∫ is now 2×, the sum 1.4×), matrix rows
+used a 0.2 em gap instead of MathJax's 1.4 em baseline pitch, over/underbrace labels were side scripts instead of
+stacked, and a superscript-only scripts node reported a phantom subscript depth (which had made the `\boxed`
+frame 7 px too tall); (e) the display integral's 0.59 em italic correction pushed its limits 14 px right (ops use
+the advance; now 3–4 px from the ink), and display blocks lacked MathJax's 0.3 em padding; (f) tables kept
+`\arraycolsep` outer edges and a 5 pt column gap (the matrix trio was 83/73/74 px, the `\qquad` gap before the
+array over-wide), cases used the matrix 1.4 em row pitch instead of 1.2 em, and the radical overbar included the
+radicand depth (ADR-080); (g) literal math was one `.ord` run, so `=` and `+` never reached the spacing table,
+and an operator's side limits shared one x. Runs now split at operators and carry their class, the table returns
+mu (5/4/3), and op limits follow MathJax's msubsup rule (sub at advance − ic, sup at advance + 0.05·ic + 0.05 em)
+(ADR-080), with the sub tuck capped at 1/3 em; the radical's overbar now starts at the surd's ink edge, so the
+sign, bar and radicand are one connected component like the reference (long √ 80 px vs 79, `√2` 26 vs 25), and
+`aligned`'s `&` uses a relation's 5 mu gap (8 px before `=` like the reference, was 22); (h) the math face is now
+New Computer Modern Math (ADR-081, the user's choice): the MathJax newcm package is SVG-only, so the nixpkgs
+OpenType MATH face is pinned, with Latin Modern as fallback, and the roots take the reference's widths; the OpenType short glyphs have no top
+bearing, so `layoutRadical` adds 0.17 em (the overbar sits 4–6 px above the ink, reference 5/6/4, and the index
+n is 2 px above the x's top). Final
+numbers: integrals 18×44 px vs 17×43, matrices 62/53/53 vs the reference's 60/51/53, cases brace
+42 vs 41, the accents line 156 px wide in both; the page is 1166 px tall vs 1164. `gh-compare math` light@1×
+4.49 % diff / 1.721 % strong, all six cases 3.57–4.50 / 1.721–2.003 (the remaining diff is metrics/positions, not the typeface),
+`m2-lists` unchanged. Only the six `math.*` goldens changed; all 14 box snapshots were regenerated. `zig build test` green,
+`zig build golden` 102/102, bench within budget (edit-to-photon p50 3.84 / p99 5.49 ms, inline-math p50 3.66 /
+p99 6.06 ms), ReleaseSmall 2 700 880 B. The user's visual pass on the composite passed on 2026-12-14, closing M7.
+**M7 closed (2026-12-14).** Exit criteria met: the `tests/fixtures/math.md` gallery is reviewed against the MathJax
+reference (the user's pass on `zig-out/compare/math.light@1x.cmp.png` and the 8× radical crop), fuzzing is clean,
+and editing inline math stays within the edit-to-photon budget (p50 3.66 / p99 6.06 ms).
 
 ## M8: Mermaid
 - [ ] **8a:** Scene infrastructure + flowchart parser + layered layout (dagre port, §13 steps 1–7) + themes.

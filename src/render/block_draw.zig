@@ -231,8 +231,11 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             const x0 = roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64);
             const y_64 = top_64 + rect.y_64 + snapOf(top_64, rect);
             const y0 = roundDiv64(y_64);
-            const x1 = roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64 + rect.width_64);
-            const y1 = roundDiv64(y_64 + rect.height_64);
+            // A sub-pixel rule (0.4 pt = 0.53 px) must still paint one pixel: rounding both edges
+            // independently can give x1 == x0 (or y1 == y0) and drop it entirely, which made
+            // `array`'s bars and one side of a `\boxed` frame disappear at some positions.
+            const x1 = @max(roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64 + rect.width_64), x0 + @as(i32, @intFromBool(rect.width_64 > 0)));
+            const y1 = @max(roundDiv64(y_64 + rect.height_64), y0 + @as(i32, @intFromBool(rect.height_64 > 0)));
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
             const fill: draw_list.Rgba8 = if (rect.fill_color) |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } else colors[@backingInt(rect.fill)];

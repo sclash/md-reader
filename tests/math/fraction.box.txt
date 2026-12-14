@@ -1,8 +1,8 @@
-box w=1888 h=1403 d=713
+box w=2342 h=1403 d=713
   glyph U+1D44E size=1024 x=56 y=-693
-  glyph U+002B size=1024 x=597 y=-693
-  glyph U+1D44F size=1024 x=1393 y=-693
+  glyph U+002B size=1024 x=824 y=-693
+  glyph U+1D44F size=1024 x=1847 y=-693
   glyph U+1D450 size=1024 x=286 y=702
-  glyph U+002D size=1024 x=729 y=702
-  glyph U+1D451 size=1024 x=1069 y=702
-  rule x=56 y=-276 w=1776 h=40
+  glyph U+002D size=1024 x=956 y=702
+  glyph U+1D451 size=1024 x=1523 y=702
+  rule x=56 y=-276 w=2230 h=40

@@ -42,11 +42,16 @@ pub const block = struct {
     pub const margin_bottom_px = 16;
 };
 
-/// Math (DESIGN §12): display math uses the surrounding text's size — `\displaystyle` changes
-/// fractions, limits and spacing, not the glyph size, and GitHub's MathJax container inherits its
-/// font size (KaTeX's CSS `1.21em` is the source of the old 1.2× guess).
+/// Math (DESIGN §12): display math keeps the surrounding text's em — `\displaystyle` changes
+/// fractions, limits and spacing, not the glyph size. GitHub's MathJax then uses `matchFontHeight`:
+/// the math font is scaled so its x-height matches the surrounding text's, measured from the two
+/// faces (ADR-080). The bounds keep a broken face metric from blowing the size up.
 pub const math = struct {
     pub const display_scale: f32 = 1.0;
+    pub const x_height_ratio_min: f32 = 0.75;
+    pub const x_height_ratio_max: f32 = 1.75;
+    /// MathJax's display container pads `.3em` above and below (the surrounding text's em).
+    pub const display_padding_em: f32 = 0.3;
 };
 
 /// Weight 600. h6 text is `fg_muted`; h1/h2 have a 1 px `border_muted` rule under their padding.

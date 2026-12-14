@@ -67,7 +67,7 @@ pub const Error = error{ FontConfigLoad, FontMatch, OutOfMemory };
 const body_families = [_][:0]const u8{ "Segoe UI", "Noto Sans", "Helvetica", "Arial", "sans-serif" };
 const mono_families = [_][:0]const u8{ "SFMono-Regular", "SF Mono", "Menlo", "Consolas", "Liberation Mono", "monospace" };
 const emoji_families = [_][:0]const u8{ "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "emoji" };
-const math_families = [_][:0]const u8{ "Latin Modern Math", "STIX Two Math", "math" };
+const math_families = [_][:0]const u8{ "NewComputerModernMath", "Latin Modern Math", "STIX Two Math", "math" };
 /// Fonts declaring the math "language" (`und-zmth`) win if no named math family is installed.
 const math_lang = "und-zmth";
 
@@ -349,7 +349,7 @@ test "FontSet resolves GitHub's stacks to the pinned fonts" {
     try expectFile(&set, FontSet.primaryId(.mono, .bold), "LiberationMono-Bold.ttf");
     try expectFile(&set, FontSet.primaryId(.mono, .bold_italic), "LiberationMono-BoldItalic.ttf");
     try expectFile(&set, FontSet.emoji_id, "NotoColorEmoji.ttf");
-    try expectFile(&set, FontSet.math_id, "latinmodern-math.otf");
+    try expectFile(&set, FontSet.math_id, "NewCMMath-Regular.otf");
 
     // Noto Sans is one variable font: bold is the SemiBold named instance, not another file.
     try testing.expectEqual(@as(u32, 0), set.face(FontSet.primaryId(.body, .regular)).index);

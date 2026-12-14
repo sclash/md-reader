@@ -188,16 +188,19 @@ const table = [_]Entry{
 /// TeX's spacing table (TeXbook p. 170), in mu. `null` marks an impossible pair, which TeX
 /// treats as `ord` (the class of a binary operator with no left operand is `ord` too).
 pub fn spacing(left: Class, right: Class) ?i8 {
+    // TeX's spacing table, in mu (not categories): thin 3, medium 4, thick 5. The old table
+    // returned 0–3 and the caller used them as mu, so relations got 3 mu instead of 5 and
+    // binary operators 2 instead of 4 (the tight `=` the visual pass flagged).
     const table_mu = [8][8]?i8{
-        // ord   op   bin   rel  open close punct inner
-        .{ 0, 1, 2, 3, 0, 0, 0, 1 },
-        .{ 1, 1, null, 3, 0, 0, 0, 1 },
-        .{ 2, 2, null, null, 2, null, null, 2 },
-        .{ 3, 3, null, 0, 3, 0, 0, 3 },
+        // ord  op  bin  rel open close punct inner
+        .{ 0, 3, 4, 5, 0, 0, 0, 3 },
+        .{ 3, 3, null, 5, 0, 0, 0, 3 },
+        .{ 4, 4, null, null, 4, null, null, 4 },
+        .{ 5, 5, null, 0, 5, 0, 0, 5 },
         .{ 0, 0, null, 0, 0, 0, 0, 0 },
-        .{ 0, 1, 2, 3, 0, 0, 0, 1 },
-        .{ 1, 1, null, 1, 1, 1, 1, 1 },
-        .{ 1, 1, 2, 3, 1, 0, 1, 1 },
+        .{ 0, 3, 4, 5, 0, 0, 0, 3 },
+        .{ 3, 3, null, 3, 3, 3, 3, 3 },
+        .{ 3, 3, 4, 5, 3, 0, 3, 3 },
     };
     return table_mu[@backingInt(left)][@backingInt(right)];
 }
@@ -366,7 +369,9 @@ pub fn delimiter(cp: u21) bool {
 }
 
 test "spacing table and alphabets" {
-    try std.testing.expectEqual(@as(?i8, 3), spacing(.ord, .rel));
+    try std.testing.expectEqual(@as(?i8, 5), spacing(.ord, .rel)); // thickmuskip
+    try std.testing.expectEqual(@as(?i8, 4), spacing(.bin, .ord)); // medmuskip
+    try std.testing.expectEqual(@as(?i8, 3), spacing(.op, .ord)); // thinmuskip
     try std.testing.expectEqual(@as(?i8, 0), spacing(.open, .ord));
     try std.testing.expectEqual(@as(?i8, null), spacing(.bin, .bin));
     try std.testing.expectEqual(@as(u21, 0x1D400), applyAlphabet(.bold, 'A'));

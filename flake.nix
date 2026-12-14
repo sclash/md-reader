@@ -11,6 +11,13 @@
       pkgs = nixpkgs.legacyPackages.${system};
       lib = pkgs.lib;
 
+      # New Computer Modern Math is the family GitHub's MathJax renders with (ADR-081, the user's
+      # choice). The nixpkgs package also ships text faces, so pin only the regular MATH font: the
+      # text fallback chain, and therefore the non-math goldens, must not move.
+      newcmMath = pkgs.runCommand "newcm-math" { } ''
+        install -Dm644 ${pkgs.newcomputermodern}/share/fonts/opentype/public/NewCMMath-Regular.otf \
+          $out/share/fonts/opentype/NewCMMath-Regular.otf
+      '';
       # Pinned font set. Goldens must never depend on the host's fonts, so FONTCONFIG_FILE points
       # at a fonts.conf that only knows these directories. GitHub's stacks resolve on Linux to
       # Noto Sans (body), Liberation Mono (code) and Noto Color Emoji; CJK and math fonts are added.
@@ -20,6 +27,7 @@
         noto-fonts-color-emoji
         liberation_ttf
         lmmath
+        newcmMath
       ];
       # Hermetic on purpose: no <include>. nixpkgs' makeFontsConf includes /etc/fonts/conf.d, which on
       # NixOS adds the host's font directories and (through 50-user.conf) ~/.config/fontconfig, so
@@ -66,6 +74,25 @@
           }) grammarLangs
       );
 
+      # MathJax reference (ADR-079, dev-only): the npm distribution's combined `tex-svg` component
+      # and the separate font component it loads from `loader.paths.fonts`. Pinned by URL + hash
+      # because nixpkgs' `mathjax` package has neither the combined components nor the font package
+      # (checked against 4.1.3); the version is the one the reference pages were reviewed with.
+      mathjaxVersion = "4.1.3";
+      mathjaxRef = pkgs.runCommand "mdr-mathjax-ref-${mathjaxVersion}" { } ''
+        mkdir -p $out/mathjax $out/fonts/mathjax-newcm-font
+        tar xzf ${pkgs.fetchurl {
+          url = "https://registry.npmjs.org/mathjax/-/mathjax-${mathjaxVersion}.tgz";
+          hash = "sha256-txCfUW89hC3mK5XWU+NfoJdtwiNwaip3RA5/dyPwxU0=";
+        }} -C $out/mathjax --strip-components=1
+        tar xzf ${pkgs.fetchurl {
+          url = "https://registry.npmjs.org/@mathjax/mathjax-newcm-font/-/mathjax-newcm-font-${mathjaxVersion}.tgz";
+          hash = "sha256-h9e4acaiphadmlOsxOq2yEapy+EXUnOCJkYbtQcMi4g=";
+        }} -C $out --strip-components=1 package/svg.js package/svg
+        mv $out/svg.js $out/fonts/mathjax-newcm-font/svg.js
+        mv $out/svg $out/fonts/mathjax-newcm-font/svg
+      '';
+
       # Libraries SDL3 dlopen()s at runtime (Vulkan loader, Wayland client, xkbcommon, libdecor).
       runtimeLibs = with pkgs; [
         vulkan-loader
@@ -107,6 +134,10 @@
         # Software Vulkan for headless tests. `zig build golden` sets VK_DRIVER_FILES to this for its
         # own runs only, so `zig build run` still uses the real GPU driver from /run/opengl-driver.
         MDR_LAVAPIPE_ICD = "${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.uname.processor}.json";
+        # MathJax for the reference renders (ADR-079): `gh-reference.sh --mathjax` loads
+        # `tex-svg.js` from MDR_MATHJAX_DIR and the font component under MDR_MATHJAX_FONTS.
+        MDR_MATHJAX_DIR = "${mathjaxRef}/mathjax";
+        MDR_MATHJAX_FONTS = "${mathjaxRef}/fonts";
         VK_LAYER_PATH = "${pkgs.vulkan-validation-layers}/share/vulkan/explicit_layer.d";
         LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
 
@@ -121,7 +152,7 @@
         # Reference-render tools (dev-only, heavy: pulls in a headless Chromium). Used from M8 on.
         refs = pkgs.mkShell {
           inputsFrom = [ devShell ];
-          inherit (devShell) FONTCONFIG_FILE MDR_GRAMMAR_DIR MDR_LAVAPIPE_ICD MDR_SVG_FONT VK_LAYER_PATH LD_LIBRARY_PATH;
+          inherit (devShell) FONTCONFIG_FILE MDR_GRAMMAR_DIR MDR_LAVAPIPE_ICD MDR_SVG_FONT VK_LAYER_PATH LD_LIBRARY_PATH MDR_MATHJAX_DIR MDR_MATHJAX_FONTS;
           packages = [ pkgs.mermaid-cli ];
         };
       };

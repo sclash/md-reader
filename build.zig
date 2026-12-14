@@ -133,14 +133,31 @@ pub fn build(b: *std.Build) void {
     nvim_test_run.has_side_effects = true;
     b.step("nvim-test", "Run the Neovim plugin headless against the IPC server (dev-only, needs nvim)").dependOn(&nvim_test_run.step);
 
+    // The dump tools are how hostile inputs get probed: their modules keep safety checks on
+    // (ReleaseFast's hid a layout panic from the M2 review's probes).
+    const safe = createModules(b, target, .ReleaseSafe, null, shaders, gemoji);
+
     // zig build gh-compare [-- --scale S --theme T --rows A-B names…]: dev-only side-by-side
     // review (DESIGN §16): our renders vs Chromium screenshots of tools/gh-reference.sh's page.
+    // math-spans feeds the MathJax reference with our parser's exact TeX (ADR-079).
+    const math_spans_tool = addTool(b, "math-spans", "tools/math_spans.zig", .ReleaseSafe, &.{
+        .{ .name = "core", .module = safe.core },
+        .{ .name = "limits", .module = safe.limits },
+        .{ .name = "md", .module = safe.md },
+    });
+    const math_spans_run = b.addRunArtifact(math_spans_tool);
+    math_spans_run.addPassthruArgs();
+    math_spans_run.setCwd(b.path("."));
+    math_spans_run.has_side_effects = true;
+    b.step("math-spans", "Print every math run's TeX, in document order, as JSON (dev-only)").dependOn(&math_spans_run.step);
+
     const gh_compare_tool = addTool(b, "gh-compare", "tools/gh_compare.zig", .ReleaseSafe, &.{
         .{ .name = "png", .module = png_host },
     });
     const gh_compare_run = b.addRunArtifact(gh_compare_tool);
     gh_compare_run.addArtifactArg(exe);
     gh_compare_run.addArg("tests/fixtures");
+    gh_compare_run.addArtifactArg(math_spans_tool);
     gh_compare_run.addPassthruArgs();
     gh_compare_run.setCwd(b.path("."));
     gh_compare_run.has_side_effects = true;
@@ -210,10 +227,6 @@ pub fn build(b: *std.Build) void {
     atlas_dump_run.setCwd(b.path("."));
     atlas_dump_run.has_side_effects = true;
     b.step("atlas-dump", "Rasterise a paragraph and dump the glyph atlases as PNG (dev-only)").dependOn(&atlas_dump_run.step);
-
-    // The dump tools are how hostile inputs get probed: their modules keep safety checks on
-    // (ReleaseFast's hid a layout panic from the M2 review's probes).
-    const safe = createModules(b, target, .ReleaseSafe, null, shaders, gemoji);
 
     // zig build ir-dump -- <file.md> [--html]: dev-only IR text dump / debug HTML of the bridge.
     const ir_dump_tool = addTool(b, "ir-dump", "tools/ir_dump.zig", .ReleaseSafe, &.{

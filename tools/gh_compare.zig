@@ -7,6 +7,11 @@
 //!   zig build gh-compare -- --scale 1 --theme dark m2-lists
 //!   zig build gh-compare -- --scale 2 --rows 300-420 m2-lists   # composite of CSS rows 300–420 only
 //!
+//! A fixture with math gets a MathJax-rendered reference (ADR-079): `math-spans` (our parser's
+//! exact TeX, in document order) replaces the GitHub API's Markdown-unescaped `<math-renderer>`
+//! text, so the screenshot shows real math; the page then gets a virtual-time budget so the
+//! screenshot waits for MathJax. Other fixtures are unchanged.
+//!
 //! `m6-code` is included like every other fixture: GitHub's `markdown` API returns full
 //! prettylights spans (`pl-c1`, `pl-ent`, `pl-md`, …), so its reference page does have syntax
 //! colours (ADR-076 corrected ADR-074's opposite claim).
@@ -40,6 +45,7 @@ const png_bytes_max = 128 * 1024 * 1024;
 const Options = struct {
     mdr_path: []const u8,
     fixtures_path: []const u8,
+    math_spans_path: []const u8,
     names: []const []const u8,
     themes: []const []const u8,
     scales: []const []const u8,
@@ -85,17 +91,18 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn parseOptions(io: std.Io, arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
-    if (args.len < 3) fail("usage: gh-compare <mdr-exe> <fixtures-dir> [--scale S] [--theme T] [--rows A-B] [names…]", .{});
+    if (args.len < 4) fail("usage: gh-compare <mdr-exe> <fixtures-dir> <math-spans-exe> [--scale S] [--theme T] [--rows A-B] [names…]", .{});
     var options: Options = .{
         .mdr_path = args[1],
         .fixtures_path = args[2],
+        .math_spans_path = args[3],
         .names = &.{},
         .themes = &themes,
         .scales = &scales,
         .rows_css = null,
     };
     var names: std.ArrayList([]const u8) = .empty;
-    var index: usize = 3;
+    var index: usize = 4;
     while (index < args.len) : (index += 1) {
         const arg = args[index];
         const is_option = std.mem.eql(u8, arg, "--scale") or std.mem.eql(u8, arg, "--theme") or std.mem.eql(u8, arg, "--rows");
@@ -153,7 +160,18 @@ fn compareOne(tools: Tools, options: Options, name: []const u8, theme: []const u
 
     try run(tools, tools.mdr_environ, &.{ options.mdr_path, "--render-png", ours_path, "--width", "900", "--scale", scale_text, "--theme", theme, fixture }, null);
     const ours = try readPng(tools, ours_path);
-    try run(tools, tools.mdr_environ, &.{ "tools/gh-reference.sh", "--theme", theme, fixture }, page_path);
+
+    // Our parser's exact TeX, in document order, for the MathJax reference (ADR-079).
+    const spans_path = try std.fmt.allocPrint(arena, "{s}/{s}.math.json", .{ out_dir_path, name });
+    try run(tools, tools.mdr_environ, &.{ options.math_spans_path, fixture }, spans_path);
+    const spans = try std.Io.Dir.cwd().readFileAlloc(tools.io, spans_path, arena, .limited(1 << 20));
+    const has_math = !std.mem.eql(u8, std.mem.trim(u8, spans, " \t\r\n"), "[]");
+
+    var reference_args: std.ArrayList([]const u8) = .empty;
+    try reference_args.appendSlice(arena, &.{ "tools/gh-reference.sh", "--theme", theme });
+    if (has_math) try reference_args.appendSlice(arena, &.{ "--mathjax", spans_path });
+    try reference_args.append(arena, fixture);
+    try run(tools, tools.mdr_environ, reference_args.items, page_path);
 
     const height_css = @as(u32, @intFromFloat(@ceil(@as(f32, @floatFromInt(ours.height_px)) / scale))) + chrome_extra_css_px;
     const window = try std.fmt.allocPrint(arena, "--window-size={d},{d}", .{ width_css_px, height_css });
@@ -162,7 +180,12 @@ fn compareOne(tools: Tools, options: Options, name: []const u8, theme: []const u
     const profile_flag = try std.fmt.allocPrint(arena, "--user-data-dir={s}/chrome-profile", .{out_dir_path});
     const cwd_path = try std.process.currentPathAlloc(tools.io, arena);
     const url = try std.fmt.allocPrint(arena, "file://{s}/{s}", .{ cwd_path, page_path });
-    try run(tools, tools.chrome_environ, &.{ "chromium", "--headless=new", "--disable-gpu", "--hide-scrollbars", profile_flag, scale_flag, window, shot_flag, url }, null);
+    var chrome_args: std.ArrayList([]const u8) = .empty;
+    try chrome_args.appendSlice(arena, &.{ "chromium", "--headless=new", "--disable-gpu", "--hide-scrollbars", profile_flag, scale_flag, window, shot_flag });
+    // MathJax typesets asynchronously: a virtual-time budget holds the screenshot until it settles.
+    if (has_math) try chrome_args.append(arena, "--virtual-time-budget=20000");
+    try chrome_args.append(arena, url);
+    try run(tools, tools.chrome_environ, chrome_args.items, null);
     const chrome = try readPng(tools, chrome_path);
     if (chrome.width_px != ours.width_px) {
         std.debug.print("{s:<34} width {d} vs Chromium {d}: not compared\n", .{ case, ours.width_px, chrome.width_px });
