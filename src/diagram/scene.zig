@@ -42,46 +42,71 @@ pub const PlacedEdge = struct {
     style: parser.Style,
 };
 
+/// A placed subgraph: its rectangle (widened for a wide title, as Mermaid's cluster render
+/// does), the title's measured box centred at the top edge, and the style overrides.
+pub const PlacedCluster = struct {
+    cluster: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    label_x: f64,
+    label_y: f64,
+    label_width: f64,
+    label_height: f64,
+    style: parser.Style,
+};
+
 pub const Scene = struct {
     width: f64 = 0,
     height: f64 = 0,
+    clusters: []const PlacedCluster = &.{},
     nodes: []const PlacedNode = &.{},
     edges: []const PlacedEdge = &.{},
     points: []const Point = &.{},
 };
 
 pub const Scratch = struct {
+    clusters: []PlacedCluster,
     nodes: []PlacedNode,
     edges: []PlacedEdge,
     points: []Point,
     route: []Point,
+    route2: []Point,
     node_sizes: []layered.LabelBox,
     /// The measured label boxes the document reuses for emission (CSS px).
     node_labels: []layered.LabelBox,
     edge_labels: []layered.LabelBox,
+    cluster_labels: []layered.LabelBox,
     point_len: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!Scratch {
         var scratch: Scratch = undefined;
+        scratch.clusters = try allocator.alloc(PlacedCluster, limits.diagram_clusters_max);
         scratch.nodes = try allocator.alloc(PlacedNode, limits.diagram_nodes_max);
         scratch.edges = try allocator.alloc(PlacedEdge, limits.diagram_edges_max);
         scratch.points = try allocator.alloc(Point, limits.diagram_points_max);
         scratch.route = try allocator.alloc(Point, limits.diagram_points_max);
+        scratch.route2 = try allocator.alloc(Point, limits.diagram_points_max);
         scratch.node_sizes = try allocator.alloc(layered.LabelBox, limits.diagram_nodes_max);
         scratch.node_labels = try allocator.alloc(layered.LabelBox, limits.diagram_nodes_max);
         scratch.edge_labels = try allocator.alloc(layered.LabelBox, limits.diagram_edges_max);
+        scratch.cluster_labels = try allocator.alloc(layered.LabelBox, limits.diagram_clusters_max);
         scratch.point_len = 0;
         return scratch;
     }
 
     pub fn deinit(scratch: *Scratch, allocator: std.mem.Allocator) void {
+        allocator.free(scratch.clusters);
         allocator.free(scratch.nodes);
         allocator.free(scratch.edges);
         allocator.free(scratch.points);
         allocator.free(scratch.route);
+        allocator.free(scratch.route2);
         allocator.free(scratch.node_sizes);
         allocator.free(scratch.node_labels);
         allocator.free(scratch.edge_labels);
+        allocator.free(scratch.cluster_labels);
         scratch.* = undefined;
     }
 };
@@ -157,16 +182,37 @@ pub fn build(
     source: parser.Graph,
     node_labels: []const LabelBox,
     edge_labels: []const LabelBox,
+    cluster_labels: []const LabelBox,
     options: layered.Options,
     scratch: *Scratch,
     layered_scratch: *layered.Scratch,
 ) layered.Error!Scene {
     assert(node_labels.len == source.nodes.len and edge_labels.len == source.edges.len);
+    assert(cluster_labels.len == source.clusters.len);
     for (source.nodes, 0..) |node, index| {
         scratch.node_sizes[index] = nodeSize(node.shape, node_labels[index]);
     }
     const result = try layered.layout(source, scratch.node_sizes[0..source.nodes.len], edge_labels, options, layered_scratch);
     scratch.point_len = 0;
+    // Subgraph rectangles: Mermaid widens a cluster to its title plus 8 px when the title is
+    // wider than the layout box (the centre stays put).
+    for (source.clusters, 0..) |cluster, index| {
+        const placed = result.clusters[index];
+        const label = cluster_labels[index];
+        const width = @max(placed.width, label.width + 8);
+        scratch.clusters[index] = .{
+            .cluster = @intCast(index),
+            .x = placed.x,
+            .y = placed.y,
+            .width = width,
+            .height = placed.height,
+            .label_x = placed.x,
+            .label_y = placed.y - placed.height / 2 + label.height / 2,
+            .label_width = label.width,
+            .label_height = label.height,
+            .style = cluster.style,
+        };
+    }
     // Nodes.
     for (source.nodes, 0..) |node, index| {
         const placed = result.nodes[index];
@@ -184,7 +230,7 @@ pub fn build(
             .style = node.style,
         };
     }
-    // Edges: boundary intersections, then the sampled curve.
+    // Edges: boundary intersections, cluster cuts for subgraph endpoints, then the curve.
     for (source.edges, 0..) |edge, index| {
         const routed = result.edges[index];
         const raw = result.points[routed.points_start..][0..routed.points_len];
@@ -214,10 +260,22 @@ pub fn build(
             scratch.route[route_len] = end;
             route_len += 1;
         }
+        var polyline = scratch.route[0..route_len];
+        if (edge.to_cluster != parser.none and edge.to_cluster < source.clusters.len) {
+            const cluster = scratch.clusters[edge.to_cluster];
+            try cutPathAtIntersect(polyline, cluster.x, cluster.y, cluster.width, cluster.height, scratch.route2, &route_len);
+            polyline = scratch.route2[0..route_len];
+        }
+        if (edge.from_cluster != parser.none and edge.from_cluster < source.clusters.len) {
+            const cluster = scratch.clusters[edge.from_cluster];
+            const target = if (polyline.ptr == scratch.route.ptr) scratch.route2 else scratch.route;
+            try cutPathFromCluster(polyline, cluster.x, cluster.y, cluster.width, cluster.height, target, &route_len);
+            polyline = target[0..route_len];
+        }
         const label_x = if (routed.label_width > 0 or routed.label_height > 0) routed.label_x else (from.x + to.x) / 2;
         const label_y = if (routed.label_width > 0 or routed.label_height > 0) routed.label_y else (from.y + to.y) / 2;
         const points_start = scratch.point_len;
-        try flatten(scratch, scratch.route[0..route_len]);
+        try flatten(scratch, polyline);
         scratch.edges[index] = .{
             .edge = @intCast(index),
             .points_start = points_start,
@@ -235,10 +293,139 @@ pub fn build(
     return .{
         .width = result.width,
         .height = result.height,
+        .clusters = scratch.clusters[0..source.clusters.len],
         .nodes = scratch.nodes[0..source.nodes.len],
         .edges = scratch.edges[0..source.edges.len],
         .points = scratch.points[0..scratch.point_len],
     };
+}
+
+fn clusterOutside(x: f64, y: f64, width: f64, height: f64, point: Point) bool {
+    return @abs(point.x - x) >= width / 2 or @abs(point.y - y) >= height / 2;
+}
+
+/// Mermaid's `intersection(node, outsidePoint, insidePoint)` for a rectangular cluster.
+fn clusterIntersection(x: f64, y: f64, width: f64, height: f64, outside: Point, inside: Point) Point {
+    const dx = @abs(x - inside.x);
+    const w = width / 2;
+    var r = if (inside.x < outside.x) w - dx else w + dx;
+    const h = height / 2;
+    const q_abs = @abs(outside.y - inside.y);
+    const r_abs = @abs(outside.x - inside.x);
+    if (@abs(y - outside.y) * w > @abs(x - outside.x) * h) {
+        const q = if (inside.y < outside.y) outside.y - h - y else y - h - outside.y;
+        r = (r_abs * q) / q_abs;
+        var res = Point{
+            .x = if (inside.x < outside.x) inside.x + r else inside.x - r_abs + r,
+            .y = if (inside.y < outside.y) inside.y + q_abs - q else inside.y - q_abs + q,
+        };
+        if (r == 0) {
+            res.x = outside.x;
+            res.y = outside.y;
+        }
+        if (r_abs == 0) res.x = outside.x;
+        if (q_abs == 0) res.y = outside.y;
+        return res;
+    }
+    if (inside.x < outside.x) {
+        r = outside.x - w - x;
+    } else {
+        r = x - w - outside.x;
+    }
+    const q = (q_abs * r) / r_abs;
+    var res = Point{
+        .x = if (inside.x < outside.x) inside.x + r_abs - r else inside.x - r_abs + r,
+        .y = if (inside.y < outside.y) inside.y + q else inside.y - q,
+    };
+    if (r == 0) {
+        res.x = outside.x;
+        res.y = outside.y;
+    }
+    if (r_abs == 0) res.x = outside.x;
+    if (q_abs == 0) res.y = outside.y;
+    return res;
+}
+
+fn cutPathAtIntersect(
+    points: []const Point,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    out: []Point,
+    out_len: *u32,
+) layered.Error!void {
+    out_len.* = 0;
+    if (points.len == 0) return;
+    var last_outside = points[0];
+    var is_inside = false;
+    for (points) |point| {
+        if (!clusterOutside(x, y, width, height, point) and !is_inside) {
+            const inter = clusterIntersection(x, y, width, height, last_outside, point);
+            var present = false;
+            for (out[0..out_len.*]) |p| {
+                if (p.x == inter.x and p.y == inter.y) present = true;
+            }
+            if (!present) {
+                if (out_len.* == out.len) return error.TooComplex;
+                out[out_len.*] = inter;
+                out_len.* += 1;
+            }
+            is_inside = true;
+        } else {
+            last_outside = point;
+            if (!is_inside) {
+                if (out_len.* == out.len) return error.TooComplex;
+                out[out_len.*] = point;
+                out_len.* += 1;
+            }
+        }
+    }
+}
+
+/// `cutPathAtIntersect(points.reverse(), cluster).reverse()`: the source is walked from its end
+/// toward the cluster, so the kept outside points are emitted in their original order after the
+/// boundary intersection.
+fn cutPathFromCluster(
+    points: []const Point,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    out: []Point,
+    out_len: *u32,
+) layered.Error!void {
+    out_len.* = 0;
+    if (points.len == 0) return;
+    var last_outside = points[points.len - 1];
+    var is_inside = false;
+    // Walk the reversed sequence into the output (reversed), then reverse it back in place.
+    var idx = points.len;
+    while (idx > 0) {
+        idx -= 1;
+        const point = points[idx];
+        if (!clusterOutside(x, y, width, height, point) and !is_inside) {
+            const inter = clusterIntersection(x, y, width, height, last_outside, point);
+            var present = false;
+            for (out[0..out_len.*]) |p| {
+                if (p.x == inter.x and p.y == inter.y) present = true;
+            }
+            if (!present) {
+                if (out_len.* == out.len) return error.TooComplex;
+                out[out_len.*] = inter;
+                out_len.* += 1;
+            }
+            is_inside = true;
+        } else {
+            last_outside = point;
+            if (!is_inside) {
+                if (out_len.* == out.len) return error.TooComplex;
+                out[out_len.*] = point;
+                out_len.* += 1;
+            }
+        }
+    }
+    std.mem.reverse(Point, out[0..out_len.*]);
 }
 
 /// Where a ray from `node`'s center toward `toward` leaves the node's shape (CSS px). Rects use
@@ -355,7 +542,7 @@ test "scene: the reference flowchart's nodes, labels and curves" {
         .{ .width = 120, .height = 24, .lines = 1 },
     };
     const edge_labels = [_]layered.LabelBox{ .{}, .{ .width = 30, .height = 24, .lines = 1 }, .{ .width = 20, .height = 24, .lines = 1 } };
-    const result = try build(graph, &labels, &edge_labels, .{}, &scratch, &layered_scratch);
+    const result = try build(graph, &labels, &edge_labels, &.{}, .{}, &scratch, &layered_scratch);
     try testing.expectApproxEqAbs(@as(f64, 426), result.width, 0.01);
     try testing.expectApproxEqAbs(@as(f64, 422), result.height, 0.01);
     try testing.expectApproxEqAbs(@as(f64, 213), result.nodes[0].x, 0.01);
@@ -475,7 +662,7 @@ test "scene: random graphs never crash" {
             edge_labels[i] = if (random.boolean()) .{ .width = random.float(f64) * 120, .height = 24, .lines = 1 } else .{};
         }
         const graph: parser.Graph = .{ .nodes = nodes[0..node_count], .edges = edges[0..edge_count], .text = "" };
-        _ = build(graph, node_labels[0..node_count], edge_labels[0..edge_count], .{}, &scratch, &layered_scratch) catch {};
+        _ = build(graph, node_labels[0..node_count], edge_labels[0..edge_count], &.{}, .{}, &scratch, &layered_scratch) catch {};
     }
 }
 

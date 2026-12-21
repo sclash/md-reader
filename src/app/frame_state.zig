@@ -14,6 +14,8 @@ const vim = @import("vim");
 const navigate = @import("navigate.zig");
 const SmoothScroll = @import("smooth_scroll.zig").SmoothScroll;
 const hscroll_mod = @import("hscroll.zig");
+const pan_mod = @import("pan.zig");
+const zoom_mod = @import("zoom.zig");
 const caret_mod = @import("caret.zig");
 const docs = @import("docs.zig");
 const tabs_mod = @import("tabs.zig");
@@ -42,6 +44,9 @@ pub const View = struct {
     /// Wide tables and code scrolled sideways, and the one h-scroll mode moves (M4 task 3b). The
     /// app focuses it from a hint and carries it across layouts (`Session.syncHScroll`).
     hscroll: hscroll_mod.HScroll = .{},
+    /// The diagram pan/zoom mode focuses (M8, ADR-087): its zoom and pan inside the diagram's
+    /// viewport. The app focuses it from a hint and reconciles it with layouts (`Session.syncPan`).
+    pan: pan_mod.Pan = .{},
     /// Caret mode's caret (M4 task 4a, ADR-055): the app places, moves and carries it against the
     /// shown layout (`caret_events`, `Session.resolveCaret`).
     caret: caret_mod.Caret = .{},
@@ -581,8 +586,8 @@ pub const FrameState = struct {
             .blocks => |count| state.navigate_request = .{ .stops = .blocks, .count = count },
             .headings => |count| state.navigate_request = .{ .stops = .headings, .count = count },
             .reload => state.reload_requested = true,
-            .zoom_in => state.setZoom(zoomStep(state.zoom, .in)),
-            .zoom_out => state.setZoom(zoomStep(state.zoom, .out)),
+            .zoom_in => state.setZoom(zoom_mod.step(state.zoom, .in)),
+            .zoom_out => state.setZoom(zoom_mod.step(state.zoom, .out)),
             .zoom_reset => state.setZoom(1),
             .clear_highlights => if (state.search.highlight) {
                 state.search.highlight = false;
@@ -695,6 +700,28 @@ pub const FrameState = struct {
                 state.dirty = true; // Its thumb goes if it is back at its start.
                 state.status_dirty = true;
             },
+            .pan => |direction| {
+                const step_64 = 64 * @as(i32, @intFromFloat(@round(pan_mod.step_css_px * state.layoutScale())));
+                if (state.view.pan.panBy(direction.dx, direction.dy, step_64)) state.dirty = true;
+            },
+            .pan_zoom => |direction| {
+                const which: zoom_mod.Direction = if (direction > 0) .in else .out;
+                if (state.view.pan.zoomBy(which)) {
+                    state.dirty = true;
+                    state.status_dirty = true;
+                }
+            },
+            .pan_reset => {
+                if (state.view.pan.reset()) {
+                    state.dirty = true;
+                    state.status_dirty = true;
+                }
+            },
+            .pan_leave => {
+                state.view.pan.leave();
+                state.dirty = true;
+                state.status_dirty = true;
+            },
             else => {}, // M4 tasks 2–7.
         }
     }
@@ -772,32 +799,6 @@ pub const FrameState = struct {
         state.dirty = true;
     }
 };
-
-/// Chrome's zoom levels (DESIGN §17, the user's choice): fine steps near 100 %.
-const zoom_levels = [_]f32{ 0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3 };
-
-comptime {
-    assert(zoom_levels[0] == limits.zoom_min and zoom_levels[zoom_levels.len - 1] == limits.zoom_max);
-}
-
-/// The next level in that direction; a zoom between levels (`:set zoom=1.3`) goes to the nearest
-/// one past it, and the ends stay put.
-fn zoomStep(zoom: f32, direction: enum { in, out }) f32 {
-    const epsilon = 0.001;
-    switch (direction) {
-        .in => for (zoom_levels) |level| {
-            if (level > zoom + epsilon) return level;
-        },
-        .out => {
-            var index = zoom_levels.len;
-            while (index > 0) {
-                index -= 1;
-                if (zoom_levels[index] < zoom - epsilon) return zoom_levels[index];
-            }
-        },
-    }
-    return zoom;
-}
 
 /// `<leader>t` cycles system → dark → light → system (DESIGN §17).
 fn nextMode(mode: theme.Mode) theme.Mode {
@@ -1297,8 +1298,8 @@ test "zoom: Chrome's levels, the ends hold, C-0 resets; the layout scale and lin
     try testing.expectEqual(@as(f32, 1), state.zoom);
     for (0..20) |_| pressCtrl(&state, '-');
     try testing.expectEqual(@as(f32, 0.5), state.zoom);
-    try testing.expectEqual(@as(f32, 1.1), zoomStep(1.05, .in));
-    try testing.expectEqual(@as(f32, 1.25), zoomStep(1.3, .out));
+    try testing.expectEqual(@as(f32, 1.1), zoom_mod.step(1.05, .in));
+    try testing.expectEqual(@as(f32, 1.25), zoom_mod.step(1.3, .out));
     typeLine(&state, ":set zoom=1.75");
     press(&state, sdl.keycode.enter, false);
     try testing.expectEqual(@as(f32, 1.75), state.zoom);
@@ -1559,6 +1560,48 @@ test "h-scroll mode: l h move 40 css px, $ glides to the end, j does nothing, Es
     try testing.expectEqual(@as(?u32, null), state.view.hscroll.focusedClip());
     try testing.expectEqual(@as(u32, 1), state.view.hscroll.len); // Still scrolled: its thumb stays.
     try testing.expect(state.status_dirty);
+}
+
+test "pan mode: hjkl move 40 css px, + - zoom, 0 resets, Esc keeps the transform" {
+    var state = stateTest();
+    state.scale = 1.25;
+    // What the app does when a hint picks a diagram: 1000×900 px of content in a 900×300 viewport.
+    typeChar(&state, 'f');
+    state.hint_events_len = 0;
+    state.view.pan = .{
+        .active = true,
+        .focused = true,
+        .key = 7,
+        .width_64 = 900 * 64,
+        .height_64 = 300 * 64,
+        .content_width_64 = 1000 * 64,
+        .content_height_64 = 900 * 64,
+    };
+    state.vim.enter(.pan);
+    state.dirty = false;
+    typeChar(&state, 'l');
+    try testing.expectEqual(@as(i32, 50 * 64), state.view.pan.offset_x_64); // 40 css px at 1.25×
+    try testing.expect(state.wantsFrame());
+    typeChar(&state, 'j');
+    try testing.expectEqual(@as(i32, 50 * 64), state.view.pan.offset_y_64);
+    typeChar(&state, 'h');
+    typeChar(&state, 'k');
+    try testing.expectEqual(@as(i32, 0), state.view.pan.offset_x_64);
+    try testing.expectEqual(@as(i32, 0), state.view.pan.offset_y_64);
+    typeChar(&state, '+');
+    try testing.expectEqual(@as(f32, 1.1), state.view.pan.zoom);
+    try testing.expect(state.status_dirty);
+    typeChar(&state, '0');
+    try testing.expectEqual(@as(f32, 1), state.view.pan.zoom);
+    try testing.expectEqual(@as(i32, 0), state.view.pan.offset_x_64);
+    typeChar(&state, 'l');
+    state.dirty = false;
+    press(&state, sdl.keycode.escape, false);
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+    try testing.expect(!state.view.pan.focused);
+    try testing.expect(state.view.pan.active); // The pan stays on screen, as h-scroll's offset does.
+    try testing.expectEqual(@as(i32, 50 * 64), state.view.pan.offset_x_64);
+    try testing.expect(state.wantsFrame());
 }
 
 test "buffer commands wait for the app with their argument copied; :bn :bp in one batch add up" {

@@ -19,6 +19,7 @@ pub const FrameState = @import("frame_state.zig").FrameState;
 const View = @import("frame_state.zig").View;
 const Jump = @import("frame_state.zig").Jump;
 const links = @import("links.zig");
+const pan_mod = @import("pan.zig");
 const tabs_mod = @import("tabs.zig");
 const tab_bar_mod = @import("tab_bar.zig");
 const docs = @import("docs.zig");
@@ -372,18 +373,19 @@ const Window = struct {
     wake: Session.Wake = .{},
 
     /// The window's view is about to show something else (another document, another tab): hints,
-    /// caret, visual and h-scroll mode end (they belong to the layout left), an animation lands.
+    /// caret, visual, h-scroll and pan/zoom mode end (they belong to the layout left), an animation lands.
     fn leaveView(win: *Window) void {
         win.hints.close();
         win.outline.close();
         switch (win.state.vim.mode) {
-            .hint, .caret, .visual_char, .visual_line, .hscroll => win.state.vim.enter(.normal),
+            .hint, .caret, .visual_char, .visual_line, .hscroll, .pan => win.state.vim.enter(.normal),
             else => {},
         }
         const view = &win.state.view;
         if (view.smooth.active) view.scroll_64 = view.smooth.finish();
         view.caret.leave();
         view.hscroll.focused = null;
+        view.pan.leave();
     }
 
     fn setBufferNote(win: *Window, message: docs.Message) void {
@@ -1103,7 +1105,7 @@ const Session = struct {
         if (session.table.buffers.isUsed(view.doc)) win.alternate = view.doc;
         const back = session.slot(id).place;
         const jumps = view.jumps; // The tab's, not the document's (3.2 KB).
-        view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll };
+        view.* = .{ .doc = id, .scroll_64 = back.scroll_64, .hscroll = back.hscroll, .pan = back.pan };
         view.jumps = jumps;
         session.convertArrived(win, back.lane);
         session.enteredView(win);
@@ -1131,8 +1133,9 @@ const Session = struct {
     /// `leaveView`: no animation runs).
     fn parkPlace(session: *Session, win: *const Window, view: *const View) void {
         assert(!view.smooth.active);
-        var place: docs.Place = .{ .scroll_64 = view.scroll_64, .hscroll = view.hscroll, .lane = win.lane };
+        var place: docs.Place = .{ .scroll_64 = view.scroll_64, .hscroll = view.hscroll, .pan = view.pan, .lane = win.lane };
         place.hscroll.focused = null;
+        place.pan.focused = false;
         session.slot(view.doc).place = place;
     }
 
@@ -1178,8 +1181,9 @@ const Session = struct {
     fn newTab(session: *Session, win: *Window, argument: []const u8, home: ?[]const u8) void {
         win.leaveView();
         // Vim's `:tab split` copies the window's jumplist too.
-        var copy: View = .{ .doc = win.state.view.doc, .scroll_64 = win.state.view.scroll_64, .hscroll = win.state.view.hscroll, .jumps = win.state.view.jumps };
+        var copy: View = .{ .doc = win.state.view.doc, .scroll_64 = win.state.view.scroll_64, .hscroll = win.state.view.hscroll, .pan = win.state.view.pan, .jumps = win.state.view.jumps };
         copy.hscroll.focused = null;
+        copy.pan.focused = false;
         win.state.tabs.open(&win.state.view, copy) catch |err| switch (err) {
             error.TabsFull => {
                 log.warn(":tabnew: {d} tabs is the limit", .{limits.tabs_per_window_max});
@@ -1471,6 +1475,7 @@ const Session = struct {
             .math_error = session.mathErrorNote(win),
             .listing = win.listing_open,
             .outline_filter = if (win.outline.isOpen()) win.outline.filterText() else null,
+            .pan_zoom = if (win.state.vim.mode == .pan) win.state.view.pan.zoom else null,
             .path = session.docPath(id),
             .home = home,
             .flags = .{ .gone = session.slot(id).gone, .layout_failed = session.content(id).layout_error != null },
@@ -1839,6 +1844,7 @@ const Session = struct {
                 win.state.dirty = true; // Its thumb.
                 win.setHintNote(.{});
             },
+            .pan => |diagram| session.enterPan(win, diagram),
             .follow => |follow| session.followLink(win, follow.href, follow.new_tab),
             .open_uri => |href| session.openUri(win, href),
             .open_file => |href| session.openFile(win, href),
@@ -2018,6 +2024,34 @@ const Session = struct {
         };
         session.clipboard[bytes.len] = 0;
         sdl.setPrimarySelection(session.clipboard[0..bytes.len :0]) catch log.warn("primary selection: SDL refused it", .{});
+    }
+
+    /// Focuses diagram `diagram_index` of the shown layout for pan/zoom mode (M8, ADR-087).
+    fn enterPan(session: *Session, win: *Window, diagram_index: u32) void {
+        const view = session.viewIn(win);
+        if (view.laid_width_px == 0) return;
+        const generation = view.shownConst();
+        if (diagram_index >= generation.document.counts.diagrams) return; // Stale: the layout changed.
+        win.state.view.pan.focus(&generation.document, diagram_index, view.layout_serial, view.laid_scale);
+        win.state.vim.enter(.pan);
+        win.state.dirty = true;
+        win.setHintNote(.{});
+    }
+
+    /// Before a frame: pan/zoom state made on another layout is reconciled with the shown one
+    /// (`pan.sync`); a focused diagram that went away ends pan mode with a note.
+    fn syncPan(session: *Session, win: *Window) void {
+        const view = session.viewIn(win);
+        if (view.laid_width_px == 0) return;
+        const pan = &win.state.view.pan;
+        if (!pan.active) return;
+        const generation = view.shownConst();
+        if (pan.sync(&generation.document, view.layout_serial, view.laid_scale)) win.state.dirty = true;
+        if (pan.focus_lost) {
+            pan.focus_lost = false;
+            if (win.state.vim.mode == .pan) win.state.vim.enter(.normal);
+            win.setHintNote(.{ .kind = .pan_closed });
+        }
     }
 
     /// Before a frame: offsets made on another layout (a resize or a zoom laid the same document
@@ -2766,8 +2800,9 @@ const Session = struct {
             window.destroy();
             return null;
         }
-        var copy: View = .{ .doc = origin.state.view.doc, .scroll_64 = origin.state.scrollSettled(), .hscroll = origin.state.view.hscroll };
+        var copy: View = .{ .doc = origin.state.view.doc, .scroll_64 = origin.state.scrollSettled(), .hscroll = origin.state.view.hscroll, .pan = origin.state.view.pan };
         copy.hscroll.focused = null;
+        copy.pan.focused = false;
         return session.openWindow(window, swapchain, copy, true) catch {
             display.gpu.releaseWindow(swapchain);
             window.destroy();
@@ -2982,6 +3017,7 @@ const Session = struct {
         const shown = state.view.doc;
         const height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale());
         session.syncHScroll(win);
+        session.syncPan(win);
         session.syncCaret(win);
         state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
         session.landPendingJump(win);
@@ -3003,6 +3039,7 @@ const Session = struct {
             .listing_anchor = win.outline.selectedRow(),
             .listing_fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
             .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
+            .pan = panTransform(&state.view.pan),
             // Composed after everything above changed the frame's state, so it says what's drawn.
             .status = session.statusRow(win, options.home),
             .tab_bar = session.tabBarRow(win),
@@ -3345,6 +3382,13 @@ fn viewHeight64(state: *const FrameState) i32 {
     return @as(i32, @min(state.size.height_px, limits.render_png_height_px_max)) * 64;
 }
 
+/// The next frame's diagram transform (`render.block_draw.Pan`): an identity pan draws nothing
+/// special, so the renderer keeps its ordinary path.
+fn panTransform(pan: *const pan_mod.Pan) render.block_draw.Pan {
+    if (!pan.transformed()) return .{};
+    return .{ .diagram = pan.diagram, .zoom = pan.zoom, .offset_x_64 = pan.offset_x_64, .offset_y_64 = pan.offset_y_64 };
+}
+
 fn drawColor(color: theme.Rgba8) render.draw_list.Rgba8 {
     return .{ .r = color.r, .g = color.g, .b = color.b, .a = color.a };
 }
@@ -3521,6 +3565,8 @@ test {
     _ = search_mod;
     _ = @import("smooth_scroll.zig");
     _ = @import("hscroll.zig");
+    _ = @import("pan.zig");
+    _ = @import("zoom.zig");
     _ = @import("frame_state.zig");
     _ = @import("scroll_anchor.zig");
     _ = @import("scheduler.zig");

@@ -365,6 +365,18 @@ pub const diagram_sequence_labels_max: u32 = diagram_sequence_actors_max + diagr
 /// does. `diagram_pie_labels_max` covers the legend labels (one per section) and the title.
 pub const diagram_pie_sections_max: u32 = 64;
 pub const diagram_pie_labels_max: u32 = diagram_pie_sections_max + 1;
+/// Flowchart subgraphs (M8 task 8d): the cluster count and nesting depth. A diagram past either
+/// cap is refused (drawn as its source), never truncated.
+pub const diagram_clusters_max: u32 = 64;
+pub const diagram_cluster_nesting_max: u32 = 16;
+/// One Mermaid gantt chart (M8 task 8d): tasks, sections, excluded-day tokens, labels and the
+/// grid's tick count. A chart past any cap is refused (drawn as its source), never truncated.
+pub const diagram_gantt_tasks_max: u32 = 256;
+pub const diagram_gantt_sections_max: u32 = 64;
+pub const diagram_gantt_excludes_max: u32 = 64;
+pub const diagram_gantt_labels_max: u32 = diagram_gantt_tasks_max + diagram_gantt_sections_max + 1;
+pub const diagram_gantt_ticks_max: u32 = 128;
+pub const diagram_gantt_text_bytes_max: u32 = 65_536;
 /// One Mermaid class diagram (M8 task 8c): classes, their member/method rows (both classes
 /// share the two arrays), relations, notes and every measured label. A diagram past any cap is
 /// refused (drawn as its source), never truncated.

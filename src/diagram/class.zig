@@ -832,8 +832,13 @@ fn addRelation(
     scene_scratch.point_len = 0;
     scene.flattenRoute(scene_scratch.points, &scene_scratch.point_len, scene_scratch.route[0..route_len]) catch return error.TooComplex;
     const points = scene_scratch.points[0..scene_scratch.point_len];
-    const color = relation.style.stroke;
-    const dash: f64 = if (relation.dotted) 3 else 0;
+    const color = if (relation.style.stroke) |stroke| stroke.withAlpha(relation.style.stroke_alpha orelse 255) else null;
+    const dash: f64 = if (relation.style.dashed) |dashed|
+        (if (dashed) relation.style.dash_len orelse 3 else 0)
+    else if (relation.dotted)
+        3
+    else
+        0;
     primitive.addPolyline(scratch, points, if (relation.style.stroke_width) |width| width else metrics.stroke_width, dash, .edge, color) catch return error.TooComplex;
     if (points.len >= 2) {
         const start_toward = unit(points[1], points[0]);
@@ -850,7 +855,8 @@ fn addRelation(
             .width = routed.label_width,
             .height = routed.label_height,
             .paint = .class_text,
-            .style = .{},
+            .color = relation.style.color,
+            .style = .{ .bold = relation.style.bold orelse false },
             .background = .node_label_bg,
         });
     }
@@ -913,6 +919,8 @@ fn addClass(
     const color = class.style.color;
     const border_width = if (class.style.stroke_width) |width| width else metrics.stroke_width;
     const dashed = class.style.dashed orelse false;
+    const dash_len = class.style.dash_len orelse 3.0;
+    const stroke_color = if (stroke) |c| c.withAlpha(class.style.stroke_alpha orelse 255) else null;
     try scratch.addBox(.{
         .x = left,
         .y = top,
@@ -920,10 +928,12 @@ fn addClass(
         .height = placed.height,
         .fill = .node_fill,
         .fill_color = fill,
+        .fill_alpha = class.style.fill_alpha orelse 255,
         .border = .node_stroke,
         .border_color = stroke,
+        .border_alpha = class.style.stroke_alpha orelse 255,
         .border_width = if (dashed) 0 else border_width,
-        .dash = if (dashed) 3 else 0,
+        .dash = if (dashed) dash_len else 0,
     });
     if (dashed) {
         const corners = [_]primitive.Point{
@@ -933,12 +943,12 @@ fn addClass(
             .{ .x = left, .y = top + placed.height },
         };
         for (corners, 0..) |corner, index| {
-            try scratch.addLine(.{ .a = corner, .b = corners[(index + 1) % corners.len], .width = border_width, .paint = .node_stroke, .color = stroke, .dash = 3 });
+            try scratch.addLine(.{ .a = corner, .b = corners[(index + 1) % corners.len], .width = border_width, .paint = .node_stroke, .color = stroke_color, .dash = dash_len });
         }
     }
-    try scratch.addLine(.{ .a = .{ .x = left, .y = top + class_metrics.divider1 }, .b = .{ .x = left + placed.width, .y = top + class_metrics.divider1 }, .width = border_width, .paint = .node_stroke, .color = stroke });
+    try scratch.addLine(.{ .a = .{ .x = left, .y = top + class_metrics.divider1 }, .b = .{ .x = left + placed.width, .y = top + class_metrics.divider1 }, .width = border_width, .paint = .node_stroke, .color = stroke_color });
     if (class_metrics.divider2 > 0) {
-        try scratch.addLine(.{ .a = .{ .x = left, .y = top + class_metrics.divider2 }, .b = .{ .x = left + placed.width, .y = top + class_metrics.divider2 }, .width = border_width, .paint = .node_stroke, .color = stroke });
+        try scratch.addLine(.{ .a = .{ .x = left, .y = top + class_metrics.divider2 }, .b = .{ .x = left + placed.width, .y = top + class_metrics.divider2 }, .width = border_width, .paint = .node_stroke, .color = stroke_color });
     }
     if (class.annotation != none) {
         const label = model.labels[class.annotation];
@@ -950,6 +960,7 @@ fn addClass(
             .height = boxes[class.annotation].height,
             .paint = .class_text,
             .color = color,
+            .style = .{ .bold = class.style.bold orelse false },
         });
     }
     try scratch.addText(.{
@@ -960,7 +971,7 @@ fn addClass(
         .height = boxes[class.title].height,
         .paint = .class_text,
         .color = color,
-        .style = .{ .bold = true },
+        .style = .{ .bold = if (class.style.bold) |bold| bold else true },
     });
     var y = top + class_metrics.members_top;
     for (model.members[class.member_start..][0..class.member_len]) |row| {
@@ -974,6 +985,7 @@ fn addClass(
             .alignment = .left,
             .paint = .class_text,
             .color = color,
+            .style = .{ .bold = class.style.bold orelse false },
         });
         y += box.height;
     }
@@ -989,6 +1001,7 @@ fn addClass(
             .alignment = .left,
             .paint = .class_text,
             .color = color,
+            .style = .{ .bold = class.style.bold orelse false },
         });
         y += box.height;
     }

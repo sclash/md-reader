@@ -579,6 +579,8 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
     const fill = entity.style.fill;
     const stroke = entity.style.stroke;
     const border_width = if (entity.style.stroke_width) |width| width else metrics.stroke_width;
+    const dashed = entity.style.dashed orelse false;
+    const stroke_color = if (stroke) |c| c.withAlpha(entity.style.stroke_alpha orelse 255) else null;
     // The fill first, the alternating rows above it, and a border-only box last: the rows and
     // the border must paint over the relationship lines that end at the entity.
     try scratch.addBox(.{
@@ -588,15 +590,29 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
         .height = placed.height,
         .fill = .node_fill,
         .fill_color = fill,
+        .fill_alpha = entity.style.fill_alpha orelse 255,
     });
+    if (dashed) {
+        const dash_len = entity.style.dash_len orelse 3.0;
+        const corners = [_]primitive.Point{
+            .{ .x = left, .y = top },
+            .{ .x = left + placed.width, .y = top },
+            .{ .x = left + placed.width, .y = top + placed.height },
+            .{ .x = left, .y = top + placed.height },
+        };
+        for (corners, 0..) |corner, corner_index| {
+            try scratch.addLine(.{ .a = corner, .b = corners[(corner_index + 1) % corners.len], .width = border_width, .paint = .node_stroke, .color = stroke_color, .dash = dash_len });
+        }
+    }
     if (!entity_metrics.attributes) {
-        try scratch.addBox(.{
+        if (!dashed) try scratch.addBox(.{
             .x = left,
             .y = top,
             .width = placed.width,
             .height = placed.height,
             .border = .node_stroke,
             .border_color = stroke,
+            .border_alpha = entity.style.stroke_alpha orelse 255,
             .border_width = border_width,
         });
         const name = boxes[entity.name];
@@ -608,6 +624,7 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
             .height = name.height,
             .paint = .text,
             .color = entity.style.color,
+            .style = .{ .bold = entity.style.bold orelse false },
         });
         return;
     }
@@ -620,6 +637,7 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
         .height = name.height,
         .paint = .text,
         .color = entity.style.color,
+        .style = .{ .bold = entity.style.bold orelse false },
     });
     var y = top + entity_metrics.name_section;
     for (model.attributes[entity.attr_start..][0..entity.attr_len], 0..) |attribute, row_index| {
@@ -633,7 +651,7 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
         });
         const text_top = y + metrics.row_padding / 2;
         const column = struct {
-            fn add(out: *primitive.Scratch, graph: Model, label: u32, label_boxes: []const LabelBox, x: f64, row_top: f64) Error!void {
+            fn add(out: *primitive.Scratch, graph: Model, label: u32, label_boxes: []const LabelBox, x: f64, row_top: f64, color: ?primitive.Rgba8, bold: bool) Error!void {
                 if (label == none) return;
                 const box = label_boxes[label];
                 try out.addText(.{
@@ -644,20 +662,24 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
                     .height = box.height,
                     .alignment = .left,
                     .paint = .text,
+                    .color = color,
+                    .style = .{ .bold = bold },
                 });
             }
         }.add;
+        const text_color = entity.style.color;
+        const text_bold = entity.style.bold orelse false;
         var x = left + metrics.padding / 2;
-        try column(scratch, model, attribute.type, boxes, x, text_top);
+        try column(scratch, model, attribute.type, boxes, x, text_top, text_color, text_bold);
         x += entity_metrics.type_width;
-        try column(scratch, model, attribute.name, boxes, x, text_top);
+        try column(scratch, model, attribute.name, boxes, x, text_top, text_color, text_bold);
         x += entity_metrics.name_width;
         if (entity_metrics.keys_present) {
-            try column(scratch, model, attribute.keys, boxes, x, text_top);
+            try column(scratch, model, attribute.keys, boxes, x, text_top, text_color, text_bold);
             x += entity_metrics.keys_width;
         }
         if (entity_metrics.comment_present) {
-            try column(scratch, model, attribute.comment, boxes, x, text_top);
+            try column(scratch, model, attribute.comment, boxes, x, text_top, text_color, text_bold);
         }
         y += height;
     }
@@ -667,7 +689,7 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
         .b = .{ .x = left + placed.width, .y = top + entity_metrics.name_section },
         .width = border_width,
         .paint = .node_stroke,
-        .color = stroke,
+        .color = stroke_color,
     });
     var divider_x = left + entity_metrics.type_width;
     try scratch.addLine(.{
@@ -675,7 +697,7 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
         .b = .{ .x = divider_x, .y = top + placed.height },
         .width = border_width,
         .paint = .node_stroke,
-        .color = stroke,
+        .color = stroke_color,
     });
     divider_x += entity_metrics.name_width;
     try scratch.addLine(.{
@@ -683,7 +705,7 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
         .b = .{ .x = divider_x, .y = top + placed.height },
         .width = border_width,
         .paint = .node_stroke,
-        .color = stroke,
+        .color = stroke_color,
     });
     if (entity_metrics.keys_present) {
         divider_x += entity_metrics.keys_width;
@@ -692,16 +714,17 @@ fn addEntity(model: Model, entity: Entity, placed: layered.NodePlacement, entity
             .b = .{ .x = divider_x, .y = top + placed.height },
             .width = border_width,
             .paint = .node_stroke,
-            .color = stroke,
+            .color = stroke_color,
         });
     }
-    try scratch.addBox(.{
+    if (!dashed) try scratch.addBox(.{
         .x = left,
         .y = top,
         .width = placed.width,
         .height = placed.height,
         .border = .node_stroke,
         .border_color = stroke,
+        .border_alpha = entity.style.stroke_alpha orelse 255,
         .border_width = border_width,
     });
 }

@@ -675,5 +675,7 @@ const sdl: Translator = .init(translate_c, .{
   angles in `Instance.texel_x`/`texel_y` (1/65535 of a turn) and the vertex shader exports them as a new
   flat varying, exactly as `Kind.image` reuses `texel_x` for its texture slot (ADR-083).
 
+- **[compiled]** `std.lang.Optimize` tags are lowercase (`debug`, `safe`, `fast`, `small`); release names are not enum fields in 0.17.1 (only the deprecated `Debug` alias exists). A `std.Build.Module`'s public `unwind_tables: ?std.lang.UnwindTables` field (`.none`, `.sync`, `.async`) can be set after `b.createModule(...)`; `createModules` loops `inline for (@typeInfo(Modules).@"struct".field_names) |name| @field(mods, name).unwind_tables = .none` for `.small`, dropping `.eh_frame`/`.gcc_except_table` (~123 KiB in ADR-086); Debug/ReleaseSafe keep the tables for traces.
+
 ## Open questions (resolve, then move above with a tag)
 - Built-in fuzzer *invocation* in 0.17 (`zig build test --fuzz`?). The test API is known (below).

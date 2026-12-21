@@ -17,6 +17,7 @@ pub const primitive = @import("primitive.zig");
 pub const class = @import("class.zig");
 pub const state = @import("state.zig");
 pub const er = @import("er.zig");
+pub const gantt = @import("gantt.zig");
 
 pub const Graph = parser.Graph;
 pub const Node = parser.Node;
@@ -43,6 +44,7 @@ pub const Workspace = struct {
     class: class.Scratch,
     state: state.Scratch,
     er: er.Scratch,
+    gantt: gantt.Scratch,
 
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!Workspace {
         return .{
@@ -52,7 +54,10 @@ pub const Workspace = struct {
                 .text = try allocator.alloc(u8, limits.diagram_text_bytes_max),
                 .class_defs = try allocator.alloc(parser.ClassDef, limits.diagram_classes_max),
                 .node_styles = try allocator.alloc(parser.NodeStyle, limits.diagram_styles_max),
+                .cluster_styles = try allocator.alloc(parser.ClusterStyle, limits.diagram_styles_max),
                 .link_styles = try allocator.alloc(parser.LinkStyle, limits.diagram_styles_max),
+                .clusters = try allocator.alloc(parser.Cluster, limits.diagram_clusters_max),
+                .cluster_close_order = try allocator.alloc(u32, limits.diagram_clusters_max),
             },
             .layered = try layered.Scratch.init(allocator),
             .scene = try scene.Scratch.init(allocator),
@@ -62,6 +67,7 @@ pub const Workspace = struct {
             .class = try class.Scratch.init(allocator),
             .state = try state.Scratch.init(allocator),
             .er = try er.Scratch.init(allocator),
+            .gantt = try gantt.Scratch.init(allocator),
         };
     }
 
@@ -71,7 +77,10 @@ pub const Workspace = struct {
         allocator.free(workspace.parser.text);
         allocator.free(workspace.parser.class_defs);
         allocator.free(workspace.parser.node_styles);
+        allocator.free(workspace.parser.cluster_styles);
         allocator.free(workspace.parser.link_styles);
+        allocator.free(workspace.parser.clusters);
+        allocator.free(workspace.parser.cluster_close_order);
         workspace.layered.deinit(allocator);
         workspace.scene.deinit(allocator);
         workspace.sequence.deinit(allocator);
@@ -80,6 +89,7 @@ pub const Workspace = struct {
         workspace.class.deinit(allocator);
         workspace.state.deinit(allocator);
         workspace.er.deinit(allocator);
+        workspace.gantt.deinit(allocator);
         workspace.* = undefined;
     }
 };
@@ -101,7 +111,7 @@ pub const metrics = struct {
 
 /// Which diagram the fence's first keyword names. `other` is drawn as its source, as DESIGN §13
 /// says (a later diagram type, or a misspelling).
-pub const Header = enum { flowchart, sequence, pie, class, state, er, other };
+pub const Header = enum { flowchart, sequence, pie, class, state, er, gantt, other };
 
 /// The first non-empty, non-comment line's keyword. Mermaid's `%%{init:…}%%` directives start
 /// with a comment marker and are skipped too.
@@ -122,6 +132,7 @@ pub fn headerKind(source: []const u8) Header {
         if (std.ascii.eqlIgnoreCase(word, "classDiagram") or std.ascii.eqlIgnoreCase(word, "classDiagram-v2")) return .class;
         if (std.ascii.eqlIgnoreCase(word, "stateDiagram") or std.ascii.eqlIgnoreCase(word, "stateDiagram-v2")) return .state;
         if (std.ascii.eqlIgnoreCase(word, "erDiagram")) return .er;
+        if (std.ascii.eqlIgnoreCase(word, "gantt")) return .gantt;
         return .other;
     }
     return .other;
@@ -138,7 +149,7 @@ test "diagram: the fence's first keyword selects the parser" {
     try testing.expectEqual(Header.state, headerKind("stateDiagram-v2\n[*] --> A\n"));
     try testing.expectEqual(Header.state, headerKind("stateDiagram\n"));
     try testing.expectEqual(Header.er, headerKind("erDiagram\nA ||--|| B : x\n"));
-    try testing.expectEqual(Header.other, headerKind("gantt\n"));
+    try testing.expectEqual(Header.gantt, headerKind("gantt\n"));
     try testing.expectEqual(Header.other, headerKind(""));
 }
 
@@ -152,4 +163,5 @@ test {
     _ = class;
     _ = state;
     _ = er;
+    _ = gantt;
 }

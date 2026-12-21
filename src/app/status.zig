@@ -5,7 +5,7 @@
 //!
 //! The left part, newest first, as Vim's command row: the open `:`/`/` line (its end kept in
 //! view), else a hint's note (it lasts until the next key), a buffer command's message, a command's error, the mode message
-//! (`-- VISUAL --`, `-- VISUAL LINE --`, `-- H-SCROLL --`), else the last search's note. Errors
+//! (`-- VISUAL --`, `-- VISUAL LINE --`, `-- H-SCROLL --`, `-- PAN -- NN%`), else the last search's note. Errors
 //! (`E486`, a refused command) are painted as Vim's `ErrorMsg`. The right part: the document's
 //! path (`~` for the home directory), `[deleted]` / `[layout failed]`, then Vim's ruler position.
 //!
@@ -91,6 +91,8 @@ pub const Sources = struct {
     listing: bool = false,
     /// `gO` is open: its typed filter (null: closed). Shown in place of the mode message.
     outline_filter: ?[]const u8 = null,
+    /// The diagram pan/zoom mode's zoom (M8, ADR-087), shown as a percentage in its mode message.
+    pan_zoom: ?f32 = null,
     path: []const u8 = "",
     /// The user's home directory: a path inside it is shown from `~`.
     home: ?[]const u8 = null,
@@ -164,13 +166,16 @@ fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Wr
         return out.writeAll(message);
     }
     // Entering a mode replaces the last search's message, as in Vim.
-    const mode_message = switch (machine.mode) {
-        .hscroll => "-- H-SCROLL -- h l 0 $, Esc leaves",
-        .visual_char => "-- VISUAL --",
-        .visual_line => "-- VISUAL LINE --",
-        else => "",
-    };
-    if (mode_message.len > 0) return out.writeAll(mode_message);
+    switch (machine.mode) {
+        .hscroll => return out.writeAll("-- H-SCROLL -- h l 0 $, Esc leaves"),
+        .pan => {
+            const percent: u32 = if (sources.pan_zoom) |z| @intFromFloat(@round(z * 100)) else 100;
+            return out.print("-- PAN -- {d}% hjkl pan, + - zoom, 0 reset, Esc leaves", .{percent});
+        },
+        .visual_char => return out.writeAll("-- VISUAL --"),
+        .visual_line => return out.writeAll("-- VISUAL LINE --"),
+        else => {},
+    }
     if (sources.search != .none) {
         if (sources.search == .not_found) content.left_paint = style.status.error_text;
         return sources.search.write(sources.pattern, out);
@@ -502,6 +507,9 @@ test "compose: notes newest first, errors painted as Vim's ErrorMsg, the mode me
     content = composed(.{ .machine = &machine, .search = .{ .not_found = .{ .prompt = '/' } }, .pattern = "zzq" });
     try testing.expectEqualStrings("-- VISUAL LINE --", content.input().left); // The mode replaces the search's message.
     try testing.expectEqual(style.status.text, content.left_paint);
+    machine.mode = .pan;
+    content = composed(.{ .machine = &machine, .pan_zoom = 1.25 });
+    try testing.expectEqualStrings("-- PAN -- 125% hjkl pan, + - zoom, 0 reset, Esc leaves", content.input().left);
     machine.mode = .normal;
     content = composed(.{ .machine = &machine });
     try testing.expectEqualStrings("", content.input().left);

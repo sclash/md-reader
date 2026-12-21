@@ -116,6 +116,13 @@ existing dagre port; Mermaid 12's class boxes, markers and multiplicities, state
 cardinalities; three theme tokens; `m8-class`/`m8-state`/`m8-er` fixtures and 18 goldens (138/138); wide diagrams keep 1× text in an h-scroll clip (ADR-085). Heights match the
 references (class 718/360/542, state 412, ER 602.75); bench rows 163/156/179 µs (5 ms each); ReleaseSmall
 2 956 256 B (98 % of 3 MB). Known differences: Noto metrics, compact state notes, one disconnected-component rank order.
+M8 8d is done (2026-12-14, ADR-086): bounded gantt parser and Mermaid 12 time-axis scene (`src/diagram/gantt.zig`, 18 theme tokens, 41.1 µs for 50 tasks), dagre's nesting-graph compound subgraph layout with cluster boundary clipping and title widening, and wider `classDef`/`style` coverage (rgb/rgba, opacity, dash, bold, clusters, default/multi-class); 2 fixtures and 12 goldens (150/150), tests/bench green, ReleaseSmall 2 913 024 B (97 % of 3 MB; ReleaseSmall omits unwind tables in `build.zig`). Known differences: Noto metrics, gantt today marker omitted, per-subgraph direction ignored, cluster-endpoint edges anchored to the first descendant, dashed non-rect shapes approximated.
+M8 diagram pan/zoom (from hint mode) is done (2026-12-21, ADR-087): every rendered diagram records its viewport clip and
+primitive tags; `f`/`F` enters pan mode (`src/app/pan.zig`): `hjkl` pan 40 CSS px, `+`/`=`/`-` Chrome's zoom levels
+(`app/zoom.zig`) anchored at the viewport centre, `0` reset, Esc keeps the transform; one diagram per view, followed
+across layouts by its top-level memo key and dropped with a note if gone. 150/150 goldens (0 updated), tests/bench
+green, ReleaseSmall 2 925 584 B (97 % of 3 MB). M8's tasks are all done; its exit review (fresh-context reviewer)
+is the next step before M9.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

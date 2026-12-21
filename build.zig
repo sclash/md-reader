@@ -541,7 +541,7 @@ fn createModules(
         .link_libc = true,
         .imports = &.{ .{ .name = "app", .module = app }, .{ .name = "limits", .module = limits } },
     });
-    return .{
+    var mods: Modules = .{
         .limits = limits,
         .core = core,
         .c_sdl = c_sdl,
@@ -568,6 +568,15 @@ fn createModules(
         .app = app,
         .main = main,
     };
+    // The size budget counts the stripped binary; unwind tables are dead weight there (no C++
+    // exceptions cross our frames and ReleaseSmall paths never unwind). Debug/ReleaseSafe keep them
+    // for panic traces. Saves ~230 KiB of .eh_frame/.gcc_except_table.
+    if (optimize == .small) {
+        inline for (@typeInfo(Modules).@"struct".field_names) |name| {
+            @field(mods, name).unwind_tables = .none;
+        }
+    }
+    return mods;
 }
 
 /// GLSL 450 → SPIR-V (DESIGN §7), compiled once: the bytecode doesn't depend on the target.

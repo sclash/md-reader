@@ -745,6 +745,7 @@ fn expectSameLayout(expected: *const layout.Document, actual: *const layout.Docu
     try expectSameItems(expected.lines[0..c.lines], actual.lines[0..c.lines]);
     try expectSameItems(expected.fragments[0..c.fragments], actual.fragments[0..c.fragments]);
     try expectSameItems(expected.clips[0..c.clips], actual.clips[0..c.clips]);
+    try expectSameItems(expected.diagrams[0..c.diagrams], actual.diagrams[0..c.diagrams]);
     try testing.expectEqualStrings(expected.chars[0..c.chars], actual.chars[0..c.chars]);
 }
 
@@ -1243,4 +1244,79 @@ test "layout: a diagram wider than the column gets a scroll clip" {
         }
     }
     try testing.expect(clipped_text);
+}
+
+test "diagrams: a rendered diagram is recorded with its clip, primitive tags and one hint target (M8 pan/zoom)" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init(
+        \\```mermaid
+        \\flowchart LR
+        \\A[Alpha] --> B[Beta] --> C[Gamma] --> D[Delta] --> E[Epsilon]
+        \\E --> F[Zeta] --> G[Eta] --> H[Theta] --> I[Iota] --> J[Kappa]
+        \\```
+        \\
+    );
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const page: layout.Page = .init(900, 1);
+    try document.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    try testing.expectEqual(@as(u32, 1), document.counts.diagrams);
+    const diagram = document.diagrams[0];
+    try testing.expectEqual(md.ir.BlockKind.diagram, parsed.doc.blocks.items(.kind)[diagram.block]);
+    try testing.expect(diagram.clip < document.counts.clips);
+    try testing.expect(diagram.content_width_64 > diagram.width_64);
+    try testing.expectEqual(diagram.content_width_64, document.clips[diagram.clip].scroll_width_64);
+    try testing.expectEqual(diagram.width_64, document.clips[diagram.clip].width_64);
+    // Every primitive the diagram emitted carries its index and viewport clip; no other primitive does.
+    var tagged_rects: u32 = 0;
+    var tagged_texts: u32 = 0;
+    for (document.rects[0..document.counts.rects]) |rect| {
+        if (rect.diagram == layout.document.no_diagram) continue;
+        try testing.expectEqual(@as(u32, 0), rect.diagram);
+        try testing.expectEqual(diagram.clip, rect.clip);
+        tagged_rects += 1;
+    }
+    for (document.texts[0..document.counts.texts]) |t| {
+        if (t.diagram == layout.document.no_diagram) continue;
+        try testing.expectEqual(@as(u32, 0), t.diagram);
+        try testing.expectEqual(diagram.clip, t.clip);
+        tagged_texts += 1;
+    }
+    try testing.expect(tagged_rects > 0 and tagged_texts > 0);
+    // The hint target is the diagram itself; its clip is its pan/zoom viewport, not a scroll target.
+    const hints = layout.hints;
+    var out: [limits.hint_targets_max]hints.Target = undefined;
+    const all = hints.collect(&document, &parsed.doc, .{ .top_64 = 0, .bottom_64 = document.height_64 }, &out);
+    try testing.expectEqual(@as(u32, 1), all.count);
+    try testing.expectEqual(hints.Kind.diagram, out[0].kind);
+    try testing.expectEqual(@as(u32, 0), out[0].index);
+    try testing.expectEqual(diagram.x_64, out[0].x_64);
+    // `yf` labels no container, diagrams included.
+    const yank = hints.collect(&document, &parsed.doc, .{ .top_64 = 0, .bottom_64 = document.height_64, .scroll_targets = false }, &out);
+    try testing.expectEqual(@as(u32, 0), yank.count);
+    // Scrolled partway past its top: the label stays at the viewport's top.
+    const cut = hints.collect(&document, &parsed.doc, .{ .top_64 = 20 * 64, .bottom_64 = document.height_64 }, &out);
+    try testing.expectEqual(@as(u32, 1), cut.count);
+    try testing.expectEqual(@as(i32, 20 * 64), out[0].y_64);
+}
+
+test "a recalled diagram block copies its record and primitive tags with its shifted indices" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const mermaid =
+        \\```mermaid
+        \\flowchart LR
+        \\A[Alpha] --> B[Beta] --> C[Gamma]
+        \\```
+        \\
+    ;
+    const before = "Intro.\n\n" ++ mermaid;
+    const after = "New intro.\n\n" ++ mermaid;
+    const hits = try expectMemoEdit(&f, before, after, 900, 1);
+    try testing.expect(hits >= 1); // The diagram block was copied, not laid out again.
 }

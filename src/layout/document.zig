@@ -64,6 +64,28 @@ pub const Box = struct {
     alert_title: bool = false,
 };
 
+/// No diagram in the layout (`Rect.diagram`, `Text.diagram`): every other primitive.
+pub const no_diagram: u32 = std.math.maxInt(u32);
+
+/// A Mermaid diagram that rendered a scene (M8, DESIGN §13), relative to its top-level block.
+/// Its viewport is `x_64/y_64/width_64/height_64` (the column, clipped by `clip`); its scene is
+/// `content_width_64 × content_height_64` at 1×. Pan/zoom mode (ADR-087) scales and moves the
+/// primitives tagged with its index in `Document.diagrams` inside that viewport.
+pub const Diagram = struct {
+    /// Its IR block (a `.diagram` fence that rendered; fallbacks to source are not recorded).
+    block: u32,
+    /// The top-level block's memo key: pan/zoom state follows the diagram across layouts.
+    top_key: u64,
+    /// Its viewport's scroll container (`Document.clips`).
+    clip: u32,
+    x_64: i32,
+    y_64: i32,
+    width_64: i32,
+    height_64: i32,
+    content_width_64: i32,
+    content_height_64: i32,
+};
+
 /// A filled rectangle (backgrounds, borders, rules, decoration lines, bullets, checkboxes),
 /// relative to its top-level block. Drawn with its edges rounded to pixels, as Chrome snaps boxes
 /// when painting.
@@ -99,6 +121,8 @@ pub const Rect = struct {
     /// The scroll container that clips it (`Document.clips`), or `Text.no_clip`: a table's
     /// backgrounds, borders and inline rects.
     clip: u32 = Text.no_clip,
+    /// The Mermaid diagram it belongs to (`Document.diagrams`), or `no_diagram`.
+    diagram: u32 = no_diagram,
     /// The top (from its top-level block, as `y_64`) of the box whose rounding moves the rect as
     /// it moves text (ADR-034): a line-through follows the text it is painted on (ADR-036).
     /// `no_snap`: none.
@@ -212,6 +236,8 @@ pub const Text = struct {
     marker: bool = false,
     /// The scroll container that clips it (`Document.clips`), or `no_clip`.
     clip: u32 = no_clip,
+    /// The Mermaid diagram it belongs to (`Document.diagrams`), or `no_diagram`.
+    diagram: u32 = no_diagram,
     /// Its rendered text (`Document.chars`): the bytes its glyphs' `cluster`s index. Search reads
     /// it, and from M4 task 4 so does yanking (DESIGN §6 "Text positions").
     char_start: u32 = 0,
@@ -255,6 +281,8 @@ pub const Counts = struct {
     lines: u32 = 0,
     fragments: u32 = 0,
     clips: u32 = 0,
+    /// Mermaid diagrams rendered with a scene (`Document.diagrams`).
+    diagrams: u32 = 0,
     chars: u32 = 0,
     /// Rects `fragments.emit` pushed (code backgrounds, decorations).
     inline_rects: u32 = 0,
@@ -369,6 +397,8 @@ pub const Document = struct {
     lines: []lines.Line,
     fragments: []Fragment,
     clips: []Clip,
+    /// Mermaid diagrams rendered with a scene (`limits.diagrams_per_doc_max`).
+    diagrams: []Diagram,
     /// Every text's rendered bytes (`Text.char_start..char_end`), ≤ `Sizes.bytes`.
     chars: []u8,
     laid: []Laid,
@@ -479,6 +509,7 @@ pub const Document = struct {
             .lines = allocator.alloc(lines.Line, sizes.glyphsMax()) catch return error.ArenaCapacity,
             .fragments = allocator.alloc(Fragment, sizes.fragmentsMax()) catch return error.ArenaCapacity,
             .clips = allocator.alloc(Clip, sizes.clips) catch return error.ArenaCapacity,
+            .diagrams = allocator.alloc(Diagram, @max(sizes.diagrams, 1)) catch return error.ArenaCapacity,
             .chars = allocator.alloc(u8, @intCast(sizes.bytes)) catch return error.ArenaCapacity,
             .inline_rects_max = @intCast(4 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
@@ -504,6 +535,14 @@ pub const Document = struct {
         var child = doc.blocks.items(.first_child)[0];
         while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) count += 1;
         return count;
+    }
+
+    /// The memo key of `doc`'s top-level block that holds `index` (diagrams may be nested in a
+    /// quote or a list item, whose own blocks carry no key).
+    fn topLevelKey(doc: *const ir.Doc, index: u32) u64 {
+        var at = index;
+        while (doc.blocks.items(.parent)[at] != 0) at = doc.blocks.items(.parent)[at];
+        return doc.blocks.items(.key)[at];
     }
 
     /// Lays `doc` out at `width_64` (the content box, physical 1/64 px), stacking the top-level
@@ -653,7 +692,7 @@ pub const Document = struct {
             end.chars > document.chars.len or end.fragments > document.fragments.len or end.rects > document.rects.len or end.inline_rects > document.inline_rects_max)
             return error.TooManyGlyphs;
         // Exact bounds (one per block, per code block or table): the same subtree fits again.
-        assert(end.boxes <= document.boxes.len and end.texts <= document.texts.len and end.clips <= document.clips.len and end.math_errors <= document.math_errors.len);
+        assert(end.boxes <= document.boxes.len and end.texts <= document.texts.len and end.clips <= document.clips.len and end.math_errors <= document.math_errors.len and end.diagrams <= document.diagrams.len);
         const boxes = document.boxes[start.boxes..end.boxes];
         const rects = document.rects[start.rects..end.rects];
         const texts = document.texts[start.texts..end.texts];
@@ -670,11 +709,18 @@ pub const Document = struct {
         const fragments_copied = document.fragments[start.fragments..end.fragments];
         @memcpy(fragments_copied, previous.fragments[old.from.fragments..old.to.fragments]);
         @memcpy(document.clips[start.clips..end.clips], previous.clips[old.from.clips..old.to.clips]);
+        const diagrams_copied = document.diagrams[start.diagrams..end.diagrams];
+        @memcpy(diagrams_copied, previous.diagrams[old.from.diagrams..old.to.diagrams]);
         @memcpy(document.chars[start.chars..end.chars], previous.chars[old.from.chars..old.to.chars]);
         // Wrapping adds: a slice may now start before or after where it was.
         const block_shift = block -% old.block;
         const text_shift = start.texts -% old.from.texts;
         const clip_shift = start.clips -% old.from.clips;
+        const diagram_shift = start.diagrams -% old.from.diagrams;
+        for (diagrams_copied) |*entry| {
+            entry.block +%= block_shift;
+            entry.clip +%= clip_shift;
+        }
         for (boxes) |*box| {
             box.block +%= block_shift;
             assert(box.block >= block and box.block < block_end);
@@ -682,6 +728,7 @@ pub const Document = struct {
         }
         for (rects) |*rect| {
             if (rect.clip != Text.no_clip) rect.clip +%= clip_shift;
+            if (rect.diagram != no_diagram) rect.diagram +%= diagram_shift;
         }
         rebaseKeys(fragments_copied, top_mark.links -% old.links_base, top_mark.runs -% old.runs_base, top_mark.images -% old.images_base);
         for (fragments_copied) |*fragment| {
@@ -700,6 +747,7 @@ pub const Document = struct {
             t.char_end +%= start.chars -% old.from.chars;
             if (t.box != ir.none) t.box +%= start.boxes -% old.from.boxes;
             if (t.clip != Text.no_clip) t.clip +%= clip_shift;
+            if (t.diagram != no_diagram) t.diagram +%= diagram_shift;
         }
         for (errors) |*error_| error_.text +%= text_shift;
         document.counts = end;
@@ -807,6 +855,11 @@ fn diagramColor(color: ?diagram.Rgba8) ?style.theme.Rgba8 {
     return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
 }
 
+fn strokeColorWithAlpha(color: ?diagram.Rgba8, alpha: u8) ?style.theme.Rgba8 {
+    const c = color orelse return null;
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = @intCast(@as(u32, c.a) * alpha / 255) };
+}
+
 const Context = struct {
     document: *Document,
     doc: *const ir.Doc,
@@ -814,6 +867,8 @@ const Context = struct {
     units: Units,
     positioning: lines.Positioning,
     height_max_64: i64,
+    /// The diagram whose primitives are being emitted (for `clipDiagramContent`), or `no_diagram`.
+    current_diagram: u32 = no_diagram,
     /// The back-link line `layoutFlow` just laid out for a footnote (its text), for the
     /// footnote's box to own; `ir.none` otherwise.
     backlink_text: u32 = ir.none,
@@ -1150,6 +1205,7 @@ const Context = struct {
             .class => ctx.layoutClass(index, source, workspace, x_64, y_64, width_64),
             .state => ctx.layoutState(index, source, workspace, x_64, y_64, width_64),
             .er => ctx.layoutEr(index, source, workspace, x_64, y_64, width_64),
+            .gantt => ctx.layoutGantt(index, source, workspace, x_64, y_64, width_64),
             .other => ctx.layoutDiagramSource(index, x_64, y_64, width_64),
         };
     }
@@ -1164,6 +1220,7 @@ const Context = struct {
         if (graph.nodes.len == 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
         const node_labels = workspace.scene.node_labels[0..graph.nodes.len];
         const edge_labels = workspace.scene.edge_labels[0..graph.edges.len];
+        const cluster_labels = workspace.scene.cluster_labels[0..graph.clusters.len];
         for (graph.nodes, 0..) |node, i| {
             const bytes = graph.text[node.label.start..][0..node.label.len];
             node_labels[i] = (try ctx.measureDiagramLabel(bytes, diagram.metrics.wrapping_width, true)).box;
@@ -1172,7 +1229,11 @@ const Context = struct {
             const bytes = graph.text[edge.label.start..][0..edge.label.len];
             edge_labels[i] = (try ctx.measureDiagramLabel(bytes, diagram.metrics.edge_label_max_width, false)).box;
         }
-        const scene = diagram.scene.build(graph, node_labels, edge_labels, .{
+        for (graph.clusters, 0..) |cluster, i| {
+            const bytes = graph.text[cluster.title.start..][0..cluster.title.len];
+            cluster_labels[i] = (try ctx.measureDiagramLabel(bytes, 100000.0, false)).box;
+        }
+        const scene = diagram.scene.build(graph, node_labels, edge_labels, cluster_labels, .{
             .rankdir = graph.rankdir,
             .node_spacing = diagram.metrics.node_spacing,
             .rank_spacing = diagram.metrics.rank_spacing,
@@ -1184,16 +1245,17 @@ const Context = struct {
         const natural_width_64: i32 = @intFromFloat(@ceil(scene.width * @as(f64, ctx.units.scale) * 64.0));
         const height_64: i32 = @intFromFloat(@ceil(scene.height * @as(f64, ctx.units.scale) * 64.0));
         if (height_64 <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
-        const clip = try ctx.diagramClip(x_64, y_64, width_64, height_64, natural_width_64);
+        const clip = try ctx.diagramClip(index, x_64, y_64, width_64, height_64, natural_width_64);
         const rect_start = ctx.document.counts.rects;
         const text_start = ctx.document.counts.texts;
+        for (scene.clusters) |cluster| try ctx.emitDiagramCluster(index, cluster, graph, x_64, y_64, fit);
         for (scene.edges) |edge| try ctx.emitDiagramEdge(index, edge, graph, scene.points, x_64, y_64, fit);
         for (scene.nodes) |node| try ctx.emitDiagramNode(index, node, graph, x_64, y_64, fit);
         for (scene.nodes) |node| {
             const source_node = graph.nodes[node.node];
             const bytes = graph.text[source_node.label.start..][0..source_node.label.len];
             if (bytes.len == 0) continue;
-            try ctx.emitDiagramLabel(index, bytes, node.label_x, node.label_y, node.label_width, node.label_height, diagram.metrics.wrapping_width, source_node.style.color, x_64, y_64, fit);
+            try ctx.emitDiagramLabelStyled(index, bytes, node.label_x, node.label_y, node.label_width, node.label_height, diagram.metrics.wrapping_width, source_node.style.color, .{ .bold = source_node.style.bold orelse false }, x_64, y_64, fit);
         }
         for (scene.edges) |edge| {
             const source_edge = graph.edges[edge.edge];
@@ -1207,10 +1269,53 @@ const Context = struct {
                 .height_64 = diagramLength(ctx, edge.label_height, fit),
                 .fill = .diagram_edge_label_bg,
             });
-            try ctx.emitDiagramLabel(index, bytes, edge.label_x, edge.label_y, edge.label_width, edge.label_height, diagram.metrics.edge_label_max_width, source_edge.style.color, x_64, y_64, fit);
+            try ctx.emitDiagramLabelStyled(index, bytes, edge.label_x, edge.label_y, edge.label_width, edge.label_height, diagram.metrics.edge_label_max_width, source_edge.style.color, .{ .bold = source_edge.style.bold orelse false }, x_64, y_64, fit);
         }
         ctx.clipDiagramContent(clip, rect_start, text_start);
         return height_64;
+    }
+
+    fn emitDiagramCluster(ctx: *Context, index: u32, cluster: diagram.scene.PlacedCluster, graph: diagram.parser.Graph, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const source = graph.clusters[cluster.cluster];
+        const u = ctx.units;
+        const left = cluster.x - cluster.width / 2;
+        const top = cluster.y - cluster.height / 2;
+        const fill = diagramColor(source.style.fill);
+        const stroke = diagramColor(source.style.stroke);
+        const fill_alpha = source.style.fill_alpha orelse 255;
+        const stroke_alpha = source.style.stroke_alpha orelse 255;
+        const border_css = source.style.stroke_width orelse 1.0;
+        const dashed = source.style.dashed orelse false;
+        try ctx.emitDiagramRect(.{
+            .x_64 = diagramAt(ctx, x_64, left, fit),
+            .y_64 = diagramAt(ctx, y_64, top, fit),
+            .width_64 = diagramLength(ctx, cluster.width, fit),
+            .height_64 = diagramLength(ctx, cluster.height, fit),
+            .fill = .diagram_cluster_fill,
+            .fill_color = fill,
+            .fill_alpha = fill_alpha,
+            .border_64 = if (dashed) 0 else @max(u.border(@floatCast(border_css)), 64),
+            .border_paint = .diagram_cluster_stroke,
+            .border_color = stroke,
+            .border_alpha = stroke_alpha,
+        });
+        if (dashed) {
+            const thickness_64 = @max(u.border(@floatCast(border_css)), 64);
+            const dash = source.style.dash_len orelse 3.0;
+            var phase: f64 = 0;
+            const corners = [_]diagram.scene.Point{
+                .{ .x = left, .y = top },
+                .{ .x = left + cluster.width, .y = top },
+                .{ .x = left + cluster.width, .y = top + cluster.height },
+                .{ .x = left, .y = top + cluster.height },
+            };
+            for (corners, 0..) |a, i| {
+                try ctx.emitDiagramLinePaint(a, corners[(i + 1) % corners.len], thickness_64, strokeColorWithAlpha(source.style.stroke, stroke_alpha), dash, &phase, .diagram_cluster_stroke, x_64, y_64, fit);
+            }
+        }
+        const bytes = graph.text[source.title.start..][0..source.title.len];
+        if (bytes.len == 0) return;
+        try ctx.emitDiagramLabelStyled(index, bytes, cluster.label_x, cluster.label_y, cluster.label_width, cluster.label_height, 100000.0, source.style.color, .{ .bold = source.style.bold orelse false }, x_64, y_64, fit);
     }
 
     /// A diagram primitive in CSS px (sequence and pie): floats converted at `fit` when emitted.
@@ -1326,7 +1431,7 @@ const Context = struct {
         const natural_width_64: i32 = @intFromFloat(@ceil(scene.width * @as(f64, ctx.units.scale) * 64.0));
         const height_64: i32 = @intFromFloat(@ceil(scene.height * @as(f64, ctx.units.scale) * 64.0));
         if (height_64 <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
-        const clip = try ctx.diagramClip(x_64, y_64, width_64, height_64, natural_width_64);
+        const clip = try ctx.diagramClip(index, x_64, y_64, width_64, height_64, natural_width_64);
         const rect_start = ctx.document.counts.rects;
         const text_start = ctx.document.counts.texts;
         try ctx.emitSequenceScene(index, model, scene, x_64, y_64, fit);
@@ -1605,7 +1710,7 @@ const Context = struct {
         const natural_width_64: i32 = @intFromFloat(@ceil(scene.width * @as(f64, ctx.units.scale) * 64.0));
         const height_64: i32 = @intFromFloat(@ceil(scene.height * @as(f64, ctx.units.scale) * 64.0));
         if (height_64 <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
-        const clip = try ctx.diagramClip(x_64, y_64, width_64, height_64, natural_width_64);
+        const clip = try ctx.diagramClip(index, x_64, y_64, width_64, height_64, natural_width_64);
         const rect_start = ctx.document.counts.rects;
         const text_start = ctx.document.counts.texts;
         try ctx.emitPieScene(index, model, scene, x_64, y_64, fit);
@@ -1745,6 +1850,41 @@ const Context = struct {
         return height_64;
     }
 
+    /// Lays out one gantt chart (M8 task 8d): the line model, natural label measurements, the
+    /// width-dependent timeline scale and d3 ticks, then the classic bars/grid/title scene at
+    /// the column width (Mermaid's `useWidth`).
+    fn layoutGantt(ctx: *Context, index: u32, source: []const u8, workspace: *diagram.Workspace, x_64: i32, y_64: i32, width_64: i32) Document.LayoutError!i32 {
+        const model = diagram.gantt.parse(source, &workspace.gantt) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        if (model.labels.len > workspace.gantt.label_boxes.len) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        for (model.labels, 0..) |label, i| {
+            const bytes = model.text[label.text.start..][0..label.text.len];
+            const font_css: f64 = switch (label.kind) {
+                .title => diagram.gantt.metrics.title_font_css_px,
+                else => diagram.gantt.metrics.font_css_px,
+            };
+            workspace.gantt.label_boxes[i] = layeredLabel(try ctx.measureStyledLabel(bytes, font_css, 1.5, .diagram_text, false));
+        }
+        const width_css = unitToCss(ctx, width_64);
+        diagram.gantt.prepareTicks(model, width_css, &workspace.gantt) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        if (workspace.gantt.tick_count > workspace.gantt.tick_boxes.len) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        for (0..workspace.gantt.tick_count) |tick_index| {
+            const tick = workspace.gantt.ticks[tick_index];
+            const bytes = workspace.gantt.text_pool[tick.text.start..][0..tick.text.len];
+            workspace.gantt.tick_boxes[tick_index] = layeredLabel(try ctx.measureStyledLabel(bytes, diagram.gantt.metrics.tick_font_css_px, 1.5, .diagram_text, false));
+        }
+        const scene = diagram.gantt.build(model, width_css, workspace.gantt.label_boxes[0..model.labels.len], &workspace.gantt, &workspace.primitive) catch {
+            return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        };
+        const text_pool = workspace.gantt.text_pool[0..workspace.gantt.text_len];
+        const height_64 = try ctx.emitPrimitiveScene(index, text_pool, scene, x_64, y_64, width_64);
+        if (height_64 <= 0) return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
+        return height_64;
+    }
+
     fn primitivePaint(paint: diagram.primitive.Paint) Paint {
         return switch (paint) {
             .node_fill => .diagram_node_fill,
@@ -1762,6 +1902,24 @@ const Context = struct {
             .start_fill => .diagram_edge,
             .end_ring => .diagram_edge,
             .end_inner => .diagram_node_stroke,
+            .gantt_section0 => .diagram_gantt_section0,
+            .gantt_section1 => .diagram_gantt_section1,
+            .gantt_section2 => .diagram_gantt_section2,
+            .gantt_section3 => .diagram_gantt_section3,
+            .gantt_exclude => .diagram_gantt_exclude,
+            .gantt_grid => .diagram_gantt_grid,
+            .gantt_text_inside => .diagram_gantt_text_inside,
+            .gantt_text_strong => .diagram_gantt_text_strong,
+            .gantt_text_outside => .diagram_gantt_text_outside,
+            .gantt_text_title => .diagram_gantt_text_title,
+            .gantt_task_fill => .diagram_gantt_task_fill,
+            .gantt_task_stroke => .diagram_gantt_task_stroke,
+            .gantt_active_fill => .diagram_gantt_active_fill,
+            .gantt_active_stroke => .diagram_gantt_active_stroke,
+            .gantt_done_fill => .diagram_gantt_done_fill,
+            .gantt_done_stroke => .diagram_gantt_done_stroke,
+            .gantt_crit_fill => .diagram_gantt_crit_fill,
+            .gantt_crit_stroke => .diagram_gantt_crit_stroke,
         };
     }
 
@@ -1779,24 +1937,50 @@ const Context = struct {
         return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
     }
 
-    /// A diagram is drawn at 1×. When it is wider than its column it gets a scroll container
-    /// (the same `Clip`/`hscroll` path as a wide table), so its labels never shrink into each
-    /// other. Narrow diagrams get no clip and draw exactly as before.
-    fn diagramClip(ctx: *Context, x_64: i32, y_64: i32, width_64: i32, height_64: i32, natural_width_64: i32) Document.LayoutError!?u32 {
-        if (natural_width_64 <= width_64) return null;
-        return try ctx.pushDiagramClip(.{
+    /// A diagram is drawn at 1× in a scroll container (the same `Clip` path as a wide code block),
+    /// so its labels never shrink into each other and pan/zoom mode (ADR-087) has a viewport to
+    /// clip and pan inside. Narrow diagrams get a clip that fits them (scroll range 0). Records
+    /// the diagram in `Document.diagrams` and returns its clip.
+    fn diagramClip(ctx: *Context, index: u32, x_64: i32, y_64: i32, width_64: i32, height_64: i32, natural_width_64: i32) Document.LayoutError!u32 {
+        const counts = &ctx.document.counts;
+        if (counts.diagrams == ctx.document.diagrams.len) return error.TooManyGlyphs;
+        const clip = try ctx.pushDiagramClip(.{
             .x_64 = x_64,
             .y_64 = y_64,
             .width_64 = width_64,
             .height_64 = height_64,
-            .scroll_width_64 = natural_width_64,
+            .scroll_width_64 = @max(natural_width_64, width_64),
         });
+        const diagram_index = counts.diagrams;
+        counts.diagrams += 1;
+        ctx.document.diagrams[diagram_index] = .{
+            .block = index,
+            .top_key = Document.topLevelKey(ctx.doc, index),
+            .clip = clip,
+            .x_64 = x_64,
+            .y_64 = y_64,
+            .width_64 = width_64,
+            .height_64 = height_64,
+            .content_width_64 = natural_width_64,
+            .content_height_64 = height_64,
+        };
+        assert(ctx.current_diagram == no_diagram);
+        ctx.current_diagram = diagram_index;
+        return clip;
     }
 
-    fn clipDiagramContent(ctx: *Context, clip: ?u32, rect_start: u32, text_start: u32) void {
-        const container = clip orelse return;
-        for (ctx.document.rects[rect_start..ctx.document.counts.rects]) |*rect| rect.clip = container;
-        for (ctx.document.texts[text_start..ctx.document.counts.texts]) |*run_text| run_text.clip = container;
+    fn clipDiagramContent(ctx: *Context, clip: u32, rect_start: u32, text_start: u32) void {
+        assert(ctx.current_diagram != no_diagram);
+        const diagram_index = ctx.current_diagram;
+        for (ctx.document.rects[rect_start..ctx.document.counts.rects]) |*rect| {
+            rect.clip = clip;
+            rect.diagram = diagram_index;
+        }
+        for (ctx.document.texts[text_start..ctx.document.counts.texts]) |*run_text| {
+            run_text.clip = clip;
+            run_text.diagram = diagram_index;
+        }
+        ctx.current_diagram = no_diagram;
     }
 
     /// Draws a structured diagram's primitive scene: edges first (Mermaid paints relations below
@@ -1808,7 +1992,7 @@ const Context = struct {
         const natural_width_64: i32 = @intFromFloat(@ceil(scene.width * @as(f64, ctx.units.scale) * 64.0));
         const height_64: i32 = @intFromFloat(@ceil(scene.height * @as(f64, ctx.units.scale) * 64.0));
         if (height_64 <= 0) return 0;
-        const clip = try ctx.diagramClip(x_64, y_64, width_64, height_64, natural_width_64);
+        const clip = try ctx.diagramClip(index, x_64, y_64, width_64, height_64, natural_width_64);
         const rect_start = ctx.document.counts.rects;
         const text_start = ctx.document.counts.texts;
         for (scene.lines) |line| {
@@ -1828,7 +2012,7 @@ const Context = struct {
                 .border = if (box.border) |paint| primitivePaint(paint) else .border_default,
                 .border_color = themeColor(box.border_color),
                 .border_css = box.border_width,
-                .border_alpha = if (box.border != null) 255 else 0,
+                .border_alpha = if (box.border != null) box.border_alpha else 0,
                 .radius_css = box.radius,
                 .shape = primitiveShape(box.shape),
                 .rotation = box.rotation,
@@ -1852,7 +2036,12 @@ const Context = struct {
                 .line_height = run.style.line_height,
                 .paint = primitivePaint(run.paint),
                 .bold = run.style.bold,
-                .alignment = if (run.alignment == .left) .start else .center,
+                .alignment = switch (run.alignment) {
+                    .center => .center,
+                    .left => .start,
+                    .right => .end,
+                },
+                .baseline_y = run.baseline_y,
             }, x_64, y_64, fit);
         }
         ctx.clipDiagramContent(clip, rect_start, text_start);
@@ -1867,6 +2056,10 @@ const Context = struct {
         const height_64 = diagramLength(ctx, node.height, fit);
         const left_64 = diagramAt(ctx, x_64, node.x - node.width / 2, fit);
         const top_64 = diagramAt(ctx, y_64, node.y - node.height / 2, fit);
+        const dashed = source.style.dashed orelse false;
+        const fill_alpha = source.style.fill_alpha orelse 255;
+        const stroke_alpha = source.style.stroke_alpha orelse 255;
+        const border_css = source.style.stroke_width orelse 1;
         var rect: Rect = .{
             .x_64 = left_64,
             .y_64 = top_64,
@@ -1874,9 +2067,11 @@ const Context = struct {
             .height_64 = height_64,
             .fill = .diagram_node_fill,
             .fill_color = diagramColor(source.style.fill),
-            .border_64 = @max(u.border(@floatCast(source.style.stroke_width orelse 1)), 64),
+            .fill_alpha = fill_alpha,
+            .border_64 = if (dashed) 0 else @max(u.border(@floatCast(border_css)), 64),
             .border_paint = .diagram_node_stroke,
             .border_color = diagramColor(source.style.stroke),
+            .border_alpha = stroke_alpha,
         };
         switch (source.shape) {
             .rect => {},
@@ -1893,6 +2088,7 @@ const Context = struct {
             .subroutine, .asymmetric => {},
         }
         try ctx.emitDiagramRect(rect);
+        if (dashed) try ctx.emitDiagramDashedNodeOutline(node, source.shape, border_css, dashLen(source.style), strokeColorWithAlpha(source.style.stroke, stroke_alpha), x_64, y_64, fit);
         if (source.shape == .subroutine) {
             const inset_64 = u.length(8);
             try ctx.emitDiagramRect(.{
@@ -1960,8 +2156,13 @@ const Context = struct {
             .invisible => 0,
         };
         const thickness_64 = @max(u.border(@floatCast(width_css)), 64);
-        const color = diagramColor(source.style.stroke);
-        const dash: f64 = if (source.line == .dotted) 2 else 0;
+        const color = strokeColorWithAlpha(source.style.stroke, source.style.stroke_alpha orelse 255);
+        const dash: f64 = if (source.style.dashed) |dashed|
+            (if (dashed) dashLen(source.style) else 0)
+        else if (source.line == .dotted)
+            2
+        else
+            0;
         var phase: f64 = 0;
         for (points_here[0 .. points_here.len - 1], points_here[1..]) |a, b| {
             try ctx.emitDiagramLine(a, b, thickness_64, color, dash, &phase, x_64, y_64, fit);
@@ -1975,6 +2176,47 @@ const Context = struct {
             const start = points_here[0];
             const next = points_here[1];
             try ctx.emitDiagramMarker(start, next, edge.start_marker, thickness_64, color, x_64, y_64, fit);
+        }
+    }
+
+    fn dashLen(style_value: diagram.parser.Style) f64 {
+        return style_value.dash_len orelse 3.0;
+    }
+
+    fn emitDiagramDashedNodeOutline(ctx: *Context, node: diagram.scene.PlacedNode, shape: diagram.parser.Shape, border_css: f64, dash_css: f64, color: ?style.theme.Rgba8, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
+        const u = ctx.units;
+        const thickness_64 = @max(u.border(@floatCast(border_css)), 64);
+        const hw = node.width / 2;
+        const hh = node.height / 2;
+        var points: [40]diagram.scene.Point = undefined;
+        var len: usize = 0;
+        switch (shape) {
+            .diamond => {
+                points[0] = .{ .x = node.x, .y = node.y - hh };
+                points[1] = .{ .x = node.x + hw, .y = node.y };
+                points[2] = .{ .x = node.x, .y = node.y + hh };
+                points[3] = .{ .x = node.x - hw, .y = node.y };
+                len = 4;
+            },
+            .circle, .double_circle => {
+                const count: usize = 24;
+                for (0..count) |i| {
+                    const angle = 2 * std.math.pi * @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(count));
+                    points[i] = .{ .x = node.x + @cos(angle) * hw, .y = node.y + @sin(angle) * hh };
+                }
+                len = count;
+            },
+            else => {
+                points[0] = .{ .x = node.x - hw, .y = node.y - hh };
+                points[1] = .{ .x = node.x + hw, .y = node.y - hh };
+                points[2] = .{ .x = node.x + hw, .y = node.y + hh };
+                points[3] = .{ .x = node.x - hw, .y = node.y + hh };
+                len = 4;
+            },
+        }
+        var phase: f64 = 0;
+        for (points[0..len], 0..) |a, i| {
+            try ctx.emitDiagramLinePaint(a, points[(i + 1) % len], thickness_64, color, dash_css, &phase, .diagram_node_stroke, x_64, y_64, fit);
         }
     }
 
@@ -2094,6 +2336,7 @@ const Context = struct {
         paint: Paint = .diagram_text,
         bold: bool = false,
         alignment: lines.Align = .center,
+        baseline_y: ?f64 = null,
     };
 
     fn emitDiagramLabel(ctx: *Context, index: u32, bytes: []const u8, center_x: f64, center_y: f64, box_width: f64, box_height: f64, wrap_css: f64, color: ?diagram.Rgba8, x_64: i32, y_64: i32, fit: f64) Document.LayoutError!void {
@@ -2113,7 +2356,9 @@ const Context = struct {
         lines.alignLines(&document.lines_scratch, laid, width_64, label_style.alignment);
         const left_64 = diagramAt(ctx, x_64, center_x - used_width / 2, fit);
         const box_height_64 = diagramLength(ctx, box_height, fit);
-        const top_64 = if (box_height > 0)
+        const top_64 = if (label_style.baseline_y) |baseline|
+            diagramAt(ctx, y_64, baseline, fit) - (if (laid.lines.len > 0) laid.lines[0].baseline_64 else 0)
+        else if (box_height > 0)
             diagramAt(ctx, y_64, center_y - box_height / 2, fit) + @max(@divTrunc(box_height_64 - laid.height_64, 2), 0)
         else
             diagramAt(ctx, y_64, center_y, fit) - @divTrunc(laid.height_64, 2);
@@ -2851,6 +3096,7 @@ const Context = struct {
         for (document.texts[mark.texts..counts.texts]) |*t| t.y_64 += delta_64;
         for (document.fragments[mark.fragments..counts.fragments]) |*fragment| fragment.y_64 += delta_64;
         for (document.clips[mark.clips..counts.clips]) |*clip| clip.y_64 += delta_64;
+        for (document.diagrams[mark.diagrams..counts.diagrams]) |*entry| entry.y_64 += delta_64;
     }
 
     /// Makes `box` (a scroll container's padding box, with style `s`) the clip of the texts and
@@ -3471,6 +3717,7 @@ const Sizes = struct {
             paragraph_glyphs * (@sizeOf(i64) + @sizeOf(bool) + @sizeOf(lines.Glyph) + @sizeOf(lines.Run) + @sizeOf(lines.Line)) +
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
         const per_block = @as(usize, @intCast(sizes.bytes)) + @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
+            @as(usize, @max(sizes.diagrams, 1)) * @sizeOf(Diagram) +
             @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Counts)) + @sizeOf(Counts);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
             sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment) +

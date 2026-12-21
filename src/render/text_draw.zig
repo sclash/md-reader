@@ -100,6 +100,60 @@ pub fn drawParagraph(target: Target, paragraph: lines.Paragraph, x_64: i32, top_
     return skipped;
 }
 
+/// Draws `paragraph` scaled by `zoom` about its own origin at (`x_64`, `top_64`): the diagram
+/// pan/zoom mode (M8, ADR-087). Positions inside the paragraph and the glyph sizes scale together;
+/// a zoom of 1 takes the ordinary path unchanged.
+pub fn drawParagraphScaled(target: Target, paragraph: lines.Paragraph, x_64: i32, top_64: i32, colors: []const draw_list.Rgba8, marked: Marked, zoom: f32) Error!u32 {
+    if (zoom == 1) return drawParagraph(target, paragraph, x_64, top_64, colors, marked);
+    assert(target.epoch >= 1);
+    assert(target.viewport_height_px >= 0);
+    assert(zoom > 0 and std.math.isFinite(zoom));
+    if (paragraph.lines.len == 0) return 0;
+    var skipped: u32 = 0;
+    for (paragraph.lines) |line| {
+        const baseline_local_64 = scale64(line.baseline_64, zoom);
+        const baseline_px = roundDiv64(top_64 + baseline_local_64);
+        const margin_px = ceilDiv64(scale64(line.height_64, zoom));
+        if (baseline_px + margin_px <= 0 or baseline_px - margin_px >= target.viewport_height_px) continue;
+        const lo_64: i64 = (@as(i64, target.x_min_px) - margin_px) * 64 - x_64;
+        const hi_64: i64 = (@as(i64, target.x_max_px) + margin_px) * 64 - x_64;
+        for (paragraph.runs[line.run_start..line.run_end]) |run| {
+            assert(run.tag < colors.len);
+            const run_x: i64 = scale64(run.x_64, zoom);
+            if (run_x + @as(i64, scale64(run.width_64, zoom)) < lo_64 or run_x > hi_64) continue;
+            const color: draw_list.Rgba8 = if (run.color) |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } else colors[run.tag];
+            const box_top_64 = top_64 + scale64(run.snap_top_64, zoom);
+            const snap_64 = roundDiv64(box_top_64) * 64 - box_top_64;
+            assert(snap_64 > -32 and snap_64 <= 32);
+            const font: Font = .{ .face = run.face, .size_64 = scaledFontSize(run.size_64, zoom), .fallback = run.fallback };
+            for (paragraph.glyphs[run.glyph_start..run.glyph_end]) |placed| {
+                if (placed.id == lines.Glyph.hidden) continue;
+                const placed_x = scale64(placed.x_64, zoom);
+                if (placed_x < lo_64 or placed_x > hi_64) continue;
+                const marked_glyph = marked.matches.len > 0 and layout.search.covers(marked.matches, placed.cluster);
+                const glyph_color = if (placed.cluster == marked.caret_cluster) marked.caret_color else if (marked_glyph) marked.color else color;
+                drawGlyph(target, font, placed.id, x_64 + placed_x, roundDiv64(top_64 + baseline_local_64 + scale64(placed.y_64, zoom) + snap_64), glyph_color) catch |err| switch (err) {
+                    error.AtlasFull => skipped += 1,
+                    error.DrawListFull => return error.DrawListFull,
+                };
+            }
+        }
+    }
+    return skipped;
+}
+
+/// A 1/64 px distance scaled by `zoom`, rounded; clamped to the i32 range.
+fn scale64(value_64: i32, zoom: f32) i32 {
+    const scaled = @round(@as(f64, @floatFromInt(value_64)) * @as(f64, zoom));
+    return @intFromFloat(std.math.clamp(scaled, @as(f64, std.math.minInt(i32)), @as(f64, std.math.maxInt(i32))));
+}
+
+/// A glyph size scaled by `zoom`, kept within what FreeType/the cache accept.
+fn scaledFontSize(size_64: u32, zoom: f32) u32 {
+    const scaled = @round(@as(f64, @floatFromInt(size_64)) * @as(f64, zoom));
+    return @intFromFloat(std.math.clamp(scaled, 64, @as(f64, std.math.maxInt(u16))));
+}
+
 /// The glyphs of a run whose pen x may fall in [lo_64, hi_64]. A left-to-right run's pens
 /// increase, so two binary searches bound it; any other run (RTL, marks) is scanned whole and
 /// the caller filters each glyph.

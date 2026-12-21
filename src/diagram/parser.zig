@@ -53,6 +53,10 @@ pub const Rgba8 = struct {
     g: u8,
     b: u8,
     a: u8 = 255,
+
+    pub fn withAlpha(color: Rgba8, alpha: u8) Rgba8 {
+        return .{ .r = color.r, .g = color.g, .b = color.b, .a = @intCast(@as(u32, color.a) * alpha / 255) };
+    }
 };
 
 /// A class or inline style's overrides (Mermaid's `classDef`/`style` properties we support).
@@ -61,8 +65,15 @@ pub const Style = struct {
     stroke: ?Rgba8 = null,
     color: ?Rgba8 = null,
     stroke_width: ?f64 = null,
-    /// `stroke-dasharray` on a class/style: a dashed node outline or edge.
+    /// `stroke-dasharray` on a class/style: a dashed node outline or edge. `dash_len` is the
+    /// first dash length in CSS px (3 when the declaration gives no number).
     dashed: ?bool = null,
+    dash_len: ?f32 = null,
+    /// `fill-opacity`/`stroke-opacity`/`opacity` (0..255, multiplied into the colour's alpha).
+    fill_alpha: ?u8 = null,
+    stroke_alpha: ?u8 = null,
+    /// `font-weight: bold` (or a numeric weight ≥ 600) on the label.
+    bold: ?bool = null,
 
     pub fn merge(base: Style, over: Style) Style {
         return .{
@@ -71,6 +82,10 @@ pub const Style = struct {
             .color = over.color orelse base.color,
             .stroke_width = over.stroke_width orelse base.stroke_width,
             .dashed = over.dashed orelse base.dashed,
+            .dash_len = over.dash_len orelse base.dash_len,
+            .fill_alpha = over.fill_alpha orelse base.fill_alpha,
+            .stroke_alpha = over.stroke_alpha orelse base.stroke_alpha,
+            .bold = over.bold orelse base.bold,
         };
     }
 };
@@ -80,6 +95,7 @@ pub const TextRef = struct { start: u32 = 0, len: u32 = 0 };
 
 /// One node: its id and label in the text pool, its shape, and the class/style overrides applied
 /// to it. A node created by an edge reference has `label` equal to its id and shape `.rect`.
+/// `parent` is the index of the flowchart subgraph (cluster) the node belongs to, or `none`.
 pub const Node = struct {
     id: TextRef,
     label: TextRef,
@@ -87,9 +103,12 @@ pub const Node = struct {
     style: Style = .{},
     classes: [4]TextRef = .{ .{}, .{}, .{}, .{} },
     class_count: u8 = 0,
+    parent: u32 = none,
 };
 
-/// One edge between node indices. `label` is empty when the edge has none.
+/// One edge between node indices. `label` is empty when the edge has none. When an endpoint in
+/// the source named a subgraph id, `from_cluster`/`to_cluster` hold that cluster and `from`/`to`
+/// the anchor leaf the layout connects (Mermaid's `adjustClustersAndEdges`).
 pub const Edge = struct {
     from: u32,
     to: u32,
@@ -98,6 +117,20 @@ pub const Edge = struct {
     start_marker: Arrow = .none,
     end_marker: Arrow = .arrow,
     style: Style = .{},
+    from_cluster: u32 = none,
+    to_cluster: u32 = none,
+};
+
+/// One flowchart subgraph: its id (also addressable by `class`/`style`), title, parent cluster,
+/// nesting depth and the style/class overrides applied to it.
+pub const Cluster = struct {
+    id: TextRef,
+    title: TextRef,
+    parent: u32 = none,
+    depth: u16 = 0,
+    style: Style = .{},
+    classes: [4]TextRef = .{ .{}, .{}, .{}, .{} },
+    class_count: u8 = 0,
 };
 
 /// A parsed diagram: slices into the scratch buffers, in source order.
@@ -105,6 +138,10 @@ pub const Graph = struct {
     rankdir: RankDir = .tb,
     nodes: []const Node = &.{},
     edges: []const Edge = &.{},
+    clusters: []const Cluster = &.{},
+    /// The clusters in close order (Mermaid's subgraph declaration order at `end`); the layered
+    /// layout adds cluster nodes to its graph in reverse close order to match Mermaid's tie-breaks.
+    cluster_close_order: []const u32 = &.{},
     text: []const u8 = &.{},
     /// Set when the header is a diagram type this module doesn't draw (its first keyword, in the
     /// text pool) — `error.Unsupported` with the type available for a status line.
@@ -113,6 +150,7 @@ pub const Graph = struct {
 
 pub const ClassDef = struct { name: TextRef, style: Style };
 pub const NodeStyle = struct { node: u32, style: Style };
+pub const ClusterStyle = struct { cluster: u32, style: Style };
 pub const LinkStyle = struct { edge: ?u32, style: Style };
 
 /// Caller-owned arrays. Sized by `limits.diagram_*`; `parse` never allocates or grows them.
@@ -122,7 +160,10 @@ pub const Scratch = struct {
     text: []u8,
     class_defs: []ClassDef,
     node_styles: []NodeStyle,
+    cluster_styles: []ClusterStyle = &.{},
     link_styles: []LinkStyle,
+    clusters: []Cluster = &.{},
+    cluster_close_order: []u32 = &.{},
 };
 
 const Parser = struct {
@@ -137,8 +178,16 @@ const Parser = struct {
     class_count: u32 = 0,
     node_styles: []NodeStyle,
     node_style_count: u32 = 0,
+    cluster_styles: []ClusterStyle,
+    cluster_style_count: u32 = 0,
     link_styles: []LinkStyle,
     link_style_count: u32 = 0,
+    clusters: []Cluster,
+    cluster_count: u32 = 0,
+    cluster_close_order: []u32,
+    close_order_count: u32 = 0,
+    cluster_stack: [limits.diagram_cluster_nesting_max]u32 = undefined,
+    cluster_depth: u32 = 0,
     rankdir: RankDir = .tb,
     seen_header: bool = false,
 
@@ -199,6 +248,91 @@ const Parser = struct {
         return null;
     }
 
+    fn findCluster(p: *const Parser, id: []const u8) ?u32 {
+        for (p.clusters[0..p.cluster_count], 0..) |cluster, index| {
+            if (std.mem.eql(u8, p.text[cluster.id.start..][0..cluster.id.len], id)) return @intCast(index);
+        }
+        return null;
+    }
+
+    fn addMembership(p: *Parser, node_index: u32) void {
+        if (p.cluster_depth == 0) return;
+        const current = p.cluster_stack[p.cluster_depth - 1];
+        const node = &p.nodes[node_index];
+        if (node.parent == none) {
+            node.parent = current;
+            return;
+        }
+        // The innermost subgraph that mentions a node owns it (Mermaid's makeUniq).
+        if (p.clusters[current].depth > p.clusters[node.parent].depth) node.parent = current;
+    }
+
+    fn addClusterClass(p: *Parser, cluster_index: u32, ref: TextRef) Error!void {
+        const cluster = &p.clusters[cluster_index];
+        if (cluster.class_count == cluster.classes.len) return error.TooComplex;
+        cluster.classes[cluster.class_count] = ref;
+        cluster.class_count += 1;
+    }
+
+    fn parseSubgraph(p: *Parser, s: []const u8) Error!void {
+        if (p.cluster_depth == limits.diagram_cluster_nesting_max) return error.TooComplex;
+        if (p.cluster_count == p.clusters.len) return error.TooComplex;
+        var rest = std.mem.trim(u8, s, " \t");
+        var id_raw: []const u8 = "";
+        var title_raw: []const u8 = rest;
+        // `subgraph id [title]`: the id is the word(s) before a bracketed title.
+        if (std.mem.indexOfScalar(u8, rest, '[')) |open| {
+            if (std.mem.lastIndexOfScalar(u8, rest, ']')) |close| {
+                if (close > open) {
+                    const id_part = std.mem.trim(u8, rest[0..open], " \t");
+                    if (id_part.len > 0) {
+                        id_raw = id_part;
+                        title_raw = std.mem.trim(u8, rest[open + 1 .. close], " \t");
+                        rest = "";
+                    }
+                }
+            }
+        }
+        if (rest.len > 0) {
+            // A bare `subgraph title`: a single word is both id and title; whitespace (or a
+            // quoted title) makes the id automatic.
+            if (rest.len >= 2 and rest[0] == '"' and rest[rest.len - 1] == '"') {
+                title_raw = std.mem.trim(u8, rest[1 .. rest.len - 1], " \t");
+                const has_space = std.mem.indexOfAny(u8, title_raw, " \t") != null;
+                if (!has_space) id_raw = title_raw;
+            } else if (std.mem.indexOfAny(u8, rest, " \t") != null) {
+                title_raw = rest;
+            } else {
+                id_raw = rest;
+                title_raw = rest;
+            }
+        }
+        var id_buf: [24]u8 = undefined;
+        if (id_raw.len == 0) {
+            id_raw = std.fmt.bufPrint(&id_buf, "subGraph{d}", .{p.cluster_count}) catch "subGraph";
+        }
+        const id = try p.appendText(id_raw, false);
+        const title = try p.appendText(title_raw, true);
+        const index = p.cluster_count;
+        p.clusters[index] = .{
+            .id = id,
+            .title = title,
+            .parent = if (p.cluster_depth > 0) p.cluster_stack[p.cluster_depth - 1] else none,
+            .depth = @intCast(p.cluster_depth),
+        };
+        p.cluster_count += 1;
+        p.cluster_stack[p.cluster_depth] = index;
+        p.cluster_depth += 1;
+    }
+
+    fn parseEnd(p: *Parser) Error!void {
+        if (p.cluster_depth == 0) return error.Syntax;
+        p.cluster_depth -= 1;
+        if (p.close_order_count == p.cluster_close_order.len) return error.TooComplex;
+        p.cluster_close_order[p.close_order_count] = p.cluster_stack[p.cluster_depth];
+        p.close_order_count += 1;
+    }
+
     fn ensureNode(p: *Parser, id: []const u8) Error!u32 {
         if (p.findNode(id)) |index| return index;
         if (p.node_count == p.nodes.len) return error.TooComplex;
@@ -226,6 +360,7 @@ const Parser = struct {
         i = scanId(s, i);
         if (i == id_start) return error.Syntax;
         const index = try p.ensureNode(s[id_start..i]);
+        p.addMembership(index);
         i = skipSpace(s, i);
         if (i < s.len) {
             if (shapeAt(s, i)) |shape| {
@@ -308,7 +443,7 @@ const Parser = struct {
 
     fn parseStyleList(s: []const u8) Error!Style {
         var style: Style = .{};
-        var it = std.mem.splitScalar(u8, s, ',');
+        var it = std.mem.tokenizeAny(u8, s, ",;");
         while (it.next()) |part| {
             const colon = std.mem.indexOfScalar(u8, part, ':') orelse continue;
             const key = std.mem.trim(u8, part[0..colon], " \t");
@@ -322,21 +457,47 @@ const Parser = struct {
             } else if (std.mem.eql(u8, key, "stroke-width")) {
                 style.stroke_width = std.fmt.parseFloat(f64, std.mem.trimEnd(u8, value, "px")) catch style.stroke_width;
             } else if (std.mem.eql(u8, key, "stroke-dasharray")) {
-                style.dashed = !std.mem.eql(u8, value, "0") and value.len > 0;
+                const dash = parseDash(value);
+                style.dashed = dash.dashed;
+                style.dash_len = dash.len;
+            } else if (std.mem.eql(u8, key, "fill-opacity") or std.mem.eql(u8, key, "opacity")) {
+                if (parseOpacity(value)) |alpha| {
+                    style.fill_alpha = alpha;
+                    if (std.mem.eql(u8, key, "opacity")) style.stroke_alpha = alpha;
+                }
+            } else if (std.mem.eql(u8, key, "stroke-opacity")) {
+                style.stroke_alpha = parseOpacity(value) orelse style.stroke_alpha;
+            } else if (std.mem.eql(u8, key, "font-weight")) {
+                if (std.ascii.eqlIgnoreCase(value, "bold") or std.ascii.eqlIgnoreCase(value, "bolder")) {
+                    style.bold = true;
+                } else if (std.ascii.eqlIgnoreCase(value, "normal") or std.ascii.eqlIgnoreCase(value, "lighter")) {
+                    style.bold = false;
+                } else if (std.fmt.parseFloat(f64, value)) |weight| {
+                    style.bold = weight >= 600;
+                } else |_| {}
             }
         }
         return style;
     }
 
     fn parseClassDef(p: *Parser, s: []const u8) Error!void {
-        const name_start = skipSpace(s, 0);
-        var i = name_start;
+        const names_start = skipSpace(s, 0);
+        var i = names_start;
         while (i < s.len and !std.ascii.isWhitespace(s[i])) i += 1;
-        if (i == name_start) return error.Syntax;
-        if (p.class_count == p.class_defs.len) return error.TooComplex;
-        const name = try p.appendText(s[name_start..i], false);
-        p.class_defs[p.class_count] = .{ .name = name, .style = try Parser.parseStyleList(s[i..]) };
-        p.class_count += 1;
+        if (i == names_start) return error.Syntax;
+        const style = try Parser.parseStyleList(s[i..]);
+        var it = std.mem.splitScalar(u8, s[names_start..i], ',');
+        var any = false;
+        while (it.next()) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t");
+            if (trimmed.len == 0) continue;
+            if (p.class_count == p.class_defs.len) return error.TooComplex;
+            const name = try p.appendText(trimmed, false);
+            p.class_defs[p.class_count] = .{ .name = name, .style = style };
+            p.class_count += 1;
+            any = true;
+        }
+        if (!any) return error.Syntax;
     }
 
     fn parseClassAssign(p: *Parser, s: []const u8) Error!void {
@@ -375,6 +536,10 @@ const Parser = struct {
         if (class_count == 0) return error.Syntax;
         for (targets[0..target_count]) |target| {
             const id = p.text[target.start..][0..target.len];
+            if (p.findCluster(id)) |cluster_index| {
+                for (classes[0..class_count]) |class| try p.addClusterClass(cluster_index, class);
+                continue;
+            }
             const node = try p.ensureNode(id);
             for (classes[0..class_count]) |class| try p.addClass(node, class);
         }
@@ -390,6 +555,12 @@ const Parser = struct {
         while (it.next()) |id_raw| {
             const id = std.mem.trim(u8, id_raw, " \t");
             if (id.len == 0) continue;
+            if (p.findCluster(id)) |cluster_index| {
+                if (p.cluster_style_count == p.cluster_styles.len) return error.TooComplex;
+                p.cluster_styles[p.cluster_style_count] = .{ .cluster = cluster_index, .style = style };
+                p.cluster_style_count += 1;
+                continue;
+            }
             const node = try p.ensureNode(id);
             if (p.node_style_count == p.node_styles.len) return error.TooComplex;
             p.node_styles[p.node_style_count] = .{ .node = node, .style = style };
@@ -429,9 +600,17 @@ const Parser = struct {
     }
 
     fn resolveStyles(p: *Parser) void {
-        // Classes first, in the order the node lists them; then `style` statements, in source
-        // order, so an explicit style wins over a class, as Mermaid's renderer applies them.
+        // Mermaid's compiled node styles are ['default', 'node', ...vertex.classes], in that
+        // order; then `style` statements, in source order, so an explicit style wins over a
+        // class, as Mermaid's renderer applies them.
         for (p.nodes[0..p.node_count]) |*node| {
+            const builtin = [_][]const u8{ "default", "node" };
+            for (builtin) |name| {
+                for (p.class_defs[0..p.class_count]) |def| {
+                    if (!std.mem.eql(u8, name, p.text[def.name.start..][0..def.name.len])) continue;
+                    node.style = node.style.merge(def.style);
+                }
+            }
             for (node.classes[0..node.class_count]) |class| {
                 for (p.class_defs[0..p.class_count]) |def| {
                     if (!std.mem.eql(u8, p.text[class.start..][0..class.len], p.text[def.name.start..][0..def.name.len])) continue;
@@ -442,6 +621,17 @@ const Parser = struct {
         for (p.node_styles[0..p.node_style_count]) |decl| {
             p.nodes[decl.node].style = p.nodes[decl.node].style.merge(decl.style);
         }
+        for (p.clusters[0..p.cluster_count]) |*cluster| {
+            for (cluster.classes[0..cluster.class_count]) |class| {
+                for (p.class_defs[0..p.class_count]) |def| {
+                    if (!std.mem.eql(u8, p.text[class.start..][0..class.len], p.text[def.name.start..][0..def.name.len])) continue;
+                    cluster.style = cluster.style.merge(def.style);
+                }
+            }
+        }
+        for (p.cluster_styles[0..p.cluster_style_count]) |decl| {
+            p.clusters[decl.cluster].style = p.clusters[decl.cluster].style.merge(decl.style);
+        }
         for (p.link_styles[0..p.link_style_count]) |decl| {
             if (decl.edge) |ordinal| {
                 if (ordinal < p.edge_count) p.edges[ordinal].style = p.edges[ordinal].style.merge(decl.style);
@@ -449,6 +639,100 @@ const Parser = struct {
                 for (p.edges[0..p.edge_count]) |*edge| edge.style = edge.style.merge(decl.style);
             }
         }
+    }
+
+    /// Resolves references to subgraph ids: edges naming a subgraph connect its first leaf (the
+    /// anchor Mermaid's `findNonClusterChild` picks) and remember the cluster for boundary
+    /// clipping; shadow vertices created for those ids are removed.
+    fn resolveClusters(p: *Parser) Error!void {
+        if (p.cluster_count == 0) return;
+        var shadow: [limits.diagram_nodes_max]bool = undefined;
+        var shadow_cluster: [limits.diagram_nodes_max]u32 = undefined;
+        for (p.nodes[0..p.node_count], 0..) |*node, index| {
+            shadow[index] = false;
+            shadow_cluster[index] = none;
+            if (node.class_count > 0 or node.label.len > 0) {
+                // A shadow vertex may have been created by an edge inside a subgraph; only its
+                // classes can matter (the group node's own label/title wins).
+            }
+            const id = p.text[node.id.start..][0..node.id.len];
+            if (p.findCluster(id)) |cluster_index| {
+                shadow[index] = true;
+                shadow_cluster[index] = cluster_index;
+                for (node.classes[0..node.class_count]) |class| try p.addClusterClass(cluster_index, class);
+            }
+        }
+        const anchor = struct {
+            fn find(parser: *Parser, shadows: []const bool, cluster_index: u32, guard: u32) ?u32 {
+                if (guard > limits.diagram_cluster_nesting_max) return null;
+                for (parser.clusters[0..parser.cluster_count], 0..) |cluster, c| {
+                    if (cluster.parent != cluster_index) continue;
+                    if (find(parser, shadows, @intCast(c), guard + 1)) |found| return found;
+                }
+                for (parser.nodes[0..parser.node_count], 0..) |node, index| {
+                    if (!shadows[index] and node.parent == cluster_index) return @intCast(index);
+                }
+                return null;
+            }
+        }.find;
+        // Redirect edges whose endpoints name a cluster.
+        for (p.edges[0..p.edge_count]) |*edge| {
+            if (edge.from < p.node_count and shadow[edge.from]) {
+                const cluster_index = shadow_cluster[edge.from];
+                const found = anchor(p, &shadow, cluster_index, 0) orelse {
+                    edge.from = none;
+                    continue;
+                };
+                edge.from = found;
+                edge.from_cluster = cluster_index;
+            }
+            if (edge.to < p.node_count and shadow[edge.to]) {
+                const cluster_index = shadow_cluster[edge.to];
+                const found = anchor(p, &shadow, cluster_index, 0) orelse {
+                    edge.to = none;
+                    continue;
+                };
+                edge.to = found;
+                edge.to_cluster = cluster_index;
+            }
+        }
+        // Compact nodes, dropping shadow vertices.
+        var remap: [limits.diagram_nodes_max]u32 = undefined;
+        var new_count: u32 = 0;
+        for (0..p.node_count) |old| {
+            if (shadow[old]) continue;
+            remap[old] = new_count;
+            p.nodes[new_count] = p.nodes[old];
+            new_count += 1;
+        }
+        var edge_new: u32 = 0;
+        for (p.edges[0..p.edge_count]) |edge_const| {
+            var edge = edge_const;
+            if (edge.from == none or edge.to == none) continue;
+            if (edge.from >= p.node_count or edge.to >= p.node_count) continue;
+            if (shadow[edge.from] or shadow[edge.to]) continue;
+            edge.from = remap[edge.from];
+            edge.to = remap[edge.to];
+            p.edges[edge_new] = edge;
+            edge_new += 1;
+        }
+        // Remap node styles; a style aimed at a shadow vertex becomes a cluster style.
+        var style_new: u32 = 0;
+        for (p.node_styles[0..p.node_style_count]) |decl| {
+            if (decl.node < p.node_count and shadow[decl.node]) {
+                if (p.cluster_style_count == p.cluster_styles.len) return error.TooComplex;
+                p.cluster_styles[p.cluster_style_count] = .{ .cluster = shadow_cluster[decl.node], .style = decl.style };
+                p.cluster_style_count += 1;
+                continue;
+            }
+            var mapped = decl;
+            if (decl.node < p.node_count) mapped.node = remap[decl.node];
+            p.node_styles[style_new] = mapped;
+            style_new += 1;
+        }
+        p.node_count = new_count;
+        p.edge_count = edge_new;
+        p.node_style_count = style_new;
     }
 
     /// Iterates statements: a newline or a `;` outside quotes and brackets ends one. `%%` starts a
@@ -504,8 +788,15 @@ const Parser = struct {
             if (isMermaidType(keyword)) return error.Unsupported;
             return error.Syntax;
         }
-        if (std.mem.startsWith(u8, statement, "subgraph") or std.mem.eql(u8, statement, "end")) return error.Unsupported;
-        if (std.mem.startsWith(u8, statement, "classDef")) return p.parseClassDef(statement[8..]);
+        if (std.mem.startsWith(u8, statement, "subgraph") and
+            (statement.len == 8 or statement[8] == ' ' or statement[8] == '\t' or statement[8] == '['))
+        {
+            return p.parseSubgraph(statement[8..]);
+        }
+        if (std.mem.eql(u8, statement, "end")) return p.parseEnd();
+        if (std.mem.startsWith(u8, statement, "classDef") and (statement.len == 8 or statement[8] == ' ' or statement[8] == '\t')) {
+            return p.parseClassDef(statement[8..]);
+        }
         if (std.mem.startsWith(u8, statement, "class ")) return p.parseClassAssign(statement[6..]);
         if (std.mem.startsWith(u8, statement, "style ")) return p.parseStyleStatement(statement[6..]);
         if (std.mem.startsWith(u8, statement, "linkStyle")) return p.parseLinkStyle(statement[9..]);
@@ -544,16 +835,23 @@ pub fn parse(source: []const u8, scratch: Scratch) Error!Graph {
         .text = scratch.text,
         .class_defs = scratch.class_defs,
         .node_styles = scratch.node_styles,
+        .cluster_styles = scratch.cluster_styles,
         .link_styles = scratch.link_styles,
+        .clusters = scratch.clusters,
+        .cluster_close_order = scratch.cluster_close_order,
     };
     var callback: StatementCall = .{ .parser = &p };
     try p.statements(&callback);
     if (!p.seen_header) return error.Syntax;
+    if (p.cluster_depth != 0) return error.Syntax;
+    try p.resolveClusters();
     p.resolveStyles();
     return .{
         .rankdir = p.rankdir,
         .nodes = p.nodes[0..p.node_count],
         .edges = p.edges[0..p.edge_count],
+        .clusters = p.clusters[0..p.cluster_count],
+        .cluster_close_order = p.cluster_close_order[0..p.close_order_count],
         .text = p.text[0..p.text_len],
     };
 }
@@ -824,6 +1122,24 @@ fn decodeEntity(s: []const u8) ?Decoded {
     return null;
 }
 
+/// `stroke-dasharray`: a comma/space list; `0`/`none` is a solid line, else dashed with the
+/// first number as the dash length (3 px when no number is given).
+fn parseDash(value: []const u8) struct { dashed: bool, len: ?f32 } {
+    if (value.len == 0 or std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "none")) return .{ .dashed = false, .len = null };
+    const first = std.mem.trim(u8, value[0..(std.mem.indexOfAny(u8, value, " ,\t") orelse value.len)], " \t");
+    const length = std.fmt.parseFloat(f32, first) catch 0;
+    if (length <= 0) return .{ .dashed = false, .len = null };
+    return .{ .dashed = true, .len = length };
+}
+
+/// A CSS opacity value (0..1): the multiplier as an 8-bit alpha.
+fn parseOpacity(value: []const u8) ?u8 {
+    const parsed = std.fmt.parseFloat(f64, value) catch return null;
+    if (std.math.isNan(parsed)) return null;
+    const clamped = std.math.clamp(parsed, 0, 1);
+    return @intFromFloat(@round(clamped * 255));
+}
+
 /// A colour: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r,g,b)`, or the CSS names Mermaid's
 /// examples use. `none`/`transparent` are fully transparent; an unknown value is no override.
 pub fn parseColor(raw: []const u8) ?Rgba8 {
@@ -860,18 +1176,27 @@ pub fn parseColor(raw: []const u8) ?Rgba8 {
             else => return null,
         }
     }
-    if (std.mem.startsWith(u8, s, "rgb(") and s.len > 5 and s[s.len - 1] == ')') {
-        var it = std.mem.splitScalar(u8, s[4 .. s.len - 1], ',');
-        var values: [3]u8 = undefined;
+    if ((std.mem.startsWith(u8, s, "rgb(") or std.mem.startsWith(u8, s, "rgba(")) and s[s.len - 1] == ')') {
+        const is_rgba = std.mem.startsWith(u8, s, "rgba(");
+        const start: usize = if (is_rgba) 5 else 4;
+        var it = std.mem.splitScalar(u8, s[start .. s.len - 1], ',');
+        var values: [4]u8 = undefined;
         var count: usize = 0;
+        const expected: usize = if (is_rgba) 4 else 3;
         while (it.next()) |part| {
-            if (count == 3) return null;
-            const value = std.fmt.parseInt(u8, std.mem.trim(u8, part, " \t"), 10) catch return null;
-            values[count] = value;
+            if (count == expected) return null;
+            const trimmed = std.mem.trim(u8, part, " \t");
+            if (is_rgba and count == 3) {
+                const alpha = std.fmt.parseFloat(f64, trimmed) catch return null;
+                const scaled = if (alpha <= 1.0) alpha * 255.0 else alpha;
+                values[3] = @intFromFloat(@min(@max(std.math.round(scaled), 0.0), 255.0));
+            } else {
+                values[count] = std.fmt.parseInt(u8, trimmed, 10) catch return null;
+            }
             count += 1;
         }
-        if (count != 3) return null;
-        return .{ .r = values[0], .g = values[1], .b = values[2] };
+        if (count != expected) return null;
+        return .{ .r = values[0], .g = values[1], .b = values[2], .a = if (is_rgba) values[3] else 255 };
     }
     const named = [_]struct { []const u8, Rgba8 }{
         .{ "black", .{ .r = 0, .g = 0, .b = 0 } },

@@ -147,6 +147,8 @@ pub const Viewport = struct {
     /// Wide tables and code scrolled sideways, and their thumbs (M4 task 3b): the app's
     /// `hscroll.HScroll` entries.
     scrolls: render.block_draw.Scrolls = .{},
+    /// The diagram pan/zoom mode's transform (M8, ADR-087), if any.
+    pan: render.block_draw.Pan = .{},
     /// Image textures ready for this frame (M5 task 1c): the per-image slots, the frame's textures
     /// and the uploads its copy pass performs. Empty: placeholders only.
     images: render.block_draw.Images = .{},
@@ -904,7 +906,7 @@ pub const DocumentView = struct {
         const origin_y_64 = top_64 + view.page.padding_64 - viewport.scroll_64;
         const bottom_px: i32 = @intCast(viewport.top_px + viewport.size.height_px);
         const document = &view.shown().document;
-        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls, viewport.images) catch blk: {
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls, viewport.pan, viewport.images) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;

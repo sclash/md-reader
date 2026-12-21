@@ -13,6 +13,7 @@ const limits = @import("limits");
 const scheduler = @import("scheduler.zig");
 const document_view = @import("document_view.zig");
 const hscroll_mod = @import("hscroll.zig");
+const pan_mod = @import("pan.zig");
 const edit_trace = @import("edit_trace.zig");
 const incoming = @import("incoming.zig");
 
@@ -208,6 +209,8 @@ pub const Buffers = struct {
 pub const Place = struct {
     scroll_64: i32 = 0,
     hscroll: hscroll_mod.HScroll = .{},
+    /// The diagram pan/zoom state (M8, ADR-087), kept with the document as h-scroll is.
+    pan: pan_mod.Pan = .{},
     /// The layout lane `scroll_64` was measured in (the window that left it, ADR-060): shown in
     /// another window, it converts through a scroll anchor while that lane keeps its layout.
     lane: document_view.Lane = 0,

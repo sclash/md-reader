@@ -61,14 +61,26 @@ pub const Layout = struct {
     nodes: []const NodePlacement = &.{},
     edges: []const EdgePlacement = &.{},
     points: []const Point = &.{},
+    clusters: []const ClusterPlacement = &.{},
 };
 
-const Dummy = enum(u8) { none, edge, edge_label, edge_proxy, self_edge };
+pub const ClusterPlacement = struct {
+    /// Center and border-box size in CSS px.
+    x: f64 = 0,
+    y: f64 = 0,
+    width: f64 = 0,
+    height: f64 = 0,
+};
+
+const Dummy = enum(u8) { none, edge, edge_label, edge_proxy, self_edge, border, root };
+const BorderSide = enum(u8) { none, left, right };
 
 const DagreNode = struct {
     active: bool = true,
-    /// The parser node this is, or `none` for a dummy.
+    /// The parser node this is, or `none` for a dummy or a cluster.
     orig: u32 = none,
+    /// The parser cluster index when this synthetic node is a subgraph container, else `none`.
+    orig_cluster: u32 = none,
     dummy: Dummy = .none,
     /// The original edge a dummy belongs to (`edge`, `edge_label`, `edge_proxy`, `self_edge`).
     edge_obj: u32 = none,
@@ -85,6 +97,33 @@ const DagreNode = struct {
     /// Self-loop dummies chained onto this node's rank (`self_edge_start..+len` in `self_edges`).
     self_edge_start: u32 = 0,
     self_edge_len: u32 = 0,
+    /// Compound hierarchy (dagre's graphlib parent/children). `parent` is `none` at the top
+    /// level; `child_head`/`child_tail`/`sibling_next` chain a node's children.
+    parent: u32 = none,
+    child_head: u32 = none,
+    child_tail: u32 = none,
+    sibling_next: u32 = none,
+    /// A cluster node's border dummies and its rank span (assigned by `assignRankMinMax`).
+    has_rank: bool = false,
+    has_min_rank: bool = false,
+    min_rank: i32 = 0,
+    max_rank: i32 = 0,
+    border_top: u32 = none,
+    border_bottom: u32 = none,
+    border_left_head: u32 = none,
+    border_left_tail: u32 = none,
+    border_right_head: u32 = none,
+    border_right_tail: u32 = none,
+    nest_depth: i32 = 0,
+    /// Border dummy state: the cluster it belongs to, its rank and side, and the next dummy on
+    /// the cluster's left/right chain.
+    border_cluster: u32 = none,
+    border_rank: i32 = 0,
+    border_side: BorderSide = .none,
+    border_next: u32 = none,
+    /// Postorder numbers of the hierarchy for `parentDummyChains`.
+    post_low: i32 = 0,
+    post_lim: i32 = 0,
 };
 
 const DagreEdge = struct {
@@ -101,6 +140,8 @@ const DagreEdge = struct {
     /// The final label point (a dummy node's center).
     label_x: f64 = 0,
     label_y: f64 = 0,
+    /// A nesting-graph edge (removed by `nestingGraphCleanup`).
+    nesting_edge: bool = false,
 };
 
 /// One parser edge's final geometry.
@@ -119,6 +160,33 @@ const OriginalEdge = struct {
 };
 
 const TreeEdge = struct { v: u32, w: u32, cutvalue: f64 = 0 };
+
+const CgEdge = struct { v: u32, w: u32 };
+const RcLink = struct { entry: u32, next: u32 };
+
+/// One movable child of a layer-graph node during compound ordering (dagre's sort entries),
+/// plus the linked list of vs elements it has absorbed while resolving constraints.
+const SortEntry = struct {
+    node: u32 = none,
+    i: i32 = 0,
+    bary: f64 = 0,
+    weight: f64 = 0,
+    has_bary: bool = false,
+    vs_head: u32 = none,
+    vs_tail: u32 = none,
+    elem_next: u32 = none,
+    merged: bool = false,
+    indegree: u32 = 0,
+    expanded_len: u32 = 0,
+};
+
+const SortResult = struct {
+    vs_start: u32 = 0,
+    vs_len: u32 = 0,
+    bary: f64 = 0,
+    weight: f64 = 0,
+    has_bary: bool = false,
+};
 
 pub const Scratch = struct {
     nodes: []DagreNode,
@@ -175,9 +243,53 @@ pub const Scratch = struct {
     snapshot: []u32,
     node_placements: []NodePlacement,
     edge_placements: []EdgePlacement,
+    cluster_placements: []ClusterPlacement,
+    cluster_nodes: []u32,
+    real_node_ids: []u32,
     real_node_count: u32 = 0,
     original_count: u32 = 0,
+    cluster_count: u32 = 0,
     points_len: u32 = 0,
+    /// The first dummy of each normalized edge, in edge order (dagre's `dummyChains`).
+    dummy_chains: []u32,
+    dummy_chain_len: u32 = 0,
+    /// Constraint graph for compound ordering (compacted edges; the bitset reuses `conflict`).
+    cg_edges: []CgEdge,
+    cg_edge_len: u32 = 0,
+    /// One rank's layer graph, rebuilt per sweep.
+    lg_present: []bool,
+    lg_parent: []u32,
+    lg_child_head: []u32,
+    lg_child_tail: []u32,
+    lg_sibling_next: []u32,
+    lg_border_left: []u32,
+    lg_border_right: []u32,
+    lg_in_head: []u32,
+    lg_in_tail: []u32,
+    lg_edge_from: []u32,
+    lg_edge_to: []u32,
+    lg_edge_weight: []f64,
+    lg_edge_next: []u32,
+    lg_edge_count: u32 = 0,
+    lg_root: u32 = 0,
+    /// Compound ordering sort scratch.
+    sort_entries: []SortEntry,
+    sort_entry_len: u32 = 0,
+    sort_vs: []u32,
+    sort_vs_len: u32 = 0,
+    sort_results: []SortResult,
+    sort_result_valid: []bool,
+    rc_map: []u32,
+    rc_in_head: []u32,
+    rc_in_tail: []u32,
+    rc_out_head: []u32,
+    rc_out_tail: []u32,
+    rc_links: []RcLink,
+    rc_link_len: u32 = 0,
+    rc_stack: []u32,
+    rc_entries: []u32,
+    rc_reverse: []u32,
+    prev_group: []u32,
 
     pub fn init(allocator: std.mem.Allocator) error{OutOfMemory}!Scratch {
         const n = limits.diagram_dagre_nodes_max;
@@ -205,7 +317,47 @@ pub const Scratch = struct {
         scratch.points = try allocator.alloc(Point, limits.diagram_points_max);
         scratch.node_placements = try allocator.alloc(NodePlacement, limits.diagram_nodes_max);
         scratch.edge_placements = try allocator.alloc(EdgePlacement, limits.diagram_edges_max);
+        scratch.cluster_placements = try allocator.alloc(ClusterPlacement, limits.diagram_clusters_max);
+        scratch.cluster_nodes = try allocator.alloc(u32, limits.diagram_clusters_max);
+        scratch.real_node_ids = try allocator.alloc(u32, limits.diagram_nodes_max);
         scratch.points_len = 0;
+        scratch.cluster_count = 0;
+        scratch.dummy_chains = try allocator.alloc(u32, limits.diagram_edges_max);
+        scratch.dummy_chain_len = 0;
+        scratch.cg_edges = try allocator.alloc(CgEdge, limits.diagram_dagre_edges_max);
+        scratch.cg_edge_len = 0;
+        const nodes_plus_one = @as(usize, n) + 1;
+        scratch.lg_present = try allocator.alloc(bool, n);
+        scratch.lg_parent = try allocator.alloc(u32, nodes_plus_one);
+        scratch.lg_child_head = try allocator.alloc(u32, nodes_plus_one);
+        scratch.lg_child_tail = try allocator.alloc(u32, nodes_plus_one);
+        scratch.lg_sibling_next = try allocator.alloc(u32, nodes_plus_one);
+        scratch.lg_border_left = try allocator.alloc(u32, n);
+        scratch.lg_border_right = try allocator.alloc(u32, n);
+        scratch.lg_in_head = try allocator.alloc(u32, n);
+        scratch.lg_in_tail = try allocator.alloc(u32, n);
+        scratch.lg_edge_from = try allocator.alloc(u32, e);
+        scratch.lg_edge_to = try allocator.alloc(u32, e);
+        scratch.lg_edge_weight = try allocator.alloc(f64, e);
+        scratch.lg_edge_next = try allocator.alloc(u32, e);
+        scratch.lg_edge_count = 0;
+        scratch.sort_entries = try allocator.alloc(SortEntry, n);
+        scratch.sort_entry_len = 0;
+        scratch.sort_vs = try allocator.alloc(u32, @as(usize, n) * 20);
+        scratch.sort_vs_len = 0;
+        scratch.sort_results = try allocator.alloc(SortResult, n);
+        scratch.sort_result_valid = try allocator.alloc(bool, n);
+        scratch.rc_map = try allocator.alloc(u32, n);
+        scratch.rc_in_head = try allocator.alloc(u32, n);
+        scratch.rc_in_tail = try allocator.alloc(u32, n);
+        scratch.rc_out_head = try allocator.alloc(u32, n);
+        scratch.rc_out_tail = try allocator.alloc(u32, n);
+        scratch.rc_links = try allocator.alloc(RcLink, @as(usize, e) * 2);
+        scratch.rc_link_len = 0;
+        scratch.rc_stack = try allocator.alloc(u32, n);
+        scratch.rc_entries = try allocator.alloc(u32, n);
+        scratch.rc_reverse = try allocator.alloc(u32, n);
+        scratch.prev_group = try allocator.alloc(u32, nodes_plus_one);
         scratch.layer_start = try allocator.alloc(u32, n + 1);
         scratch.layer_len = try allocator.alloc(u32, n + 1);
         scratch.layer_data = try allocator.alloc(u32, n);
@@ -291,6 +443,38 @@ pub const Scratch = struct {
         allocator.free(scratch.snapshot);
         allocator.free(scratch.node_placements);
         allocator.free(scratch.edge_placements);
+        allocator.free(scratch.cluster_placements);
+        allocator.free(scratch.cluster_nodes);
+        allocator.free(scratch.real_node_ids);
+        allocator.free(scratch.dummy_chains);
+        allocator.free(scratch.cg_edges);
+        allocator.free(scratch.lg_present);
+        allocator.free(scratch.lg_parent);
+        allocator.free(scratch.lg_child_head);
+        allocator.free(scratch.lg_child_tail);
+        allocator.free(scratch.lg_sibling_next);
+        allocator.free(scratch.lg_border_left);
+        allocator.free(scratch.lg_border_right);
+        allocator.free(scratch.lg_in_head);
+        allocator.free(scratch.lg_in_tail);
+        allocator.free(scratch.lg_edge_from);
+        allocator.free(scratch.lg_edge_to);
+        allocator.free(scratch.lg_edge_weight);
+        allocator.free(scratch.lg_edge_next);
+        allocator.free(scratch.sort_entries);
+        allocator.free(scratch.sort_vs);
+        allocator.free(scratch.sort_results);
+        allocator.free(scratch.sort_result_valid);
+        allocator.free(scratch.rc_map);
+        allocator.free(scratch.rc_in_head);
+        allocator.free(scratch.rc_in_tail);
+        allocator.free(scratch.rc_out_head);
+        allocator.free(scratch.rc_out_tail);
+        allocator.free(scratch.rc_links);
+        allocator.free(scratch.rc_stack);
+        allocator.free(scratch.rc_entries);
+        allocator.free(scratch.rc_reverse);
+        allocator.free(scratch.prev_group);
         scratch.* = undefined;
     }
 };
@@ -314,6 +498,9 @@ const Graph = struct {
     ranksep: f64,
     nodesep: f64,
     edgesep: f64,
+    compound: bool = false,
+    nesting_root: u32 = none,
+    node_rank_factor: i32 = 1,
 
     fn init(scratch: *Scratch) Graph {
         return .{
@@ -328,6 +515,9 @@ const Graph = struct {
             .ranksep = 0,
             .nodesep = 0,
             .edgesep = 0,
+            .compound = false,
+            .nesting_root = none,
+            .node_rank_factor = 1,
         };
     }
 
@@ -335,12 +525,56 @@ const Graph = struct {
         if (g.node_count == g.nodes.len) return error.TooComplex;
         const index = g.node_count;
         g.nodes[index] = node;
+        g.nodes[index].parent = none;
+        g.nodes[index].child_head = none;
+        g.nodes[index].child_tail = none;
+        g.nodes[index].sibling_next = none;
         g.out_head[index] = none;
         g.out_tail[index] = none;
         g.in_head[index] = none;
         g.in_tail[index] = none;
         g.node_count += 1;
         return index;
+    }
+
+    fn children(g: *const Graph, v: u32) u32 {
+        return if (g.nodes[v].child_head != none) 1 else 0;
+    }
+
+    fn setParent(g: *Graph, v: u32, parent: u32) void {
+        if (g.nodes[v].parent != none) g.unlinkChild(v);
+        g.nodes[v].parent = parent;
+        if (parent == none) return;
+        g.nodes[v].sibling_next = none;
+        const p = &g.nodes[parent];
+        if (p.child_head == none) {
+            p.child_head = v;
+            p.child_tail = v;
+        } else {
+            g.nodes[p.child_tail].sibling_next = v;
+            p.child_tail = v;
+        }
+    }
+
+    fn unlinkChild(g: *Graph, v: u32) void {
+        const old = g.nodes[v].parent;
+        if (old == none) return;
+        var prev: u32 = none;
+        var it = g.nodes[old].child_head;
+        while (it != none) : (it = g.nodes[it].sibling_next) {
+            if (it == v) {
+                if (prev == none) {
+                    g.nodes[old].child_head = g.nodes[it].sibling_next;
+                } else {
+                    g.nodes[prev].sibling_next = g.nodes[it].sibling_next;
+                }
+                if (g.nodes[old].child_tail == it) g.nodes[old].child_tail = prev;
+                break;
+            }
+            prev = it;
+        }
+        g.nodes[v].parent = none;
+        g.nodes[v].sibling_next = none;
     }
 
     fn addDummy(g: *Graph, dummy: Dummy, rank: i32, edge_obj: u32) !u32 {
@@ -416,6 +650,7 @@ const Graph = struct {
 
     fn removeNode(g: *Graph, index: u32) void {
         if (!g.nodes[index].active) return;
+        if (g.nodes[index].parent != none) g.unlinkChild(index);
         var e = g.out_head[index];
         while (e != none) {
             const next = g.out_next[e];
@@ -482,7 +717,7 @@ const Graph = struct {
     fn maxRank(g: *const Graph) i32 {
         var max: i32 = 0;
         for (g.nodes[0..g.node_count]) |node| {
-            if (node.active and node.rank > max) max = node.rank;
+            if (inRank(node) and node.rank > max) max = node.rank;
         }
         return max;
     }
@@ -516,28 +751,60 @@ pub fn layout(
 ) Error!Layout {
     assert(node_sizes.len == source.nodes.len and edge_labels.len == source.edges.len);
     if (source.nodes.len > limits.diagram_nodes_max or source.edges.len > limits.diagram_edges_max) return error.TooComplex;
+    if (source.clusters.len > limits.diagram_clusters_max) return error.TooComplex;
     var g = Graph.init(scratch);
     g.ranksep = options.rank_spacing;
     g.nodesep = options.node_spacing;
     g.edgesep = 20;
+    const compound = source.clusters.len > 0;
+    g.compound = compound;
     scratch.real_node_count = @intCast(source.nodes.len);
     scratch.original_count = @intCast(source.edges.len);
-    _ = try addRealNodes(&g, source, node_sizes);
+    scratch.cluster_count = @intCast(source.clusters.len);
+    if (compound) {
+        try addCompoundNodes(&g, source, node_sizes, scratch);
+    } else {
+        _ = try addRealNodes(&g, source, node_sizes, scratch);
+    }
     try addOriginalEdges(&g, source, edge_labels, options, scratch);
     makeSpaceForEdgeLabels(&g);
     removeSelfEdges(&g, scratch);
     try acyclic(&g, scratch);
-    try assignRanks(&g, scratch);
-    try injectEdgeLabelProxies(&g, scratch);
-    removeEmptyRanks(&g);
-    normalizeRanks(&g);
-    removeEdgeLabelProxies(&g);
-    try normalize(&g, scratch);
-    try order(&g, scratch);
-    try insertSelfEdges(&g, scratch);
+    if (compound) {
+        try nestingGraphRun(&g, scratch);
+        // rank() runs on dagre's non-compound view: hide the cluster containers while ranking.
+        for (g.nodes[0..g.node_count]) |*node| {
+            if (node.orig_cluster != none) node.active = false;
+        }
+        try assignRanks(&g, scratch);
+        for (g.nodes[0..g.node_count]) |*node| {
+            if (node.orig_cluster != none) node.active = true;
+        }
+        try injectEdgeLabelProxies(&g, scratch);
+        removeEmptyRanksCompound(&g, scratch);
+        nestingGraphCleanup(&g, scratch);
+        normalizeRanks(&g);
+        assignRankMinMax(&g, scratch);
+        removeEdgeLabelProxies(&g);
+        try normalize(&g, scratch);
+        try parentDummyChains(&g, scratch);
+        try addBorderSegments(&g, scratch);
+        try order(&g, scratch);
+        try insertSelfEdges(&g, scratch);
+    } else {
+        try assignRanks(&g, scratch);
+        try injectEdgeLabelProxies(&g, scratch);
+        removeEmptyRanks(&g);
+        normalizeRanks(&g);
+        removeEdgeLabelProxies(&g);
+        try normalize(&g, scratch);
+        try order(&g, scratch);
+        try insertSelfEdges(&g, scratch);
+    }
     const adjusted = options.rankdir == .lr or options.rankdir == .rl;
     if (adjusted) swapWidthHeight(&g);
     position(&g, scratch);
+    if (compound) removeBorderNodes(&g, scratch);
     try routeOriginals(&g, scratch);
     if (options.rankdir == .bt or options.rankdir == .rl) reverseY(&g, scratch);
     if (adjusted) {
@@ -547,17 +814,53 @@ pub fn layout(
     return finishLayout(&g, scratch, options);
 }
 
-fn addRealNodes(g: *Graph, source: parser.Graph, node_sizes: []const LabelBox) Error!u32 {
+fn addRealNodes(g: *Graph, source: parser.Graph, node_sizes: []const LabelBox, scratch: *Scratch) Error!u32 {
     var count: u32 = 0;
     for (source.nodes, 0..) |_, index| {
-        _ = try g.addNode(.{
+        const id = try g.addNode(.{
             .orig = @intCast(index),
             .width = node_sizes[index].width,
             .height = node_sizes[index].height,
         });
+        scratch.real_node_ids[index] = id;
         count += 1;
     }
     return count;
+}
+
+/// Adds the cluster containers first (in reverse close order, matching Mermaid's data-node
+/// order) and then the real nodes, wiring each node's compound parent.
+fn addCompoundNodes(g: *Graph, source: parser.Graph, node_sizes: []const LabelBox, scratch: *Scratch) Error!void {
+    const clusters = source.clusters;
+    var slot: usize = 0;
+    while (slot < clusters.len) : (slot += 1) {
+        const cluster_index: u32 = if (source.cluster_close_order.len == clusters.len)
+            source.cluster_close_order[clusters.len - 1 - slot]
+        else
+            @intCast(slot);
+        const id = try g.addNode(.{ .orig_cluster = cluster_index });
+        scratch.cluster_nodes[cluster_index] = id;
+    }
+    for (clusters, 0..) |cluster, cluster_index| {
+        const node_id = scratch.cluster_nodes[cluster_index];
+        if (cluster.parent != none) {
+            if (cluster.parent >= clusters.len) return error.TooComplex;
+            g.setParent(node_id, scratch.cluster_nodes[cluster.parent]);
+        }
+    }
+    for (source.nodes, 0..) |node, index| {
+        const id = try g.addNode(.{
+            .orig = @intCast(index),
+            .width = node_sizes[index].width,
+            .height = node_sizes[index].height,
+        });
+        scratch.real_node_ids[index] = id;
+        if (node.parent != none) {
+            if (node.parent >= clusters.len) return error.TooComplex;
+            g.setParent(id, scratch.cluster_nodes[node.parent]);
+        }
+    }
+    _ = source.cluster_close_order;
 }
 
 fn addOriginalEdges(g: *Graph, source: parser.Graph, edge_labels: []const LabelBox, options: Options, scratch: *Scratch) Error!void {
@@ -565,14 +868,16 @@ fn addOriginalEdges(g: *Graph, source: parser.Graph, edge_labels: []const LabelB
         const label = edge_labels[index];
         const has_label = label.width > 0 and label.height > 0;
         const minlen: i32 = if (has_label) options.label_minlen else options.edge_minlen;
+        const from = scratch.real_node_ids[edge.from];
+        const to = scratch.real_node_ids[edge.to];
         scratch.originals[index] = .{
-            .from = edge.from,
-            .to = edge.to,
+            .from = from,
+            .to = to,
             .label_width = label.width,
             .label_height = label.height,
         };
-        if (edge.from == edge.to) continue; // Self-loops are inserted after ordering.
-        const layout_edge = try g.addEdge(edge.from, edge.to, 1, minlen, @intCast(index));
+        if (from == to) continue; // Self-loops are inserted after ordering.
+        const layout_edge = try g.addEdge(from, to, 1, minlen, @intCast(index));
         g.edges[layout_edge].label_width = label.width;
         g.edges[layout_edge].label_height = label.height;
     }
@@ -1043,14 +1348,18 @@ fn removeEmptyRanks(g: *Graph) void {
     _ = g;
 }
 
+fn inRank(node: anytype) bool {
+    return node.active and node.child_head == none;
+}
+
 fn normalizeRanks(g: *Graph) void {
     var min: i32 = std.math.maxInt(i32);
-    for (g.nodes[0..g.node_count]) |node| {
-        if (node.active and node.rank < min) min = node.rank;
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (inRank(g.nodes[index]) and node.rank < min) min = node.rank;
     }
     if (min == std.math.maxInt(i32)) return;
-    for (g.nodes[0..g.node_count]) |*node| {
-        if (node.active) node.rank -= min;
+    for (g.nodes[0..g.node_count], 0..) |*node, index| {
+        if (inRank(g.nodes[index])) node.rank -= min;
     }
 }
 
@@ -1063,6 +1372,7 @@ fn removeEdgeLabelProxies(g: *Graph) void {
 }
 
 fn normalize(g: *Graph, scratch: *Scratch) Error!void {
+    scratch.dummy_chain_len = 0;
     const start = g.edge_count;
     for (0..start) |index| {
         if (!g.edges[index].active) continue;
@@ -1094,14 +1404,360 @@ fn normalize(g: *Graph, scratch: *Scratch) Error!void {
         }
         _ = try g.addEdge(v, edge.w, edge.weight, 1, edge.original);
         scratch.originals[edge.original].chain_start = first;
+        if (first != none) {
+            if (scratch.dummy_chain_len == scratch.dummy_chains.len) return error.TooComplex;
+            scratch.dummy_chains[scratch.dummy_chain_len] = first;
+            scratch.dummy_chain_len += 1;
+        }
+    }
+}
+
+fn treeDepths(g: *Graph) i32 {
+    var max_depth: i32 = 0;
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (!node.active or node.parent != none) continue;
+        dfsTreeDepth(g, @intCast(index), 1);
+    }
+    for (g.nodes[0..g.node_count]) |node| {
+        if (node.active and node.nest_depth > max_depth) max_depth = node.nest_depth;
+    }
+    return max_depth;
+}
+
+fn dfsTreeDepth(g: *Graph, v: u32, depth: i32) void {
+    var child = g.nodes[v].child_head;
+    while (child != none) : (child = g.nodes[child].sibling_next) {
+        dfsTreeDepth(g, child, depth + 1);
+    }
+    g.nodes[v].nest_depth = depth;
+}
+
+fn nestingGraphRun(g: *Graph, scratch: *Scratch) Error!void {
+    _ = scratch;
+    const max_depth = treeDepths(g);
+    const height = max_depth - 1;
+    const node_sep = 2 * height + 1;
+    g.node_rank_factor = node_sep;
+    var weight: f64 = 1;
+    for (g.edges[0..g.edge_count]) |*edge| {
+        if (!edge.active) continue;
+        edge.minlen *= node_sep;
+        weight += edge.weight;
+    }
+    const root = try g.addDummy(.root, 0, none);
+    g.nesting_root = root;
+    // Top-level nodes are the existing nodes with no parent (the new root came last).
+    var index: u32 = 0;
+    while (index < root) : (index += 1) {
+        const node = g.nodes[index];
+        if (node.active and node.parent == none) {
+            try nestingDfs(g, root, node_sep, weight, height, index);
+        }
+    }
+}
+
+fn nestingDfs(g: *Graph, root: u32, node_sep: i32, weight: f64, height: i32, v: u32) Error!void {
+    if (g.nodes[v].child_head == none) {
+        if (v != root) {
+            const e = try g.addEdge(root, v, 0, node_sep, none);
+            g.edges[e].nesting_edge = false;
+        }
+        return;
+    }
+    const old_tail = g.nodes[v].child_tail;
+    const top = try g.addNode(.{ .dummy = .border, .border_cluster = v });
+    const bottom = try g.addNode(.{ .dummy = .border, .border_cluster = v });
+    g.setParent(top, v);
+    g.nodes[v].border_top = top;
+    g.setParent(bottom, v);
+    g.nodes[v].border_bottom = bottom;
+    var child = g.nodes[v].child_head;
+    while (child != none) {
+        const next = g.nodes[child].sibling_next;
+        try nestingDfs(g, root, node_sep, weight, height, child);
+        const child_node = g.nodes[child];
+        const child_top = if (child_node.border_top != none) child_node.border_top else child;
+        const child_bottom = if (child_node.border_bottom != none) child_node.border_bottom else child;
+        const this_weight = if (child_node.border_top != none) weight else 2 * weight;
+        const minlen: i32 = if (child_top != child_bottom) 1 else height - g.nodes[v].nest_depth + 1;
+        const e1 = try g.addEdge(top, child_top, this_weight, minlen, none);
+        g.edges[e1].nesting_edge = true;
+        const e2 = try g.addEdge(child_bottom, bottom, this_weight, minlen, none);
+        g.edges[e2].nesting_edge = true;
+        if (child == old_tail) break;
+        child = next;
+    }
+    if (g.nodes[v].parent == none) {
+        const e = try g.addEdge(root, top, 0, height + g.nodes[v].nest_depth, none);
+        g.edges[e].nesting_edge = false;
+    }
+}
+
+fn nestingGraphCleanup(g: *Graph, scratch: *Scratch) void {
+    _ = scratch;
+    if (g.nesting_root != none) g.removeNode(g.nesting_root);
+    g.nesting_root = none;
+    for (0..g.edge_count) |index| {
+        if (g.edges[index].active and g.edges[index].nesting_edge) g.removeEdge(@intCast(index));
+    }
+}
+
+fn lessByRankOnly(g: *Graph, a: u32, b: u32) bool {
+    return g.nodes[a].rank < g.nodes[b].rank;
+}
+
+fn removeEmptyRanksCompound(g: *Graph, scratch: *Scratch) void {
+    const factor = g.node_rank_factor;
+    if (factor <= 1) return;
+    var count: u32 = 0;
+    var offset: i32 = std.math.maxInt(i32);
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (!inRank(node)) continue;
+        if (node.rank < offset) offset = node.rank;
+        if (count == scratch.tree_order.len) break;
+        scratch.tree_order[count] = @intCast(index);
+        count += 1;
+    }
+    if (count == 0) return;
+    std.mem.sort(u32, scratch.tree_order[0..count], g, lessByRankOnly);
+    var delta: i32 = 0;
+    var prev_rank: i32 = -1;
+    for (scratch.tree_order[0..count]) |v| {
+        const rel = g.nodes[v].rank - offset;
+        if (rel != prev_rank) {
+            var idx = prev_rank + 1;
+            while (idx < rel) : (idx += 1) {
+                if (@rem(idx, factor) != 0) delta -= 1;
+            }
+            prev_rank = rel;
+        }
+        g.nodes[v].rank += delta;
+    }
+}
+
+fn assignRankMinMax(g: *Graph, scratch: *Scratch) void {
+    _ = scratch;
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (!node.active or node.child_head == none) continue;
+        if (node.border_top == none or node.border_bottom == none) continue;
+        g.nodes[index].min_rank = g.nodes[node.border_top].rank;
+        g.nodes[index].max_rank = g.nodes[node.border_bottom].rank;
+        g.nodes[index].has_min_rank = true;
+    }
+}
+
+fn postorderDfs(g: *Graph, v: u32, lim: *i32) void {
+    const low = lim.*;
+    var child = g.nodes[v].child_head;
+    while (child != none) : (child = g.nodes[child].sibling_next) {
+        postorderDfs(g, child, lim);
+    }
+    g.nodes[v].post_low = low;
+    g.nodes[v].post_lim = lim.*;
+    lim.* += 1;
+}
+
+fn parentDummyChains(g: *Graph, scratch: *Scratch) Error!void {
+    var lim: i32 = 0;
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (!node.active or node.parent != none) continue;
+        postorderDfs(g, @intCast(index), &lim);
+    }
+    for (scratch.dummy_chains[0..scratch.dummy_chain_len]) |chain_start| {
+        const orig_index = g.nodes[chain_start].edge_obj;
+        if (orig_index == none or orig_index >= scratch.original_count) continue;
+        const original = scratch.originals[orig_index];
+        const edge_v = if (original.reversed) original.to else original.from;
+        const edge_w = if (original.reversed) original.from else original.to;
+        if (g.nodes[chain_start].rank > g.nodes[edge_w].rank) continue;
+        const path_data = try findChainPath(g, edge_v, edge_w, chain_start);
+        const path = path_data.path;
+        var path_idx: u32 = 0;
+        var path_v: u32 = path[0];
+        var ascending = true;
+        var v = chain_start;
+        var guard: u32 = 0;
+        while (v != edge_w) {
+            if (v == none or v >= g.node_count or guard > g.node_count) return error.TooComplex;
+            guard += 1;
+            const rank = g.nodes[v].rank;
+            if (ascending) {
+                while (path_v != path_data.lca and (path_v == none or g.nodes[path_v].max_rank < rank)) {
+                    path_idx += 1;
+                    if (path_idx >= path_data.len) {
+                        path_v = path_data.lca;
+                        break;
+                    }
+                    path_v = path[path_idx];
+                }
+                if (path_v == path_data.lca) ascending = false;
+            }
+            if (!ascending) {
+                while (path_idx + 1 < path_data.len) {
+                    const next = path[path_idx + 1];
+                    if (!g.nodes[next].has_min_rank or g.nodes[next].min_rank > rank) break;
+                    path_idx += 1;
+                    path_v = next;
+                }
+                path_v = path[path_idx];
+            }
+            g.setParent(v, path_v);
+            var next_v: u32 = none;
+            var e = g.out_head[v];
+            while (e != none) : (e = g.out_next[e]) {
+                if (g.edges[e].active) {
+                    next_v = g.edges[e].w;
+                    break;
+                }
+            }
+            v = next_v;
+        }
+    }
+}
+
+const ChainPath = struct { path: [80]u32 = undefined, len: u32 = 0, lca: u32 = none };
+
+fn findChainPath(g: *Graph, edge_v: u32, edge_w: u32, fallback: u32) Error!ChainPath {
+    _ = fallback;
+    var result = ChainPath{};
+    var v_path: [40]u32 = undefined;
+    var w_path: [40]u32 = undefined;
+    var v_len: u32 = 0;
+    var w_len: u32 = 0;
+    const low = @min(g.nodes[edge_v].post_low, g.nodes[edge_w].post_low);
+    const lim = @max(g.nodes[edge_v].post_lim, g.nodes[edge_w].post_lim);
+    var parent: u32 = edge_v;
+    while (true) {
+        parent = g.nodes[parent].parent;
+        if (v_len == v_path.len) return error.TooComplex;
+        v_path[v_len] = parent;
+        v_len += 1;
+        if (parent == none) break;
+        if (!(g.nodes[parent].post_low > low or lim > g.nodes[parent].post_lim)) break;
+    }
+    const lca = parent;
+    parent = edge_w;
+    while (true) {
+        parent = g.nodes[parent].parent;
+        if (parent == lca) break;
+        if (w_len == w_path.len or parent == none) break;
+        w_path[w_len] = parent;
+        w_len += 1;
+    }
+    var len: u32 = 0;
+    for (v_path[0..v_len]) |p| {
+        if (len == result.path.len) return error.TooComplex;
+        result.path[len] = p;
+        len += 1;
+    }
+    var i = w_len;
+    while (i > 0) {
+        i -= 1;
+        if (len == result.path.len) return error.TooComplex;
+        result.path[len] = w_path[i];
+        len += 1;
+    }
+    result.len = len;
+    result.lca = lca;
+    return result;
+}
+
+fn borderAt(g: *const Graph, cluster: u32, rank: i32, left: bool) u32 {
+    var cur = if (left) g.nodes[cluster].border_left_head else g.nodes[cluster].border_right_head;
+    var step: i32 = 0;
+    const target = rank - g.nodes[cluster].min_rank;
+    while (cur != none and step < target) : (step += 1) {
+        cur = g.nodes[cur].border_next;
+    }
+    return cur;
+}
+
+fn addBorderSegments(g: *Graph, scratch: *Scratch) Error!void {
+    _ = scratch;
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (!node.active or node.parent != none) continue;
+        try addBorderSegmentsDfs(g, @intCast(index));
+    }
+}
+
+fn addBorderSegmentsDfs(g: *Graph, v: u32) Error!void {
+    var child = g.nodes[v].child_head;
+    while (child != none) : (child = g.nodes[child].sibling_next) {
+        try addBorderSegmentsDfs(g, child);
+    }
+    if (!g.nodes[v].has_min_rank) return;
+    const min_rank = g.nodes[v].min_rank;
+    const max_rank = g.nodes[v].max_rank;
+    var rank = min_rank;
+    while (rank <= max_rank) : (rank += 1) {
+        const prev_left = g.nodes[v].border_left_tail;
+        const left = try g.addNode(.{
+            .dummy = .border,
+            .rank = rank,
+            .border_cluster = v,
+            .border_rank = rank,
+            .border_side = .left,
+        });
+        g.setParent(left, v);
+        appendBorder(g, v, left, true);
+        if (prev_left != none) _ = try g.addEdge(prev_left, left, 1, 1, none);
+        const prev_right = g.nodes[v].border_right_tail;
+        const right = try g.addNode(.{
+            .dummy = .border,
+            .rank = rank,
+            .border_cluster = v,
+            .border_rank = rank,
+            .border_side = .right,
+        });
+        g.setParent(right, v);
+        appendBorder(g, v, right, false);
+        if (prev_right != none) _ = try g.addEdge(prev_right, right, 1, 1, none);
+    }
+}
+
+fn appendBorder(g: *Graph, cluster: u32, node: u32, left: bool) void {
+    const tail_ptr = if (left) &g.nodes[cluster].border_left_tail else &g.nodes[cluster].border_right_tail;
+    if (tail_ptr.* == none) {
+        if (left) {
+            g.nodes[cluster].border_left_head = node;
+        } else {
+            g.nodes[cluster].border_right_head = node;
+        }
+        tail_ptr.* = node;
+    } else {
+        g.nodes[tail_ptr.*].border_next = node;
+        tail_ptr.* = node;
+    }
+    g.nodes[node].border_next = none;
+}
+
+fn removeBorderNodes(g: *Graph, scratch: *Scratch) void {
+    _ = scratch;
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (!node.active or node.child_head == none) continue;
+        const t = node.border_top;
+        const b = node.border_bottom;
+        const l = node.border_left_tail;
+        const r = node.border_right_tail;
+        if (t == none or b == none or l == none or r == none) continue;
+        const width = @abs(g.nodes[r].x - g.nodes[l].x);
+        const height = @abs(g.nodes[b].y - g.nodes[t].y);
+        g.nodes[index].width = width;
+        g.nodes[index].height = height;
+        g.nodes[index].x = g.nodes[l].x + width / 2;
+        g.nodes[index].y = g.nodes[t].y + height / 2;
+    }
+    for (g.nodes[0..g.node_count], 0..) |node, index| {
+        if (node.active and node.dummy == .border) g.removeNode(@intCast(index));
     }
 }
 
 fn buildLayers(g: *Graph, scratch: *Scratch) i32 {
     const max_rank = g.maxRank();
     @memset(scratch.layer_len[0..@intCast(max_rank + 1)], 0);
-    for (g.nodes[0..g.node_count]) |node| {
-        if (!node.active) continue;
+    for (g.nodes[0..g.node_count], 0..) |_, index| {
+        if (!inRank(g.nodes[index])) continue;
+        const node = g.nodes[index];
         assert(node.rank >= 0 and node.rank <= max_rank);
         scratch.layer_len[@intCast(node.rank)] += 1;
     }
@@ -1114,7 +1770,7 @@ fn buildLayers(g: *Graph, scratch: *Scratch) i32 {
     }
     scratch.layer_start[@intCast(max_rank + 1)] = start;
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (!node.active) continue;
+        if (!inRank(g.nodes[index])) continue;
         const at: u32 = @intCast(scratch.mark[@intCast(node.rank)]);
         scratch.layer_data[at] = @intCast(index);
         scratch.mark[@intCast(node.rank)] += 1;
@@ -1137,7 +1793,7 @@ fn initOrder(g: *Graph, scratch: *Scratch) void {
     @memset(scratch.layer_len[0..@intCast(max_rank + 1)], 0);
     var count: u32 = 0;
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (!node.active) continue;
+        if (!inRank(node)) continue;
         scratch.layer_len[@intCast(node.rank)] += 1;
         scratch.tree_order[count] = @intCast(index);
         count += 1;
@@ -1179,7 +1835,527 @@ fn initOrderDfs(g: *Graph, v: u32, scratch: *Scratch) void {
     }
 }
 
+fn clearCg(g: *Graph, scratch: *Scratch) void {
+    @memset(scratch.conflict[0 .. (@as(usize, g.node_count) * g.node_count + 63) / 64], 0);
+    scratch.cg_edge_len = 0;
+}
+
+fn cgAdd(g: *Graph, scratch: *Scratch, a: u32, b: u32) void {
+    if (a == b or a >= g.node_count or b >= g.node_count) return;
+    const index = @as(usize, a) * g.node_count + b;
+    const mask = @as(u64, 1) << @intCast(index % 64);
+    if ((scratch.conflict[index / 64] & mask) != 0) return;
+    scratch.conflict[index / 64] |= mask;
+    if (scratch.cg_edge_len == scratch.cg_edges.len) return;
+    scratch.cg_edges[scratch.cg_edge_len] = .{ .v = a, .w = b };
+    scratch.cg_edge_len += 1;
+}
+
+/// One rank's layer graph for compound ordering (dagre's buildLayerGraph).
+fn layerGraphBuild(g: *Graph, scratch: *Scratch, rank: i32, out_edges: bool) Error!void {
+    const n = g.node_count;
+    const root_id: u32 = @intCast(n);
+    scratch.lg_root = root_id;
+    @memset(scratch.lg_child_head[0 .. n + 1], none);
+    @memset(scratch.lg_child_tail[0 .. n + 1], none);
+    @memset(scratch.lg_sibling_next[0 .. n + 1], none);
+    @memset(scratch.lg_parent[0 .. n + 1], none);
+    @memset(scratch.lg_in_head[0..n], none);
+    @memset(scratch.lg_in_tail[0..n], none);
+    @memset(scratch.lg_present[0..n], false);
+    scratch.lg_edge_count = 0;
+    for (0..n) |idx| {
+        const v: u32 = @intCast(idx);
+        const node = g.nodes[v];
+        if (!node.active) continue;
+        if (node.child_head != none) {
+            if (node.has_min_rank and node.min_rank <= rank and rank <= node.max_rank) scratch.lg_present[v] = true;
+        } else if (node.rank == rank) {
+            scratch.lg_present[v] = true;
+        }
+    }
+    for (0..n) |idx| {
+        const v: u32 = @intCast(idx);
+        if (!scratch.lg_present[v]) continue;
+        const node = g.nodes[v];
+        var parent = node.parent;
+        if (parent == none or !scratch.lg_present[parent]) parent = root_id;
+        scratch.lg_parent[v] = parent;
+        scratch.lg_sibling_next[v] = none;
+        if (scratch.lg_child_head[parent] == none) {
+            scratch.lg_child_head[parent] = v;
+            scratch.lg_child_tail[parent] = v;
+        } else {
+            scratch.lg_sibling_next[scratch.lg_child_tail[parent]] = v;
+            scratch.lg_child_tail[parent] = v;
+        }
+        if (node.child_head != none) {
+            scratch.lg_border_left[v] = borderAt(g, v, rank, true);
+            scratch.lg_border_right[v] = borderAt(g, v, rank, false);
+        } else {
+            scratch.lg_border_left[v] = none;
+            scratch.lg_border_right[v] = none;
+        }
+    }
+    for (0..n) |idx| {
+        const v: u32 = @intCast(idx);
+        if (!scratch.lg_present[v]) continue;
+        var e = if (out_edges) g.out_head[v] else g.in_head[v];
+        while (e != none) : (e = if (out_edges) g.out_next[e] else g.in_next[e]) {
+            if (!g.edges[e].active) continue;
+            const other = if (out_edges) g.edges[e].w else g.edges[e].v;
+            var found: u32 = none;
+            var scan = scratch.lg_in_head[v];
+            while (scan != none) : (scan = scratch.lg_edge_next[scan]) {
+                if (scratch.lg_edge_from[scan] == other) {
+                    found = scan;
+                    break;
+                }
+            }
+            if (found != none) {
+                scratch.lg_edge_weight[found] += g.edges[e].weight;
+            } else {
+                if (scratch.lg_edge_count == scratch.lg_edge_from.len) return error.TooComplex;
+                const le = scratch.lg_edge_count;
+                scratch.lg_edge_count += 1;
+                scratch.lg_edge_from[le] = other;
+                scratch.lg_edge_to[le] = v;
+                scratch.lg_edge_weight[le] = g.edges[e].weight;
+                scratch.lg_edge_next[le] = none;
+                if (scratch.lg_in_tail[v] == none) {
+                    scratch.lg_in_head[v] = le;
+                } else {
+                    scratch.lg_edge_next[scratch.lg_in_tail[v]] = le;
+                }
+                scratch.lg_in_tail[v] = le;
+            }
+        }
+    }
+}
+
+fn mergeSortEntries(entries: []SortEntry, target_idx: u32, source_idx: u32) void {
+    const source = entries[source_idx];
+    if (source.merged) return;
+    var target = &entries[target_idx];
+    var sum: f64 = 0;
+    var weight: f64 = 0;
+    if (target.weight != 0) {
+        sum += target.bary * target.weight;
+        weight += target.weight;
+    }
+    if (source.weight != 0) {
+        sum += source.bary * source.weight;
+        weight += source.weight;
+    }
+    if (source.vs_head != none) {
+        if (target.vs_head == none) {
+            target.vs_head = source.vs_head;
+            target.vs_tail = source.vs_tail;
+        } else {
+            entries[source.vs_tail].elem_next = target.vs_head;
+            target.vs_head = source.vs_head;
+        }
+    }
+    target.bary = if (weight != 0) sum / weight else std.math.nan(f64);
+    target.weight = weight;
+    target.has_bary = true;
+    if (source.i < target.i) target.i = source.i;
+    entries[source_idx].merged = true;
+}
+
+fn resolveSortEntries(scratch: *Scratch, base: u32, k: u32) Error!u32 {
+    const entries = scratch.sort_entries;
+    scratch.rc_link_len = 0;
+    for (0..k) |t| {
+        const idx = base + @as(u32, @intCast(t));
+        const node = entries[idx].node;
+        entries[idx].indegree = 0;
+        entries[idx].merged = false;
+        entries[idx].vs_head = idx;
+        entries[idx].vs_tail = idx;
+        entries[idx].elem_next = none;
+        scratch.rc_map[node] = idx;
+        scratch.rc_in_head[node] = none;
+        scratch.rc_in_tail[node] = none;
+        scratch.rc_out_head[node] = none;
+        scratch.rc_out_tail[node] = none;
+    }
+    for (scratch.cg_edges[0..scratch.cg_edge_len]) |cg| {
+        const u = scratch.rc_map[cg.v];
+        const j = scratch.rc_map[cg.w];
+        if (u == none or j == none) continue;
+        if (u < base or u >= base + k or j < base or j >= base + k) continue;
+        if (scratch.rc_link_len == scratch.rc_links.len) return error.TooComplex;
+        const li = scratch.rc_link_len;
+        scratch.rc_link_len += 1;
+        scratch.rc_links[li] = .{ .entry = j, .next = none };
+        if (scratch.rc_out_tail[cg.v] == none) {
+            scratch.rc_out_head[cg.v] = li;
+        } else {
+            scratch.rc_links[scratch.rc_out_tail[cg.v]].next = li;
+        }
+        scratch.rc_out_tail[cg.v] = li;
+        entries[j].indegree += 1;
+    }
+    var stack_len: u32 = 0;
+    for (0..k) |t| {
+        const idx = base + @as(u32, @intCast(t));
+        if (entries[idx].indegree == 0) {
+            scratch.rc_stack[stack_len] = idx;
+            stack_len += 1;
+        }
+    }
+    var result_len: u32 = 0;
+    while (stack_len > 0) {
+        stack_len -= 1;
+        const idx = scratch.rc_stack[stack_len];
+        if (result_len == scratch.rc_entries.len) return error.TooComplex;
+        scratch.rc_entries[result_len] = idx;
+        result_len += 1;
+        const v_node = entries[idx].node;
+        var rev_len: u32 = 0;
+        var link = scratch.rc_in_head[v_node];
+        while (link != none) : (link = scratch.rc_links[link].next) {
+            if (rev_len == scratch.rc_reverse.len) return error.TooComplex;
+            scratch.rc_reverse[rev_len] = scratch.rc_links[link].entry;
+            rev_len += 1;
+        }
+        while (rev_len > 0) {
+            rev_len -= 1;
+            const u_idx = scratch.rc_reverse[rev_len];
+            if (entries[u_idx].merged) continue;
+            const u = entries[u_idx];
+            const v_entry = entries[idx];
+            if (!u.has_bary or !v_entry.has_bary or u.bary >= v_entry.bary) {
+                mergeSortEntries(entries, idx, u_idx);
+            }
+        }
+        link = scratch.rc_out_head[v_node];
+        while (link != none) {
+            const next_link = scratch.rc_links[link].next;
+            const w_idx = scratch.rc_links[link].entry;
+            const w_node = entries[w_idx].node;
+            if (scratch.rc_link_len == scratch.rc_links.len) return error.TooComplex;
+            const li = scratch.rc_link_len;
+            scratch.rc_link_len += 1;
+            scratch.rc_links[li] = .{ .entry = idx, .next = none };
+            if (scratch.rc_in_tail[w_node] == none) {
+                scratch.rc_in_head[w_node] = li;
+            } else {
+                scratch.rc_links[scratch.rc_in_tail[w_node]].next = li;
+            }
+            scratch.rc_in_tail[w_node] = li;
+            entries[w_idx].indegree -= 1;
+            if (entries[w_idx].indegree == 0) {
+                if (stack_len == scratch.rc_stack.len) return error.TooComplex;
+                scratch.rc_stack[stack_len] = w_idx;
+                stack_len += 1;
+            }
+            link = next_link;
+        }
+    }
+    for (0..k) |t| {
+        const idx = base + @as(u32, @intCast(t));
+        scratch.rc_map[entries[idx].node] = none;
+    }
+    var out_len: u32 = 0;
+    for (scratch.rc_entries[0..result_len]) |idx| {
+        if (!entries[idx].merged) {
+            scratch.rc_reverse[out_len] = idx;
+            out_len += 1;
+        }
+    }
+    return out_len;
+}
+
+const SortCtx = struct { entries: []SortEntry, bias_right: bool };
+
+fn sortableEntryLess(ctx: SortCtx, a: u32, b: u32) bool {
+    const ea = ctx.entries[a];
+    const eb = ctx.entries[b];
+    if (ea.bary < eb.bary) return true;
+    if (ea.bary > eb.bary) return false;
+    return if (!ctx.bias_right) ea.i < eb.i else ea.i > eb.i;
+}
+
+fn unsortableEntryLess(ctx: SortCtx, a: u32, b: u32) bool {
+    return ctx.entries[a].i > ctx.entries[b].i;
+}
+
+fn appendExpandedEntry(g: *Graph, scratch: *Scratch, eidx: u32) Error!void {
+    const entries = scratch.sort_entries;
+    var elem = entries[eidx].vs_head;
+    var guard: u32 = 0;
+    while (elem != none) {
+        guard += 1;
+        if (guard > scratch.sort_entries.len) return error.TooComplex;
+        const node = entries[elem].node;
+        if (node < g.node_count and scratch.sort_result_valid[node]) {
+            const child = scratch.sort_results[node];
+            if (scratch.sort_vs_len + child.vs_len > scratch.sort_vs.len) return error.TooComplex;
+            const dst = scratch.sort_vs[scratch.sort_vs_len..][0..child.vs_len];
+            const src = scratch.sort_vs[child.vs_start..][0..child.vs_len];
+            @memcpy(dst, src);
+            scratch.sort_vs_len += child.vs_len;
+        } else {
+            if (scratch.sort_vs_len == scratch.sort_vs.len) return error.TooComplex;
+            scratch.sort_vs[scratch.sort_vs_len] = node;
+            scratch.sort_vs_len += 1;
+        }
+        elem = entries[elem].elem_next;
+    }
+}
+
+fn sortSubgraph(
+    g: *Graph,
+    scratch: *Scratch,
+    v: u32,
+    bias_right: bool,
+    border_left: u32,
+    border_right: u32,
+) Error!SortResult {
+    const entries = scratch.sort_entries;
+    const n = g.node_count;
+    const base = scratch.sort_entry_len;
+    var k: u32 = 0;
+    var child = scratch.lg_child_head[v];
+    while (child != none) : (child = scratch.lg_sibling_next[child]) {
+        if (border_left != none and (child == border_left or child == border_right)) continue;
+        if (base + k >= entries.len) return error.TooComplex;
+        const idx = base + k;
+        entries[idx] = .{ .node = child, .i = @intCast(k), .vs_head = idx, .vs_tail = idx };
+        k += 1;
+    }
+    scratch.sort_entry_len = base + k;
+    for (0..k) |t| {
+        const idx = base + @as(u32, @intCast(t));
+        const node_id = entries[idx].node;
+        var sum: f64 = 0;
+        var weight: f64 = 0;
+        var has_edge = false;
+        var le = scratch.lg_in_head[node_id];
+        while (le != none) : (le = scratch.lg_edge_next[le]) {
+            has_edge = true;
+            const pred = scratch.lg_edge_from[le];
+            const w = scratch.lg_edge_weight[le];
+            sum += w * @as(f64, @floatFromInt(g.nodes[pred].order));
+            weight += w;
+        }
+        if (has_edge and weight != 0) {
+            entries[idx].has_bary = true;
+            entries[idx].bary = sum / weight;
+            entries[idx].weight = weight;
+        }
+    }
+    for (0..k) |t| {
+        const idx = base + @as(u32, @intCast(t));
+        const node_id = entries[idx].node;
+        if (scratch.lg_child_head[node_id] == none) continue;
+        const mark = scratch.sort_entry_len;
+        const child_result = try sortSubgraph(
+            g,
+            scratch,
+            node_id,
+            bias_right,
+            scratch.lg_border_left[node_id],
+            scratch.lg_border_right[node_id],
+        );
+        scratch.sort_entry_len = mark;
+        if (child_result.has_bary) {
+            const entry = &entries[idx];
+            if (entry.has_bary) {
+                const total = entry.weight + child_result.weight;
+                entry.bary = if (total != 0)
+                    (entry.bary * entry.weight + child_result.bary * child_result.weight) / total
+                else
+                    std.math.nan(f64);
+                entry.weight = total;
+            } else {
+                entry.bary = child_result.bary;
+                entry.weight = child_result.weight;
+                entry.has_bary = true;
+            }
+        }
+    }
+    const out_len = try resolveSortEntries(scratch, base, k);
+    const entries_list = scratch.rc_reverse[0..out_len];
+    for (entries_list) |eidx| {
+        var len: u32 = 0;
+        var elem = entries[eidx].vs_head;
+        var guard: u32 = 0;
+        while (elem != none) {
+            guard += 1;
+            if (guard > entries.len) return error.TooComplex;
+            const node = entries[elem].node;
+            if (node < n and scratch.sort_result_valid[node]) {
+                len += scratch.sort_results[node].vs_len;
+            } else {
+                len += 1;
+            }
+            elem = entries[elem].elem_next;
+        }
+        entries[eidx].expanded_len = len;
+    }
+    var sortable_len: u32 = 0;
+    var unsortable_len: u32 = 0;
+    for (entries_list) |eidx| {
+        if (entries[eidx].has_bary) {
+            if (sortable_len == scratch.rc_stack.len) return error.TooComplex;
+            scratch.rc_stack[sortable_len] = eidx;
+            sortable_len += 1;
+        } else {
+            if (unsortable_len == scratch.rc_entries.len) return error.TooComplex;
+            scratch.rc_entries[unsortable_len] = eidx;
+            unsortable_len += 1;
+        }
+    }
+    const ctx = SortCtx{ .entries = entries, .bias_right = bias_right };
+    std.mem.sort(u32, scratch.rc_stack[0..sortable_len], ctx, sortableEntryLess);
+    std.mem.sort(u32, scratch.rc_entries[0..unsortable_len], ctx, unsortableEntryLess);
+
+    const result_start = scratch.sort_vs_len;
+    var sum: f64 = 0;
+    var weight: f64 = 0;
+    for (scratch.rc_stack[0..sortable_len]) |eidx| {
+        sum += entries[eidx].bary * entries[eidx].weight;
+        weight += entries[eidx].weight;
+    }
+    var unsortable_ptr = unsortable_len;
+    var vs_index: i64 = 0;
+    while (unsortable_ptr > 0 and entries[scratch.rc_entries[unsortable_ptr - 1]].i <= vs_index) {
+        unsortable_ptr -= 1;
+        try appendExpandedEntry(g, scratch, scratch.rc_entries[unsortable_ptr]);
+        vs_index += 1;
+    }
+    for (scratch.rc_stack[0..sortable_len]) |eidx| {
+        vs_index += @intCast(entries[eidx].expanded_len);
+        try appendExpandedEntry(g, scratch, eidx);
+        while (unsortable_ptr > 0 and entries[scratch.rc_entries[unsortable_ptr - 1]].i <= vs_index) {
+            unsortable_ptr -= 1;
+            try appendExpandedEntry(g, scratch, scratch.rc_entries[unsortable_ptr]);
+            vs_index += 1;
+        }
+    }
+    var result = SortResult{
+        .vs_start = result_start,
+        .vs_len = scratch.sort_vs_len - result_start,
+    };
+    if (weight != 0) {
+        result.has_bary = true;
+        result.bary = sum / weight;
+        result.weight = weight;
+    }
+    if (border_left != none) {
+        const old_start = result.vs_start;
+        const old_len = result.vs_len;
+        const new_start = scratch.sort_vs_len;
+        if (new_start + 2 + old_len > scratch.sort_vs.len) return error.TooComplex;
+        scratch.sort_vs[new_start] = border_left;
+        @memcpy(scratch.sort_vs[new_start + 1 ..][0..old_len], scratch.sort_vs[old_start..][0..old_len]);
+        scratch.sort_vs[new_start + 1 + old_len] = border_right;
+        scratch.sort_vs_len = new_start + 2 + old_len;
+        result.vs_start = new_start;
+        result.vs_len = old_len + 2;
+        const bl_in = scratch.lg_in_head[border_left];
+        const br_in = if (border_right != none) scratch.lg_in_head[border_right] else none;
+        if (bl_in != none and br_in != none) {
+            const bl_pred = g.nodes[scratch.lg_edge_from[bl_in]].order;
+            const br_pred = g.nodes[scratch.lg_edge_from[br_in]].order;
+            if (!result.has_bary) {
+                result.has_bary = true;
+                result.bary = 0;
+                result.weight = 0;
+            }
+            result.bary = (result.bary * result.weight + @as(f64, @floatFromInt(bl_pred)) + @as(f64, @floatFromInt(br_pred))) / (result.weight + 2);
+            result.weight += 2;
+        }
+    }
+    if (v < n) {
+        scratch.sort_results[v] = result;
+        scratch.sort_result_valid[v] = true;
+    }
+    return result;
+}
+
+fn addSubgraphConstraints(g: *Graph, scratch: *Scratch, vs: []const u32) void {
+    @memset(scratch.prev_group[0 .. g.node_count + 1], none);
+    var root_prev: u32 = none;
+    for (vs) |v| {
+        var child = scratch.lg_parent[v];
+        var guard: u32 = 0;
+        while (child != none and guard <= g.node_count + 1) : (guard += 1) {
+            const parent = if (child <= g.node_count) scratch.lg_parent[child] else none;
+            var prev_child: u32 = none;
+            if (parent != none) {
+                prev_child = scratch.prev_group[parent];
+                scratch.prev_group[parent] = child;
+            } else {
+                prev_child = root_prev;
+                root_prev = child;
+            }
+            if (prev_child != none and prev_child != child) {
+                cgAdd(g, scratch, prev_child, child);
+                break;
+            }
+            child = parent;
+        }
+    }
+}
+
+fn sweepRankCompound(g: *Graph, scratch: *Scratch, rank: i32, out_edges: bool, bias_right: bool) Error!void {
+    try layerGraphBuild(g, scratch, rank, out_edges);
+    scratch.sort_entry_len = 0;
+    scratch.sort_vs_len = 0;
+    @memset(scratch.sort_result_valid[0..g.node_count], false);
+    const root = scratch.lg_root;
+    const bl = if (root < g.node_count) scratch.lg_border_left[root] else none;
+    const br = if (root < g.node_count) scratch.lg_border_right[root] else none;
+    const sorted = try sortSubgraph(g, scratch, root, bias_right, bl, br);
+    const vs = scratch.sort_vs[sorted.vs_start..][0..sorted.vs_len];
+    for (vs, 0..) |v, i| {
+        if (v >= g.node_count) return error.TooComplex;
+        g.nodes[v].order = @intCast(i);
+    }
+    addSubgraphConstraints(g, scratch, vs);
+}
+
+fn orderCompound(g: *Graph, scratch: *Scratch) Error!void {
+    initOrder(g, scratch);
+    const max_rank = g.maxRank();
+    var best_cross: f64 = std.math.inf(f64);
+    var last_best: u32 = 0;
+    var iteration: u32 = 0;
+    while (last_best < 4 and iteration < 64) : (iteration += 1) {
+        const bias_right = iteration % 4 >= 2;
+        clearCg(g, scratch);
+        const out_edges = iteration % 2 == 0;
+        if (out_edges) {
+            var rank: i32 = max_rank - 1;
+            while (rank >= 0) : (rank -= 1) try sweepRankCompound(g, scratch, rank, true, bias_right);
+        } else {
+            var rank: i32 = 1;
+            while (rank <= max_rank) : (rank += 1) try sweepRankCompound(g, scratch, rank, false, bias_right);
+        }
+        _ = buildLayers(g, scratch);
+        const cross = crossCount(g, scratch);
+        if (cross < best_cross) {
+            best_cross = cross;
+            last_best = 0;
+            for (g.nodes[0..g.node_count], 0..) |node, index| {
+                if (inRank(node)) scratch.order_best[index] = node.order;
+            }
+        } else {
+            last_best += 1;
+        }
+    }
+    for (g.nodes[0..g.node_count], 0..) |*node, index| {
+        if (inRank(node.*)) node.order = scratch.order_best[index];
+    }
+    _ = buildLayers(g, scratch);
+}
+
 fn order(g: *Graph, scratch: *Scratch) !void {
+    if (g.compound) return orderCompound(g, scratch);
     initOrder(g, scratch);
     const max_rank = g.maxRank();
     var best_cross: f64 = std.math.inf(f64);
@@ -1374,6 +2550,71 @@ fn hasConflict(g: *Graph, scratch: *const Scratch, a: u32, b: u32) bool {
     return (scratch.conflict[index / 64] & (@as(u64, 1) << @intCast(index % 64))) != 0;
 }
 
+fn findType2Scan(
+    g: *Graph,
+    scratch: *Scratch,
+    south_from: u32,
+    south_pos: usize,
+    south_end: usize,
+    prev_north_border: i32,
+    next_north_border: i32,
+) void {
+    var pos = south_pos;
+    while (pos < south_end) : (pos += 1) {
+        const v = scratch.layer_data[south_from + @as(u32, @intCast(pos))];
+        if (g.nodes[v].dummy == .none) continue;
+        var e = g.in_head[v];
+        while (e != none) : (e = g.in_next[e]) {
+            if (!g.edges[e].active) continue;
+            const u = g.edges[e].v;
+            if (g.nodes[u].dummy == .none) continue;
+            const u_order = g.nodes[u].order;
+            if (u_order < prev_north_border or u_order > next_north_border) addConflict(g, scratch, u, v);
+        }
+    }
+}
+
+fn findType2Conflicts(g: *Graph, scratch: *Scratch) void {
+    const max_rank = g.maxRank();
+    var rank: i32 = 1;
+    while (rank <= max_rank) : (rank += 1) {
+        const north_from = scratch.layer_start[@intCast(rank - 1)];
+        const north_to = scratch.layer_start[@intCast(rank)];
+        const south_from = scratch.layer_start[@intCast(rank)];
+        const south_to = scratch.layer_start[@intCast(rank + 1)];
+        const south_len: usize = south_to - south_from;
+        const north_len: i32 = @intCast(north_to - north_from);
+        var prev_north_pos: i32 = -1;
+        var next_north_pos: i32 = 0;
+        var has_next = false;
+        var south_pos: usize = 0;
+        var look: usize = 0;
+        while (look < south_len) : (look += 1) {
+            const v = scratch.layer_data[south_from + @as(u32, @intCast(look))];
+            if (g.nodes[v].dummy == .border) {
+                var pred: u32 = none;
+                var e = g.in_head[v];
+                while (e != none) : (e = g.in_next[e]) {
+                    if (g.edges[e].active) {
+                        pred = g.edges[e].v;
+                        break;
+                    }
+                }
+                if (pred != none) {
+                    next_north_pos = g.nodes[pred].order;
+                    has_next = true;
+                    findType2Scan(g, scratch, south_from, south_pos, look, prev_north_pos, next_north_pos);
+                    south_pos = look;
+                    prev_north_pos = next_north_pos;
+                }
+            }
+            if (has_next) {
+                findType2Scan(g, scratch, south_from, south_pos, south_len, next_north_pos, north_len);
+            }
+        }
+    }
+}
+
 fn findType1Conflicts(g: *Graph, scratch: *Scratch) void {
     @memset(scratch.conflict[0 .. (@as(usize, g.node_count) * g.node_count + 63) / 64], 0);
     const max_rank = g.maxRank();
@@ -1426,6 +2667,7 @@ const Align = struct { vert_up: bool, horiz_left: bool };
 fn positionX(g: *Graph, scratch: *Scratch) void {
     _ = buildLayers(g, scratch);
     findType1Conflicts(g, scratch);
+    if (g.compound) findType2Conflicts(g, scratch);
     const n: usize = g.node_count;
     const alignments = [_]Align{
         .{ .vert_up = true, .horiz_left = true },
@@ -1451,7 +2693,7 @@ fn positionX(g: *Graph, scratch: *Scratch) void {
         };
     }
     for (g.nodes[0..g.node_count], 0..) |*node, index| {
-        if (!node.active) continue;
+        if (!inRank(node.*)) continue;
         var values: [4]f64 = undefined;
         for (0..4) |a| values[a] = scratch.xss[a * n + index];
         std.mem.sort(f64, &values, {}, std.sort.asc(f64));
@@ -1467,7 +2709,7 @@ fn layerRankRange(g: *Graph, alignment: Align) struct { from: i32, to: i32 } {
 
 fn verticalAlignment(g: *Graph, scratch: *Scratch, alignment: Align) void {
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (!node.active) continue;
+        if (!inRank(node)) continue;
         scratch.root[index] = @intCast(index);
         scratch.alignments[index] = @intCast(index);
     }
@@ -1621,7 +2863,7 @@ fn horizontalCompaction(g: *Graph, scratch: *Scratch, alignment: Align, alignmen
         }
     }
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (node.active) scratch.xs[index] = 0;
+        if (inRank(node)) scratch.xs[index] = 0;
     }
     // Pass 1: smallest coordinates (longest paths from the sources).
     for (topo[0..topo_len]) |u_root| {
@@ -1638,11 +2880,21 @@ fn horizontalCompaction(g: *Graph, scratch: *Scratch, alignment: Align, alignmen
         for (scratch.block_edges[0..scratch.block_edge_count]) |edge| {
             if (edge.u == v_root) min = @min(min, scratch.xs[edge.v] - edge.weight);
         }
-        if (min != std.math.inf(f64)) scratch.xs[v_root] = @max(scratch.xs[v_root], min);
+        if (min != std.math.inf(f64)) {
+            var skip_border = false;
+            if (g.compound) {
+                const node = g.nodes[v_root];
+                if (node.dummy == .border) {
+                    const border_type: BorderSide = if (alignment.horiz_left) .right else .left;
+                    if (node.border_side == border_type) skip_border = true;
+                }
+            }
+            if (!skip_border) scratch.xs[v_root] = @max(scratch.xs[v_root], min);
+        }
     }
     const xs_out = scratch.xss[alignment_index * n ..][0..n];
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (!node.active) continue;
+        if (!inRank(node)) continue;
         var x = scratch.xs[scratch.root[index]];
         if (!alignment.horiz_left) x = -x;
         xs_out[index] = x;
@@ -1676,7 +2928,7 @@ fn alignmentMin(g: *const Graph, scratch: *const Scratch, alignment_index: usize
     const xs = scratch.xss[alignment_index * n ..][0..n];
     var min: f64 = std.math.inf(f64);
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (!node.active) continue;
+        if (!inRank(node)) continue;
         min = @min(min, xs[index] - node.width / 2);
     }
     return min;
@@ -1687,7 +2939,7 @@ fn alignmentMax(g: *const Graph, scratch: *const Scratch, alignment_index: usize
     const xs = scratch.xss[alignment_index * n ..][0..n];
     var max: f64 = -std.math.inf(f64);
     for (g.nodes[0..g.node_count], 0..) |node, index| {
-        if (!node.active) continue;
+        if (!inRank(node)) continue;
         max = @max(max, xs[index] + node.width / 2);
     }
     return max;
@@ -1884,14 +3136,20 @@ fn finishLayout(g: *Graph, scratch: *Scratch, options: Options) Layout {
         };
     }
     for (g.nodes[0..g.node_count]) |node| {
-        if (!node.active or node.orig == none) continue;
-        scratch.node_placements[node.orig] = .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height };
+        if (!node.active) continue;
+        if (node.orig != none) {
+            scratch.node_placements[node.orig] = .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height };
+        }
+        if (node.orig_cluster != none) {
+            scratch.cluster_placements[node.orig_cluster] = .{ .x = node.x, .y = node.y, .width = node.width, .height = node.height };
+        }
     }
     return .{
         .width = max_x - min_x + 2 * options.margin,
         .height = max_y - min_y + 2 * options.margin,
         .nodes = scratch.node_placements[0..scratch.real_node_count],
         .edges = scratch.edge_placements[0..scratch.original_count],
+        .clusters = scratch.cluster_placements[0..scratch.cluster_count],
         .points = scratch.points[0..scratch.points_len],
     };
 }
@@ -1936,6 +3194,129 @@ test "dagre: reference flowchart positions and edge label" {
     try testing.expectApproxEqAbs(@as(f64, 98), result.edges[1].label_x, 0.01);
     try testing.expectApproxEqAbs(@as(f64, 323), result.edges[1].label_y, 0.01);
     try testing.expect(result.edges[1].points_len >= 1);
+}
+
+test "dagre: compound subgraph geometry" {
+    const testing = std.testing;
+    var node_buf: [32]parser.Node = undefined;
+    var edge_buf: [32]parser.Edge = undefined;
+    var text_buf: [4096]u8 = undefined;
+    var class_defs: [8]parser.ClassDef = undefined;
+    var node_styles: [8]parser.NodeStyle = undefined;
+    var link_styles: [8]parser.LinkStyle = undefined;
+    var cluster_buf: [8]parser.Cluster = undefined;
+    var cluster_close_order: [8]u32 = undefined;
+    var cluster_styles: [8]parser.ClusterStyle = undefined;
+    const source =
+        "flowchart TB\n" ++
+        "  subgraph one\n    A --> B\n  end\n" ++
+        "  subgraph two\n    C --> D\n  end\n" ++
+        "  one --> two\n  A --> D\n";
+    const graph = try parser.parse(source, .{
+        .nodes = &node_buf,
+        .edges = &edge_buf,
+        .text = &text_buf,
+        .class_defs = &class_defs,
+        .node_styles = &node_styles,
+        .link_styles = &link_styles,
+        .clusters = &cluster_buf,
+        .cluster_close_order = &cluster_close_order,
+        .cluster_styles = &cluster_styles,
+    });
+    var scratch = try Scratch.init(testing.allocator);
+    defer scratch.deinit(testing.allocator);
+    const sizes = [_]LabelBox{
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+    };
+    const labels = [_]LabelBox{ .{}, .{}, .{}, .{} };
+    const result = try layout(graph, &sizes, &labels, .{}, &scratch);
+    try testing.expectApproxEqAbs(@as(f64, 566), result.width, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 378), result.height, 0.01);
+    try testing.expectEqual(@as(usize, 2), result.clusters.len);
+    try testing.expectApproxEqAbs(@as(f64, 413), result.nodes[0].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 60), result.nodes[0].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 413), result.nodes[1].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 189), result.nodes[1].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 133), result.nodes[2].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 189), result.nodes[2].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 143), result.nodes[3].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 318), result.nodes[3].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 423), result.clusters[0].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 124.5), result.clusters[0].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 270), result.clusters[0].width, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 233), result.clusters[0].height, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 138), result.clusters[1].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 253.5), result.clusters[1].y, 0.01);
+}
+
+test "dagre: compound nested subgraph geometry" {
+    const testing = std.testing;
+    var node_buf: [32]parser.Node = undefined;
+    var edge_buf: [32]parser.Edge = undefined;
+    var text_buf: [4096]u8 = undefined;
+    var class_defs: [8]parser.ClassDef = undefined;
+    var node_styles: [8]parser.NodeStyle = undefined;
+    var link_styles: [8]parser.LinkStyle = undefined;
+    var cluster_buf: [8]parser.Cluster = undefined;
+    var cluster_close_order: [8]u32 = undefined;
+    var cluster_styles: [8]parser.ClusterStyle = undefined;
+    const source =
+        "flowchart TB\n" ++
+        "  subgraph outer\n" ++
+        "    A[Alpha] --> B[Beta]\n" ++
+        "    subgraph inner\n      C[Gamma] --> D[Delta]\n    end\n" ++
+        "    B --> C\n" ++
+        "  end\n" ++
+        "  E[Epsilon] --> outer\n" ++
+        "  E --> A\n" ++
+        "  style outer fill:#ffe0e0,stroke:#c00000,stroke-width:2px\n" ++
+        "  style inner fill:#e0f0ff,stroke:#0050c0\n";
+    const graph = try parser.parse(source, .{
+        .nodes = &node_buf,
+        .edges = &edge_buf,
+        .text = &text_buf,
+        .class_defs = &class_defs,
+        .node_styles = &node_styles,
+        .link_styles = &link_styles,
+        .clusters = &cluster_buf,
+        .cluster_close_order = &cluster_close_order,
+        .cluster_styles = &cluster_styles,
+    });
+    var scratch = try Scratch.init(testing.allocator);
+    defer scratch.deinit(testing.allocator);
+    const sizes = [_]LabelBox{
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+        .{ .width = 180, .height = 54 },
+    };
+    const labels = [_]LabelBox{ .{}, .{}, .{}, .{}, .{} };
+    const result = try layout(graph, &sizes, &labels, .{}, &scratch);
+    try testing.expectApproxEqAbs(@as(f64, 368.5), result.width, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 586), result.height, 0.01);
+    try testing.expectEqual(@as(usize, 2), result.clusters.len);
+    try testing.expectApproxEqAbs(@as(f64, 143), result.nodes[0].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 164), result.nodes[0].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 143), result.nodes[1].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 268), result.nodes[1].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 205.5), result.nodes[2].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 397), result.nodes[2].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 205.5), result.nodes[3].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 501), result.nodes[3].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 205.5), result.nodes[4].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 35), result.nodes[4].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 184.25), result.clusters[0].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 345), result.clusters[0].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 352.5), result.clusters[0].width, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 466), result.clusters[0].height, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 200.5), result.clusters[1].x, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 449), result.clusters[1].y, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 280), result.clusters[1].width, 0.01);
+    try testing.expectApproxEqAbs(@as(f64, 208), result.clusters[1].height, 0.01);
 }
 
 test "dagre: rankdir LR rotates the same graph" {

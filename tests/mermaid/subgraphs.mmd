@@ -1,0 +1,12 @@
+flowchart TB
+  subgraph outer
+    A[Alpha] --> B[Beta]
+    subgraph inner
+      C[Gamma] --> D[Delta]
+    end
+    B --> C
+  end
+  E[Epsilon] --> outer
+  E --> A
+  style outer fill:#ffe0e0,stroke:#c00000,stroke-width:2px
+  style inner fill:#e0f0ff,stroke:#0050c0

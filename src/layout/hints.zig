@@ -5,7 +5,7 @@
 //! Targets (3a): links (`a`), footnote references (`sup a`), footnote back-links (`↩`) and code
 //! blocks (copy). 3b adds scroll containers wider than their box (wide tables and code: h-scroll
 //! mode, labelled at their top-left and kept in the viewport like a code block's copy label); M5
-//! adds `<details>` and images, M8 diagrams. Inside a container scrolled sideways, fragments move
+//! adds `<details>` and images, M8 diagrams (pan/zoom mode, ADR-087). Inside a container scrolled sideways, fragments move
 //! with its offset (`View.scrolls`), and those scrolled out of its box get no label.
 //! A link wrapped over lines is one target at its first visible fragment, as Vimium labels an
 //! element once at its first visible client rect. Labels sit at a fragment's top-left; a code
@@ -34,13 +34,13 @@ const lines = text.lines;
 const Document = document_zig.Document;
 const Info = inline_.Info;
 
-pub const Kind = enum(u8) { link, footnote_ref, backlink, code, scroll, image };
+pub const Kind = enum(u8) { link, footnote_ref, backlink, code, scroll, image, diagram };
 
 pub const Target = struct {
     kind: Kind,
     /// link: the IR link; footnote_ref: its IR run (`RunKind.footnote_ref`); backlink: the
     /// footnote's index in `footnote_defs`; code: the code block's IR block; scroll: the
-    /// scroll container (`Document.clips`).
+    /// scroll container (`Document.clips`); diagram: its entry in `Document.diagrams`.
     index: u32,
     /// backlink: which reference it goes back to (1-based); else 0.
     number: u32 = 0,
@@ -104,18 +104,38 @@ const Collector = struct {
 
     /// Adds a scroll container wider than its box, if it meets the view; false once `out` is full.
     /// Before its block's boxes: a container comes before what it holds, in document order.
+    /// A diagram's clip is its pan/zoom viewport, not a scroll target (the diagram box is).
     fn scroll(c: *Collector, laid: document_zig.Laid, clip: u32) bool {
         const box_clip = c.document.clips[clip];
         if (box_clip.scrollMax64() == 0) return true;
+        for (c.document.diagrams[0..c.document.counts.diagrams]) |diagram| {
+            if (diagram.clip == clip) return true;
+        }
         const top_64 = laid.top_64 + box_clip.y_64;
         if (top_64 >= c.view.bottom_64 or top_64 + box_clip.height_64 <= c.view.top_64) return true;
         return c.push(.{ .kind = .scroll, .index = clip, .text = ir.none, .x_64 = box_clip.x_64, .y_64 = @max(top_64, c.view.top_64) });
+    }
+
+    /// The rendered diagram of IR block `block`, if it has one (a fence fallback to source does
+    /// not: it stays a code-like block, with no pan/zoom).
+    fn diagramOf(c: *Collector, block: u32) ?u32 {
+        for (c.document.diagrams[0..c.document.counts.diagrams], 0..) |diagram, index| {
+            if (diagram.block == block) return @intCast(index);
+        }
+        return null;
     }
 
     /// Adds the targets of one box; false once `out` is full.
     fn box(c: *Collector, laid: document_zig.Laid, b: document_zig.Box) bool {
         const top_64 = laid.top_64 + b.y_64;
         if (top_64 >= c.view.bottom_64 or top_64 + b.height_64 <= c.view.top_64) return true;
+        if (c.doc.blocks.items(.kind)[b.block] == .diagram) {
+            // `yf` has nothing to yank from a diagram, as from a scroll container.
+            if (!c.view.scroll_targets) return true;
+            const diagram_index = c.diagramOf(b.block) orelse return true;
+            const diagram = c.document.diagrams[diagram_index];
+            return c.push(.{ .kind = .diagram, .index = diagram_index, .text = ir.none, .x_64 = diagram.x_64, .y_64 = @max(laid.top_64 + diagram.y_64, c.view.top_64) });
+        }
         if (b.text == ir.none) return true;
         if (c.doc.blocks.items(.kind)[b.block] == .code) {
             // Inside the viewport when its top has scrolled off.
@@ -173,7 +193,7 @@ fn keyOf(target: Target) u32 {
         .footnote_ref => target.index | Info.footnote_key_bit,
         .backlink => target.number | Info.backlink_key_bit,
         .image => target.index | Info.image_key_bit,
-        .code, .scroll => ir.none,
+        .code, .scroll, .diagram => ir.none,
     };
 }
 

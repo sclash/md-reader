@@ -54,6 +54,16 @@ pub const Scrolls = struct {
     thumb: draw_list.Rgba8 = .{ .r = 0, .g = 0, .b = 0 },
 };
 
+/// A diagram zoomed or panned by pan/zoom mode (M8, ADR-087): all primitives tagged with
+/// `diagram` draw scaled by `zoom` about the diagram's top-left and moved by `offset_*_64`
+/// inside its viewport clip. `diagram = no_diagram` or an identity zoom/offset draws normally.
+pub const Pan = struct {
+    diagram: u32 = layout.document.no_diagram,
+    zoom: f32 = 1,
+    offset_x_64: i32 = 0,
+    offset_y_64: i32 = 0,
+};
+
 /// The image textures of this frame (M5 task 1c), indexed by `ir.Doc.images` index. Null: that
 /// image has no texture yet and its placeholder (if any) stays. The slot indexes
 /// `gpu.Frame.images`.
@@ -141,6 +151,33 @@ fn drawIcon(target: text_draw.Target, box: Snapped, icon: text.octicons.Icon, co
     return 0;
 }
 
+/// A diagram primitive's physical 1/64 px position scaled by `zoom` about the diagram's top-left
+/// `base_64`, then moved left/up by `offset_64`. Rounded once as the renderer lays out.
+fn mapDiagram(value_64: i32, base_64: i32, zoom: f32, offset_64: i32) i32 {
+    assert(zoom > 0 and std.math.isFinite(zoom));
+    const delta = @as(f64, @floatFromInt(value_64)) - @as(f64, @floatFromInt(base_64));
+    const mapped = @as(f64, @floatFromInt(base_64)) + @round(delta * @as(f64, zoom)) - @as(f64, @floatFromInt(offset_64));
+    return @intFromFloat(std.math.clamp(mapped, @as(f64, std.math.minInt(i32)), @as(f64, std.math.maxInt(i32))));
+}
+
+/// A 1/64 px length scaled by `zoom`, rounded as `mapDiagram` rounds (non-negative, as box sizes).
+fn scaleLength(value_64: i32, zoom: f32) i32 {
+    assert(zoom > 0 and std.math.isFinite(zoom));
+    const scaled = @round(@as(f64, @floatFromInt(value_64)) * @as(f64, zoom));
+    return @intFromFloat(std.math.clamp(scaled, 0, @as(f64, std.math.maxInt(i32))));
+}
+
+const testing = std.testing;
+
+test "diagram mapping scales about the diagram's top-left and moves by the pan offset" {
+    // 100 px origin; a point 50 px right of it at 1.1× is 55 px right; 10 px of pan moves it left.
+    try testing.expectEqual(@as(i32, 145 * 64), mapDiagram(150 * 64, 100 * 64, 1.1, 10 * 64));
+    // Without a pan or zoom it is the identity, and lengths scale the same way.
+    try testing.expectEqual(@as(i32, 42 * 64), mapDiagram(42 * 64, 0, 1, 0));
+    try testing.expectEqual(@as(i32, 55 * 64), scaleLength(50 * 64, 1.1));
+    try testing.expectEqual(@as(i32, 0), scaleLength(0, 3));
+}
+
 /// How far a rect moves with its paint box's rounding (`Rect.snap_top_64`), as `text_draw` moves
 /// a run's text: the box top rounded to a whole pixel, minus the box top.
 fn snapOf(top_64: i32, rect: layout.document.Rect) i32 {
@@ -206,19 +243,27 @@ fn borderColor(rect: layout.document.Rect, colors: []const draw_list.Rgba8) draw
 
 /// Draws the blocks of `document` that meet the target, with the document's content box at
 /// (`origin_x_64`, `origin_y_64`) in the target's physical 1/64 px (scrolling moves the origin up),
-/// each scroll container's content moved left by its offset in `scrolls`. Returns how many glyphs a full atlas page left out.
-pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights, scrolls: Scrolls, images: Images) Error!u32 {
+/// each scroll container's content moved left by its offset in `scrolls`, and `pan`'s diagram
+/// scaled/panned inside its viewport. Returns how many glyphs a full atlas page left out.
+pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, origin_x_64: i32, origin_y_64: i32, colors: []const draw_list.Rgba8, highlights: Highlights, scrolls: Scrolls, pan: Pan, images: Images) Error!u32 {
     assert(target.epoch >= 1);
     // Glyphs (emoji, descenders) can spill a little past their block: a block is drawn if its box
     // is within a margin of the target, and the text pass culls line by line.
     const margin_64: i32 = 64 * 64;
     const bottom_64: i32 = target.viewport_height_px * 64 + margin_64;
+    const pan_diagram: ?layout.document.Diagram = if (pan.diagram != layout.document.no_diagram and
+        pan.diagram < document.counts.diagrams and (pan.zoom != 1 or pan.offset_x_64 != 0 or pan.offset_y_64 != 0))
+        document.diagrams[pan.diagram]
+    else
+        null;
     var skipped: u32 = 0;
     var index = document.firstBelow(-origin_y_64 - margin_64);
     while (index < document.laid_count) : (index += 1) {
         const laid = document.laid[index];
         const top_64 = origin_y_64 + laid.top_64;
         if (top_64 >= bottom_64) break;
+        const pan_base_x_64: i32 = if (pan_diagram) |diagram| origin_x_64 + diagram.x_64 else 0;
+        const pan_base_y_64: i32 = if (pan_diagram) |diagram| top_64 + diagram.y_64 else 0;
         // A table's rects are clipped to its box: one draw segment for the run of them.
         var rect_clip: u32 = layout.document.Text.no_clip;
         var rect_dx_64: i32 = 0;
@@ -234,14 +279,25 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                 rect_clip = rect.clip;
                 rect_dx_64 = layout.document.ClipScroll.offsetOf(scrolls.entries, rect.clip);
             }
-            const x0 = roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64);
-            const y_64 = top_64 + rect.y_64 + snapOf(top_64, rect);
+            const pan_rect = pan_diagram != null and rect.diagram == pan.diagram;
+            var x_64 = origin_x_64 - rect_dx_64 + rect.x_64;
+            var y_64 = top_64 + rect.y_64 + snapOf(top_64, rect);
+            var width_64 = rect.width_64;
+            var height_64 = rect.height_64;
+            const item_zoom: f32 = if (pan_rect) pan.zoom else 1;
+            if (pan_rect) {
+                x_64 = mapDiagram(origin_x_64 + rect.x_64, pan_base_x_64, pan.zoom, pan.offset_x_64);
+                y_64 = mapDiagram(top_64 + rect.y_64, pan_base_y_64, pan.zoom, pan.offset_y_64);
+                width_64 = scaleLength(rect.width_64, pan.zoom);
+                height_64 = scaleLength(rect.height_64, pan.zoom);
+            }
+            const x0 = roundDiv64(x_64);
             const y0 = roundDiv64(y_64);
             // A sub-pixel rule (0.4 pt = 0.53 px) must still paint one pixel: rounding both edges
             // independently can give x1 == x0 (or y1 == y0) and drop it entirely, which made
             // `array`'s bars and one side of a `\boxed` frame disappear at some positions.
-            const x1 = @max(roundDiv64(origin_x_64 - rect_dx_64 + rect.x_64 + rect.width_64), x0 + @as(i32, @intFromBool(rect.width_64 > 0)));
-            const y1 = @max(roundDiv64(y_64 + rect.height_64), y0 + @as(i32, @intFromBool(rect.height_64 > 0)));
+            const x1 = @max(roundDiv64(x_64 + width_64), x0 + @as(i32, @intFromBool(width_64 > 0)));
+            const y1 = @max(roundDiv64(y_64 + height_64), y0 + @as(i32, @intFromBool(height_64 > 0)));
             if (x1 <= x0 or y1 <= y0 or y1 <= 0 or y0 >= target.viewport_height_px) continue;
             if (x1 < clip_x0 -| 1 or x0 > clip_x1 +| 1) continue; // a wide table's cells out of its clip
             const fill: draw_list.Rgba8 = if (rect.fill_color) |c| .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a } else colors[@backingInt(rect.fill)];
@@ -249,11 +305,13 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             fill_scaled.a = @intCast(@as(u32, fill.a) * rect.fill_alpha / 255);
             var border_scaled = borderColor(rect, colors);
             border_scaled.a = @intCast(@as(u32, border_scaled.a) * rect.border_alpha / 255);
+            const radius_px: f32 = @as(f32, @floatFromInt(rect.radius_64)) / 64 * item_zoom;
+            const border_px: f32 = @as(f32, @floatFromInt(rect.border_64)) / 64 * item_zoom;
             switch (rect.shape) {
                 .box => try target.list.rect(@floatFromInt(x0), @floatFromInt(y0), @floatFromInt(x1 - x0), @floatFromInt(y1 - y0), fill_scaled, .{
-                    .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
+                    .radius_px = radius_px,
                     .corners = @bitCast(rect.corners),
-                    .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
+                    .border_px = border_px,
                     .border_color = border_scaled,
                     .rotation = rect.rotation,
                 }),
@@ -289,14 +347,14 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
                         .texel_y = if (rect.shape == .diagram_sector) angle_units.sweep(rect.arc_sweep) else 0,
                         .color = fill_scaled,
                         .border_color = border_scaled,
-                        .radius_px = @as(f32, @floatFromInt(rect.radius_64)) / 64,
-                        .border_px = @as(f32, @floatFromInt(rect.border_64)) / 64,
+                        .radius_px = radius_px,
+                        .border_px = border_px,
                         .kind = kind,
                         .rotation = rect.rotation,
                     });
                 },
                 .ring => {
-                    const half_px = @as(f32, @floatFromInt(rect.border_64)) / 128;
+                    const half_px = border_px / 2;
                     var clear = fill_scaled;
                     clear.a = 0;
                     try target.list.rect(@as(f32, @floatFromInt(x0)) - half_px, @as(f32, @floatFromInt(y0)) - half_px, @as(f32, @floatFromInt(x1 - x0)) + 2 * half_px, @as(f32, @floatFromInt(y1 - y0)) + 2 * half_px, clear, .{
@@ -334,20 +392,36 @@ pub fn drawDocument(target: text_draw.Target, document: *const layout.Document, 
             }
             const paragraph = document.paragraph(@intCast(text_index));
             const matches = layout.search.ofTexts(highlights.matches, @intCast(text_index), @intCast(text_index + 1));
-            const x_64 = origin_x_64 - layout.document.ClipScroll.offsetOf(scrolls.entries, t.clip) + t.x_64;
-            try drawMatches(text_target, paragraph, matches, x_64, top_64 + t.y_64, highlights);
-            if (highlights.selection) |selection| if (!t.marker) {
-                if (layout.selection.bytesOf(document, selection.range, @intCast(text_index))) |bytes| {
-                    try drawBytes(text_target, paragraph, bytes.start, bytes.end, x_64, top_64 + t.y_64, selection.fill);
-                }
-            };
-            var marked: text_draw.Marked = .{ .matches = matches, .color = highlights.text };
-            if (highlights.caret) |caret| if (caret.text == text_index) {
-                try drawCaret(text_target, caret.cell, x_64, top_64 + t.y_64, colors[@backingInt(style.theme.Paint.fg_default)]);
+            const pan_text = pan_diagram != null and t.diagram == pan.diagram;
+            var x_64 = origin_x_64 - layout.document.ClipScroll.offsetOf(scrolls.entries, t.clip) + t.x_64;
+            var y_text_64 = top_64 + t.y_64;
+            var text_zoom: f32 = 1;
+            if (pan_text) {
+                x_64 = mapDiagram(origin_x_64 + t.x_64, pan_base_x_64, pan.zoom, pan.offset_x_64);
+                y_text_64 = mapDiagram(top_64 + t.y_64, pan_base_y_64, pan.zoom, pan.offset_y_64);
+                text_zoom = pan.zoom;
+            }
+            // Search, selection and caret marks are placed in the layout's coordinates; a scaled
+            // diagram skips them (its glyphs still draw), while a pure pan at 1× keeps them.
+            const interactive = text_zoom == 1;
+            if (interactive) {
+                try drawMatches(text_target, paragraph, matches, x_64, y_text_64, highlights);
+                if (highlights.selection) |selection| if (!t.marker) {
+                    if (layout.selection.bytesOf(document, selection.range, @intCast(text_index))) |bytes| {
+                        try drawBytes(text_target, paragraph, bytes.start, bytes.end, x_64, y_text_64, selection.fill);
+                    }
+                };
+            }
+            var marked: text_draw.Marked = .{ .matches = if (interactive) matches else &.{}, .color = highlights.text };
+            if (interactive) if (highlights.caret) |caret| if (caret.text == text_index) {
+                try drawCaret(text_target, caret.cell, x_64, y_text_64, colors[@backingInt(style.theme.Paint.fg_default)]);
                 marked.caret_cluster = caret.cluster;
                 marked.caret_color = colors[@backingInt(style.theme.Paint.bg_default)];
             };
-            skipped += try text_draw.drawParagraph(text_target, paragraph, x_64, top_64 + t.y_64, colors, marked);
+            skipped += try if (text_zoom == 1)
+                text_draw.drawParagraph(text_target, paragraph, x_64, y_text_64, colors, marked)
+            else
+                text_draw.drawParagraphScaled(text_target, paragraph, x_64, y_text_64, colors, marked, text_zoom);
             if (clipped) try target.list.setClip(null);
         }
         // Decoded images (M5 task 1c) go over the block's text, so a placeholder and its label

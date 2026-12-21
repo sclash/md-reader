@@ -34,10 +34,28 @@ pub const Paint = enum(u8) {
     start_fill,
     end_ring,
     end_inner,
+    gantt_section0,
+    gantt_section1,
+    gantt_section2,
+    gantt_section3,
+    gantt_exclude,
+    gantt_grid,
+    gantt_text_inside,
+    gantt_text_strong,
+    gantt_text_outside,
+    gantt_text_title,
+    gantt_task_fill,
+    gantt_task_stroke,
+    gantt_active_fill,
+    gantt_active_stroke,
+    gantt_done_fill,
+    gantt_done_stroke,
+    gantt_crit_fill,
+    gantt_crit_stroke,
 };
 
 pub const Shape = enum(u8) { rect, ellipse, triangle, diamond };
-pub const Align = enum(u8) { center, left };
+pub const Align = enum(u8) { center, left, right };
 
 /// A font a text run is measured and drawn with. Mermaid's classic diagrams use 16 px body text,
 /// 11 px multiplicities and 14 px ER relationship labels, all at line-height 1.5.
@@ -62,6 +80,7 @@ pub const Box = struct {
     fill_alpha: u8 = 255,
     border: ?Paint = null,
     border_color: ?Rgba8 = null,
+    border_alpha: u8 = 255,
     border_width: f64 = 0,
     /// A dashed border (Mermaid's `stroke-dasharray` class/style); the SDF's own border is solid.
     dash: f64 = 0,
@@ -90,6 +109,9 @@ pub const Text = struct {
     paint: Paint = .text,
     color: ?Rgba8 = null,
     style: TextStyle = .{},
+    /// When set, the first line's baseline is placed at this y (CSS px) instead of centring the
+    /// measured box (SVG `<text y>` semantics, used by gantt).
+    baseline_y: ?f64 = null,
     /// A label background drawn immediately behind the text (Mermaid's `.labelBkg`).
     background: ?Paint = null,
     background_color: ?Rgba8 = null,

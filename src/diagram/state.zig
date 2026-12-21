@@ -552,6 +552,9 @@ pub fn layout(
                 const fill = state.style.fill;
                 const stroke = state.style.stroke;
                 const color = state.style.color;
+                const dashed = state.style.dashed orelse false;
+                const border_width = if (state.style.stroke_width) |width| width else metrics.stroke_width;
+                const stroke_color = if (stroke) |c| c.withAlpha(state.style.stroke_alpha orelse 255) else null;
                 try prim.addBox(.{
                     .x = placed.x - placed.width / 2,
                     .y = placed.y - placed.height / 2,
@@ -560,10 +563,26 @@ pub fn layout(
                     .radius = metrics.radius,
                     .fill = .node_fill,
                     .fill_color = fill,
+                    .fill_alpha = state.style.fill_alpha orelse 255,
                     .border = .node_stroke,
                     .border_color = stroke,
-                    .border_width = if (state.style.stroke_width) |width| width else metrics.stroke_width,
+                    .border_alpha = state.style.stroke_alpha orelse 255,
+                    .border_width = if (dashed) 0 else border_width,
                 });
+                if (dashed) {
+                    const left = placed.x - placed.width / 2;
+                    const top = placed.y - placed.height / 2;
+                    const dash_len = state.style.dash_len orelse 3.0;
+                    const corners = [_]primitive.Point{
+                        .{ .x = left, .y = top },
+                        .{ .x = left + placed.width, .y = top },
+                        .{ .x = left + placed.width, .y = top + placed.height },
+                        .{ .x = left, .y = top + placed.height },
+                    };
+                    for (corners, 0..) |corner, corner_index| {
+                        try prim.addLine(.{ .a = corner, .b = corners[(corner_index + 1) % corners.len], .width = border_width, .paint = .node_stroke, .color = stroke_color, .dash = dash_len });
+                    }
+                }
                 if (state.label != none) {
                     const box = label_boxes[state.label];
                     try prim.addText(.{
@@ -575,6 +594,7 @@ pub fn layout(
                         .wrap = box.width,
                         .paint = .class_text,
                         .color = color,
+                        .style = .{ .bold = state.style.bold orelse false },
                     });
                 }
             },

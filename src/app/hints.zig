@@ -130,6 +130,8 @@ pub const Effect = union(enum) {
     copy_footnote_href: struct { footnote: u32, back: bool, number: u32 },
     /// Enter h-scroll mode on this scroll container (`Document.clips`, task 3b).
     hscroll: u32,
+    /// Enter pan/zoom mode on this diagram (`Document.diagrams`, M8, ADR-087).
+    pan: u32,
     /// Open a local Markdown file (`href` as written): in this view, or in a new tab (`F`).
     follow: struct { href: []const u8, new_tab: bool },
     /// Open `href` with the desktop's handler (M4 task 6b): only `http`, `https` and `mailto`
@@ -148,6 +150,8 @@ pub fn decide(action: Action, target: Target, doc: *const ir.Doc) Effect {
         .code => .{ .copy_code = target.text },
         // `yf` labels no container (`View.scroll_targets`); `F` scrolls it as `f` does.
         .scroll => .{ .hscroll = target.index },
+        // `F` and `yf`: as `scroll`, no new tab and nothing to yank from a diagram.
+        .diagram => .{ .pan = target.index },
         .footnote_ref => switch (action) {
             .yank => .{ .copy_footnote_href = .{ .footnote = footnoteOfRun(doc, target.index), .back = false, .number = 0 } },
             .activate, .new_tab => .{ .jump_footnote = footnoteOfRun(doc, target.index) },
@@ -216,7 +220,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full, image_missing, image_undecodable };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, pan_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full, image_missing, image_undecodable };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -270,6 +274,7 @@ pub const Note = struct {
             .clipboard_failed => try out.writeAll("not yanked: the clipboard refused it"),
             .changed => try out.writeAll("hints closed: the layout changed"),
             .hscroll_closed => try out.writeAll("h-scroll closed: its block changed or fits now"),
+            .pan_closed => try out.writeAll("pan/zoom closed: its diagram changed or is gone"),
             .no_caret => try out.writeAll("no text on screen for the caret"),
             .caret_lost => try out.writeAll("caret mode closed: no text left"),
             .yanked_source => try out.print("yanked {d} source line{s}", .{ note.count, if (note.count == 1) "" else "s" }),
