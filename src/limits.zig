@@ -377,6 +377,11 @@ pub const diagram_gantt_excludes_max: u32 = 64;
 pub const diagram_gantt_labels_max: u32 = diagram_gantt_tasks_max + diagram_gantt_sections_max + 1;
 pub const diagram_gantt_ticks_max: u32 = 128;
 pub const diagram_gantt_text_bytes_max: u32 = 65_536;
+/// One gantt chart's calendar span (`max_day - min_day`) and any single task's duration, in days
+/// (100 years). A chart past this is refused (`error.TooComplex`, drawn as its source), which
+/// keeps the tick-step arithmetic in `u32`, the date formatter in its 16-byte buffer, and the
+/// excluded-day scan bounded on arbitrary input (M8 exit review, ADR-088).
+pub const diagram_gantt_span_days_max: u32 = 36_525;
 /// One Mermaid class diagram (M8 task 8c): classes, their member/method rows (both classes
 /// share the two arrays), relations, notes and every measured label. A diagram past any cap is
 /// refused (drawn as its source), never truncated.

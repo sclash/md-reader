@@ -121,8 +121,12 @@ M8 diagram pan/zoom (from hint mode) is done (2026-12-21, ADR-087): every render
 primitive tags; `f`/`F` enters pan mode (`src/app/pan.zig`): `hjkl` pan 40 CSS px, `+`/`=`/`-` Chrome's zoom levels
 (`app/zoom.zig`) anchored at the viewport centre, `0` reset, Esc keeps the transform; one diagram per view, followed
 across layouts by its top-level memo key and dropped with a note if gone. 150/150 goldens (0 updated), tests/bench
-green, ReleaseSmall 2 925 584 B (97 % of 3 MB). M8's tasks are all done; its exit review (fresh-context reviewer)
-is the next step before M9.
+green, ReleaseSmall 2 925 584 B (97 % of 3 MB). M8 is closed (2026-12-21, ADR-082–088): its fresh-context exit
+review found one blocker, a huge gantt duration panicking in `niceTickStep` (plus the `formatDateFixed` unreachable
+and unbounded `checkTaskDates` scan), fixed by `diagram_gantt_span_days_max` = 36 525 days (`error.TooComplex` →
+fence source) and finite/range guards; the review's other findings (gantt fuzz coverage of parse+ticks+build, the
+cluster parser fuzz scratch, diagram slots counting only rendered scenes, the build.zig 123 KiB comment) are fixed
+too. `zig build golden` 150/150, bench within every budget, ReleaseSmall 2 926 224 B (97 % of 3 MB).
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

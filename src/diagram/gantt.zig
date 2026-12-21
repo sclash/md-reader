@@ -238,9 +238,13 @@ fn isoWeekdayFromDay(days: i64) u8 {
 
 const weekday_names = [_][]const u8{ "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday" };
 
-fn formatDateFixed(buf: *[16]u8, days: i64) []const u8 {
+const span_days_max: f64 = @floatFromInt(limits.diagram_gantt_span_days_max);
+
+/// Formats a day number as `YYYY-MM-DD`, or null if the year doesn't fit the buffer (a date
+/// outside the span the parser accepts; callers treat it as an invalid day).
+fn formatDateFixed(buf: *[16]u8, days: i64) ?[]const u8 {
     const civil = civilFromDays(days);
-    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ civil.year, civil.month, civil.day }) catch unreachable;
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2}", .{ civil.year, civil.month, civil.day }) catch null;
 }
 
 fn tokensContain(tokens: []const []const u8, needle: []const u8) bool {
@@ -251,17 +255,23 @@ fn tokensContain(tokens: []const []const u8, needle: []const u8) bool {
 }
 
 fn isInvalidDay(model: Model, day: f64) bool {
-    const days: i64 = @intFromFloat(@floor(day));
+    const floored = @floor(day);
+    if (!std.math.isFinite(floored) or floored < -9.0e15 or floored > 9.0e15) return true;
+    const days: i64 = @intFromFloat(floored);
     var buf: [16]u8 = undefined;
     const date_str = formatDateFixed(&buf, days);
-    if (tokensContain(model.includes, date_str)) return false;
-    if (tokensContain(model.excludes, "weekends")) {
-        const iso = isoWeekdayFromDay(days);
-        if (iso == model.weekend_start or iso == model.weekend_start + 1) return true;
+    if (date_str) |s| {
+        if (tokensContain(model.includes, s)) return false;
     }
     const iso = isoWeekdayFromDay(days);
+    if (tokensContain(model.excludes, "weekends")) {
+        if (iso == model.weekend_start or iso == model.weekend_start + 1) return true;
+    }
     if (tokensContain(model.excludes, weekday_names[iso - 1])) return true;
-    return tokensContain(model.excludes, date_str);
+    if (date_str) |s| {
+        if (tokensContain(model.excludes, s)) return true;
+    }
+    return false;
 }
 
 const State = struct {
@@ -455,17 +465,27 @@ fn parseDurationDays(text: []const u8) Error!?f64 {
     while (i < s.len and ((s[i] >= '0' and s[i] <= '9') or s[i] == '.')) i += 1;
     if (i == 0 or i == s.len) return null;
     const number = std.fmt.parseFloat(f64, s[0..i]) catch return null;
-    if (std.math.isNan(number) or number < 0) return null;
+    if (!std.math.isFinite(number) or number < 0) return null;
     const unit = s[i..];
-    if (std.mem.eql(u8, unit, "ms")) return number / 86400000.0;
-    if (std.mem.eql(u8, unit, "s")) return number / 86400.0;
-    if (std.mem.eql(u8, unit, "m")) return number / 1440.0;
-    if (std.mem.eql(u8, unit, "h")) return number / 24.0;
-    if (std.mem.eql(u8, unit, "d")) return number;
-    if (std.mem.eql(u8, unit, "w")) return number * 7.0;
-    // Months and years need calendar arithmetic; outside the subset.
-    if (std.mem.eql(u8, unit, "M") or std.mem.eql(u8, unit, "y")) return error.Unsupported;
-    return null;
+    const days: f64 = if (std.mem.eql(u8, unit, "ms"))
+        number / 86400000.0
+    else if (std.mem.eql(u8, unit, "s"))
+        number / 86400.0
+    else if (std.mem.eql(u8, unit, "m"))
+        number / 1440.0
+    else if (std.mem.eql(u8, unit, "h"))
+        number / 24.0
+    else if (std.mem.eql(u8, unit, "d"))
+        number
+    else if (std.mem.eql(u8, unit, "w"))
+        number * 7.0
+    else if (std.mem.eql(u8, unit, "M") or std.mem.eql(u8, unit, "y"))
+        // Months and years need calendar arithmetic; outside the subset.
+        return error.Unsupported
+    else
+        return null;
+    if (!std.math.isFinite(days) or days > span_days_max) return error.TooComplex;
+    return days;
 }
 
 fn resolveAfter(state: *const State, text: []const u8, uses_until: bool, processed: *const [limits.diagram_gantt_tasks_max]bool) Error!?f64 {
@@ -503,6 +523,7 @@ fn resolveAfter(state: *const State, text: []const u8, uses_until: bool, process
 }
 
 fn checkTaskDates(cfg: Model, start: f64, end_initial: f64, render_end: *f64) Error!f64 {
+    if (!std.math.isFinite(start) or !(end_initial - start <= span_days_max)) return error.TooComplex;
     if (cfg.excludes.len == 0 and cfg.includes.len == 0) {
         render_end.* = end_initial;
         return end_initial;
@@ -563,6 +584,8 @@ pub fn parse(source: []const u8, scratch: *Scratch) Error!Model {
     var processed: [limits.diagram_gantt_tasks_max]bool = undefined;
     @memset(processed[0..state.raw_count], false);
     const raw_count = state.raw_count;
+    var min_day: f64 = std.math.inf(f64);
+    var max_day: f64 = -std.math.inf(f64);
     var pass: u32 = 0;
     while (pass < 11) : (pass += 1) {
         var all_processed = true;
@@ -610,6 +633,10 @@ pub fn parse(source: []const u8, scratch: *Scratch) Error!Model {
                 const duration_end = start + (delta orelse 0);
                 end = try checkTaskDates(cfg, start, duration_end, &render_end);
             }
+            if (@abs(end - start) > span_days_max) return error.TooComplex;
+            min_day = @min(min_day, start);
+            max_day = @max(max_day, end);
+            if (max_day - min_day > span_days_max) return error.TooComplex;
             scratch.tasks[index] = .{
                 .label_index = 0,
                 .category = raw.category,
@@ -651,12 +678,13 @@ pub fn parse(source: []const u8, scratch: *Scratch) Error!Model {
         label_count += 1;
         scratch.categories[scratch.tasks[index].category].height += 1;
     }
-    var min_day: f64 = std.math.inf(f64);
-    var max_day: f64 = -std.math.inf(f64);
+    var min_day_check: f64 = std.math.inf(f64);
+    var max_day_check: f64 = -std.math.inf(f64);
     for (scratch.tasks[0..raw_count]) |task| {
-        min_day = @min(min_day, task.start);
-        max_day = @max(max_day, task.end);
+        min_day_check = @min(min_day_check, task.start);
+        max_day_check = @max(max_day_check, task.end);
     }
+    assert(min_day_check == min_day and max_day_check == max_day);
     return .{
         .text = scratch.text_pool[0..scratch.text_len],
         .labels = scratch.labels[0..label_count],
@@ -695,11 +723,14 @@ const tick_intervals = [_]Interval{
 };
 
 fn niceTickStep(raw: f64) u32 {
-    if (raw <= 1) return 1;
+    if (!(raw > 1) or !std.math.isFinite(raw)) return 1;
     const power = std.math.pow(f64, 10, @floor(std.math.log10(raw)));
     const error_value = raw / power;
     const factor: f64 = if (error_value >= 7.07) 10 else if (error_value >= 3.16) 5 else if (error_value >= 1.41) 2 else 1;
-    return @intFromFloat(factor * power);
+    const step = factor * power;
+    // A span-bound guarantee keeps this small; clamp anyway so no float can reach the cast out of range.
+    if (!std.math.isFinite(step) or step >= 1_000_000.0) return 1_000_000;
+    return @intFromFloat(step);
 }
 
 fn chooseInterval(span_days: f64) Interval {
@@ -780,8 +811,10 @@ pub fn prepareTicks(model: Model, width_css: f64, scratch: *Scratch) Error!void 
     scratch.tick_count = 0;
     // Keep the label text at the front of the shared pool; ticks append after it.
     if (model.text.len <= scratch.text_pool.len) scratch.text_len = @intCast(model.text.len);
+    if (!std.math.isFinite(model.min_day) or !std.math.isFinite(model.max_day)) return error.TooComplex;
     const span = model.max_day - model.min_day;
     if (span <= 0) return;
+    if (span > span_days_max) return error.TooComplex;
     const choice = chooseInterval(span);
     const min_day = model.min_day;
     const max_day = model.max_day;
@@ -1153,10 +1186,30 @@ test "gantt: the reference chart parses and lays out at Mermaid's 784x364 viewBo
     try testing.expectApproxEqAbs(@as(f64, 327), scene.texts[0].baseline_y.?, 0.001);
 }
 
+test "gantt: huge durations and spans are refused, not overflowed" {
+    const testing = std.testing;
+    var scratch = try Scratch.init(testing.allocator);
+    defer scratch.deinit(testing.allocator);
+    // The M8 exit review's crash: a 10^18-day duration reached @intFromFloat in niceTickStep.
+    try testing.expectError(error.TooComplex, parse("gantt\n dateFormat YYYY-MM-DD\n task : a, 2024-01-01, 999999999999999999d\n", &scratch));
+    // The same duration under excludes must not hang in checkTaskDates.
+    try testing.expectError(error.TooComplex, parse("gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n task : a, 2024-01-01, 999999999999999999d\n", &scratch));
+    // Explicit dates beyond the span limit are refused before the tick step.
+    try testing.expectError(error.TooComplex, parse("gantt\n dateFormat YYYY-MM-DD\n task : a, 0000-01-01, 9999-12-31\n", &scratch));
+    // A span at the limit still parses, ticks and builds.
+    const model = try parse("gantt\n dateFormat YYYY-MM-DD\n task : a, 2024-01-01, 36525d\n", &scratch);
+    try prepareTicks(model, 900, &scratch);
+    try testing.expect(scratch.tick_count > 0);
+    try testing.expectEqual(@as(u32, 1_000_000), niceTickStep(1e300));
+}
+
 test "gantt: parser fuzzing stays bounded" {
     const testing = std.testing;
     var scratch = try Scratch.init(testing.allocator);
     defer scratch.deinit(testing.allocator);
+    var prim = try primitive.Scratch.init(testing.allocator);
+    defer prim.deinit(testing.allocator);
+    var boxes: [limits.diagram_gantt_labels_max]LabelBox = undefined;
     var prng = std.Random.DefaultPrng.init(0x6a17);
     const random = prng.random();
     var buf: [512]u8 = undefined;
@@ -1164,6 +1217,9 @@ test "gantt: parser fuzzing stays bounded" {
         "gantt\n dateFormat YYYY-MM-DD\n section S\n task :done, a, 2024-01-01, 2d\n",
         "gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n task :after nope, 3d\n",
         "gantt\n title x\n task :milestone, 2024-02-30, 0d\n",
+        "gantt\n dateFormat YYYY-MM-DD\n task : a, 2024-01-01, 999999999999999999d\n",
+        "gantt\n dateFormat YYYY-MM-DD\n excludes weekends\n task : a, 2024-01-01, 999999d\n",
+        "gantt\n dateFormat YYYY-MM-DD\n includes 2024-01-02\n excludes weekends\n task : a, after nope, 3000d\n",
     };
     for (0..256) |_| {
         var len: usize = 0;
@@ -1176,7 +1232,13 @@ test "gantt: parser fuzzing stays bounded" {
             len = random.uintLessThan(usize, buf.len + 1);
             for (buf[0..len]) |*byte| byte.* = random.int(u8);
         }
-        _ = parse(buf[0..len], &scratch) catch {};
+        if (parse(buf[0..len], &scratch)) |model| {
+            for (model.labels, 0..) |_, i| boxes[i] = .{ .width = 40, .height = 16.5, .lines = 1 };
+            if (prepareTicks(model, 900, &scratch)) |_| {
+                for (0..scratch.tick_count) |i| scratch.tick_boxes[i] = .{ .width = 40, .height = 15, .lines = 1 };
+                _ = build(model, 900, boxes[0..model.labels.len], &scratch, &prim) catch {};
+            } else |_| {}
+        } else |_| {}
     }
 }
 

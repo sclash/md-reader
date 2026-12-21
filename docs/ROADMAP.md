@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M8's last task, diagram pan/zoom from hint mode, is done (2026-12-21, ADR-087): viewport clips and diagram records, hint targets, `hjkl`/`+`/`-`/`0` pan/zoom state (`src/app/pan.zig`), scaled drawing for rects and text, 150/150 goldens (0 updated), tests/bench green, ReleaseSmall 2 925 584 B (97 % of 3 MB). Every M8 task is checked; run the M8 exit review (fresh-context reviewer, per `AGENTS.md`) before starting M9.
+**Next up:** M8 (Mermaid) is closed (2026-12-21, ADR-082–088) after a fresh-context exit review. Its one blocker was a crafted gantt duration (and its `formatDateFixed`/`checkTaskDates` siblings) overflowing the tick step or hanging; ADR-088 bounds the gantt span with `diagram_gantt_span_days_max` = 36 525 days (`error.TooComplex` → fence source), hardens the tick/date helpers, extends the gantt fuzz test to parse+ticks+build with huge seeds, gives the cluster garbage fuzz real buffers, and counts a diagram slot only for a rendered scene. Evidence: `zig build test` green, `zig build golden` 150/150 (0 updated), bench within every budget (50-node rows 109.2/121.2/114.9/142.4/37.0 µs, 4K frame p99 ≤ 2.40 ms, cold start 58.6 ms, edit p50 3.84 / p99 4.21 ms), ReleaseSmall 2 926 224 B (97 % of 3 MB), and the crash input renders its fence source. Next: M9's first task, the config file `~/.config/mdr/config` (same syntax as `:set` lines) + keymap overrides.
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -746,6 +746,22 @@ and editing inline math stays within the edit-to-photon budget (p50 3.66 / p99 6
 
 **Exit (per sub-milestone):** the `tests/mermaid/` corpus is reviewed against mermaid-cli references · a 50-node
 flowchart lays out in ≤ 5 ms · fuzzing is clean · unsupported types fall back to source.
+
+**M8 exit review (2026-12-21, fresh-context reviewer, ADR-088):** verdict no until one blocker was fixed: a crafted
+gantt chart with a huge duration panicked in `niceTickStep` (`@intFromFloat` past `u32`), with a reachable
+`catch unreachable` in `formatDateFixed` and an effectively unbounded `checkTaskDates` scan on the same input.
+Fixed together: `diagram_gantt_span_days_max` (36 525 days) bounds durations, task spans and the chart span
+(`error.TooComplex` → fence source), tick/date helpers gained finite/range guards, the gantt fuzz test now seeds
+huge durations and runs ticks+build, the cluster parser fuzz scratch includes the cluster arrays, diagram slots
+count only rendered scenes, and the build.zig unwind-table comment matches ADR-086's 123 KiB. Re-verified: the
+crash input exits 0 and draws its fence source, `zig build test` green, `zig build golden` 150/150 (0 updated),
+bench within every budget (mermaid 50-node rows 109.2/121.2/114.9/142.4/37.0 µs, 4K frame p99 ≤ 2.40 ms, cold
+start 58.6 ms, open 3.7 ms, edit-to-photon p50 3.84 / p99 4.21 ms, 0 frame allocations), ReleaseSmall 2 926 224 B
+(97 % of 3 MB). The mermaid-cli visual comparisons remain the ones recorded in ADR-082/083/086 (not re-run here;
+the reference renders need the `refs` shell and network).
+**M8 closed (2026-12-21).** Exit criteria met: the `tests/mermaid/` corpus is reviewed against mermaid-cli
+references, the 50-node flowchart lays out in ≤ 5 ms (109.2 µs), fuzzing is clean (including the new gantt
+magnitude seeds), and unsupported types fall back to source.
 
 ## M9: Polish and packaging
 - [ ] Config file `~/.config/mdr/config` (same syntax as `:set` lines) + keymap overrides.

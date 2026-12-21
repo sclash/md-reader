@@ -1323,7 +1323,20 @@ test "parser: unsupported diagrams and garbage never crash" {
     var class_defs: [8]ClassDef = undefined;
     var node_styles: [8]NodeStyle = undefined;
     var link_styles: [8]LinkStyle = undefined;
-    const scratch: Scratch = .{ .nodes = &nodes, .edges = &edges, .text = &text, .class_defs = &class_defs, .node_styles = &node_styles, .link_styles = &link_styles };
+    var cluster_styles: [8]ClusterStyle = undefined;
+    var clusters: [8]Cluster = undefined;
+    var cluster_close_order: [8]u32 = undefined;
+    const scratch: Scratch = .{
+        .nodes = &nodes,
+        .edges = &edges,
+        .text = &text,
+        .class_defs = &class_defs,
+        .node_styles = &node_styles,
+        .cluster_styles = &cluster_styles,
+        .link_styles = &link_styles,
+        .clusters = &clusters,
+        .cluster_close_order = &cluster_close_order,
+    };
     try std.testing.expectError(error.Unsupported, parse("sequenceDiagram\nA->>B: hi", scratch));
     try std.testing.expectError(error.Syntax, parse("not a diagram", scratch));
     var prng = std.Random.DefaultPrng.init(0x5eed);

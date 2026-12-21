@@ -379,8 +379,8 @@ pub const Document = struct {
     math_scratch: inline_.MathScratch,
     /// Mermaid's parser/layout/scene scratch (M8), allocated only when the IR has a diagram.
     diagram_workspace: ?diagram.Workspace = null,
-    /// Diagrams laid out by this layout (bounded by `limits.diagrams_per_doc_max`; later fences
-    /// fall back to their source, like an unsupported type).
+    /// Diagrams rendered with a scene by this layout (bounded by `limits.diagrams_per_doc_max`;
+    /// later fences fall back to their source, like an unsupported type).
     diagram_count: u32 = 0,
     /// Refused math expressions of the shown layout, in walk order (`Counts.math_errors` of them).
     math_errors: []MathError,
@@ -1192,13 +1192,16 @@ const Context = struct {
         const document = ctx.document;
         const doc = ctx.doc;
         const block = doc.blocks.get(index);
-        if (document.diagram_count >= limits.diagrams_per_doc_max or document.diagram_workspace == null) {
+        if (document.diagram_count >= limits.diagrams_per_doc_max or
+            document.counts.diagrams >= document.diagrams.len or
+            document.diagram_workspace == null)
+        {
             return ctx.layoutDiagramSource(index, x_64, y_64, width_64);
         }
-        document.diagram_count += 1;
         const workspace = if (document.diagram_workspace) |*w| w else unreachable;
         const source = doc.runText(block.run_start);
-        return switch (diagram.headerKind(source)) {
+        const diagrams_before = document.counts.diagrams;
+        const height_64 = try switch (diagram.headerKind(source)) {
             .flowchart => ctx.layoutFlowchart(index, source, workspace, x_64, y_64, width_64),
             .sequence => ctx.layoutSequence(index, source, workspace, x_64, y_64, width_64),
             .pie => ctx.layoutPie(index, source, workspace, x_64, y_64, width_64),
@@ -1208,6 +1211,10 @@ const Context = struct {
             .gantt => ctx.layoutGantt(index, source, workspace, x_64, y_64, width_64),
             .other => ctx.layoutDiagramSource(index, x_64, y_64, width_64),
         };
+        // Only a diagram that actually rendered a scene spends a slot; unsupported or refused
+        // fences fall back to their source above and must not starve later valid diagrams.
+        if (document.counts.diagrams != diagrams_before) document.diagram_count += 1;
+        return height_64;
     }
 
     /// The flowchart path: cmark's fence text through the flowchart parser, Mermaid's measured

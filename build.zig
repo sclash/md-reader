@@ -570,7 +570,7 @@ fn createModules(
     };
     // The size budget counts the stripped binary; unwind tables are dead weight there (no C++
     // exceptions cross our frames and ReleaseSmall paths never unwind). Debug/ReleaseSafe keep them
-    // for panic traces. Saves ~230 KiB of .eh_frame/.gcc_except_table.
+    // for panic traces. Saves ~123 KiB of .eh_frame/.gcc_except_table (ADR-086).
     if (optimize == .small) {
         inline for (@typeInfo(Modules).@"struct".field_names) |name| {
             @field(mods, name).unwind_tables = .none;
