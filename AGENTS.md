@@ -158,7 +158,7 @@ Mermaid fallback status note. See the "Later" list in ROADMAP for unscheduled wo
 ## Repo map (target layout, created incrementally)
 ```
 AGENTS.md  CLAUDE.md  PROMPT.md  flake.nix  build.zig  build.zig.zon
-docs/        DESIGN.md (architecture + ADRs) · ROADMAP.md · zig-0.17.md
+docs/        DESIGN.md (architecture + ADRs) · ROADMAP.md · zig-0.17.md · wiki/ (user-facing feature wiki)
 src/main.zig       CLI, single-instance hand-off, starts App
 src/limits.zig     every capacity limit, as comptime constants
 src/core/          bounded arenas, rings, pools, LRU, hashing, asserts, tracing
@@ -229,13 +229,17 @@ tools/gh-reference.sh [--theme dark] [--refresh] file.md > page.html   # GitHub'
    tool). Compare with the GitHub reference render for the same fixture.
 5. Run `zig build bench` when you touch parse, layout, text, render or live-update code.
    A regression past a budget is a failing test.
-6. Update the docs as part of the task: tick the ROADMAP box, update DESIGN.md (add an ADR if a
-   decision changed), add newly verified APIs to `docs/zig-0.17.md`.
+6. Update the docs and wiki as part of the task: tick the ROADMAP box, update DESIGN.md (add an
+   ADR if a decision changed), add newly verified APIs to `docs/zig-0.17.md`, and **always update
+   `docs/wiki/` when code changes user-facing behavior, commands, options, limits, architecture,
+   or workflows**. Keep the wiki in sync before committing.
 7. Commit only when the user or session allows it. One task per commit, message says what and why.
+   Include the `docs/wiki/` update in the same commit as the code change it documents; never leave
+   the wiki stale.
 
 ## Sessions, context and subagents
 The repo files are the memory: this file, `docs/ROADMAP.md` (ticks + "Next up"), `docs/zig-0.17.md`,
-`docs/DESIGN.md` and the commit messages. Nothing from an earlier chat should be needed.
+`docs/DESIGN.md`, `docs/wiki/` and the commit messages. Nothing from an earlier chat should be needed.
 - **One milestone per session** by default. Start each session fresh and read the files above.
   If the context gets heavy or a compaction happens: finish the current task, commit, update the
   "Next up" line in ROADMAP, and tell the user to start a fresh session.
@@ -318,7 +322,7 @@ The repo files are the memory: this file, `docs/ROADMAP.md` (ticks + "Next up"),
 ## Definition of done (per task)
 Builds in Debug and ReleaseSmall · `zig build test` green · goldens updated *and inspected* ·
 bench within budget · no new allocation in hot paths · docs updated (ROADMAP tick, DESIGN/ADR,
-zig-0.17 notes).
+zig-0.17 notes) · `docs/wiki/` updated for every user-facing change, committed with the code.
 
 ## Never
 - Add a browser engine, a JS engine, or a Rust/C++ toolchain requirement at runtime.

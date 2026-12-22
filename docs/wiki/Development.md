@@ -89,5 +89,5 @@ tools/fetch_corpus.sh --refresh     # rebuild corpus (dev-only)
 - Tick completed tasks in `docs/ROADMAP.md`.
 - Record decisions in `docs/DESIGN.md` as ADRs (append new ones; never silently rewrite history).
 - Add verified Zig 0.17 API notes to `docs/zig-0.17.md`.
-- Update `docs/wiki/` when user-facing behavior changes.
+- **Always update `docs/wiki/` when code changes user-facing behavior, commands, options, limits, architecture, or workflows**, and commit the wiki update in the same commit as the code change; never leave the wiki stale.
 - Build in Debug and ReleaseSmall, run tests, inspect updated goldens, and run benchmarks for hot-path changes.
