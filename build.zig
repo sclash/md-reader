@@ -7,6 +7,17 @@
 const std = @import("std");
 const Translator = @import("translate_c").Translator;
 
+/// The package version: `build.zig.zon` is the one source (the flake reads the same field),
+/// embedded into the build script at compile time so `mdr --version` can print it.
+const mdr_version = blk: {
+    const manifest = @embedFile("build.zig.zon");
+    const key = ".version = \"";
+    const start = std.mem.indexOf(u8, manifest, key) orelse @compileError("build.zig.zon has no .version");
+    const rest = manifest[start + key.len ..];
+    const end = std.mem.indexOfScalar(u8, rest, '"') orelse @compileError("build.zig.zon .version is unterminated");
+    break :blk rest[0..end];
+};
+
 /// Every module of the program, built for one (target, optimize) pair.
 const Modules = struct {
     limits: *std.Build.Module,
@@ -533,13 +544,19 @@ fn createModules(
             .{ .name = "image", .module = image },
         },
     });
+    const build_options = b.addOptions();
+    build_options.addOption([]const u8, "version", mdr_version);
     const main = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
         .link_libc = true,
-        .imports = &.{ .{ .name = "app", .module = app }, .{ .name = "limits", .module = limits } },
+        .imports = &.{
+            .{ .name = "app", .module = app },
+            .{ .name = "limits", .module = limits },
+            .{ .name = "build_options", .module = build_options.createModule() },
+        },
     });
     var mods: Modules = .{
         .limits = limits,

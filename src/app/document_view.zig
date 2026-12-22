@@ -1323,6 +1323,9 @@ test "viewport-first layout: ensureLayoutAt estimates, refineViewport completes 
 }
 
 test "a failed layout keeps the last good one on screen and says why" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
     var system: TextSystem = undefined;
     try system.init();
     defer system.deinit();

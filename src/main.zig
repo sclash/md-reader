@@ -3,6 +3,7 @@
 const std = @import("std");
 const app = @import("app");
 const limits = @import("limits");
+const build_options = @import("build_options");
 
 const ipc = app.ipc;
 const log = std.log.scoped(.main);
@@ -10,13 +11,20 @@ const log = std.log.scoped(.main);
 const usage =
     \\usage: mdr [--theme system|light|dark] [--] <file.md>
     \\       mdr --daemon [--theme system|light|dark]
+    \\       mdr --version
     \\       mdr --first-frame-and-exit [--theme system|light|dark] [--] <file.md>
     \\       mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
     \\A running mdr shows <file.md> in place of its document and this process exits; --daemon
-    \\starts one without a window until the first file arrives. --first-frame-and-exit and
-    \\--render-png always run on their own. Each flag at most once; `--` ends the flags.
+    \\starts one without a window until the first file arrives. --version prints the version
+    \\and exits. --first-frame-and-exit and --render-png always run on their own. Each flag
+    \\at most once; `--` ends the flags.
     \\
 ;
+
+/// One line on stdout for `--version`: `mdr <version>`, built from `build.zig.zon`.
+fn versionLine(buffer: []u8) []const u8 {
+    return std.fmt.bufPrint(buffer, "mdr {s}\n", .{build_options.version}) catch unreachable;
+}
 
 pub fn main(init: std.process.Init) !void {
     const start = std.Io.Timestamp.now(init.io, .awake);
@@ -27,6 +35,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage, .{});
         std.process.exit(2);
     };
+    if (options.version) {
+        var buffer: [64]u8 = undefined;
+        std.Io.File.stdout().writeStreamingAll(init.io, versionLine(&buffer)) catch std.process.exit(1);
+        return;
+    }
     // The edit-to-photon bench (ADR-043): an environment variable, so a daemon spawned by the
     // nvim plugin inherits it from the editor's environment as well.
     if (init.environ_map.get("MDR_TRACE")) |flag| options.trace = std.mem.eql(u8, flag, "1");
@@ -170,6 +183,7 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
     var width_px: ?u32 = null;
     var scale: ?f32 = null;
     var theme_mode: ?@TypeOf(options.theme_mode) = null;
+    var version = false;
     var flags_ended = false;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -179,6 +193,9 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
             path = arg;
         } else if (std.mem.eql(u8, arg, "--")) {
             flags_ended = true;
+        } else if (std.mem.eql(u8, arg, "--version")) {
+            if (version) return error.Usage;
+            version = true;
         } else if (std.mem.eql(u8, arg, "--daemon")) {
             if (daemon) return error.Usage;
             daemon = true;
@@ -201,6 +218,13 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
         } else {
             return error.Usage;
         }
+    }
+    if (version) {
+        // `--version` is a whole invocation: no other flag and no file.
+        if (path != null or daemon or options.first_frame_and_exit or render_png_path != null or
+            width_px != null or scale != null or theme_mode != null) return error.Usage;
+        options.version = true;
+        return options;
     }
     if (daemon) {
         // A daemon starts empty and waits for OPEN; the measurements need a file.
@@ -257,6 +281,10 @@ test parseArgs {
     const scaled = try parseArgs(&.{ "--render-png", "out.png", "--width", "900", "--scale", "1.25", "a.md" });
     try std.testing.expectEqual(@as(f32, 1.25), scaled.render_png.?.scale);
 
+    const version = try parseArgs(&.{"--version"});
+    try std.testing.expect(version.version);
+    try std.testing.expectEqual(null, version.path);
+
     for ([_][]const [:0]const u8{
         &.{},
         &.{ "a.md", "b.md" },
@@ -278,5 +306,15 @@ test parseArgs {
         &.{ "--daemon", "--daemon" },
         &.{ "--daemon", "--first-frame-and-exit" },
         &.{ "--daemon", "--render-png", "o.png", "--width", "9" },
+        &.{ "--version", "a.md" },
+        &.{ "--version", "--version" },
+        &.{ "--version", "--daemon" },
+        &.{ "--version", "--theme", "dark" },
+        &.{ "--render-png", "o.png", "--width", "9", "--version" },
     }) |bad| try std.testing.expectError(error.Usage, parseArgs(bad));
+}
+
+test versionLine {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("mdr " ++ build_options.version ++ "\n", versionLine(&buffer));
 }

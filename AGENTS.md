@@ -127,6 +127,9 @@ and unbounded `checkTaskDates` scan), fixed by `diagram_gantt_span_days_max` = 3
 fence source) and finite/range guards; the review's other findings (gantt fuzz coverage of parse+ticks+build, the
 cluster parser fuzz scratch, diagram slots counting only rendered scenes, the build.zig 123 KiB comment) are fixed
 too. `zig build golden` 150/150, bench within every budget, ReleaseSmall 2 926 224 B (97 % of 3 MB).
+M9 is in progress: the config file with keymap overrides (task 1, ADR-089) and viewport-first layout for
+documents ≥ 1 MiB (task 2, ADR-090) are done, and the Nix package, grammar wrapper, desktop entry and
+`mdr --version` are in (task 3, ADR-091); the last task is finishing DESIGN §18's known differences.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)
@@ -178,8 +181,10 @@ tools/             gh-reference.sh, bench helpers (dev-only, never shipped)
 ## Commands (created in M0)
 ```sh
 nix develop                          # dev shell: zig, SDL3, harfbuzz, freetype, fontconfig, glslang, lavapipe, fonts
+nix build .#mdr                      # the Nix package: wrapper setting MDR_GRAMMAR_DIR + desktop entry (ADR-091)
 zig build                            # debug build → zig-out/bin/mdr
 zig build run -- README.md           # run (a second `mdr file.md` hands the file to the running one)
+zig-out/bin/mdr --version            # prints `mdr <version>` from build.zig.zon and exits
 zig-out/bin/mdr --daemon             # single instance, warm, hidden window until the first file arrives (ADR-041)
 zig build test                       # all unit + snapshot tests (must stay green)
 zig build test -Dtest-filter=Ring    # only tests whose name contains "Ring" (repeatable)

@@ -109,6 +109,8 @@ pub const Options = struct {
     config_path: ?[]const u8 = null,
     /// `--theme` was passed: it wins over the config file's `set bg=`.
     theme_given: bool = false,
+    /// `--version`: print the version and exit (`main` handles it; `run` never sees it).
+    version: bool = false,
 };
 
 /// Grammar discovery inputs, in DESIGN §11's order (`grammar.Search` adds the nvim roots only

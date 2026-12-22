@@ -443,8 +443,20 @@ const sdl: Translator = .init(translate_c, .{
   opaque struct is an optional pointer (`FT_Library = ?*struct_FT_LibraryRec_`); one to a struct defined in the
   header is a C pointer (`FT_Face = [*c]struct_FT_FaceRec_`): initialise it with `null` and use `face.*.glyph`.
 - **[observed]** Zig also reads Nix's `NIX_LDFLAGS`/`NIX_CFLAGS_COMPILE`, so a dev-shell build's
-  RUNPATH lists every dev-shell lib dir (plus `./outputs/out/lib`). Harmless for dev builds. The
-  M9 Nix package builds in a derivation, so check its RUNPATH there.
+  RUNPATH lists every dev-shell lib dir (plus `./outputs/out/lib`). Harmless for dev builds. Measured
+  in the M9 Nix package (ADR-091): after `fixupPhase` shrinks the RPATH, the binary's RUNPATH lists
+  exactly its five pkg-config libs (SDL3, freetype, fontconfig, harfbuzz, libunibreak), and its
+  PT_INTERP is the Nix glibc loader from the derivation's environment.
+- **[src]** `ZIG_LOCAL_PKG_DIR` overrides the project-local `zig-pkg/` directory (one subdirectory
+  named by each `build.zig.zon` hash; `zig build` otherwise fills it from
+  `~/.cache/zig/p/<hash>.tar.gz`). Pre-populating it lets a sandboxed build run offline. A dependency
+  with its own `build.zig.zon` is unpacked through its `.paths` only (`translate_c` also needs its own
+  dependency `arocc` present); source-only packages are unpacked whole.
+- **[observed]** Nixpkgs `zig.hook`: `zigBuildPhase` runs `zig build` with `zigBuildFlags` plus the
+  defaults (`-Dcpu=baseline --release=safe`, unless `dontSetZigDefaultFlags`); `zigInstallPhase` runs
+  `zig build install` with `zigBuildFlags`, `zigInstallFlags` and the defaults. Putting shared flags
+  in both lists repeats them and makes for example `-Dcpu` a list: `expected -Dcpu to be a string;
+  received: list`. Pass shared flags only in `zigBuildFlags`.
 - **[compiled]** A string macro (`#define CMARK_GFM_VERSION_STRING "0.29.0.gfm.14"`) translates to
   `*const [13:0]u8`: it coerces straight to `[]const u8`, but `std.mem.span` rejects it (not a many-pointer).
   `extern cmark_node_type CMARK_NODE_TABLE, …` becomes extern vars of the enum type: compare them at
@@ -538,6 +550,11 @@ const sdl: Translator = .init(translate_c, .{
   `b.graph.host` is the host `ResolvedTarget` (for dev tools). `b.addOptions()` +
   `options.addOption(T, name, value)`, imported via `options.createModule()`.
   `b.addWriteFiles()` → `wf.add(sub_path, bytes) LazyPath`; `Module.addAnonymousImport(name, CreateOptions)`.
+- **[compiled]** (M9 task 3) `build.zig` itself can `@embedFile("build.zig.zon")` (the manifest is
+  embedded when the build script compiles) and scan a field at comptime; `b.addOptions()` +
+  `options.addOption([]const u8, "version", v)` + `options.createModule()`, imported as
+  `build_options`, gives `@import("build_options").version`. Unbuffered stdout:
+  `std.Io.File.stdout().writeStreamingAll(io, bytes)`.
 - **[src]** `b.addSystemCommand(argv: []const []const u8) *Step.Run` (Build.zig:743): argv[0] is found on PATH
   when the step runs (no build-time lookup; `b.findProgramLazy(.{ .names = … }) LazyPath` exists for that).
   `run.addOutputFileArg2(sub_path, .{}) LazyPath` and `run.addFileArg2(lazy_path, .{})` (Run.zig:323, :375;
