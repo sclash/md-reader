@@ -3,7 +3,7 @@
 Work top to bottom. Tick a box only when the task meets the Definition of Done in `../AGENTS.md`.
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
-**Next up:** M8 (Mermaid) is closed (2026-12-21, ADR-082–088) after a fresh-context exit review. Its one blocker was a crafted gantt duration (and its `formatDateFixed`/`checkTaskDates` siblings) overflowing the tick step or hanging; ADR-088 bounds the gantt span with `diagram_gantt_span_days_max` = 36 525 days (`error.TooComplex` → fence source), hardens the tick/date helpers, extends the gantt fuzz test to parse+ticks+build with huge seeds, gives the cluster garbage fuzz real buffers, and counts a diagram slot only for a rendered scene. Evidence: `zig build test` green, `zig build golden` 150/150 (0 updated), bench within every budget (50-node rows 109.2/121.2/114.9/142.4/37.0 µs, 4K frame p99 ≤ 2.40 ms, cold start 58.6 ms, edit p50 3.84 / p99 4.21 ms), ReleaseSmall 2 926 224 B (97 % of 3 MB), and the crash input renders its fence source. Next: M9's first task, the config file `~/.config/mdr/config` (same syntax as `:set` lines) + keymap overrides.
+**Next up:** M9 task 1 is done (2026-12-22, ADR-089): the config file `$XDG_CONFIG_HOME/mdr/config` (else `~/.config/mdr/config`, windowed runs only so headless renders stay hermetic) reads `:set` lines and normal-mode `map`/`unmap` overrides (Vim notation, non-recursive, prefix-free, dead-end prefixes replayed through the built-ins, generated keys drained by `FrameState.applyKey`); limits `config_bytes_max` 64 KiB, `config_line_bytes_max` 256, 64 mappings × 4 lhs / 32 rhs keys. Evidence: 264/264 tests (new keymap, config, machine and frame_state tests + fuzzing), `zig build golden` 150/150 (0 updated), bench within every budget (cold start 56.9 ms, open 3.5 ms, edit-to-photon p50 3.87 / p99 4.23 ms, 4K frame p99 ≤ 0.85 ms, 0 frame allocations), ReleaseSmall 2 938 128 B (97 % of 3 MB); a manual windowed run with a temp HOME logged `config:3: unknown option` and `--render-png` ignored the same file. Next: M9's second task, viewport-first layout for documents ≥ 1 MB (estimated heights, refined in the background).
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones
@@ -764,7 +764,8 @@ references, the 50-node flowchart lays out in ≤ 5 ms (109.2 µs), fuzzing is c
 magnitude seeds), and unsupported types fall back to source.
 
 ## M9: Polish and packaging
-- [ ] Config file `~/.config/mdr/config` (same syntax as `:set` lines) + keymap overrides.
+- [x] Config file `~/.config/mdr/config` (same syntax as `:set` lines) + keymap overrides.
+      *Done 2026-12-22, ADR-089: 64 KiB config, `:set` lines + `map`/`unmap`, limits and tests green; golden 150/150, bench within budget, ReleaseSmall 2 938 128 B (97 % of 3 MB).*
 - [ ] Viewport-first layout for documents ≥ 1 MB (estimated heights, refined in the background).
 - [ ] Nix package (flake output) with a wrapper that sets the grammar dir; desktop entry; `mdr --version`.
 - [ ] Finish DESIGN §18 (known differences from GitHub).

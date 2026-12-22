@@ -32,6 +32,7 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("MDR_TRACE")) |flag| options.trace = std.mem.eql(u8, flag, "1");
     options.home = init.environ_map.get("HOME");
     options.cache_dir = cacheDir(arena, init.environ_map);
+    options.config_path = configPath(arena, init.environ_map);
     // The SVG face: read here, before SDL or any worker thread exists (ADR-013, ADR-018).
     options.svg_font = init.environ_map.get("MDR_SVG_FONT");
     // Grammar discovery (DESIGN §11): the same "read the environment once" rule. nvim-treesitter's
@@ -77,6 +78,18 @@ fn cacheDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?
     const home = environ.get("HOME") orelse return null;
     if (!std.fs.path.isAbsolute(home)) return null;
     return std.fmt.allocPrint(arena, "{s}/.cache/mdr/img", .{home}) catch null;
+}
+
+/// `$XDG_CONFIG_HOME/mdr/config` (the spec requires an absolute XDG path), else
+/// `$HOME/.config/mdr/config`; null when neither is usable. Allocated once in the process arena.
+fn configPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?[]const u8 {
+    if (environ.get("XDG_CONFIG_HOME")) |base| {
+        if (!std.fs.path.isAbsolute(base)) return null;
+        return std.fmt.allocPrint(arena, "{s}/mdr/config", .{base}) catch null;
+    }
+    const home = environ.get("HOME") orelse return null;
+    if (!std.fs.path.isAbsolute(home)) return null;
+    return std.fmt.allocPrint(arena, "{s}/.config/mdr/config", .{home}) catch null;
 }
 
 /// `$XDG_DATA_HOME/mdr/grammars`, else `$HOME/.local/share/mdr/grammars`; null when neither is an
@@ -195,7 +208,10 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
     } else {
         options.path = path orelse return error.Usage;
     }
-    if (theme_mode) |mode| options.theme_mode = mode;
+    if (theme_mode) |mode| {
+        options.theme_mode = mode;
+        options.theme_given = true;
+    }
     if (render_png_path) |output_path| {
         if (options.first_frame_and_exit) return error.Usage;
         options.render_png = .{ .output_path = output_path, .width_px = width_px orelse return error.Usage, .scale = scale orelse 1 };
@@ -233,7 +249,10 @@ test parseArgs {
     try std.testing.expectEqualStrings("out.png", headless.render_png.?.output_path);
     try std.testing.expectEqual(@as(u32, 900), headless.render_png.?.width_px);
     try std.testing.expectEqual(.system, headless.theme_mode);
+    try std.testing.expect(!headless.theme_given);
     try std.testing.expectEqual(@as(f32, 1), headless.render_png.?.scale);
+    const themed = try parseArgs(&.{ "--theme", "light", "a.md" });
+    try std.testing.expect(themed.theme_given);
 
     const scaled = try parseArgs(&.{ "--render-png", "out.png", "--width", "900", "--scale", "1.25", "a.md" });
     try std.testing.expectEqual(@as(f32, 1.25), scaled.render_png.?.scale);

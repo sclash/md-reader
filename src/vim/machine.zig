@@ -5,30 +5,17 @@
 //! The grammar is prefix-free: no complete command is also the start of a longer one (`g` is
 //! only a prefix, `gg` only a command). So the machine never waits on a timer to find out what
 //! a key meant (Vim's `timeoutlen`), and idle stays at 0 % CPU. A pending prefix waits for the
-//! next key; Esc or any unbound key cancels it.
+//! next key; Esc or any unbound key cancels it. The config file's mappings (ADR-089) match the
+//! same way and expand into generated keys (`feed` then `pump` while `pumping()`), non-recursively.
 const std = @import("std");
 const limits = @import("limits");
 const cmdline = @import("cmdline.zig");
+const keymap = @import("keymap.zig");
 
 const assert = std.debug.assert;
 
-/// A key press as the machine sees it. The platform layer fills it from the SDL event.
-pub const Key = struct {
-    /// What the key types under the current layout, Shift applied ('G', '{', ':', 'é'); 0 for
-    /// keys that type nothing. Matching the typed character (not the physical key) keeps
-    /// `{ } % $ ^` right on every layout.
-    char: u21 = 0,
-    named: Named = .none,
-    ctrl: bool = false,
-
-    pub const Named = enum { none, escape, enter, backspace, tab };
-
-    /// Shift, Ctrl, Alt alone: no character and no name. Ignored, so the Shift typed between
-    /// `g` and `T` doesn't cancel the pending `g`.
-    fn isBareModifier(key: Key) bool {
-        return key.char == 0 and key.named == .none;
-    }
-};
+/// A key press as the machine sees it (see `keymap.Key`).
+pub const Key = keymap.Key;
 
 pub const Mode = enum {
     /// Keys move the viewport.
@@ -165,6 +152,8 @@ pub const Command = union(enum) {
 /// The first key of a two-key sequence, waiting for the second.
 const Pending = enum { none, g, z, bracket_open, bracket_close, mark_set, mark_jump, y, leader };
 
+const injected_capacity: usize = @max(limits.keymap_rhs_keys_max, limits.keymap_lhs_keys_max + 1);
+
 pub const Machine = struct {
     mode: Mode = .normal,
     /// The count typed so far; 0 = none.
@@ -174,11 +163,45 @@ pub const Machine = struct {
     line_len: u32 = 0,
     /// What opened the line: ':', '/' or '?'.
     line_prompt: u8 = ':',
+    /// The config file's normal-mode key mappings (ADR-089); null = built-ins alone. The app
+    /// points every window's machine at the process's one table.
+    keymap: ?*const keymap.Keymap = null,
+    /// Keys typed while matching a mapping's left-hand side (0: none).
+    map_buf: [limits.keymap_lhs_keys_max]Key = undefined,
+    map_buf_len: usize = 0,
+    /// Generated keys: a matched mapping's right-hand side, or a dead-end prefix replayed
+    /// through the built-ins. `pump` feeds one at a time; mappings never match these.
+    injected: [injected_capacity]Key = undefined,
+    injected_head: usize = 0,
+    injected_len: usize = 0,
+
+    comptime {
+        assert(injected_capacity <= std.math.maxInt(u8) + 1);
+    }
 
     pub fn feed(machine: *Machine, key: Key) ?Command {
+        assert(machine.injected_len == 0); // Callers drain with `pump()` before the next key.
         if (key.isBareModifier()) return null;
+        return machine.dispatch(key, true);
+    }
+
+    /// Whether a mapping or a replayed prefix left keys for `pump`.
+    pub fn pumping(machine: *const Machine) bool {
+        return machine.injected_len > 0;
+    }
+
+    /// Feeds the next generated key through the built-ins without mapping it again. The app
+    /// calls this (collecting each command) until `pumping` is false.
+    pub fn pump(machine: *Machine) ?Command {
+        assert(machine.injected_len > 0);
+        const key = machine.popInjected();
+        if (key.isBareModifier()) return null;
+        return machine.dispatch(key, false);
+    }
+
+    fn dispatch(machine: *Machine, key: Key, allow_map: bool) ?Command {
         const command = switch (machine.mode) {
-            .normal => machine.feedNormal(key),
+            .normal => machine.feedNormal(key, allow_map),
             .caret, .visual_char, .visual_line => machine.feedCaret(key),
             .hint => machine.feedHint(key),
             .pan => machine.feedPan(key),
@@ -188,6 +211,7 @@ pub const Machine = struct {
         };
         assert(machine.count <= limits.vim_count_max);
         assert(machine.pending == .none or machine.mode == .normal or machine.isCaretLike());
+        assert(machine.map_buf_len == 0 or (machine.mode == .normal and machine.pending == .none));
         return command;
     }
 
@@ -217,6 +241,11 @@ pub const Machine = struct {
         machine.mode = mode;
         machine.count = 0;
         machine.pending = .none;
+        // An app-driven mode change drops an unfinished mapping match and any generated keys
+        // (the app drains `pump` before it handles commands, so normally both are empty).
+        machine.map_buf_len = 0;
+        machine.injected_head = 0;
+        machine.injected_len = 0;
     }
 
     fn isCaretLike(machine: *const Machine) bool {
@@ -239,8 +268,14 @@ pub const Machine = struct {
         return true;
     }
 
-    fn feedNormal(machine: *Machine, key: Key) ?Command {
+    fn feedNormal(machine: *Machine, key: Key, allow_map: bool) ?Command {
+        if (allow_map and machine.map_buf_len > 0) return machine.feedMapping(key);
         if (machine.takeDigit(key)) return null;
+        if (allow_map and machine.pending == .none) {
+            if (machine.keymap) |km| {
+                if (km.len > 0 and machine.startMapping(km, key)) return null;
+            }
+        }
         const count = machine.count;
         const pending = machine.pending;
         machine.count = 0;
@@ -291,6 +326,83 @@ pub const Machine = struct {
             '?' => machine.openLine('?', .{ .search_open = .backward }),
             else => null,
         };
+    }
+
+    /// The first key of a mapping's lhs: buffers it and fires immediately if some mapping's
+    /// lhs is just this key. False: no mapping starts with `key`, so the built-ins take it.
+    fn startMapping(machine: *Machine, km: *const keymap.Keymap, key: Key) bool {
+        assert(machine.map_buf_len == 0 and machine.pending == .none);
+        var starts = false;
+        for (km.entries[0..km.len]) |*entry| {
+            if (Key.eql(entry.lhs[0], key)) {
+                starts = true;
+                break;
+            }
+        }
+        if (!starts) return false;
+        machine.map_buf[0] = key;
+        machine.map_buf_len = 1;
+        if (km.findExact(machine.map_buf[0..1])) |entry| {
+            machine.fireMapping(entry);
+            return true;
+        }
+        // A prefix only (`Keymap.add` rejects a longer lhs sharing a complete one); wait for
+        // the next key, as a built-in prefix does.
+        assert(km.hasPrefix(machine.map_buf[0..1]));
+        return true;
+    }
+
+    /// The next key while a mapping's lhs is buffered: extend, fire on an exact match, or
+    /// replay the whole sequence through the built-ins when it was no mapping (no timeout).
+    fn feedMapping(machine: *Machine, key: Key) ?Command {
+        const km = machine.keymap orelse unreachable; // Only set with a keymap.
+        assert(machine.map_buf_len > 0 and machine.pending == .none);
+        const at_limit = machine.map_buf_len >= machine.map_buf.len;
+        if (!at_limit) {
+            machine.map_buf[machine.map_buf_len] = key;
+            machine.map_buf_len += 1;
+            const sequence = machine.map_buf[0..machine.map_buf_len];
+            if (km.findExact(sequence)) |entry| {
+                machine.fireMapping(entry);
+                return null;
+            }
+            if (km.hasPrefix(sequence)) return null;
+        }
+        // Dead end: replay the buffered keys (and this one when it didn't fit) as built-ins.
+        const buffered = machine.map_buf_len;
+        for (0..buffered) |index| machine.pushInjected(machine.map_buf[index]);
+        machine.map_buf_len = 0;
+        if (at_limit) machine.pushInjected(key);
+        return null;
+    }
+
+    fn fireMapping(machine: *Machine, entry: *const keymap.Entry) void {
+        assert(machine.map_buf_len > 0);
+        assert(machine.injected_len == 0);
+        machine.map_buf_len = 0;
+        const rhs = entry.rhsKeys();
+        if (rhs.len == 0) {
+            machine.count = 0; // `<Nop>` consumes the key and any count typed before it.
+            return;
+        }
+        // A count typed before the mapped key stays for the generated keys (as Vim passes it
+        // into a mapping); the first generated key that produces a command consumes it.
+        for (rhs) |key| machine.pushInjected(key);
+    }
+
+    fn pushInjected(machine: *Machine, key: Key) void {
+        assert(machine.injected_len < machine.injected.len);
+        const index = (machine.injected_head + machine.injected_len) % machine.injected.len;
+        machine.injected[index] = key;
+        machine.injected_len += 1;
+    }
+
+    fn popInjected(machine: *Machine) Key {
+        assert(machine.injected_len > 0);
+        const key = machine.injected[machine.injected_head];
+        machine.injected_head = (machine.injected_head + 1) % machine.injected.len;
+        machine.injected_len -= 1;
+        return key;
     }
 
     fn normalCtrl(char: u21, n: i32) ?Command {
@@ -498,6 +610,7 @@ pub const Machine = struct {
         machine.mode = mode;
         machine.count = 0;
         machine.pending = .none;
+        machine.map_buf_len = 0;
         return command;
     }
 };
@@ -712,7 +825,7 @@ test "hints, pan and h-scroll" {
         .{ .from = .pan, .keys = "hjkl+-0", .expected = &.{
             .{ .pan = .{ .dx = -1, .dy = 0 } }, .{ .pan = .{ .dx = 0, .dy = 1 } },
             .{ .pan = .{ .dx = 0, .dy = -1 } }, .{ .pan = .{ .dx = 1, .dy = 0 } },
-            .{ .pan_zoom = 1 },                  .{ .pan_zoom = -1 },
+            .{ .pan_zoom = 1 },                 .{ .pan_zoom = -1 },
             .pan_reset,
         } },
         .{ .from = .pan, .keys = "<Esc>", .expected = &.{.pan_leave}, .to = .normal },
@@ -886,5 +999,174 @@ test "random key streams never break an invariant" {
         }
         try testing.expect(machine.lineText().len <= limits.command_line_bytes_max);
         _ = std.unicode.utf8CountCodepoints(machine.lineText()) catch return error.TestUnexpectedResult;
+    }
+}
+
+fn addMap(map: *keymap.Keymap, lhs_text: []const u8, rhs_text: []const u8) void {
+    var lhs_buffer: [limits.keymap_lhs_keys_max]Key = undefined;
+    var rhs_buffer: [limits.keymap_rhs_keys_max]Key = undefined;
+    const lhs = keymap.parseKeys(lhs_text, &lhs_buffer) catch unreachable;
+    const rhs = keymap.parseKeys(rhs_text, &rhs_buffer) catch unreachable;
+    map.add(lhs, rhs) catch unreachable;
+}
+
+/// Feeds `keys` through `machine`, pumping generated keys after each one, and collects every
+/// command (one per key at most, plus one per generated key).
+fn expectCommands(expected: []const Command, actual: []const Command) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try testing.expectEqualDeep(e, a);
+}
+
+fn feedAllKeys(machine: *Machine, keys: []const Key, out: []Command) []Command {
+    var len: usize = 0;
+    for (keys) |key| {
+        var command = machine.feed(key);
+        while (true) {
+            if (command) |c| {
+                out[len] = c;
+                len += 1;
+            }
+            if (!machine.pumping()) break;
+            command = machine.pump();
+        }
+    }
+    return out[0..len];
+}
+
+fn feedNotation(machine: *Machine, text: []const u8, out: []Command) []Command {
+    var keys_buffer: [32]Key = undefined;
+    const keys = keymap.parseKeys(text, &keys_buffer) catch unreachable;
+    return feedAllKeys(machine, keys, out);
+}
+
+test "mappings: single-key overrides, counts and <Nop>" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "J", "5j");
+    addMap(&map, "K", "j");
+    addMap(&map, "j", "k");
+    addMap(&map, "x", "");
+    var machine: Machine = .{ .keymap = &map };
+    var commands: [16]Command = undefined;
+
+    try expectCommands(&.{.{ .scroll_lines = 5 }}, feedNotation(&machine, "J", &commands));
+    try expectCommands(&.{.{ .scroll_lines = 3 }}, feedNotation(&machine, "3K", &commands));
+    try expectCommands(&.{.{ .scroll_lines = -1 }}, feedNotation(&machine, "j", &commands));
+    try testing.expectEqual(@as(usize, 0), feedNotation(&machine, "x", &commands).len);
+    try testing.expectEqual(@as(u32, 0), machine.count);
+    // The built-ins the mapping replaced are still there for keys it didn't name.
+    try expectCommands(&.{.{ .scroll_lines = -2 }}, feedNotation(&machine, "2k", &commands));
+}
+
+test "mappings: multi-key lhs, overrides and dead-end replay keep the built-ins" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "gg", "G");
+    addMap(&map, "gx", "j");
+    addMap(&map, "<Space>q", "G");
+    var machine: Machine = .{ .keymap = &map };
+    var commands: [16]Command = undefined;
+
+    try expectCommands(&.{.bottom}, feedNotation(&machine, "gg", &commands)); // Mapped.
+    try expectCommands(&.{.{ .scroll_lines = 1 }}, feedNotation(&machine, "gx", &commands));
+    try expectCommands(&.{.bottom}, feedNotation(&machine, "<Space>q", &commands));
+    // `g` followed by something that isn't a mapping replays `g` then that key through the
+    // built-ins: a sibling map `gx` leaves the built-in `gg` and `<leader>t` working.
+    var map2: keymap.Keymap = .{};
+    addMap(&map2, "gx", "j");
+    addMap(&map2, "<Space>q", "G");
+    var machine2: Machine = .{ .keymap = &map2 };
+    try expectCommands(&.{.top}, feedNotation(&machine2, "gg", &commands));
+    try expectCommands(&.{.theme_cycle}, feedNotation(&machine2, "<Space>t", &commands));
+    try testing.expectEqual(@as(usize, 0), feedNotation(&machine2, "gj", &commands).len);
+}
+
+test "mappings: rhs can enter a mode, open the command line, and never re-maps" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "Q", ":q<CR>");
+    addMap(&map, "vj", "2j"); // lhs is `vj`; rhs is `2j` in normal mode.
+    addMap(&map, "a", "b");
+    addMap(&map, "b", "j");
+    var machine: Machine = .{ .keymap = &map };
+    var commands: [32]Command = undefined;
+
+    try expectCommands(&.{
+        .command_line_open,
+        .command_line_update,
+        .{ .ex = .quit },
+    }, feedNotation(&machine, "Q", &commands));
+    try testing.expectEqual(Mode.normal, machine.mode);
+
+    try expectCommands(&.{.{ .scroll_lines = 2 }}, feedNotation(&machine, "vj", &commands));
+
+    // `a` expands to `b`; `b` is itself mapped to `j`, but generated keys bypass mappings.
+    try testing.expectEqual(@as(usize, 0), feedNotation(&machine, "a", &commands).len);
+    try expectCommands(&.{.{ .scroll_lines = 1 }}, feedNotation(&machine, "b", &commands));
+}
+
+test "mappings: rhs in a new mode is fed in that mode (caret movement)" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "c", "vj");
+    var machine: Machine = .{ .keymap = &map };
+    var commands: [16]Command = undefined;
+    try expectCommands(&.{
+        .caret_enter,
+        .{ .caret_move = .{ .motion = .down, .count = 1 } },
+    }, feedNotation(&machine, "c", &commands));
+    try testing.expectEqual(Mode.caret, machine.mode);
+}
+
+test "mappings: Esc cancels a buffered lhs and alone still clears highlights" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "gg", "G");
+    var machine: Machine = .{ .keymap = &map };
+    var commands: [16]Command = undefined;
+    // `g` buffers; Esc makes it a dead end and replays `g` then Esc: the `g` prefix is cancelled.
+    try testing.expectEqual(@as(usize, 0), feedNotation(&machine, "g<Esc>", &commands).len);
+    try testing.expectEqual(Pending.none, machine.pending);
+    try testing.expectEqual(@as(u32, 0), machine.count);
+    try testing.expectEqual(@as(usize, 0), machine.map_buf_len);
+    try expectCommands(&.{.clear_highlights}, feedNotation(&machine, "<Esc>", &commands));
+    try expectCommands(&.{.bottom}, feedNotation(&machine, "gg", &commands));
+}
+
+test "mappings: generated keys are capped and drained before the next physical key" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "x", "jjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjj"); // 32 keys = keymap_rhs_keys_max
+    var machine: Machine = .{ .keymap = &map };
+    var commands: [40]Command = undefined;
+    const produced = feedNotation(&machine, "x", &commands);
+    try testing.expectEqual(@as(usize, limits.keymap_rhs_keys_max), produced.len);
+    for (produced) |command| try expectCommands(&.{.{ .scroll_lines = 1 }}, &.{command});
+    try testing.expect(!machine.pumping());
+}
+
+test "exhaustive: random key streams with a keymap keep every invariant" {
+    var map: keymap.Keymap = .{};
+    addMap(&map, "gg", "G");
+    addMap(&map, "gx", "j");
+    addMap(&map, "<Space>q", "G");
+    addMap(&map, "<C-d>", "<C-f>");
+    addMap(&map, "Q", ":set bg=dark<CR>");
+    addMap(&map, "x", "");
+    addMap(&map, "ab", "vj");
+    var prng: std.Random.DefaultPrng = .init(0x6d6170);
+    const random = prng.random();
+    const keys = sweepKeys();
+    var machine: Machine = .{ .keymap = &map };
+    for (0..100_000) |_| {
+        const key = keys[random.uintLessThan(usize, keys.len)];
+        _ = machine.feed(key);
+        while (machine.pumping()) _ = machine.pump();
+        try testing.expect(machine.count <= limits.vim_count_max);
+        try testing.expect(machine.pending == .none or machine.mode == .normal or machine.isCaretLike());
+        try testing.expect(machine.map_buf_len <= limits.keymap_lhs_keys_max);
+        try testing.expect(machine.map_buf_len == 0 or machine.pending == .none);
+        try testing.expect(!machine.pumping());
+        try testing.expect(machine.lineText().len <= limits.command_line_bytes_max);
+        if (machine.mode == .hint and random.uintLessThan(u8, 8) == 0) {
+            machine.enter(.normal);
+        }
+        if (machine.mode == .outline and random.uintLessThan(u8, 8) == 0) {
+            machine.enter(.normal);
+        }
     }
 }

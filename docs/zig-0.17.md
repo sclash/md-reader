@@ -48,7 +48,7 @@ notes · **[unverified]** inferred, so check it before relying on it.
   then `out.print(…)`, `out.flush()`. `std.debug.print(fmt, args)` (stderr, no `io`).
   `std.process.exit(status: u8) noreturn`.
 - **[src]** More `std.Io.Dir` (note the argument order, `io` isn't always second):
-  `readFile(dir, io, path, buffer) ![]u8` (whole small file into a buffer, e.g. sysfs attributes),
+  `readFile(dir, io, path, buffer) ![]u8` (whole small file into a buffer, e.g. sysfs attributes; `error.FileNotFound` is a normal missing file and an oversized file is cut, not an error — verified by `app.zig`'s `loadConfig`),
   `readFileAlloc(dir, io, path, gpa, .limited(n)) ![]u8`, `writeFile(dir, io, .{ .sub_path, .data })`,
   `createFile(dir, io, path, .{}) !File`, `createDirPath(dir, io, path)`, `openDirAbsolute(io, path, opts)`,
   `copyFile(src_dir, src_path, dst_dir, dst_path, io, .{})`. File writer: `std.Io.File.Writer.init(file, io, &buf)`,

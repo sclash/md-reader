@@ -556,9 +556,17 @@ pub const FrameState = struct {
     }
 
     fn applyKey(state: *FrameState, key_press: sdl.KeyPress) void {
-        const command = state.vim.feed(keyOf(key_press)) orelse return;
-        state.keys_run +%= 1;
-        state.run(command);
+        // A mapped key can expand into several keys (ADR-089), each producing at most one
+        // command: feed the key, run its command, then pump generated keys until none remain.
+        var command = state.vim.feed(keyOf(key_press));
+        while (true) {
+            if (command) |c| {
+                state.keys_run +%= 1;
+                state.run(c);
+            }
+            if (!state.vim.pumping()) break;
+            command = state.vim.pump();
+        }
     }
 
     /// Executes one machine command. The viewport, theme and command-line commands run here;
@@ -1217,6 +1225,24 @@ test "keyOf: the typed character, named keys, Ctrl; Super and keys that type not
     var keypad_enter = base;
     keypad_enter.keycode = sdl.keycode.keypad_enter;
     try testing.expectEqual(vim.machine.Key{ .named = .enter }, keyOf(keypad_enter));
+}
+
+test "a mapped key runs every command its expansion produces" {
+    var map: vim.keymap.Keymap = .{};
+    var lhs_buffer: [limits.keymap_lhs_keys_max]vim.machine.Key = undefined;
+    var rhs_buffer: [limits.keymap_rhs_keys_max]vim.machine.Key = undefined;
+    const lhs = try vim.keymap.parseKeys("Q", &lhs_buffer);
+    const rhs = try vim.keymap.parseKeys(":set bg=dark<CR>", &rhs_buffer);
+    try map.add(lhs, rhs);
+    var state = stateTest();
+    try testing.expectEqual(theme.Mode.system, state.mode);
+    state.vim.keymap = &map;
+    // One physical key expands to `:` (open line), the characters, and CR (`:set bg=dark`).
+    state.apply(.{ .key_press = .{ .window = window_test, .keycode = 'q', .char = 'Q', .shift = true, .repeat = false } });
+    try testing.expectEqual(theme.Mode.dark, state.mode);
+    try testing.expectEqual(theme.Scheme.dark, state.scheme);
+    try testing.expect(!state.vim.pumping());
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
 }
 
 fn pressCtrl(state: *FrameState, char: u8) void {

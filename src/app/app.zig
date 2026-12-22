@@ -103,6 +103,11 @@ pub const Options = struct {
     svg_font: ?[]const u8 = null,
     /// DESIGN §11's grammar roots, read from the environment in `main` before any thread.
     grammars: GrammarPaths = .{},
+    /// `$XDG_CONFIG_HOME/mdr/config` (or `$HOME/.config/mdr/config`), from `main`: startup
+    /// options and keymaps (DESIGN §9, ADR-089). Read in `run` for windowed runs only.
+    config_path: ?[]const u8 = null,
+    /// `--theme` was passed: it wins over the config file's `set bg=`.
+    theme_given: bool = false,
 };
 
 /// Grammar discovery inputs, in DESIGN §11's order (`grammar.Search` adds the nvim roots only
@@ -156,12 +161,22 @@ pub const Error = error{
 
 /// Runs until the user quits, or renders one PNG. `start` is when the process began work.
 /// `gpa` is used only for startup allocations (document bytes, draw list, PNG scratch).
-pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options: Options) Error!void {
+pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_in: Options) Error!void {
+    var options = options_in;
     var phases: Phases = .{ .io = io, .start = start };
     // Argument checks first: a bad argument costs microseconds, not an SDL and GPU startup.
     if (options.path) |path| try checkDocument(io, path);
     assert(options.path != null or (options.render_png == null and !options.first_frame_and_exit));
     if (options.render_png) |render_png| try checkRenderSize(render_png);
+    // The config file (ADR-089): windowed runs only, so headless renders and the golden corpus
+    // stay reproducible whatever `~/.config/mdr/config` holds. `--theme` wins over `set bg=`.
+    var config: vim.config.Config = .{};
+    if (options.render_png == null) {
+        if (options.config_path) |path| loadConfig(io, path, &config);
+    }
+    if (!options.theme_given) {
+        if (config.theme_mode) |mode| options.theme_mode = mode;
+    }
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
     var narrowing = platform.vulkan_drivers.narrowToBootGpu(io);
     phases.mark("gpu select");
@@ -174,7 +189,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
         const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
         // Headless has no budget: the startup job runs on this thread.
-        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null };
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null, .config = &config };
         startup.run();
         defer startup.deinit();
         try startup.result;
@@ -202,6 +217,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options:
             .grammars = options.grammars,
             .session = &session,
             .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
+            .config = &config,
         };
         var worker: Worker = .{ .thread = std.Thread.spawn(.{}, Startup.run, .{&startup}) catch |err| blk: {
             log.warn("no startup thread ({t}): setting up text on the main thread", .{err});
@@ -541,6 +557,11 @@ const Session = struct {
     /// The process's last search (§17 `search_scope`, Vim's last-search register and
     /// `hlsearch`): a window that changes it hands it to the others (`shareSearchAndMode`).
     shared_search: FrameState.Search = .{},
+    /// The config file's `map`/`unmap` overrides (ADR-089): one process-wide table; every
+    /// window's machine points at it.
+    keymap: vim.keymap.Keymap = .{},
+    /// The config file's `set zoom=` (default 1): the initial zoom of every window opened.
+    startup_zoom: f32 = 1,
     /// The process's theme mode (§17 `theme_scope`), handed over the same way, and the desktop's
     /// last reported scheme (every window resolves the mode against it).
     mode: theme.Mode = .system,
@@ -565,8 +586,19 @@ const Session = struct {
     /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
     /// images' disk cache (null disables it). `svg_font`: `$MDR_SVG_FONT`, read in `main` before
     /// any thread existed. `grammars`: DESIGN §11's search roots, likewise read in `main`.
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths) Error!void {
-        session.* = .{ .counting = counting, .io = io, .text = undefined, .table = undefined, .list = undefined, .windows = undefined };
+    /// `config`: the config file (ADR-089), parsed before the worker: its keymap, zoom and
+    /// remote-images switch are the startup defaults.
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths, config: *const vim.config.Config) Error!void {
+        session.* = .{
+            .counting = counting,
+            .io = io,
+            .text = undefined,
+            .table = undefined,
+            .list = undefined,
+            .windows = undefined,
+            .keymap = config.keymap,
+            .startup_zoom = config.zoom orelse 1,
+        };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
         if (path) |given| if (given.len > limits.ipc_path_bytes_max) {
@@ -575,6 +607,7 @@ const Session = struct {
         };
         const gpa = counting.allocator();
         session.images = images_mod.Store.init(io, cache_dir);
+        if (config.remote_images) |on| session.images.remote.setEnabled(on);
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
@@ -2747,8 +2780,10 @@ const Session = struct {
             .system_scheme = session.system_scheme,
             .scheme = theme.resolve(session.mode, session.system_scheme),
             .status_line = true,
+            .zoom = session.startup_zoom,
         };
         state.view = view;
+        state.vim.keymap = &session.keymap;
         copySearch(&state.search, &session.shared_search);
         win.start(swapchain, state);
         win.mapped = mapped;
@@ -3109,6 +3144,8 @@ const Startup = struct {
     session: *Session,
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
+    /// The parsed config file (ADR-089); lives on `run`'s stack until the worker is joined.
+    config: *const vim.config.Config,
     result: Error!void = {},
     /// `session` was set up and must be torn down.
     ready: bool = false,
@@ -3126,7 +3163,7 @@ const Startup = struct {
     fn work(startup: *Startup) Error!void {
         const begin = std.Io.Timestamp.now(startup.io, .awake);
         assert(!startup.ready); // Runs once.
-        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir, startup.svg_font, startup.grammars);
+        try startup.session.init(startup.io, startup.counting, startup.path, startup.cache_dir, startup.svg_font, startup.grammars, startup.config);
         startup.ready = true;
         const set_up = std.Io.Timestamp.now(startup.io, .awake);
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);
@@ -3162,6 +3199,53 @@ const Worker = struct {
         worker.thread = null;
     }
 };
+
+/// Reads the config file (ADR-089) into `config`. A missing file is simply no config (silent);
+/// an unreadable or oversized one is logged and ignored; bad lines are logged and skipped.
+/// Windowed startup only; the bytes live in a stack buffer (`limits.config_bytes_max` + 1), so
+/// reading the config allocates nothing.
+fn loadConfig(io: std.Io, path: []const u8, config: *vim.config.Config) void {
+    var buffer: [limits.config_bytes_max + 1]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(io, path, &buffer) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => {
+            log.warn("cannot read config {s}: {t}", .{ path, err });
+            return;
+        },
+    };
+    if (text.len > limits.config_bytes_max) {
+        log.warn("config {s} is larger than {d} bytes: ignored", .{ path, limits.config_bytes_max });
+        return;
+    }
+    const diagnostics = vim.config.parse(text, config);
+    for (diagnostics.slice()) |diagnostic| {
+        log.warn("{s}:{d}: {s}", .{ path, diagnostic.line, diagnostic.problem.message() });
+    }
+    if (diagnostics.dropped() > 0) log.warn("{s}: and {d} more config problem(s)", .{ path, diagnostics.dropped() });
+    if (config.wrap) log.warn("{s}: `set wrap` is not implemented yet (ignored)", .{path});
+}
+
+test "loadConfig reads options and keymaps; a missing file leaves the defaults" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = path,
+        .data = "set bg=dark\nset zoom=1.25\nset remoteimages=off\nmap J 5j\n",
+    });
+    var config: vim.config.Config = .{};
+    loadConfig(io, path, &config);
+    try std.testing.expectEqual(theme.Mode.dark, config.theme_mode.?);
+    try std.testing.expectEqual(@as(f32, 1.25), config.zoom.?);
+    try std.testing.expectEqual(false, config.remote_images.?);
+    try std.testing.expectEqual(@as(u32, 1), config.keymap.len);
+
+    var missing: vim.config.Config = .{};
+    loadConfig(io, ".zig-cache/tmp/this-mdr-config-does-not-exist", &missing);
+    try std.testing.expect(missing.theme_mode == null and missing.zoom == null and missing.keymap.len == 0);
+}
 
 /// A missing, unreadable or oversized file is reported before any SDL or GPU work (and, from
 /// main.zig, before handing it to a running instance).

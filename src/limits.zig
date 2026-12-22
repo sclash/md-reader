@@ -36,6 +36,20 @@ pub const doc_bytes_max: u64 = 32 * MiB;
 /// directory, and 256 B holds a deep relative path with room to spare (tab completion means
 /// long ones aren't typed in full). A key past the limit is dropped with a message.
 pub const command_line_bytes_max: u32 = 256;
+/// The config file (`$XDG_CONFIG_HOME/mdr/config`, DESIGN §9, ADR-089): 64 KiB is far more
+/// than a keymap and a few `:set` lines. A larger file is ignored with a message.
+pub const config_bytes_max: u32 = 64 * 1024;
+/// One config line (trimmed): the same bound as a command line, since `set` lines go through
+/// `vim.cmdline.parse` and the vim machine's line buffer. A longer line is skipped with a
+/// message.
+pub const config_line_bytes_max: u32 = command_line_bytes_max;
+/// Key mappings from the config (`map`/`unmap`, ADR-089). A full personal keymap fits in 64;
+/// the 65th is refused with a message.
+pub const keymap_entries_max: u32 = 64;
+/// Keys in a mapping's left-hand side (a normal-mode key sequence, e.g. `gg`, `<Space>t`).
+pub const keymap_lhs_keys_max: u32 = 4;
+/// Keys in a mapping's right-hand side (a key sequence fed as input, e.g. `:set bg=dark<CR>`).
+pub const keymap_rhs_keys_max: u32 = 32;
 /// The largest vim count (`99999j`). Digits past it saturate: Vim itself takes counts up to
 /// 2^31, but no motion in a reader moves further than the document, so a larger count changes
 /// nothing except overflow risk downstream.
