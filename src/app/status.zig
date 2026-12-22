@@ -87,6 +87,8 @@ pub const Sources = struct {
     buffer: ?*const docs.Message = null,
     /// The caret is in a refused math expression's source: the message to show (M7).
     math_error: ?[]const u8 = null,
+    /// The caret is in a Mermaid fence that fell back to its source: why (M8's note).
+    diagram_note: ?[]const u8 = null,
     /// `:ls`'s rows are over the page: the left part is Vim's hit-enter prompt.
     listing: bool = false,
     /// `gO` is open: its typed filter (null: closed). Shown in place of the mode message.
@@ -162,6 +164,10 @@ fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Wr
         return out.writeAll(commandMessage(err));
     }
     if (sources.math_error) |message| {
+        content.left_paint = style.status.error_text;
+        return out.writeAll(message);
+    }
+    if (sources.diagram_note) |message| {
         content.left_paint = style.status.error_text;
         return out.writeAll(message);
     }
@@ -519,6 +525,13 @@ test "compose: a caret on a refused math expression shows its error" {
     var machine: vim.machine.Machine = .{};
     const content = composed(.{ .machine = &machine, .math_error = "E: math parse error (showing the TeX source)" });
     try testing.expectEqualStrings("E: math parse error (showing the TeX source)", content.input().left);
+    try testing.expectEqual(style.status.error_text, content.left_paint);
+}
+
+test "compose: a caret in a Mermaid source fallback shows its note" {
+    var machine: vim.machine.Machine = .{};
+    const content = composed(.{ .machine = &machine, .diagram_note = "Mermaid: diagram could not be drawn (showing the source)" });
+    try testing.expectEqualStrings("Mermaid: diagram could not be drawn (showing the source)", content.input().left);
     try testing.expectEqual(style.status.error_text, content.left_paint);
 }
 

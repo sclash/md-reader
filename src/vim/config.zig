@@ -18,8 +18,8 @@ pub const Config = struct {
     zoom: ?f32 = null,
     /// `set remoteimages=on|off` (last wins): the image fetcher's initial state.
     remote_images: ?bool = null,
-    /// `set wrap` / `nowrap` / `wrap!`: recorded (default false). Code-block wrapping isn't
-    /// implemented yet, so the app warns when the file leaves it true.
+    /// `set wrap` / `nowrap` / `wrap!`: the initial state of every window's code-block soft wrap
+    /// (`FrameState.wrap_code`, default false).
     wrap: bool = false,
     /// `map`/`unmap` overrides for normal-mode keys.
     keymap: keymap_mod.Keymap = .{},

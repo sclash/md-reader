@@ -30,8 +30,9 @@ pub const Remote = struct {
 };
 
 pub const Source = union(enum) {
-    /// `href` resolved against `dir` (the document's directory) on the worker.
-    local: struct { href: []const u8, dir: []const u8 },
+    /// `href` resolved against `dir` (the document's directory) on the worker; a root-relative
+    /// href starts at `repo_root` when present.
+    local: struct { href: []const u8, dir: []const u8, repo_root: ?[]const u8 = null },
     /// The whole `data:` URL; the worker checks it is base64 and decodes it.
     data: []const u8,
     /// `href` fetched through the process's shared fetcher (disk cache first).
@@ -50,15 +51,15 @@ pub const Outcome = union(enum) {
 /// encoded bytes (freed here) and the returned bitmap (freed by the caller).
 pub fn run(io: std.Io, allocator: std.mem.Allocator, source_in: Source) Outcome {
     return switch (source_in) {
-        .local => |local| runLocal(io, allocator, local.href, local.dir),
+        .local => |local| runLocal(io, allocator, local.href, local.dir, local.repo_root),
         .data => |href| runData(allocator, href),
         .remote => |remote_source| runRemote(allocator, remote_source),
     };
 }
 
-fn runLocal(io: std.Io, allocator: std.mem.Allocator, href: []const u8, dir: []const u8) Outcome {
+fn runLocal(io: std.Io, allocator: std.mem.Allocator, href: []const u8, dir: []const u8, repo_root: ?[]const u8) Outcome {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = source.resolveLocal(href, dir, &path_buffer) catch return .missing;
+    const path = source.resolveLocalAt(href, dir, repo_root, &path_buffer) catch return .missing;
     const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| {
         log.debug("local image {s}: {t}", .{ path, err });
         return .missing;

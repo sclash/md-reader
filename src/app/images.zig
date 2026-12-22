@@ -23,6 +23,7 @@ const layout = @import("layout");
 const platform = @import("platform");
 const document_view = @import("document_view.zig");
 const image_jobs = @import("image_jobs.zig");
+const links = @import("links.zig");
 
 const gpu = platform.gpu;
 const assert = std.debug.assert;
@@ -34,6 +35,7 @@ const Generation = document_view.Generation;
 /// `std.heap.smp_allocator` (image decoding is AGENTS.md's flagged allocation exception) and freed
 /// here when the LRU evicts it.
 pub const Store = struct {
+    io: std.Io,
     decoded: image.cache.Cache(image.decode.Bitmap, limits.image_cache_entries_max),
     remote: image.remote.Fetcher,
     /// The theme the current plan resolved `<picture>` sources for (M5 task 4).
@@ -42,6 +44,7 @@ pub const Store = struct {
     /// `cache_dir`: where remote images are cached on disk (null disables only the disk cache).
     pub fn init(io: std.Io, cache_dir: ?[]const u8) Store {
         return .{
+            .io = io,
             .decoded = .init(std.heap.smp_allocator, limits.image_cache_bytes),
             .remote = .init(io, cache_dir),
         };
@@ -61,6 +64,7 @@ pub const Store = struct {
         const prior: ?*const Generation.ImagePlan = if (previous) |shown| &shown.image_plan else null;
         const ir = &target.doc;
         const dir = image.source.directory(path);
+        const repo_root = if (path.len > 0) links.repoRoot(store.io, path) else null;
         const count: u32 = @intCast(@min(ir.images.len, limits.document_images_max));
         if (ir.images.len > limits.document_images_max) {
             log.warn("{d} images; only the first {d} are decoded (the rest stay placeholders)", .{ ir.images.len, limits.document_images_max });
@@ -78,7 +82,7 @@ pub const Store = struct {
             // A remote URL that doesn't parse (a raw space, no host) is not fetchable: mark it
             // broken now rather than queueing a job that can only fail.
             if (kind == .remote and !image.source.validRemote(href)) kind = .invalid;
-            const key = image.source.key(dir, href);
+            const key = image.source.keyAt(dir, repo_root, href);
             const same_source = if (prior) |shown| index < shown.count and shown.keys[index] == key else false;
             const prior_entry = if (same_source) prior.?.entries[index] else layout.images.Entry{};
             // A watched file's revision follows its source into the next version, so a decode
@@ -133,6 +137,7 @@ pub const Store = struct {
         image_plan.count = count;
         image_plan.next = 0;
         image_plan.dir = dir;
+        image_plan.repo_root = repo_root;
         image_plan.plan +%= 1;
         if (image_plan.plan == 0) image_plan.plan = 1;
         if (changed) bump(target);
@@ -154,7 +159,7 @@ pub const Store = struct {
             if (kind != .local and kind != .data and kind != .remote) continue;
             const href = target.doc.imageHref(index, store.dark);
             const source: image.jobs.Source = switch (kind) {
-                .local => .{ .local = .{ .href = href, .dir = image_plan.dir } },
+                .local => .{ .local = .{ .href = href, .dir = image_plan.dir, .repo_root = image_plan.repo_root } },
                 .data => .{ .data = href },
                 .remote => .{ .remote = .{ .href = href, .fetcher = &store.remote } },
                 else => unreachable,
@@ -547,6 +552,38 @@ test "images: theme-only URLs are hidden at the other scheme (M5 task 5)" {
         _ = store.apply(.{ .doc = 0, .index = job.index, .plan = job.plan, .revision = job.revision, .key = job.key, .target = generation, .outcome = .missing });
     }
     try testing.expect(store.nextJob(generation) == null);
+}
+
+test "images: a root-relative source resolves against the document's repository root" {
+    var system: document_view.TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, ".git");
+    try tmp.dir.createDirPath(testing.io, "images");
+    var encoded: [1024]u8 = undefined;
+    const one = try image.source.decodeBase64(data_url, &encoded);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "images/a.png", .data = encoded[0..one] });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/docs/doc.md", .{tmp.sub_path});
+
+    var view: document_view.DocumentView = undefined;
+    try view.initFromSource(testing.io, "![a](/images/a.png)\n");
+    defer view.deinit();
+    var store: Store = .init(testing.io, null);
+    defer store.deinit();
+    const generation = view.shown();
+    _ = store.plan(generation, null, path, false);
+    try testing.expect(generation.image_plan.repo_root != null);
+    try testing.expect(std.mem.endsWith(u8, generation.image_plan.dir, "/docs"));
+    store.decodeSync(testing.io, generation);
+    try testing.expectEqual(layout.images.Status.ready, generation.image_plan.entries[0].status);
+    try testing.expectEqual(@as(f32, 1), generation.image_plan.entries[0].intrinsic.width_css_px);
+    const job_key = generation.image_plan.keys[0];
+    try testing.expect(generation.image_plan.keys[0] ==
+        image.source.keyAt(generation.image_plan.dir, generation.image_plan.repo_root, "/images/a.png"));
+    try testing.expect(store.decoded.get(job_key) != null);
 }
 
 test "images: a changed local file drops its bitmap, rejects the old decode and decodes again" {

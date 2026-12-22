@@ -438,6 +438,9 @@ pub const Document = struct {
     scale: f32 = 1,
     /// The content width of the last `layout`; 0 before the first one.
     width_64: i32 = 0,
+    /// `:set wrap`: code blocks soft-wrap at the content width instead of extending their clip's
+    /// scroll width. The caller sets this before a layout; a reuse requires the same value.
+    wrap_code: bool = false,
     /// The laid blocks by key: open addressing, linear probing, a power of two at least twice
     /// `laid.len`; a slot holds a `laid` index + 1 (0: empty). Filled as blocks are laid out, so
     /// the next layout of an edited document finds its unchanged blocks here (`findLaid`).
@@ -608,6 +611,7 @@ pub const Document = struct {
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
         const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale and
+            p.wrap_code == document.wrap_code and
             p.image_generation == document.image_generation and p.details.serial == document.details.serial) p else null) else null;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
@@ -637,7 +641,7 @@ pub const Document = struct {
             if (hit) |index| {
                 laid = try document.copyLaid(reuse.?, reuse.?.laid[index], child, doc.subtreeEnd(child), top_mark);
             } else {
-                const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0);
+                const height_64 = try ctx.layoutBox(child, 0, 0, width_64, root.inherited, 0, 0, &.{});
                 document.linkTextBoxes(mark.boxes, document.counts.boxes);
                 laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = height_64, .from = mark, .to = document.counts, .links_base = top_mark.links, .runs_base = top_mark.runs, .images_base = top_mark.images };
             }
@@ -719,6 +723,7 @@ pub const Document = struct {
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
         const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale and
+            p.wrap_code == document.wrap_code and
             p.image_generation == document.image_generation and p.details.serial == document.details.serial) p else null) else null;
         assert(doc.blocks.items(.kind)[0] == .document);
         var ctx: Context = .{
@@ -904,7 +909,7 @@ pub const Document = struct {
         const mark = document.counts;
         ctx.current_diagram = no_diagram;
         ctx.backlink_text = ir.none;
-        const height_64 = ctx.layoutBox(document.laid[index].block, 0, 0, document.width_64, .{}, 0, 0) catch {
+        const height_64 = ctx.layoutBox(document.laid[index].block, 0, 0, document.width_64, .{}, 0, 0, &.{}) catch {
             document.counts = mark;
             document.laid[index].estimated = false;
             document.estimated_count -|= 1;
@@ -1153,6 +1158,25 @@ pub const Document = struct {
         return null;
     }
 
+    /// A Mermaid fence that fell back to its source as text `index` (the caret is on it): why.
+    pub const DiagramFallback = enum { unsupported_type, could_not_draw };
+
+    pub fn diagramFallbackAt(document: *const Document, doc: *const ir.Doc, index: u32, byte: u32) ?DiagramFallback {
+        _ = byte; // A fallback is one source code block: anywhere in it says why.
+        if (index >= document.counts.texts) return null;
+        const t = document.texts[index];
+        if (t.box == ir.none or t.box >= document.counts.boxes) return null;
+        const box = document.boxes[t.box];
+        if (box.text != index) return null;
+        const block = doc.blocks.get(box.block);
+        if (block.kind != .diagram) return null;
+        for (document.diagrams[0..document.counts.diagrams]) |entry| {
+            if (entry.block == box.block) return null;
+        }
+        const source = doc.runText(block.run_start);
+        return if (diagram.headerKind(source) == .other) .unsupported_type else .could_not_draw;
+    }
+
     /// The first laid top-level block whose bottom is below `y_64` (or `laid_count`): blocks are
     /// stacked, so their bottoms increase, and a binary search finds the first one in view.
     pub fn firstBelow(document: *const Document, y_64: i32) u32 {
@@ -1218,6 +1242,14 @@ const Context = struct {
     /// The back-link line `layoutFlow` just laid out for a footnote (its text), for the
     /// footnote's box to own; `ir.none` otherwise.
     backlink_text: u32 = ir.none,
+    /// The paragraph most recently laid out by `layoutInline` and its trailing inline-block spans
+    /// (for a tight footnote item's nested lists).
+    last_text: u32 = ir.none,
+    last_trailing_count: u8 = 0,
+    last_trailing_spans: [inline_.trailing_boxes_max]u32 = @splat(ir.none),
+    /// The source text `layoutDiagramSource` just stored for the diagram block being laid out
+    /// (the block's box owns it), or `ir.none` for a rendered scene.
+    last_diagram_source_text: u32 = ir.none,
 
     /// The estimated border-box height (1/64 px) of a top-level block (M9 task 2): cheap and
     /// text-metric based, used until `refineOne` lays the block out for real.
@@ -1388,12 +1420,19 @@ const Context = struct {
     /// Lays out block `index` with its border box's top-left at (x, y), `width_64` wide; returns
     /// its border-box height. `depth` is its level below the top-level block; `ordinal` its place
     /// among the children its parent shows (a list item's counter).
-    fn layoutBox(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16, ordinal: u32) Document.LayoutError!i32 {
+    fn layoutBox(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16, ordinal: u32, trailing_boxes: []const inline_.Style.LeadingBox) Document.LayoutError!i32 {
         const document = ctx.document;
         const doc = ctx.doc;
         const block = doc.blocks.get(index);
         if (block.kind == .table) return ctx.layoutTable(index, x_64, y_64, width_64, inherited, depth);
-        const s = ctx.boxStyle(index, inherited);
+        var s = ctx.boxStyle(index, inherited);
+        if (trailing_boxes.len > 0) {
+            if (s.content) |content| {
+                var content_with_trailing = content;
+                content_with_trailing.trailing_boxes = trailing_boxes;
+                s.content = content_with_trailing;
+            }
+        }
         const box_slot = document.counts.boxes;
         document.counts.boxes += 1;
         // The background goes first, so it paints under the children; its height comes after them.
@@ -1405,6 +1444,7 @@ const Context = struct {
         var content_64: i64 = 0;
         const text_before = document.counts.texts;
         const content_mark = document.counts;
+        ctx.last_diagram_source_text = ir.none;
         if (block.kind == .diagram) {
             content_64 = try ctx.layoutDiagram(index, content_x_64, @intCast(content_y_64), content_width_64);
         } else if (s.content) |content| {
@@ -1434,9 +1474,11 @@ const Context = struct {
         if (s.border_bottom_64 > 0) _ = ctx.pushRect(.{ .x_64 = x_64, .y_64 = y + height_64 - s.border_bottom_64, .width_64 = width_64, .height_64 = s.border_bottom_64, .fill = s.border_paint });
         // A footnote whose last child isn't a paragraph owns the line of its back-links.
         const backlink_text = block.kind == .footnote_def and ctx.backlink_text != ir.none;
-        const own_text = (s.content != null and document.counts.texts > text_before) or backlink_text;
-        const own_index = if (backlink_text) ctx.backlink_text else text_before;
+        const diagram_source_text = block.kind == .diagram and ctx.last_diagram_source_text != ir.none;
+        const own_text = (s.content != null and document.counts.texts > text_before) or backlink_text or diagram_source_text;
+        const own_index = if (backlink_text) ctx.backlink_text else if (diagram_source_text) ctx.last_diagram_source_text else text_before;
         ctx.backlink_text = ir.none;
+        ctx.last_diagram_source_text = ir.none;
         if (block.kind == .code) ctx.clipTexts(text_before, content_mark.rects, content_rect_end, .{ .x_64 = x_64, .y_64 = y, .width_64 = width_64, .height_64 = height_64, .scroll_width_64 = width_64 }, s);
         document.boxes[box_slot] = .{ .block = index, .depth = depth, .x_64 = x_64, .y_64 = y, .width_64 = width_64, .height_64 = height_64, .text = if (own_text) own_index else ir.none };
         return height_64;
@@ -1476,9 +1518,37 @@ const Context = struct {
                 ordinal += 1;
                 continue;
             }
+            if (doc.blocks.items(.kind)[parent] == .item and tightParagraph(doc, child)) {
+                var trailing: [inline_.trailing_boxes_max]u32 = undefined;
+                var trailing_count: usize = 0;
+                var probe = child;
+                while (true) {
+                    probe = doc.blocks.items(.next_sibling)[probe];
+                    if (probe == ir.none) break;
+                    if (skipped(doc, probe)) continue;
+                    if (!footnoteInlineBlock(doc, probe)) break;
+                    if (trailing_count == trailing.len) {
+                        trailing_count = 0;
+                        break;
+                    }
+                    trailing[trailing_count] = probe;
+                    trailing_count += 1;
+                }
+                if (trailing_count > 0) {
+                    const edges = ctx.edgeMargins(child, s, previous_bottom_64 == null, depth + 1);
+                    const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else if (through_top) 0 else edges.top_64;
+                    const height_64 = try ctx.layoutTightFootnoteItem(child, trailing[0..trailing_count], x_64, cursor_64 + gap_64, width_64, s.inherited, depth + 1);
+                    ordinal += 1;
+                    cursor_64 += gap_64 + height_64;
+                    if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
+                    previous_bottom_64 = edges.bottom_64;
+                    child = trailing[trailing_count - 1];
+                    continue;
+                }
+            }
             const edges = ctx.edgeMargins(child, s, previous_bottom_64 == null, depth + 1);
             const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else if (through_top) 0 else edges.top_64;
-            const height_64 = try ctx.layoutBox(child, x_64, cursor_64 + gap_64, width_64, s.inherited, depth + 1, ordinal);
+            const height_64 = try ctx.layoutBox(child, x_64, cursor_64 + gap_64, width_64, s.inherited, depth + 1, ordinal, &.{});
             ordinal += 1;
             cursor_64 += gap_64 + height_64;
             if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
@@ -1584,6 +1654,8 @@ const Context = struct {
     /// back-links after it; returns its height (0 without text).
     fn layoutInline(ctx: *Context, index: u32, block: ir.Block, x_64: i32, y_64: i32, width_64: i32, s: inline_.Style, backlinks: u32) Document.LayoutError!i32 {
         const document = ctx.document;
+        ctx.last_text = ir.none;
+        ctx.last_trailing_count = 0;
         const fonts_in: inline_.Fonts = .{
             .faces = ctx.pipeline.faces,
             .positioning = ctx.positioning,
@@ -1595,14 +1667,15 @@ const Context = struct {
         const assembled = inline_.assemble(ctx.doc, block, index, s, ctx.units, fonts_in, document.inline_scratch, backlinks);
         if (assembled.text.len == 0) return 0;
         const strut = inline_.strut(ctx.pipeline.faces, s, ctx.units, ctx.positioning);
-        // `white-space: pre` never wraps: its lines may pass the box (the clip cuts them).
-        const wrap_width_64: i32 = if (s.preformatted) unbounded_width_64 else width_64;
+        // `white-space: pre` without `:set wrap` never wraps: its lines may pass the box (the
+        // clip cuts them). With `:set wrap` it soft-wraps at the content width instead.
+        const wrap_width_64: i32 = if (s.preformatted and !ctx.document.wrap_code) unbounded_width_64 else width_64;
         const laid_out = lines.layout(ctx.pipeline, &document.lines_scratch, assembled.text, assembled.spans, wrap_width_64, strut, ctx.positioning) catch |err| switch (err) {
             error.ParagraphTooTall => return error.DocumentTooTall,
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
         // A `pre` line wraps only at the width limit: more lines than the text's own.
-        if (s.preformatted and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.counts.too_wide += 1;
+        if (s.preformatted and !ctx.document.wrap_code and laid_out.lines.len > std.mem.countScalar(u8, assembled.text, '\n') + 1) document.counts.too_wide += 1;
         lines.alignLines(&document.lines_scratch, laid_out, width_64, s.text_align);
         if (s.preformatted) ctx.codeBackgrounds(assembled, laid_out, x_64, y_64);
         const counts = &document.counts;
@@ -1618,6 +1691,9 @@ const Context = struct {
         t.fragment_end = counts.fragments;
         document.pushText(t);
         const main_text = counts.texts - 1;
+        ctx.last_text = main_text;
+        ctx.last_trailing_count = assembled.trailing_count;
+        ctx.last_trailing_spans = assembled.trailing_spans;
         try ctx.placeImageLabels(assembled, main_text, x_64, y_64);
         try ctx.placeMath(assembled, main_text, x_64, y_64);
         for (assembled.math_errors) |range| {
@@ -2923,7 +2999,8 @@ const Context = struct {
             .preserve_spaces = true,
             .tab_size = 8,
         }};
-        const laid = lines.layout(ctx.pipeline, &document.lines_scratch, source, &spans, unbounded_width_64, strut, ctx.positioning) catch |err| switch (err) {
+        const wrap_width_64: i32 = if (ctx.document.wrap_code) @max(width_64 - 2 * pad, 64) else unbounded_width_64;
+        const laid = lines.layout(ctx.pipeline, &document.lines_scratch, source, &spans, wrap_width_64, strut, ctx.positioning) catch |err| switch (err) {
             error.ParagraphTooTall => return error.DocumentTooTall,
             error.ShapeFailed, error.TooManyGlyphs => |other| return other,
         };
@@ -2939,9 +3016,10 @@ const Context = struct {
             .radius_64 = u.length(metrics.code_block.radius_px),
         });
         var stored = try ctx.storeText(laid, source, x_64 + pad, y_64 + pad);
-        stored.box = index;
         stored.clip = try ctx.pushDiagramClip(.{ .x_64 = x_64, .y_64 = y_64, .width_64 = width_64, .height_64 = height_64, .scroll_width_64 = width_64 });
+        const source_text: u32 = counts.texts;
         document.pushText(stored);
+        ctx.last_diagram_source_text = source_text;
         return height_64;
     }
 
@@ -3526,7 +3604,7 @@ const Context = struct {
         const box_width_64 = @min(width_64, (content_64 orelse width_64));
         const mark = document.counts;
         const box_y_64 = y_64 + s.margin_top_64;
-        const box_height_64 = try ctx.layoutBox(index, x_64, box_y_64, box_width_64, parent.inherited, depth, 0);
+        const box_height_64 = try ctx.layoutBox(index, x_64, box_y_64, box_width_64, parent.inherited, depth, 0, &.{});
         const margin_box_64: i32 = s.margin_top_64 + box_height_64;
         if (backlinks == 0) return margin_box_64;
         // An inline-block's baseline is its last line box's (CSS 2.1 §10.8.1).
@@ -3555,6 +3633,79 @@ const Context = struct {
         return @max(line_64, margin_box_64 + @max(shift_64, 0));
     }
 
+    /// A tight footnote item's paragraph and its nested bullet lists on one line: the lists are
+    /// inline-blocks after the text (space separated, aligned on their last baselines), while
+    /// their boxes sit inside the item. The paragraph is laid out first for real, then each
+    /// list inside it; first each list is laid out once at the origin to measure its margin box
+    /// and baseline, and its effects rolled back. Returns the item's content height.
+    fn layoutTightFootnoteItem(ctx: *Context, paragraph_index: u32, lists: []const u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16) Document.LayoutError!i32 {
+        const document = ctx.document;
+        assert(lists.len > 0 and lists.len <= inline_.trailing_boxes_max);
+        var leading: [inline_.trailing_boxes_max]inline_.Style.LeadingBox = undefined;
+        const saved_counts = document.counts;
+        const saved_math_boxes = document.math_scratch.box_count;
+        const saved_math_items = document.math_scratch.item_count;
+        const saved_diagrams = document.diagram_count;
+        const saved_backlink = ctx.backlink_text;
+        const saved_diagram = ctx.current_diagram;
+        for (lists, 0..) |list_index, i| {
+            leading[i] = try ctx.measureInlineBlockShadow(list_index, width_64, inherited, depth);
+            document.counts = saved_counts;
+            document.math_scratch.box_count = saved_math_boxes;
+            document.math_scratch.item_count = saved_math_items;
+            document.diagram_count = saved_diagrams;
+            ctx.backlink_text = saved_backlink;
+            ctx.current_diagram = saved_diagram;
+        }
+        const height_64 = try ctx.layoutBox(paragraph_index, x_64, y_64, width_64, inherited, depth, 0, leading[0..lists.len]);
+        const text_index = ctx.last_text;
+        if (text_index == ir.none or ctx.last_trailing_count == 0) return error.TooManyGlyphs;
+        const t = document.texts[text_index];
+        const paragraph = document.paragraph(text_index);
+        for (lists, 0..) |list_index, i| {
+            const span_index = ctx.last_trailing_spans[i];
+            var hit_run: ?lines.Run = null;
+            var hit_baseline: i32 = 0;
+            find: for (paragraph.lines) |line| {
+                for (line.run_start..line.run_end) |run_index| {
+                    const run = paragraph.runs[run_index];
+                    if (run.span != span_index) continue;
+                    hit_run = run;
+                    hit_baseline = line.baseline_64;
+                    break :find;
+                }
+            }
+            const run = hit_run orelse return error.TooManyGlyphs;
+            const final_left_64 = t.x_64 + run.x_64;
+            const final_top_64 = t.y_64 + hit_baseline - leading[i].box.baseline_64;
+            const list_s = ctx.boxStyle(list_index, inherited);
+            const list_mark = document.counts;
+            _ = try ctx.layoutBox(list_index, 0, list_s.margin_top_64, leading[i].advance_64, inherited, depth, 0, &.{});
+            ctx.shiftRangeXY(list_mark, document.counts, final_left_64, final_top_64);
+        }
+        return height_64;
+    }
+
+    /// Lays out an inline-block once to measure its margin box and last-line baseline, leaving
+    /// the boxes where they are for the caller to roll back; returns its strut for inline flow.
+    fn measureInlineBlockShadow(ctx: *Context, index: u32, width_64: i32, inherited: Inherited, depth: u16) Document.LayoutError!inline_.Style.LeadingBox {
+        const document = ctx.document;
+        const s = ctx.boxStyle(index, inherited);
+        const content_64 = try ctx.maxContent(index, inherited, depth);
+        const box_width_64 = @min(width_64, content_64 orelse width_64);
+        const mark = document.counts;
+        const box_y_64 = s.margin_top_64;
+        const box_height_64 = try ctx.layoutBox(index, 0, @as(i64, box_y_64), box_width_64, inherited, depth, 0, &.{});
+        const margin_box_64: i32 = box_y_64 + box_height_64;
+        const baseline_raw = ctx.lastBaseline(mark) orelse (@as(i64, box_y_64) + box_height_64);
+        const baseline_64: i32 = @intCast(baseline_raw);
+        return .{ .advance_64 = box_width_64, .box = .{
+            .line_height_64 = margin_box_64,
+            .baseline_64 = baseline_64,
+            .area = .{ .ascent_64 = baseline_64, .descent_64 = margin_box_64 - baseline_64 },
+        } };
+    }
+
     /// The max-content width of a list and what it holds, when it holds only items, lists and
     /// paragraphs (a footnote's bullet list); null otherwise (the caller takes the width it has).
     fn maxContent(ctx: *Context, index: u32, inherited: Inherited, depth: u16) Document.LayoutError!?i32 {
@@ -3563,6 +3714,12 @@ const Context = struct {
         const own_64 = s.padding_left_64 + s.padding_right_64 + s.border_left_64;
         switch (doc.blocks.items(.kind)[index]) {
             .paragraph => return own_64 + (try ctx.measureInline(index, doc.blocks.get(index), s.content.?)).max_64,
+            .item => {
+                if (try ctx.inlineItemContentWidth(index, inherited, depth)) |width_64| return own_64 + width_64;
+            },
+            else => {},
+        }
+        switch (doc.blocks.items(.kind)[index]) {
             .list, .item => {
                 if (depth + 1 >= limits.layout_nesting_max) return null;
                 var widest_64: i32 = 0;
@@ -3575,6 +3732,61 @@ const Context = struct {
             },
             else => return null,
         }
+    }
+
+    /// The max-content width of a tight footnote item's inline flow: its paragraph, a
+    /// collapsible space and each following nested bullet list. Null unless that is its shape.
+    fn inlineItemContentWidth(ctx: *Context, index: u32, inherited: Inherited, depth: u16) Document.LayoutError!?i32 {
+        const doc = ctx.doc;
+        if (depth + 1 >= limits.layout_nesting_max) return null;
+        const s = ctx.boxStyle(index, inherited);
+        var first = doc.blocks.items(.first_child)[index];
+        while (first != ir.none and skipped(doc, first)) first = doc.blocks.items(.next_sibling)[first];
+        if (first == ir.none or doc.blocks.items(.kind)[first] != .paragraph or !tightParagraph(doc, first)) return null;
+        var trailing_count: usize = 0;
+        var probe = doc.blocks.items(.next_sibling)[first];
+        while (probe != ir.none) : (probe = doc.blocks.items(.next_sibling)[probe]) {
+            if (skipped(doc, probe)) continue;
+            if (!footnoteInlineBlock(doc, probe)) return null;
+            trailing_count += 1;
+            if (trailing_count > inline_.trailing_boxes_max) return null;
+        }
+        if (trailing_count == 0) return null;
+        const para_style = ctx.boxStyle(first, s.inherited).content orelse return null;
+        const paragraph = try ctx.measureInline(first, doc.blocks.get(first), para_style);
+        const space_64 = try ctx.inlineSpaceWidth64(para_style);
+        var width_64: i32 = paragraph.max_64;
+        probe = doc.blocks.items(.next_sibling)[first];
+        while (probe != ir.none) : (probe = doc.blocks.items(.next_sibling)[probe]) {
+            if (skipped(doc, probe)) continue;
+            const list_64 = (try ctx.maxContent(probe, s.inherited, depth + 1)) orelse return null;
+            if (width_64 > 0) width_64 = std.math.add(i32, width_64, space_64) catch return error.DocumentTooTall;
+            width_64 = std.math.add(i32, width_64, list_64) catch return error.DocumentTooTall;
+        }
+        return width_64;
+    }
+
+    /// One body-style space's advance at the current scale, measured the way a line places it.
+    fn inlineSpaceWidth64(ctx: *Context, inline_style: inline_.Style) Document.LayoutError!i32 {
+        const strut = inline_.strut(ctx.pipeline.faces, inline_style, ctx.units, ctx.positioning);
+        const format: text.itemize.Format = .{
+            .family = inline_style.family,
+            .style = if (inline_style.bold) .bold else .regular,
+        };
+        const size_64 = ctx.units.glyphSize(inline_style.font_css_px);
+        const tag = @backingInt(inline_style.paint);
+        const wide_spans = [1]lines.Span{.{ .end = 3, .format = format, .size_64 = size_64, .tag = tag }};
+        const narrow_spans = [1]lines.Span{.{ .end = 2, .format = format, .size_64 = size_64, .tag = tag }};
+        const wide = lines.layout(ctx.pipeline, &ctx.document.lines_scratch, "a a", &wide_spans, unbounded_width_64, strut, ctx.positioning) catch |err| switch (err) {
+            error.ParagraphTooTall => return error.DocumentTooTall,
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        const wide_64 = lines.lineInlineSize(wide, wide.lines[0]);
+        const narrow = lines.layout(ctx.pipeline, &ctx.document.lines_scratch, "aa", &narrow_spans, unbounded_width_64, strut, ctx.positioning) catch |err| switch (err) {
+            error.ParagraphTooTall => return error.DocumentTooTall,
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        return @max(wide_64 - lines.lineInlineSize(narrow, narrow.lines[0]), 0);
     }
 
     /// The last baseline of the text laid out since `mark` (markers skipped), from the top-level
@@ -3609,13 +3821,37 @@ const Context = struct {
     /// Moves down by `delta_64` what was laid out between two marks.
     fn shiftRange(ctx: *Context, mark: Counts, counts: Counts, delta_64: i32) void {
         assert(delta_64 >= 0);
+        ctx.shiftRangeXY(mark, counts, 0, delta_64);
+    }
+
+    /// Translates the boxes, rects, texts, fragments, clips and diagrams laid out since `mark`.
+    fn shiftRangeXY(ctx: *Context, mark: Counts, counts: Counts, dx_64: i32, dy_64: i32) void {
+        if (dx_64 == 0 and dy_64 == 0) return;
         const document = ctx.document;
-        for (document.boxes[mark.boxes..counts.boxes]) |*box| box.y_64 += delta_64;
-        for (document.rects[mark.rects..counts.rects]) |*rect| rect.y_64 += delta_64;
-        for (document.texts[mark.texts..counts.texts]) |*t| t.y_64 += delta_64;
-        for (document.fragments[mark.fragments..counts.fragments]) |*fragment| fragment.y_64 += delta_64;
-        for (document.clips[mark.clips..counts.clips]) |*clip| clip.y_64 += delta_64;
-        for (document.diagrams[mark.diagrams..counts.diagrams]) |*entry| entry.y_64 += delta_64;
+        for (document.boxes[mark.boxes..counts.boxes]) |*box| {
+            box.x_64 += dx_64;
+            box.y_64 += dy_64;
+        }
+        for (document.rects[mark.rects..counts.rects]) |*rect| {
+            rect.x_64 += dx_64;
+            rect.y_64 += dy_64;
+        }
+        for (document.texts[mark.texts..counts.texts]) |*t| {
+            t.x_64 += dx_64;
+            t.y_64 += dy_64;
+        }
+        for (document.fragments[mark.fragments..counts.fragments]) |*fragment| {
+            fragment.x_64 += dx_64;
+            fragment.y_64 += dy_64;
+        }
+        for (document.clips[mark.clips..counts.clips]) |*clip| {
+            clip.x_64 += dx_64;
+            clip.y_64 += dy_64;
+        }
+        for (document.diagrams[mark.diagrams..counts.diagrams]) |*entry| {
+            entry.x_64 += dx_64;
+            entry.y_64 += dy_64;
+        }
     }
 
     /// Makes `box` (a scroll container's padding box, with style `s`) the clip of the texts and

@@ -135,6 +135,8 @@ pub const FrameState = struct {
     /// `C-+`/`C--`/`C-0`, `:set zoom=`: a factor on the display scale (`layoutScale`). One per
     /// window, whatever document it shows (the user's choice, ADR-058).
     zoom: f32 = 1,
+    /// `:set wrap`: soft-wrap code blocks at the content width (initially the config's value).
+    wrap_code: bool = false,
     /// 0 turns smooth scrolling off (DESIGN §17: configurable).
     smooth_scroll_ns: u64 = 120 * std.time.ns_per_ms,
     /// Caret commands in the order typed, as `hint_events` (a key repeat may bring several in
@@ -660,7 +662,13 @@ pub const FrameState = struct {
                         .bg => |mode| state.setMode(mode),
                         .zoom => |zoom| state.setZoom(zoom),
                         .remote_images => |on| state.remote_images_request = on,
-                        .wrap => state.command_error = error.NotYetImplemented,
+                        .wrap => |maybe| {
+                            const on = maybe orelse !state.wrap_code;
+                            if (state.wrap_code != on) {
+                                state.wrap_code = on;
+                                state.dirty = true;
+                            }
+                        },
                     },
                     .reload => state.reload_requested = true,
                     .edit => |path| state.requestView(.edit, path),
@@ -1423,7 +1431,15 @@ test "`/` echoes in the title like `:`; a known command without an executor yet 
     try testing.expect(state.vim.linePrompt() == null);
     typeLine(&state, ":set wrap");
     press(&state, sdl.keycode.enter, false);
-    try testing.expectEqual(@as(?CommandError, error.NotYetImplemented), state.command_error);
+    try testing.expect(state.wrap_code);
+    try testing.expect(state.dirty);
+    try testing.expect(state.command_error == null);
+    typeLine(&state, ":set nowrap");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expect(!state.wrap_code);
+    typeLine(&state, ":set wrap!");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expect(state.wrap_code);
 }
 
 test "windows: :win [path] and :qa ask the app" {

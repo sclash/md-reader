@@ -133,7 +133,9 @@ documents ≥ 1 MiB (task 2, ADR-090), the Nix package, grammar wrapper, desktop
 M5–M7 content/HTML/images/math/highlighting, M8 Mermaid, M9 viewport-first layout and hard caps, stale
 M2-era notes removed; header status, §12/§13 and the corpus note aligned). Evidence: tests 99/99 steps, goldens 150/150
 (0 updated), bench within every budget, ReleaseSmall 2 956 336 B (98 % of 3 MB). M0–M9 are complete
-(v0.1.0); see the "Later" list in ROADMAP for unscheduled work.
+(v0.1.0); post-M9 gap closure (ADR-092) added code-block soft wrap (`:set wrap`), root-relative images,
+image alt text in `y`, remote ETag/Last-Modified revalidation, nested footnote-list inline blocks and the
+Mermaid fallback status note. See the "Later" list in ROADMAP for unscheduled work.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

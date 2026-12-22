@@ -772,6 +772,13 @@ magnitude seeds), and unsupported types fall back to source.
       *Done 2026-12-22, ADR-091: `packages.x86_64-linux.default`/`mdr` (+ `checks`), ReleaseSmall baseline, offline pre-fetched Zig deps in `$ZIG_LOCAL_PKG_DIR`, SDL3/libdecor trimmed (closure 139.2 MiB vs 957 MiB), wrapper sets `MDR_GRAMMAR_DIR` + dlopen libs, desktop entry + SVG icon, install check on `mdr --version`; `mdr --version` prints 0.1.0 from `build.zig.zon`. `nix build`/`nix flake check` pass, packaged `--render-png` writes a valid PNG, tests/goldens/bench green, ReleaseSmall 2 956 336 B.*
 - [x] Finish DESIGN §18 (known differences from GitHub).
       *Done 2026-12-22: §18 rewritten as the complete v0.1.0 list (M2–M9: bridge/HTML/images/math/highlighting, interaction/links/copy, Mermaid, viewport-first layout and hard caps), stale M2-era notes and M5 "wait" statements removed; header status, §12 display math and §13 Mermaid fallback wording aligned; corpus note updated. Tests 99/99 steps, goldens 150/150 (0 updated), bench within budget, ReleaseSmall 2 956 336 B.*
+- [x] Close high-value §18 gaps (code-block wrapping, root-relative images, image alt in `y`, remote-image
+      ETag/Last-Modified revalidation, nested footnote-list inline blocks, unsupported-Mermaid status note).
+      *Done 2026-12-22, ADR-092: `:set wrap` soft-wraps code blocks and invalidates memo reuse; `/images/x.png`
+      resolves against the repository root; `y` copies reserved-image alt text; conditional GET revalidates cached
+      remote images (304/200/offline fallback); tight footnote items lay nested lists inline on their last-line
+      baseline (matching Chromium boxes); fallback Mermaid sources show a status-line note. Tests green, goldens
+      150/150 (0 updated), bench within every budget, ReleaseSmall 2 967 408 B (98 % of 3 MB).*
 
 **M9 closed (2026-12-22).** All four tasks are done: the config file and keymap overrides (ADR-089), viewport-first layout for documents ≥ 1 MiB (ADR-090), the Nix package with wrapper, desktop entry and `mdr --version` (ADR-091), and the finished DESIGN §18 known-differences list (tests 99/99 steps, goldens 150/150, bench within every budget, ReleaseSmall 2 956 336 B).
 

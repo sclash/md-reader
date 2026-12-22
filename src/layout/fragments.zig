@@ -39,6 +39,10 @@ pub const Fragment = struct {
     /// An image's index in `ir.Doc.images` (its size-table index), else `ir.none`. The renderer
     /// maps it to a texture slot (M5 task 1c).
     image: u32 = ir.none,
+    /// For an image with a reserved box: the byte offset in its paragraph's text of its U+FFFC
+    /// atomic placeholder, so `y` can copy the alt text in its place (`ir.none` for the fallback
+    /// whose span is the alt text itself).
+    placeholder_byte: u32 = ir.none,
     x_64: i32,
     y_64: i32,
     width_64: i32,
@@ -323,6 +327,10 @@ fn image(ctx: Context, img: inline_.Info.Image, first: lines.Run, last: lines.Ru
         .element = first.span,
         .key = if (link != ir.none) link else inline_.Info.image_key_bit | img.index,
         .image = img.index,
+        .placeholder_byte = if (img.box != null)
+            (if (first.span == 0) 0 else ctx.spans[first.span - 1].end)
+        else
+            ir.none,
         .x_64 = left_64,
         .y_64 = top_64,
         .width_64 = width_64,

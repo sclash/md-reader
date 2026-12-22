@@ -67,13 +67,14 @@ pub fn renderedText(doc: *const ir.Doc, document: *const Document, r: Range, out
         if (previous) |from| try between(doc, &w, from, owner);
         previous = owner;
         const bytes = selection.bytesOf(document, r, index) orelse continue;
-        try putText(document, &w, index, bytes);
+        try putText(doc, document, &w, index, bytes);
     }
     return out[0..w.len];
 }
 
-/// Text `index`'s bytes `bytes`, without its generated runs' bytes and placeholders.
-fn putText(document: *const Document, w: *Writer, index: u32, bytes: selection.Bytes) Error!void {
+/// Text `index`'s bytes `bytes`, without its generated runs' bytes and placeholders. A reserved
+/// image's U+FFFC placeholder is replaced by its alt text when the range covers it.
+fn putText(doc: *const ir.Doc, document: *const Document, w: *Writer, index: u32, bytes: selection.Bytes) Error!void {
     const all = document.textBytes(index);
     const paragraph = document.paragraph(index);
     var at = bytes.start;
@@ -83,19 +84,35 @@ fn putText(document: *const Document, w: *Writer, index: u32, bytes: selection.B
         const last = paragraph.glyphs[run.glyph_end - 1].cluster;
         const skip_end = last + (std.unicode.utf8ByteSequenceLength(all[last]) catch 1);
         if (skip_end <= at or first >= bytes.end) continue;
-        if (first > at) try putVisible(w, all[at..first]);
+        if (first > at) try putVisible(doc, document, w, index, all, at, first);
         at = @max(at, @min(skip_end, bytes.end));
     }
-    if (at < bytes.end) try putVisible(w, all[at..bytes.end]);
+    if (at < bytes.end) try putVisible(doc, document, w, index, all, at, bytes.end);
 }
 
-fn putVisible(w: *Writer, bytes: []const u8) Error!void {
-    var rest = bytes;
-    while (std.mem.indexOf(u8, rest, placeholder)) |found| {
-        try w.put(rest[0..found]);
-        rest = rest[found + placeholder.len ..];
+fn putVisible(doc: *const ir.Doc, document: *const Document, w: *Writer, index: u32, all: []const u8, start: usize, end: usize) Error!void {
+    var at = start;
+    while (at < end) {
+        const relative = std.mem.indexOf(u8, all[at..end], placeholder) orelse {
+            try w.put(all[at..end]);
+            return;
+        };
+        const found = at + relative;
+        try w.put(all[at..found]);
+        if (imageAltAt(doc, document, index, @intCast(found))) |alt| try w.put(alt);
+        at = found + placeholder.len;
     }
-    try w.put(rest);
+}
+
+fn imageAltAt(doc: *const ir.Doc, document: *const Document, index: u32, byte: u32) ?[]const u8 {
+    const t = document.texts[index];
+    for (document.fragments[t.fragment_start..t.fragment_end]) |fragment| {
+        if (fragment.kind != .image or fragment.placeholder_byte != byte) continue;
+        const image = doc.images.get(fragment.image);
+        const run = doc.runs.get(image.run);
+        return doc.str(run.text_start, run.text_len);
+    }
+    return null;
 }
 
 /// The separators between a text in `from` and the next text, in `to`: the IR walked in

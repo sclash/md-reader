@@ -257,6 +257,9 @@ pub const details_max: u32 = 256;
 pub const image_cache_bytes: u64 = 256 * MiB;
 pub const gpu_texture_bytes: u64 = 256 * MiB;
 pub const image_encoded_bytes_max: u64 = 32 * MiB;
+/// Longest value kept for a remote image's `ETag` or `Last-Modified` response header (and sent
+/// back as `If-None-Match` / `If-Modified-Since`); a longer validator is not stored.
+pub const image_validator_bytes_max: u32 = 256;
 /// Larger images are downscaled on decode.
 pub const image_pixels_max: u64 = 64_000_000;
 /// Slots in the decoded-image and GPU-texture LRU caches (`image/cache.zig`): 512 × ≈ 40 B = 20 KB

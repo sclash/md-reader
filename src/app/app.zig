@@ -565,6 +565,8 @@ const Session = struct {
     keymap: vim.keymap.Keymap = .{},
     /// The config file's `set zoom=` (default 1): the initial zoom of every window opened.
     startup_zoom: f32 = 1,
+    /// The config file's `set wrap` (default false): the initial code-block wrap of every window.
+    startup_wrap: bool = false,
     /// The process's theme mode (§17 `theme_scope`), handed over the same way, and the desktop's
     /// last reported scheme (every window resolves the mode against it).
     mode: theme.Mode = .system,
@@ -601,6 +603,7 @@ const Session = struct {
             .windows = undefined,
             .keymap = config.keymap,
             .startup_zoom = config.zoom orelse 1,
+            .startup_wrap = config.wrap,
         };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
@@ -721,6 +724,20 @@ const Session = struct {
         return switch (kind) {
             .parse => "E: math parse error (showing the TeX source)",
             .too_complex => "E: math expression too complex (showing the TeX source)",
+        };
+    }
+
+    /// The status note when the caret is in a Mermaid fence drawn as its source: the type is
+    /// unsupported, or the diagram could not be drawn.
+    fn diagramNote(session: *Session, win: *const Window) ?[]const u8 {
+        const pos = win.state.view.caret.pos orelse return null;
+        const view = session.viewIn(win);
+        if (win.state.view.caret.layout_serial != view.layout_serial) return null;
+        const shown = view.shownConst();
+        const kind = shown.document.diagramFallbackAt(&shown.doc, pos.text, pos.byte) orelse return null;
+        return switch (kind) {
+            .unsupported_type => "Mermaid: unsupported diagram type (showing the source)",
+            .could_not_draw => "Mermaid: diagram could not be drawn (showing the source)",
         };
     }
 
@@ -1164,7 +1181,7 @@ const Session = struct {
             .top_64 = state.view.scroll_64 - page.padding_64,
             .height_64 = @as(i32, @intCast(state.viewSize().height_px)) * 64,
         };
-        _ = view.ensureLayoutAt(&session.text, state.size.width_px, state.layoutScale(), focus) catch return;
+        _ = view.ensureLayoutAt(&session.text, state.size.width_px, state.layoutScale(), focus, state.wrap_code) catch return;
         if (view.convertScroll(from, win.lane, state.view.scroll_64)) |scroll_64| {
             state.view.scroll_64 = scroll_64;
         } else log.debug("lane {d} has no layout of {s} any more: the scroll stays", .{ from, session.docPath(state.view.doc) });
@@ -1514,6 +1531,7 @@ const Session = struct {
             .command = win.command_note,
             .buffer = if (win.buffer_note) |*note| note else null,
             .math_error = session.mathErrorNote(win),
+            .diagram_note = session.diagramNote(win),
             .listing = win.listing_open,
             .outline_filter = if (win.outline.isOpen()) win.outline.filterText() else null,
             .pan_zoom = if (win.state.vim.mode == .pan) win.state.view.pan.zoom else null,
@@ -1645,7 +1663,7 @@ const Session = struct {
             if (duplicate) continue;
             added += 1;
             const href = generation.doc.imageHref(index, session.image_scheme == .dark);
-            const path = image.source.resolveLocal(href, plan.dir, &path_buffer) catch continue;
+            const path = image.source.resolveLocalAt(href, plan.dir, plan.repo_root, &path_buffer) catch continue;
             session.watcher.watchImage(id, plan.keys[index], path) catch |err| switch (err) {
                 error.TooManyWatches => log.warn("the watch table is full: {s} won't update live", .{path}),
                 else => log.warn("cannot watch {s} ({t}): changes to it won't show until `:e`", .{ path, err }),
@@ -2706,11 +2724,11 @@ const Session = struct {
 
     /// Lays out for this window width and scale if needed; returns the document height in px.
     /// `focus` (M9 task 2) is the viewport, enabling viewport-first layout for huge documents.
-    fn layout(session: *Session, id: DocId, lane: document_view.Lane, width_px: u32, scale: f32, focus: ?LayoutDocument.Focus) Error!u32 {
+    fn layout(session: *Session, id: DocId, lane: document_view.Lane, width_px: u32, scale: f32, focus: ?LayoutDocument.Focus, wrap_code: bool) Error!u32 {
         const view = session.content(id);
         view.selectLane(lane);
         view.details = .{ .states = session.slot(id).place.details.states, .serial = session.slot(id).place.details.serial };
-        const height_px = view.ensureLayoutAt(&session.text, width_px, scale, focus) catch |err| {
+        const height_px = view.ensureLayoutAt(&session.text, width_px, scale, focus, wrap_code) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
         };
@@ -2837,6 +2855,7 @@ const Session = struct {
             .scheme = theme.resolve(session.mode, session.system_scheme),
             .status_line = true,
             .zoom = session.startup_zoom,
+            .wrap_code = session.startup_wrap,
         };
         state.view = view;
         state.vim.keymap = &session.keymap;
@@ -3100,13 +3119,13 @@ const Session = struct {
         const state = &win.state;
         if (win.awaiting_open) {
             // Keep the shown (empty) layout at the window's size, so the file is laid out once.
-            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state));
+            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state), state.wrap_code);
             if (session.openSettled(win)) win.awaiting_open = false;
         }
         if (!win.mapped or win.awaiting_open or !state.wantsFrame()) return false;
         state.tick(core.trace.nowNs(session.io));
         const shown = state.view.doc;
-        var height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state));
+        var height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state), state.wrap_code);
         const refine_pending = session.refineWindow(win, &height_px);
         session.syncHScroll(win);
         session.syncPan(win);
@@ -3228,7 +3247,7 @@ const Startup = struct {
         const at = startup.layout_at orelse return;
         if (at.size.isEmpty()) return;
         const startup_focus: LayoutDocument.Focus = .{ .top_64 = 0, .height_64 = @as(i32, @intCast(at.size.height_px)) * 64 };
-        _ = try startup.session.layout(0, 0, at.size.width_px, at.scale, startup_focus);
+        _ = try startup.session.layout(0, 0, at.size.width_px, at.scale, startup_focus, startup.config.wrap);
         startup.session.content(0).warmGlyphs(&startup.session.text, &startup.session.list, .{
             .size = at.size,
             .scale = at.scale,
@@ -3281,7 +3300,6 @@ fn loadConfig(io: std.Io, path: []const u8, config: *vim.config.Config) void {
         log.warn("{s}:{d}: {s}", .{ path, diagnostic.line, diagnostic.problem.message() });
     }
     if (diagnostics.dropped() > 0) log.warn("{s}: and {d} more config problem(s)", .{ path, diagnostics.dropped() });
-    if (config.wrap) log.warn("{s}: `set wrap` is not implemented yet (ignored)", .{path});
 }
 
 test "loadConfig reads options and keymaps; a missing file leaves the defaults" {
@@ -3614,7 +3632,7 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     // Headless has no worker threads: decode the document's images here, before the layout whose
     // reserved boxes they size (M5 task 1c).
     session.images.decodeSync(io, session.content(0).shown());
-    const height_px = try session.layout(0, 0, width_px, render_png.scale, null);
+    const height_px = try session.layout(0, 0, width_px, render_png.scale, null, false);
     if (height_px > limits.render_png_height_px_max) {
         log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
         return error.RenderTooLarge;

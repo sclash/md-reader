@@ -162,14 +162,18 @@ pub fn validRemote(href: []const u8) bool {
 
 /// The path `href` names, relative to `dir` (the document's directory) when it isn't absolute,
 /// written into `out`. Query and fragment parts are dropped (`logo.png?raw=true`), as browsers do;
-/// percent escapes (`%20`) are decoded. A `file:` URL may be absolute (`file:/a/b`,
-/// `file:///a/b`, `file://localhost/a/b`, `file://localhost` only) or relative (`file:a.png`).
-/// A `file:` URL with another host is `error.NotLocal`.
-pub fn resolveLocal(href: []const u8, dir: []const u8, out: []u8) PathError![]const u8 {
+/// percent escapes (`%20`) are decoded. A root-relative path (`/images/a.png`, not a `file:` URL)
+/// starts at `repo_root` when one is given (GitHub resolves against the repository root, §17
+/// `root_links`), else at `/`. A `file:` URL may be absolute (`file:/a/b`, `file:///a/b`,
+/// `file://localhost/a/b`, `file://localhost` only) or relative (`file:a.png`). A `file:` URL with
+/// another host is `error.NotLocal`.
+pub fn resolveLocalAt(href: []const u8, dir: []const u8, repo_root: ?[]const u8, out: []u8) PathError![]const u8 {
     assert(out.len > 0);
     var rest = trimQueryAndFragment(href);
+    var file_scheme = false;
     var absolute = false;
     if (std.ascii.startsWithIgnoreCase(rest, "file:")) {
+        file_scheme = true;
         rest = rest["file:".len..];
         if (std.mem.startsWith(u8, rest, "//")) {
             rest = rest[2..];
@@ -193,6 +197,17 @@ pub fn resolveLocal(href: []const u8, dir: []const u8, out: []u8) PathError![]co
     };
     if (path.len == 0) return error.Empty;
     if (absolute or path[0] == '/') {
+        if (!file_scheme) if (repo_root) |root| {
+            const trimmed = std.mem.trimEnd(u8, root, "/");
+            if (trimmed.len > 0) {
+                const relative = if (path[0] == '/') path[1..] else path;
+                if (trimmed.len + 1 + relative.len > out.len) return error.NameTooLong;
+                @memcpy(out[0..trimmed.len], trimmed);
+                out[trimmed.len] = '/';
+                @memcpy(out[trimmed.len + 1 ..][0..relative.len], relative);
+                return out[0 .. trimmed.len + 1 + relative.len];
+            }
+        };
         if (path.len > out.len) return error.NameTooLong;
         @memcpy(out[0..path.len], path);
         return out[0..path.len];
@@ -210,23 +225,44 @@ pub fn resolveLocal(href: []const u8, dir: []const u8, out: []u8) PathError![]co
     return out[0 .. dir.len + separator + path.len];
 }
 
+/// `resolveLocalAt` without a repository root (`/` for a root-relative path).
+pub fn resolveLocal(href: []const u8, dir: []const u8, out: []u8) PathError![]const u8 {
+    return resolveLocalAt(href, dir, null, out);
+}
+
 /// The document directory `path` names (`""` when it has none).
 pub fn directory(path: []const u8) []const u8 {
     return std.fs.path.dirname(path) orelse "";
 }
 
-/// A cache key for `href` in document directory `dir`. A data URL keys on its bytes alone, and a
-/// remote URL on its absolute form alone, so the same inline or remote image is decoded once for
-/// every document that carries it.
-pub fn key(dir: []const u8, href: []const u8) u64 {
+/// The cache key of a local source in `dir`: `repo_root` resolves a root-relative href
+/// (`/images/a.png`) the way `resolveLocalAt` does, so documents in one repository share the
+/// entry. Data URLs and remote URLs ignore both.
+pub fn keyAt(dir: []const u8, repo_root: ?[]const u8, href: []const u8) u64 {
     const source_kind = kind(href);
     if (source_kind == .data) return std.hash.Wyhash.hash(0, href);
     if (source_kind == .remote) return remoteKey(href);
+    const rooted = source_kind == .local and !std.ascii.startsWithIgnoreCase(href, "file:") and isRootedPath(href);
+    const base = if (rooted) (repo_root orelse dir) else dir;
     var hasher: std.hash.Wyhash = .init(0);
-    hasher.update(dir);
+    hasher.update(base);
     hasher.update(&[_]u8{0});
     hasher.update(href);
     return hasher.final();
+}
+
+/// The cache key of a local source in `dir` when there is no repository root.
+pub fn key(dir: []const u8, href: []const u8) u64 {
+    return keyAt(dir, null, href);
+}
+
+fn isRootedPath(href: []const u8) bool {
+    const rest = trimQueryAndFragment(href);
+    if (rest.len == 0) return false;
+    if (rest[0] == '/') return true;
+    var decoded: [std.fs.max_path_bytes]u8 = undefined;
+    const path = percentDecode(rest, &decoded) catch return false;
+    return path.len > 0 and path[0] == '/';
 }
 
 fn trimQueryAndFragment(href: []const u8) []const u8 {
@@ -314,6 +350,10 @@ test "resolveLocal: relative, absolute, file variants, query and percent escapes
     try testing.expectEqualStrings("/docs/sub/a.png", try resolveLocal("sub/a.png", "/docs", &out));
     try testing.expectEqualStrings("/docs/../a.png", try resolveLocal("../a.png", "/docs", &out));
     try testing.expectEqualStrings("/etc/a.png", try resolveLocal("/etc/a.png", "/docs", &out));
+    try testing.expectEqualStrings("/repo/images/a.png", try resolveLocalAt("/images/a.png", "/repo/docs", "/repo", &out));
+    try testing.expectEqualStrings("/images/a.png", try resolveLocalAt("/images/a.png", "/repo/docs", null, &out));
+    try testing.expectEqualStrings("/repo/images/a b.png", try resolveLocalAt("/images/a%20b.png", "/repo/docs", "/repo", &out));
+    try testing.expectEqualStrings("/tmp/a.png", try resolveLocalAt("file:///tmp/a.png", "/repo/docs", "/repo", &out));
     try testing.expectEqualStrings("/docs/a.png", try resolveLocal("a.png?raw=true#frag", "/docs", &out));
     try testing.expectEqualStrings("/docs/a b.png", try resolveLocal("a%20b.png", "/docs", &out));
     try testing.expectEqualStrings("/tmp/a.png", try resolveLocal("file:///tmp/a.png", "/docs", &out));
@@ -352,6 +392,8 @@ test "remoteUrl: absolute, protocol-relative, fragment, scheme case and invalid 
 
 test "key: same source and directory compare equal, documents and data differ" {
     try testing.expectEqual(key("/a", "x.png"), key("/a", "x.png"));
+    try testing.expectEqual(keyAt("/a", "/repo", "/images/x.png"), keyAt("/b", "/repo", "/images/x.png"));
+    try testing.expect(keyAt("/a", "/repo", "/images/x.png") != keyAt("/a", "/repo", "images/x.png"));
     try testing.expect(key("/a", "x.png") != key("/b", "x.png"));
     try testing.expectEqual(key("/a", "data:image/png;base64,AAAA"), key("/b", "data:image/png;base64,AAAA"));
     try testing.expect(key("/a", "x.png") != key("/a", "y.png"));
@@ -374,7 +416,9 @@ test "arbitrary hrefs neither crash nor leak an out-of-bounds write" {
         _ = parseData(bytes[0..len]);
         var out: [std.fs.max_path_bytes]u8 = undefined;
         _ = resolveLocal(bytes[0..len], "/docs", &out) catch {};
+        _ = resolveLocalAt(bytes[0..len], "/docs", "/repo", &out) catch {};
         _ = key("/docs", bytes[0..len]);
+        _ = keyAt("/docs", "/repo", bytes[0..len]);
         _ = remoteUrl(bytes[0..len], &out) catch {};
         _ = remoteKey(bytes[0..len]);
     }

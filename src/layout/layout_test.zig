@@ -761,6 +761,175 @@ test "footnotes ending in a heading or code block: each takes a marker, its text
     }
 }
 
+test "images: y replaces a reserved image's placeholder with its alt text" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var parsed: Parsed = undefined;
+    try parsed.init("before ![logo](assets/logo.png) after\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    const entries = [_]layout.images.Entry{
+        .{ .status = .ready, .intrinsic = .{ .width_css_px = 120, .height_css_px = 60 } },
+    };
+    document.images = .{ .entries = &entries, .generation = 1 };
+    try document.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+    var found: ?u32 = null;
+    for (0..document.counts.texts) |index| {
+        if (std.mem.indexOf(u8, document.textBytes(@intCast(index)), "before") != null) {
+            found = @intCast(index);
+            break;
+        }
+    }
+    const index = found orelse return error.TestExpectedEqual;
+    const length = document.textBytes(index).len;
+    var out: [128]u8 = undefined;
+    const range: layout.selection.Range = .{
+        .start = .{ .text = index, .byte = 0 },
+        .end = .{ .text = index, .byte = @intCast(length) },
+    };
+    const copied = try layout.yank.renderedText(&parsed.doc, &document, range, &out);
+    try testing.expectEqualStrings("before logo after", copied);
+}
+
+test "a tight footnote item's nested bullet list sits inline after its text on its last-line baseline" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source =
+        "# Nested footnote list\n\n" ++
+        "A footnote with a nested list[^1].\n\n" ++
+        "[^1]: Intro text before the list:\n\n" ++
+        "    - first item\n" ++
+        "        - nested one\n" ++
+        "        - nested two\n" ++
+        "    - second item\n";
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, source, 900, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    var bullet_boxes: [2]@TypeOf(document.boxes[0]) = undefined;
+    var bullet_count: usize = 0;
+    var first_item_box: ?@TypeOf(document.boxes[0]) = null;
+    for (document.boxes[0..document.counts.boxes]) |box| {
+        if (parsed.doc.blocks.items(.kind)[box.block] == .list and
+            !parsed.doc.lists.items(.ordered)[parsed.doc.blocks.items(.attr)[box.block]])
+        {
+            if (bullet_count < bullet_boxes.len) bullet_boxes[bullet_count] = box;
+            bullet_count += 1;
+        } else if (parsed.doc.blocks.items(.kind)[box.block] == .item and first_item_box == null and
+            bullet_count > 0 and box.depth == bullet_boxes[0].depth + 1)
+        {
+            first_item_box = box;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), bullet_count);
+    const outer = bullet_boxes[0];
+    const nested = bullet_boxes[1];
+    const first_item = first_item_box orelse return error.TestExpectedEqual;
+    // GitHub's Chromium boxes at 900 px: outer ul w147 h76, first li w131 h55, nested ul
+    // x=130 (69 px into the outer ul) y=+16 w78 h39, on the item's text line (y aligned with its
+    // second line), not stacked below it.
+    try testing.expectEqual(@as(i32, 147 * 64), outer.width_64);
+    try testing.expectEqual(@as(i32, 76 * 64), outer.height_64);
+    try testing.expectEqual(@as(i32, 131 * 64), first_item.width_64);
+    try testing.expectEqual(@as(i32, 55 * 64), first_item.height_64);
+    try testing.expectEqual(@as(i32, 69 * 64), nested.x_64 - outer.x_64);
+    try testing.expectEqual(@as(i32, 16 * 64), nested.y_64 - outer.y_64);
+    try testing.expectEqual(@as(i32, 78 * 64), nested.width_64);
+    try testing.expectEqual(@as(i32, 39 * 64), nested.height_64);
+}
+
+test ":set wrap soft-wraps a code block, and changing it invalidates memo reuse" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator, "```zig\nlet long = ");
+    for (0..120) |_| try source.appendSlice(testing.allocator, "word ");
+    try source.appendSlice(testing.allocator, "\n```\n");
+    var parsed: Parsed = undefined;
+    try parsed.init(source.items);
+    defer parsed.deinit();
+    const page: layout.Page = .init(900, 1);
+    var plain: layout.Document = try .init(&parsed.doc);
+    defer plain.deinit();
+    try plain.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    const plain_box = for (plain.boxes[0..plain.counts.boxes]) |box| {
+        if (parsed.doc.blocks.items(.kind)[box.block] == .code) break box;
+    } else return error.TestExpectedEqual;
+    const plain_lines = plain.paragraph(plain_box.text).lines.len;
+    try testing.expectEqual(@as(usize, 1), plain_lines);
+
+    var wrapped: layout.Document = try .init(&parsed.doc);
+    defer wrapped.deinit();
+    wrapped.wrap_code = true;
+    try wrapped.layout(&parsed.doc, f.pipeline(), page.content_width_64, 1);
+    const wrapped_box = for (wrapped.boxes[0..wrapped.counts.boxes]) |box| {
+        if (parsed.doc.blocks.items(.kind)[box.block] == .code) break box;
+    } else return error.TestExpectedEqual;
+    const wrapped_lines = wrapped.paragraph(wrapped_box.text).lines.len;
+    try testing.expect(wrapped_lines > plain_lines);
+    try testing.expect(wrapped_box.height_64 > plain_box.height_64);
+    const content_width_64 = wrapped_box.width_64 - 2 * layout.units.Units.init(1).length(16);
+    for (wrapped.paragraph(wrapped_box.text).lines) |line| {
+        try testing.expect(line.width_64 <= content_width_64);
+    }
+
+    var reused: layout.Document = try .init(&parsed.doc);
+    defer reused.deinit();
+    reused.wrap_code = false;
+    try reused.layoutReusing(&parsed.doc, f.pipeline(), page.content_width_64, 1, &wrapped);
+    try testing.expectEqual(@as(u32, 0), reused.memo_hits);
+    var same: layout.Document = try .init(&parsed.doc);
+    defer same.deinit();
+    same.wrap_code = true;
+    try same.layoutReusing(&parsed.doc, f.pipeline(), page.content_width_64, 1, &wrapped);
+    try testing.expectEqual(@as(u32, 1), same.memo_hits);
+}
+
+test "diagrams: a source fallback tells the status line why when the caret is in it" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_][]const u8{
+        "```mermaid\nsankey-beta\nA,B,1\n```\n",
+        "```mermaid\nflowchart TD\nA --> \n```\n",
+    }, [_]layout.Document.DiagramFallback{ .unsupported_type, .could_not_draw }) |source, expected| {
+        var parsed: Parsed = undefined;
+        try parsed.init(source);
+        defer parsed.deinit();
+        var document: layout.Document = try .init(&parsed.doc);
+        defer document.deinit();
+        try document.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+        try testing.expectEqual(@as(u32, 0), document.counts.diagrams);
+        var found: ?u32 = null;
+        for (0..document.counts.texts) |index| {
+            const text_index: u32 = @intCast(index);
+            const t = document.texts[text_index];
+            if (t.box == md.ir.none or t.box >= document.counts.boxes) continue;
+            const box = document.boxes[t.box];
+            if (box.text != text_index) continue;
+            if (parsed.doc.blocks.items(.kind)[box.block] == .diagram) found = text_index;
+        }
+        const text_index = found orelse return error.TestExpectedEqual;
+        try testing.expectEqual(expected, document.diagramFallbackAt(&parsed.doc, text_index, 0).?);
+    }
+    // A rendered diagram is not a fallback (its source block has no fallback source text box).
+    var parsed: Parsed = undefined;
+    try parsed.init("```mermaid\nflowchart TD\nA --> B\n```\n");
+    defer parsed.deinit();
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    try document.layout(&parsed.doc, f.pipeline(), 900 * 64, 1);
+    try testing.expectEqual(@as(u32, 1), document.counts.diagrams);
+    for (0..document.counts.texts) |index| {
+        try testing.expect(document.diagramFallbackAt(&parsed.doc, @intCast(index), 0) == null);
+    }
+}
+
 test "a table column of zero-width text lays out (content width ≥ 1 px)" {
     var f: Fixture = undefined;
     try f.init();

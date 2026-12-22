@@ -20,6 +20,8 @@ const limits = @import("limits");
 const source = @import("source.zig");
 const disk_cache = @import("disk_cache.zig");
 
+const assert = std.debug.assert;
+
 /// What the fetch reports to the image pipeline. A timeout and a network error both become the
 /// placeholder's "missing" reason; bytes that are too large or undecodable become "undecodable".
 pub const Error = error{
@@ -73,31 +75,49 @@ pub const Fetcher = struct {
         return fetcher.enabled.load(.acquire);
     }
 
-    /// The encoded bytes of `href`, from the disk cache when possible, else one HTTP GET.
-    /// Allocated with `allocator`; the caller frees them.
+    /// The encoded bytes of `href` (allocated with `allocator`), from the disk cache when
+    /// possible, else one HTTP GET. A cached entry with validators is revalidated with
+    /// `If-None-Match` / `If-Modified-Since`: `304` returns the cached bytes, `200` replaces the
+    /// cache, and a network error or timeout falls back to the cached bytes (so an offline
+    /// render still works). A cached entry without validators is returned directly.
     pub fn fetch(fetcher: *Fetcher, allocator: std.mem.Allocator, href: []const u8) Error![]u8 {
         if (!fetcher.isEnabled()) return error.Disabled;
         var normalized: [limits.image_url_bytes_max]u8 = undefined;
         const url = source.remoteUrl(href, &normalized) catch return error.InvalidUrl;
         const key = std.hash.XxHash3.hash(0, url);
-        if (fetcher.cacheGet(allocator, key)) |bytes| return bytes;
-        const bytes = try fetcher.download(allocator, url);
-        fetcher.cachePut(key, bytes);
-        return bytes;
+        if (fetcher.cacheGetEntry(allocator, key)) |entry| {
+            const cached = entry.bytes;
+            if (entry.validators.isEmpty()) return cached;
+            const result = fetcher.download(allocator, url, &entry.validators) catch |err| switch (err) {
+                error.Timeout, error.Network => return cached,
+                else => {
+                    allocator.free(cached);
+                    return err;
+                },
+            };
+            if (result.not_modified) return cached;
+            allocator.free(cached);
+            fetcher.cachePut(key, result.bytes, result.validators);
+            return result.bytes;
+        }
+        const result = try fetcher.download(allocator, url, null);
+        assert(!result.not_modified);
+        fetcher.cachePut(key, result.bytes, result.validators);
+        return result.bytes;
     }
 
-    fn cacheGet(fetcher: *Fetcher, allocator: std.mem.Allocator, key: u64) ?[]u8 {
+    fn cacheGetEntry(fetcher: *Fetcher, allocator: std.mem.Allocator, key: u64) ?disk_cache.Entry {
         const cache = if (fetcher.cache) |*cache| cache else return null;
         fetcher.disk_mutex.lockUncancelable(fetcher.io);
         defer fetcher.disk_mutex.unlock(fetcher.io);
-        return cache.get(fetcher.io, allocator, key);
+        return cache.getEntry(fetcher.io, allocator, key);
     }
 
-    fn cachePut(fetcher: *Fetcher, key: u64, bytes: []const u8) void {
+    fn cachePut(fetcher: *Fetcher, key: u64, bytes: []const u8, validators: disk_cache.Validators) void {
         const cache = if (fetcher.cache) |*cache| cache else return;
         fetcher.disk_mutex.lockUncancelable(fetcher.io);
         defer fetcher.disk_mutex.unlock(fetcher.io);
-        cache.put(fetcher.io, std.heap.smp_allocator, key, bytes);
+        cache.putWithValidators(fetcher.io, std.heap.smp_allocator, key, bytes, validators);
     }
 
     const Event = union(enum) {
@@ -190,13 +210,29 @@ pub const Fetcher = struct {
         fetcher: *Fetcher,
         url: []const u8,
         body: *Body,
+        /// Sent as conditional headers (empty on the first fetch).
+        validators: disk_cache.Validators = .{},
+        /// The final `200` response's validators.
+        response_validators: disk_cache.Validators = .{},
+        not_modified: bool = false,
     };
 
-    fn download(fetcher: *Fetcher, allocator: std.mem.Allocator, url: []const u8) Error![]u8 {
+    const Downloaded = struct {
+        bytes: []u8 = &.{},
+        validators: disk_cache.Validators = .{},
+        not_modified: bool = false,
+    };
+
+    fn download(fetcher: *Fetcher, allocator: std.mem.Allocator, url: []const u8, validators: ?*const disk_cache.Validators) Error!Downloaded {
         var body: Body = undefined;
         body.init(allocator, fetcher.body_max);
         defer body.deinit();
-        var context: Context = .{ .fetcher = fetcher, .url = url, .body = &body };
+        var context: Context = .{
+            .fetcher = fetcher,
+            .url = url,
+            .body = &body,
+            .validators = if (validators) |v| v.* else .{},
+        };
         var results: [2]Event = undefined;
         var select: std.Io.Select(Event) = .init(fetcher.io, &results);
         select.async(.fetched, fetchTask, .{&context});
@@ -218,35 +254,90 @@ pub const Fetcher = struct {
             },
         }
         try outcome;
-        return body.take() catch error.OutOfMemory;
+        if (context.not_modified) return .{ .not_modified = true };
+        const bytes = body.take() catch return error.OutOfMemory;
+        return .{ .bytes = bytes, .validators = context.response_validators };
     }
 
-    fn fetchTask(context: *const Context) FetchError!void {
+    fn fetchTask(context: *Context) FetchError!void {
         const fetcher = context.fetcher;
-        const response = fetcher.client.fetch(.{
-            .location = .{ .url = context.url },
-            .response_writer = &context.body.writer,
+        const uri = std.Uri.parse(context.url) catch return error.InvalidUrl;
+        var extra: [3]std.http.Header = undefined;
+        var extra_count: usize = 0;
+        extra[extra_count] = .{ .name = "Accept", .value = "image/*" };
+        extra_count += 1;
+        const etag = context.validators.etag();
+        if (etag.len > 0) {
+            extra[extra_count] = .{ .name = "If-None-Match", .value = etag };
+            extra_count += 1;
+        }
+        const last_modified = context.validators.lastModified();
+        if (last_modified.len > 0) {
+            extra[extra_count] = .{ .name = "If-Modified-Since", .value = last_modified };
+            extra_count += 1;
+        }
+        var req = fetcher.client.request(.GET, uri, .{
             .redirect_behavior = .init(limits.image_fetch_redirects_max),
             .headers = .{ .user_agent = .{ .override = user_agent } },
-            .extra_headers = &.{.{ .name = "Accept", .value = "image/*" }},
+            .extra_headers = extra[0..extra_count],
             .keep_alive = fetcher.keep_alive,
         }) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled, error.Timeout => error.Timeout,
-            error.WriteFailed => switch (context.body.failure) {
-                .too_large => error.TooLarge,
-                .out_of_memory => error.OutOfMemory,
-                .none => error.Network,
-            },
-            error.UriMissingHost, error.InvalidHostName, error.UnsupportedUriScheme => error.InvalidUrl,
+            error.UnsupportedUriScheme, error.UriMissingHost, error.InvalidHostName => error.InvalidUrl,
             else => error.Network,
         };
-        if (response.status != .ok) return error.HttpStatus;
-        context.body.writer.flush() catch return switch (context.body.failure) {
+        defer req.deinit();
+        req.sendBodiless() catch return error.Network;
+        var redirect_buffer: [8 * 1024]u8 = undefined;
+        var response = req.receiveHead(&redirect_buffer) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled, error.Timeout => error.Timeout,
+            error.UnsupportedUriScheme, error.UriMissingHost => error.InvalidUrl,
+            else => error.Network,
+        };
+        const status = response.head.status;
+        if (!context.validators.isEmpty() and status == .not_modified) {
+            // A 304 has no body; the cached bytes stay valid.
+            context.not_modified = true;
+            return;
+        }
+        if (status != .ok) return error.HttpStatus;
+        captureValidators(response.head, &context.response_validators);
+        const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => fetcher.client.allocator.alloc(u8, std.compress.zstd.default_window_len) catch return error.OutOfMemory,
+            .deflate, .gzip => fetcher.client.allocator.alloc(u8, std.compress.flate.max_window_len) catch return error.OutOfMemory,
+            .compress => return error.Network,
+        };
+        defer if (decompress_buffer.len != 0) fetcher.client.allocator.free(decompress_buffer);
+        var transfer_buffer: [64]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+        _ = reader.streamRemaining(&context.body.writer) catch |err| switch (err) {
+            error.ReadFailed => return error.Network,
+            else => return bodyFailure(context.body),
+        };
+        context.body.writer.flush() catch return bodyFailure(context.body);
+    }
+
+    fn bodyFailure(body: *const Body) Error {
+        return switch (body.failure) {
             .too_large => error.TooLarge,
             .out_of_memory => error.OutOfMemory,
             .none => error.Network,
         };
+    }
+
+    fn captureValidators(head: std.http.Client.Response.Head, out: *disk_cache.Validators) void {
+        var it = head.iterateHeaders();
+        while (it.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "etag") and out.etag_len == 0) {
+                out.setEtag(header.value);
+            } else if (std.ascii.eqlIgnoreCase(header.name, "last-modified") and out.last_modified_len == 0) {
+                out.setLastModified(header.value);
+            }
+        }
     }
 
     fn timerTask(io: std.Io, timeout_ns: u64) void {
@@ -274,17 +365,26 @@ const TestServer = struct {
     }
 
     /// Serves each (head, body) pair in order, then returns. `hang` reads the request and holds
-    /// the connection until `stop` is set (the timeout test's unresponsive server).
-    const Reply = struct { head: []const u8, body: []const u8 = "" };
+    /// the connection until `stop` is set (the timeout test's unresponsive server). `require`
+    /// lists substrings that must appear in the request line/headers (else a 400 is sent), so a
+    /// test can assert conditional headers were sent.
+    const Reply = struct { head: []const u8, body: []const u8 = "", require: []const []const u8 = &.{} };
 
     fn serve(server: *TestServer, replies: []const Reply, hang: bool) void {
-        for (replies) |reply| {
+        replies: for (replies) |reply| {
             const stream = server.listener.accept(server.io) catch return;
             defer stream.close(server.io);
-            readRequest(server.io, stream);
+            var request_buffer: [8192]u8 = undefined;
+            const request = readRequest(server.io, stream, &request_buffer);
             if (hang) {
                 while (!server.stop.load(.acquire)) server.io.sleep(.{ .nanoseconds = 5 * std.time.ns_per_ms }, .awake) catch return;
                 return;
+            }
+            for (reply.require) |needed| {
+                if (std.mem.indexOf(u8, request, needed) == null) {
+                    writeAll(server.io, stream, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue :replies;
+                }
             }
             writeAll(server.io, stream, reply.head);
             writeAll(server.io, stream, reply.body);
@@ -303,16 +403,16 @@ const TestServer = struct {
     }
 };
 
-fn readRequest(io: std.Io, stream: std.Io.net.Stream) void {
-    var buffer: [8192]u8 = undefined;
+fn readRequest(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) []const u8 {
     var len: usize = 0;
     while (len < buffer.len) {
         var iov = [_][]u8{buffer[len..]};
-        const count = stream.read(io, &iov) catch return;
-        if (count == 0) return;
+        const count = stream.read(io, &iov) catch return buffer[0..len];
+        if (count == 0) return buffer[0..len];
         len += count;
-        if (std.mem.indexOf(u8, buffer[0..len], "\r\n\r\n") != null) return;
+        if (std.mem.indexOf(u8, buffer[0..len], "\r\n\r\n") != null) return buffer[0..len];
     }
+    return buffer[0..len];
 }
 
 fn writeAll(io: std.Io, stream: std.Io.net.Stream, bytes: []const u8) void {
@@ -428,6 +528,60 @@ test "remote: a server that accepts and never answers hits the timeout" {
     const elapsed = start.durationTo(std.Io.Timestamp.now(testing.io, .awake));
     try testing.expect(elapsed.nanoseconds < 2 * std.time.ns_per_s);
     server.deinit();
+}
+
+test "remote: ETag/Last-Modified revalidation sends conditionals, takes 304, replaces on 200 and falls back offline" {
+    const updated = "updated encoded bytes";
+    const validators = "ETag: \"v1\"\r\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT\r\n";
+    var first_head: [512]u8 = undefined;
+    var not_modified_head: [256]u8 = undefined;
+    var updated_head: [512]u8 = undefined;
+    const first_reply = try responseHead(&first_head, "200 OK", png_1x1.len, validators);
+    const not_modified = try responseHead(&not_modified_head, "304 Not Modified", 0, "");
+    const updated_reply = try responseHead(&updated_head, "200 OK", updated.len, "ETag: \"v2\"\r\n");
+    var replies = [_]TestServer.Reply{
+        .{ .head = first_reply, .body = &png_1x1 },
+        .{
+            .head = not_modified,
+            .require = &.{
+                "If-None-Match: \"v1\"",
+                "If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT",
+            },
+        },
+        .{
+            .head = updated_reply,
+            .body = updated,
+            .require = &.{ "If-None-Match: \"v1\"" },
+        },
+    };
+    var active = try TestServer.start(testing.io);
+    try active.spawn(&replies, false);
+    var url_buffer: [128]u8 = undefined;
+    const url = try urlFor(&url_buffer, active.port(), "/badge.png");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cache_dir = try std.fmt.bufPrint(&dir_buffer, ".zig-cache/tmp/{s}/img", .{tmp.sub_path});
+    var fetcher = Fetcher.init(testing.io, cache_dir);
+    defer fetcher.deinit();
+
+    const first = try fetcher.fetch(testing.allocator, url);
+    defer testing.allocator.free(first);
+    try testing.expectEqualSlices(u8, &png_1x1, first);
+
+    const second = try fetcher.fetch(testing.allocator, url);
+    defer testing.allocator.free(second);
+    try testing.expectEqualSlices(u8, &png_1x1, second);
+
+    const third = try fetcher.fetch(testing.allocator, url);
+    defer testing.allocator.free(third);
+    try testing.expectEqualStrings(updated, third);
+
+    active.deinit(); // Server gone: a revalidation failure uses the cached bytes.
+    const offline = try fetcher.fetch(testing.allocator, url);
+    defer testing.allocator.free(offline);
+    try testing.expectEqualStrings(updated, offline);
 }
 
 test "remote: disabled, malformed and unsupported sources never touch the network" {

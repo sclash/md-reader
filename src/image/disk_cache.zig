@@ -19,6 +19,56 @@ const limits = @import("limits");
 const assert = std.debug.assert;
 const log = std.log.scoped(.image_disk_cache);
 
+/// A remote image's conditional-request validators from its last `200` response (`ETag` and
+/// `Last-Modified`), in fixed buffers so a cached entry can be returned by value.
+pub const Validators = struct {
+    etag_buf: [limits.image_validator_bytes_max]u8 = undefined,
+    etag_len: u16 = 0,
+    last_modified_buf: [limits.image_validator_bytes_max]u8 = undefined,
+    last_modified_len: u16 = 0,
+
+    pub fn etag(self: *const Validators) []const u8 {
+        return self.etag_buf[0..self.etag_len];
+    }
+
+    pub fn lastModified(self: *const Validators) []const u8 {
+        return self.last_modified_buf[0..self.last_modified_len];
+    }
+
+    pub fn isEmpty(self: *const Validators) bool {
+        return self.etag_len == 0 and self.last_modified_len == 0;
+    }
+
+    pub fn setEtag(self: *Validators, value: []const u8) void {
+        if (value.len > limits.image_validator_bytes_max) {
+            self.etag_len = 0;
+            return;
+        }
+        @memcpy(self.etag_buf[0..value.len], value);
+        self.etag_len = @intCast(value.len);
+    }
+
+    pub fn setLastModified(self: *Validators, value: []const u8) void {
+        if (value.len > limits.image_validator_bytes_max) {
+            self.last_modified_len = 0;
+            return;
+        }
+        @memcpy(self.last_modified_buf[0..value.len], value);
+        self.last_modified_len = @intCast(value.len);
+    }
+};
+
+pub const Entry = struct {
+    /// The encoded image bytes, allocated with the allocator passed to `Cache.getEntry`; the
+    /// caller frees them.
+    bytes: []u8,
+    validators: Validators = .{},
+};
+
+const header_magic = "MDRIMG1\n";
+const header_fixed = header_magic.len + 4;
+const header_bytes_max = header_fixed + 2 * limits.image_validator_bytes_max;
+
 pub const Cache = struct {
     /// The absolute directory `$XDG_CACHE_HOME/mdr/img` (caller-owned for the process lifetime).
     dir: []const u8,
@@ -32,17 +82,40 @@ pub const Cache = struct {
         return std.fmt.bufPrint(out, "{s}/{x:0>16}", .{ cache.dir, key }) catch error.NameTooLong;
     }
 
-    /// A hit's bytes (allocated with `allocator`), or null when there is no readable entry. A file
-    /// that shrank while it was read is a miss; a stale entry is never returned partially.
-    pub fn get(cache: *const Cache, io: std.Io, allocator: std.mem.Allocator, key: u64) ?[]u8 {
+    /// A hit's bytes and validators, or null when there is no readable entry. A file that shrank
+    /// while it was read, or a malformed header, is a miss; a stale entry is never returned
+    /// partially. Legacy raw-byte entries remain readable with empty validators.
+    pub fn getEntry(cache: *const Cache, io: std.Io, allocator: std.mem.Allocator, key: u64) ?Entry {
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const file_path = cache.path(key, &path_buffer) catch return null;
         const file = std.Io.Dir.cwd().openFile(io, file_path, .{}) catch return null;
         defer file.close(io);
         const size = file.length(io) catch return null;
-        if (size == 0 or size > limits.image_encoded_bytes_max) return null;
-        const bytes = allocator.alloc(u8, @intCast(size)) catch return null;
-        const read = file.readPositionalAll(io, bytes, 0) catch {
+        if (size == 0 or size > limits.image_encoded_bytes_max + header_bytes_max) return null;
+        var probe: [header_bytes_max]u8 = undefined;
+        const probe_len: usize = @intCast(@min(size, probe.len));
+        const probe_read = file.readPositionalAll(io, probe[0..probe_len], 0) catch return null;
+        if (probe_read != probe_len) return null;
+        var offset: usize = 0;
+        var validators: Validators = .{};
+        if (probe_len >= header_fixed and std.mem.eql(u8, probe[0..header_magic.len], header_magic)) {
+            const etag_len = (@as(usize, probe[header_magic.len]) << 8) | probe[header_magic.len + 1];
+            const last_len = (@as(usize, probe[header_magic.len + 2]) << 8) | probe[header_magic.len + 3];
+            if (etag_len > limits.image_validator_bytes_max or last_len > limits.image_validator_bytes_max) return null;
+            const header_len = header_fixed + etag_len + last_len;
+            if (header_len > probe_len or header_len > size) return null;
+            @memcpy(validators.etag_buf[0..etag_len], probe[header_fixed..][0..etag_len]);
+            validators.etag_len = @intCast(etag_len);
+            @memcpy(validators.last_modified_buf[0..last_len], probe[header_fixed + etag_len ..][0..last_len]);
+            validators.last_modified_len = @intCast(last_len);
+            offset = header_len;
+        } else if (probe_len >= header_magic.len and std.mem.startsWith(u8, probe[0..probe_len], header_magic)) {
+            return null; // A truncated magic is a corrupt entry, not a legacy image.
+        }
+        const body_len = size - offset;
+        if (body_len == 0 or body_len > limits.image_encoded_bytes_max) return null;
+        const bytes = allocator.alloc(u8, @intCast(body_len)) catch return null;
+        const read = file.readPositionalAll(io, bytes, offset) catch {
             allocator.free(bytes);
             return null;
         };
@@ -51,13 +124,27 @@ pub const Cache = struct {
             return null;
         }
         file.setTimestampsNow(io) catch {}; // LRU is by mtime; a hit is a use.
-        return bytes;
+        return .{ .bytes = bytes, .validators = validators };
+    }
+
+    /// A hit's bytes (allocated with `allocator`), ignoring validators.
+    pub fn get(cache: *const Cache, io: std.Io, allocator: std.mem.Allocator, key: u64) ?[]u8 {
+        const entry = cache.getEntry(io, allocator, key) orelse return null;
+        return entry.bytes;
     }
 
     /// Writes `bytes` for `key` (atomically, through a temporary name), then prunes the directory
     /// back under both caps. Any failure leaves the previous entry (if it existed) and is logged.
     pub fn put(cache: *const Cache, io: std.Io, allocator: std.mem.Allocator, key: u64, bytes: []const u8) void {
+        cache.putWithValidators(io, allocator, key, bytes, .{});
+    }
+
+    /// Like `put`, storing the response validators beside the bytes. With no validators the file
+    /// stays a raw legacy entry.
+    pub fn putWithValidators(cache: *const Cache, io: std.Io, allocator: std.mem.Allocator, key: u64, bytes: []const u8, validators: Validators) void {
         if (bytes.len == 0 or bytes.len > limits.image_encoded_bytes_max) return;
+        const has_validators = !validators.isEmpty();
+        if (has_validators and (validators.etag_len > limits.image_validator_bytes_max or validators.last_modified_len > limits.image_validator_bytes_max)) return;
         std.Io.Dir.cwd().createDirPath(io, cache.dir) catch |err| {
             log.warn("cannot create {s}: {t}", .{ cache.dir, err });
             return;
@@ -66,10 +153,42 @@ pub const Cache = struct {
         const file_path = cache.path(key, &path_buffer) catch return;
         var temp_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const temp = std.fmt.bufPrint(&temp_buffer, "{s}.tmp-{x}", .{ file_path, std.Thread.getCurrentId() }) catch return;
-        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = temp, .data = bytes }) catch |err| {
-            log.warn("cannot write {s}: {t}", .{ temp, err });
-            return;
-        };
+        if (has_validators) {
+            var header: [header_bytes_max]u8 = undefined;
+            @memcpy(header[0..header_magic.len], header_magic);
+            header[header_magic.len] = @intCast(validators.etag_len >> 8);
+            header[header_magic.len + 1] = @intCast(validators.etag_len & 0xFF);
+            header[header_magic.len + 2] = @intCast(validators.last_modified_len >> 8);
+            header[header_magic.len + 3] = @intCast(validators.last_modified_len & 0xFF);
+            const etag = validators.etag();
+            const last = validators.lastModified();
+            @memcpy(header[header_fixed..][0..etag.len], etag);
+            @memcpy(header[header_fixed + etag.len ..][0..last.len], last);
+            const header_len = header_fixed + etag.len + last.len;
+            const file = std.Io.Dir.cwd().createFile(io, temp, .{}) catch |err| {
+                log.warn("cannot write {s}: {t}", .{ temp, err });
+                return;
+            };
+            var write_ok = true;
+            file.writeStreamingAll(io, header[0..header_len]) catch |err| {
+                log.warn("cannot write {s}: {t}", .{ temp, err });
+                write_ok = false;
+            };
+            if (write_ok) file.writeStreamingAll(io, bytes) catch |err| {
+                log.warn("cannot write {s}: {t}", .{ temp, err });
+                write_ok = false;
+            };
+            file.close(io);
+            if (!write_ok) {
+                std.Io.Dir.cwd().deleteFile(io, temp) catch {};
+                return;
+            }
+        } else {
+            std.Io.Dir.cwd().writeFile(io, .{ .sub_path = temp, .data = bytes }) catch |err| {
+                log.warn("cannot write {s}: {t}", .{ temp, err });
+                return;
+            };
+        }
         std.Io.Dir.cwd().rename(temp, .cwd(), file_path, io) catch |err| {
             log.warn("cannot rename {s} to {s}: {t}", .{ temp, file_path, err });
             std.Io.Dir.cwd().deleteFile(io, temp) catch {};
@@ -91,7 +210,7 @@ pub const Cache = struct {
         bytes_left: u64 = 0,
     };
 
-    const Entry = struct {
+    const Pruned = struct {
         name: []u8,
         size: u64,
         mtime: std.Io.Timestamp,
@@ -106,7 +225,7 @@ pub const Cache = struct {
             else => |e| return e,
         };
         defer dir.close(io);
-        var entries: std.ArrayList(Entry) = .empty;
+        var entries: std.ArrayList(Pruned) = .empty;
         defer {
             for (entries.items) |entry| allocator.free(entry.name);
             entries.deinit(allocator);
@@ -132,8 +251,8 @@ pub const Cache = struct {
             total_bytes += stat.size;
             total_files += 1;
         }
-        std.mem.sort(Entry, entries.items, {}, struct {
-            fn lessThan(_: void, a: Entry, b: Entry) bool {
+        std.mem.sort(Pruned, entries.items, {}, struct {
+            fn lessThan(_: void, a: Pruned, b: Pruned) bool {
                 return a.mtime.nanoseconds < b.mtime.nanoseconds;
             }
         }.lessThan);
@@ -176,6 +295,33 @@ test "disk cache: put, get, a hit touches mtime and a miss is null" {
     const again = cache.get(testing.io, testing.allocator, key).?;
     defer testing.allocator.free(again);
     try testing.expectEqualStrings(bytes, again);
+}
+
+test "disk cache: validators round-trip and legacy raw entries stay readable" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const cache = tmpCache(&tmp, &buffer, limits.image_disk_cache_bytes);
+    const key = std.hash.XxHash3.hash(0, "https://example.com/v.png");
+    const bytes = "encoded bytes with validators";
+    var validators: Validators = .{};
+    validators.setEtag("\"abc123\"");
+    validators.setLastModified("Wed, 21 Oct 2015 07:28:00 GMT");
+    cache.putWithValidators(testing.io, testing.allocator, key, bytes, validators);
+    const entry = cache.getEntry(testing.io, testing.allocator, key).?;
+    defer testing.allocator.free(entry.bytes);
+    try testing.expectEqualStrings(bytes, entry.bytes);
+    try testing.expectEqualStrings("\"abc123\"", entry.validators.etag());
+    try testing.expectEqualStrings("Wed, 21 Oct 2015 07:28:00 GMT", entry.validators.lastModified());
+
+    // A raw file from an earlier version is still served, without validators.
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try cache.path(9, &path_buffer);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "legacy raw bytes" });
+    const legacy = cache.getEntry(testing.io, testing.allocator, 9).?;
+    defer testing.allocator.free(legacy.bytes);
+    try testing.expectEqualStrings("legacy raw bytes", legacy.bytes);
+    try testing.expect(legacy.validators.isEmpty());
 }
 
 test "disk cache: pruning deletes the oldest until the byte cap fits" {

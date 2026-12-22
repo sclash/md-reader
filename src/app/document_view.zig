@@ -212,6 +212,9 @@ pub const Generation = struct {
         plan: u32 = 0,
         /// The document directory local sources resolve against (a slice of the table's path).
         dir: []const u8 = &.{},
+        /// The git repository root for root-relative image paths (a slice of the table's path),
+        /// or null outside a repository.
+        repo_root: ?[]const u8 = null,
     };
 
     source_arena: core.BoundedArena,
@@ -456,12 +459,15 @@ pub const DocumentView = struct {
     /// The window width (physical px) and scale of the shown layout; 0 before the first one.
     laid_width_px: u32 = 0,
     laid_scale: f32 = 0,
+    /// `:set wrap` of the shown layout (`Document.wrap_code`).
+    laid_wrap_code: bool = false,
     page: layout.Page = undefined,
     /// Why the last layout asked for failed (the shown one is then the last good one), until one
-    /// succeeds. The width and scale it was asked at are not tried again: every frame would.
+    /// succeeds. The width, scale and wrap it was asked at are not tried again: every frame would.
     layout_error: ?LayoutError = null,
     failed_width_px: u32 = 0,
     failed_scale: f32 = 0,
+    failed_wrap_code: bool = false,
     /// A new one for every layout shown (a new version, width or scale; `TextSystem.nextLayoutSerial`,
     /// unique across documents and lanes): what was made on the one before (prefetch, hints, the
     /// caret) may not fit this one. 0: never laid out.
@@ -484,10 +490,12 @@ pub const DocumentView = struct {
     pub const LaneState = struct {
         laid_width_px: u32 = 0,
         laid_scale: f32 = 0,
+        laid_wrap_code: bool = false,
         page: layout.Page = undefined,
         layout_error: ?LayoutError = null,
         failed_width_px: u32 = 0,
         failed_scale: f32 = 0,
+        failed_wrap_code: bool = false,
         layout_serial: u32 = 0,
     };
 
@@ -632,10 +640,12 @@ pub const DocumentView = struct {
         return .{
             .laid_width_px = view.laid_width_px,
             .laid_scale = view.laid_scale,
+            .laid_wrap_code = view.laid_wrap_code,
             .page = view.page,
             .layout_error = view.layout_error,
             .failed_width_px = view.failed_width_px,
             .failed_scale = view.failed_scale,
+            .failed_wrap_code = view.failed_wrap_code,
             .layout_serial = view.layout_serial,
         };
     }
@@ -644,10 +654,12 @@ pub const DocumentView = struct {
         const state = view.lanes[lane];
         view.laid_width_px = state.laid_width_px;
         view.laid_scale = state.laid_scale;
+        view.laid_wrap_code = state.laid_wrap_code;
         view.page = state.page;
         view.layout_error = state.layout_error;
         view.failed_width_px = state.failed_width_px;
         view.failed_scale = state.failed_scale;
+        view.failed_wrap_code = state.failed_wrap_code;
         view.layout_serial = state.layout_serial;
         view.lane = lane;
     }
@@ -750,6 +762,7 @@ pub const DocumentView = struct {
         const document = next.laneMut(lane);
         document.images = next.images;
         document.details = .{ .states = details.states[0..], .serial = details.serial };
+        document.wrap_code = state.laid_wrap_code;
         const previous = current.laneDocument(lane);
         if (next.doc.source.len >= limits.layout_viewport_first_bytes_min) {
             document.layoutViewportReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, focus, previous) catch |err| switch (err) {
@@ -785,47 +798,51 @@ pub const DocumentView = struct {
     /// shown in the new window, `layout_error` says why, and that width and scale aren't tried again
     /// until another is asked for. Fails only when no layout ever succeeded, or the repeat fails too.
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
-        return view.ensureLayoutAt(system, width_px, scale, null);
+        return view.ensureLayoutAt(system, width_px, scale, null, false);
     }
 
     /// `ensureLayout`, with `focus` (the viewport, content coordinates) enabling viewport-first
-    /// layout for documents ≥ `limits.layout_viewport_first_bytes_min` (M9 task 2). A null focus
-    /// lays the whole document out (headless renders, tools and tests).
-    pub fn ensureLayoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus) LayoutError!u32 {
+    /// layout for documents ≥ `limits.layout_viewport_first_bytes_min` (M9 task 2) and `wrap_code`
+    /// (`:set wrap`, soft-wrapping code blocks). A null focus lays the whole document out
+    /// (headless renders, tools and tests).
+    pub fn ensureLayoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus, wrap_code: bool) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
         assert(view.shown().filled);
         assert(view.shownConst().lane == view.lane);
         // A lane with a layout has its arrays carved for the shown version (`showNextAll`).
         assert(view.laid_width_px == 0 or view.shownConst().sized.isSet(view.lane));
-        const same = width_px == view.laid_width_px and scale == view.laid_scale;
-        const failed = width_px == view.failed_width_px and scale == view.failed_scale;
+        const same = width_px == view.laid_width_px and scale == view.laid_scale and wrap_code == view.laid_wrap_code;
+        const failed = width_px == view.failed_width_px and scale == view.failed_scale and wrap_code == view.failed_wrap_code;
         // A decode finished after the last layout (its texture or size arrived): lay out again at
-        // the same width and scale. `layoutUpTo` sees the new image generation and stops reusing
+        // the same width, scale and wrap. `layoutUpTo` sees the new image generation and stops reusing
         // blocks whose image boxes may have changed.
         const images_stale = view.laid_width_px > 0 and view.shownConst().document.image_generation != view.shownConst().images.generation;
         const details_stale = view.laid_width_px > 0 and view.shownConst().document.details.serial != view.details.serial;
         if ((!same and !failed) or images_stale or details_stale) {
-            if (view.layoutAt(system, width_px, scale, focus)) {
+            if (view.layoutAt(system, width_px, scale, focus, wrap_code)) {
                 view.layout_error = null;
                 view.failed_width_px = 0;
             } else |err| {
                 if (view.laid_width_px == 0) return err;
-                log.warn("cannot lay out at {d} px, scale {d} ({t}): showing the layout at {d} px, scale {d}", .{ width_px, scale, err, view.laid_width_px, view.laid_scale });
-                try view.layoutAt(system, view.laid_width_px, view.laid_scale, null);
+                log.warn("cannot lay out at {d} px, scale {d}, wrap {any} ({t}): showing the layout at {d} px, scale {d}, wrap {any}", .{ width_px, scale, wrap_code, err, view.laid_width_px, view.laid_scale, view.laid_wrap_code });
+                try view.layoutAt(system, view.laid_width_px, view.laid_scale, null, view.laid_wrap_code);
                 view.layout_error = err;
                 view.failed_width_px = width_px;
                 view.failed_scale = scale;
+                view.failed_wrap_code = wrap_code;
             }
         }
         return view.pageHeightPx();
     }
 
-    /// Lays the shown generation out at `width_px` and `scale`; on success they are the laid ones.
-    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus) LayoutError!void {
+    /// Lays the shown generation out at `width_px`, `scale` and `wrap_code`; on success they are
+    /// the laid ones.
+    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus, wrap_code: bool) LayoutError!void {
         const generation = view.shown();
         try generation.sizeLane(view.lane); // A lane's first layout, or its first of this version.
         generation.laneMut(view.lane).images = generation.images;
         generation.laneMut(view.lane).details = .{ .states = view.details.states[0..], .serial = view.details.serial };
+        generation.laneMut(view.lane).wrap_code = wrap_code;
         const page: layout.Page = .init(width_px, scale);
         const viewport_first = focus != null and generation.doc.source.len >= limits.layout_viewport_first_bytes_min;
         if (viewport_first) {
@@ -843,6 +860,7 @@ pub const DocumentView = struct {
         view.page = page;
         view.laid_width_px = width_px;
         view.laid_scale = scale;
+        view.laid_wrap_code = wrap_code;
         view.layout_serial = system.nextLayoutSerial();
     }
 
@@ -1306,7 +1324,7 @@ test "viewport-first layout: ensureLayoutAt estimates, refineViewport completes 
     try view.initFromSource(std.testing.io, source.items);
     defer view.deinit();
     const focus: layout.Document.Focus = .{ .top_64 = 0, .height_64 = 800 * 64 };
-    _ = try view.ensureLayoutAt(&system, 900, 1, focus);
+    _ = try view.ensureLayoutAt(&system, 900, 1, focus, false);
     const document = &view.shown().document;
     try std.testing.expect(document.viewport_first);
     try std.testing.expect(document.estimated_count > 0);

@@ -90,13 +90,22 @@ pub const Style = struct {
     /// An inline-block laid out elsewhere that starts the text (a footnote's bullet list, before
     /// its back-links): an atomic span its margin box wide, `box` around its last baseline.
     leading_box: ?LeadingBox = null,
+    /// Inline-blocks laid out elsewhere that follow the text (a tight footnote item's nested
+    /// bullet lists): each gets a collapsible space and an atomic span. Bounded by
+    /// `trailing_boxes_max`.
+    trailing_boxes: []const LeadingBox = &.{},
 
     pub const LeadingBox = struct { advance_64: i32, box: lines.Strut };
 };
 
-/// Upper bound of the bytes `assemble` writes for `block`, from its runs alone.
+/// Most inline-blocks one tight footnote item's text can carry after it; more fall back to
+/// separate lines by the caller.
+pub const trailing_boxes_max = 4;
+
+/// Upper bound of the bytes `assemble` writes for `block`, from its runs alone plus the fixed
+/// trailing-box slack (`trailing_boxes_max` spaces and atomic placeholders).
 pub fn bytesMax(doc: *const ir.Doc, block: ir.Block) u32 {
-    var bytes: u32 = 0;
+    var bytes: u32 = trailing_boxes_max * (1 + lines.Span.atomic_text.len);
     const kinds = doc.runs.items(.kind)[block.run_start..][0..block.run_len];
     const lens = doc.runs.items(.text_len)[block.run_start..][0..block.run_len];
     for (kinds, lens) |kind, len| {
@@ -229,6 +238,9 @@ pub const Assembled = struct {
     infos: []const Info,
     /// Refused expressions' byte ranges in `text` (the source drawn in the caution colour).
     math_errors: []const MathErrorRange,
+    /// The span index of each trailing inline-block's atomic placeholder.
+    trailing_spans: [trailing_boxes_max]u32 = @splat(ir.none),
+    trailing_count: u8 = 0,
 };
 
 /// What `assemble` needs besides the IR: the units and the fonts the inline boxes are made of,
@@ -284,6 +296,9 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
     var collapse: Collapse = .{};
     var span_count: u32 = 0;
     var math_error_count: u32 = 0;
+    var trailing_spans: [trailing_boxes_max]u32 = @splat(ir.none);
+    var trailing_count: u8 = 0;
+    assert(s.trailing_boxes.len <= trailing_boxes_max);
     if (s.leading_box) |leading| {
         // Like a checkbox: a placeholder, and the white space after it doesn't collapse.
         collapse.raw(scratch.text, lines.Span.atomic_text);
@@ -401,6 +416,24 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
         if (collapse.len == start) continue;
         push(scratch, &span_count, spanOf(run, @intCast(index), s, u, f, collapse.len));
     }
+    // Trailing inline-blocks (a tight footnote item's nested bullet lists), after the item's
+    // text on the same line: each follows a collapsible space and is an atomic box whose baseline
+    // is its last line's.
+    for (s.trailing_boxes) |box| {
+        const space_start = collapse.len;
+        collapse.append(scratch.text, " ");
+        if (collapse.len > space_start) push(scratch, &span_count, plainSpan(s, u, s.paint, collapse.len, .{}));
+        collapse.raw(scratch.text, lines.Span.atomic_text);
+        assert(span_count < scratch.spans.len);
+        var styled = plainSpan(s, u, s.paint, collapse.len, .{});
+        styled.span.box = box.box;
+        styled.span.atomic_advance_64 = box.advance_64;
+        scratch.spans[span_count] = styled.span;
+        scratch.infos[span_count] = styled.info;
+        trailing_spans[trailing_count] = span_count;
+        span_count += 1;
+        trailing_count += 1;
+    }
     // A footnote's back-links, after its last paragraph's text (cmark-gfm: ` <a>↩</a>`, then
     // ` <a>↩<sup>2</sup></a>` …): the space is the paragraph's, the rest one link each.
     for (1..@as(usize, backlinks) + 1) |number| {
@@ -416,7 +449,14 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
         push(scratch, &span_count, supSpan(s, u, f, collapse.len, key));
     }
     assert(span_count == 0 or scratch.spans[span_count - 1].end == collapse.len);
-    return .{ .text = scratch.text[0..collapse.len], .spans = scratch.spans[0..span_count], .infos = scratch.infos[0..span_count], .math_errors = scratch.math_errors[0..math_error_count] };
+    return .{
+        .text = scratch.text[0..collapse.len],
+        .spans = scratch.spans[0..span_count],
+        .infos = scratch.infos[0..span_count],
+        .math_errors = scratch.math_errors[0..math_error_count],
+        .trailing_spans = trailing_spans,
+        .trailing_count = trailing_count,
+    };
 }
 
 const Styled = struct { span: lines.Span, info: Info };

@@ -120,6 +120,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 089 | **M9 task 1: config file and keymap overrides** (the UX/syntax is Claude's; the user's roadmap asked for `~/.config/mdr/config` with `:set` syntax plus keymap overrides) | (1) **File**: `$XDG_CONFIG_HOME/mdr/config` when that variable is an absolute path, else `$HOME/.config/mdr/config`; missing is silently no config, unreadable or over `limits.config_bytes_max` (64 KiB) is logged and ignored. Loaded once in windowed startup (`run`, before the startup worker/SDL); headless `--render-png` skips it so goldens, corpus and gh-compare stay hermetic. (2) **Lines** (`src/vim/config.zig`, pure): trimmed; blank, `"`/`#` comments skipped; leading `:` accepted. A line that isn't `map`/`nmap`/`noremap`/`nnoremap`/`unmap`/`nunmap` goes through the existing `vim.cmdline.parse` as a `:set` line (tabs as spaces); only `.set` is accepted (other ex commands are a diagnostic). Each line is bounded by `limits.config_line_bytes_max` = `command_line_bytes_max` (256); problems are returned as bounded diagnostics (first 8 kept, total counted), logged by the app and skipped; the rest of the file still applies in order, later lines winning. (3) **Options**: `bg` sets the startup theme unless CLI `--theme` was given (`Options.theme_given`), `zoom` is every new window's initial zoom (`Session.startup_zoom`), `remoteimages` is applied to the image fetcher before the first plan, `wrap` is recorded (the app warns that code-block wrapping is not implemented). (4) **Key maps** (`src/vim/keymap.zig` + `src/vim/machine.zig`): normal-mode lhs 1–`keymap_lhs_keys_max` (4) keys, rhs 0–`keymap_rhs_keys_max` (32) keys, at most `keymap_entries_max` (64) mappings; same-lhs redefines, `unmap` removes. Vim notation: printable UTF-8 text, raw space, `<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Backspace>`, `<Tab>`, `<Space>`, `<leader>` (Space, §17), `<lt>`, `<C-x>`; `<Nop>` is an empty rhs. Prefix-free: an lhs that is a proper prefix of another (either direction) is refused with a diagnostic, because the machine has no timeout; a plain count digit can't start an lhs (counts are parsed first). (5) **Machine expansion**: `feed` matches mappings only in normal mode with `pending == .none` (a built-in prefix's second key is not remapped); a matched rhs is queued and `pump` feeds one generated key per command through the current mode's built-ins without re-mapping (`noremap` semantics, no loops), which `FrameState.applyKey` drains in order; counts carry into the rhs. A dead-end lhs prefix replays its buffered keys and the failing key through the built-ins, so a sibling mapping never shadows `gg`, `<Space>t`, etc.; Esc cancels naturally by replay. (6) **Memory**: no allocation after startup — the file is read into a 64 KiB+1 stack buffer in `loadConfig`, the keymap lives in `Session`, each `Machine` holds the pointer plus fixed 4/32-key buffers (~300 B). Limits added to `src/limits.zig`. (7) **Evidence**: see ROADMAP's M9 task 1 note. | `src/limits.zig`, `src/vim/{keymap,config,machine,vim}.zig`, `src/app/{app,frame_state}.zig`, `src/main.zig`, `docs/ROADMAP.md`, `docs/DESIGN.md` |
 | 090 | **M9 task 2: viewport-first layout for documents ≥ 1 MB** (the threshold, estimate rules, UI-slice refinement and text-order compaction are Claude's) | (1) **Trigger** (`limits.layout_viewport_first_bytes_min` = 1 MiB, `layout_refine_blocks_max` = 64): `DocumentView.ensureLayoutAt(..., focus)` uses `Document.layoutViewport` / `layoutViewportReusing` when the shown source is ≥ 1 MiB and a focus viewport is given (window frames, startup warm-up, new versions per lane); headless renders, tools and tests pass a null focus and keep the full exact layout (goldens unchanged). (2) **Estimates**: `Document.layoutViewport` writes one `Laid` entry per top-level block (`estimated = true`, empty slices, `margin_top_64/bottom_64` saved from `edgeMargins`) and computes a cheap recursive height (`Context.estimateTopLevel`/`estimateBlock`: wrapped text from run bytes and chars-per-line, preformatted line count, table rows and cells, diagram source lines, CSS margins/padding/borders), prefix-summing estimated tops. (3) **Refinement**: `Document.refine` lays out every estimated block in the focus viewport synchronously, then up to `max_blocks` nearest estimated blocks alternately below and above it through the normal `layoutBox` path (appending slices, clearing `estimated`, filing the memo key only once real, then `compactTexts` and `recomputeTops`). `Session.refineWindow` runs it before each frame, captures the scroll anchor and the caret's `(memo key, block place, text ordinal, byte)` first and restores them after the heights change (`scroll_anchor` file + `holdCaretPos`/`restoreCaretPos`), bumps `layout_serial`, and keeps the frame loop catching up (`win.catching_up`) without waiting while `estimated_count > 0`; visible blocks are always refined before a frame draws. A block the layout engine refuses keeps its estimated height and is counted/logged. (4) **Text order**: because refinement can add blocks out of document order, the other layout arrays stay append-only per block slice, while `compactTexts` uses a preallocated per-document `text_scratch` to reorder `Document.texts` into document order after every batch and fix `Box.text`, `MathError.text` and each `Laid`'s text range (empty blocks keep a boundary range so `laidOfText` stays monotonic); `hscroll.laidOfClip` becomes a linear scan since clip ranges are no longer monotonic. (5) **Evidence (2026-12-22)**: `src/layout/layout_test.zig`'s viewport-first test lays out a >1 MiB generated document, jumps into the middle out of order, refines to completion and compares dump/height/text order with the full layout; `src/app/document_view.zig`'s test covers `ensureLayoutAt` + `refineViewport`; `zig build test` 266/266, `zig build golden` 150/150 (0 updated), `zig build bench` within every budget (cold start 73.4 ms, open 2.8 ms, edit-to-photon p50 3.86 / p99 4.27 ms, 4K frame p99 ≤ 0.99 ms, 0 frame allocations), ReleaseSmall 2 955 728 B (98 % of 3 MB); a generated 1.1 MB (4 129 paragraph) document's `--first-frame-and-exit` ReleaseFast run spent 5.01 ms in layout+warm and 5.51 ms in the first frame (71.22 ms total offscreen), and a debug windowed run logged `viewport-first layout complete` and idled. | `src/limits.zig`, `src/layout/document.zig`, `src/layout/layout_test.zig`, `src/app/document_view.zig`, `src/app/app.zig`, `src/app/hscroll.zig`, `docs/ROADMAP.md`, `docs/DESIGN.md` |
 | 091 | **M9 task 3: Nix package, wrapper, desktop entry and `mdr --version`** (the package layout, version plumbing and closure trimming are Claude's; the roadmap asked for a flake package with a grammar-dir wrapper, desktop entry and version flag) | (1) **Version**: `build.zig.zon`'s `.version` (bumped to `0.1.0`) is the one source: `build.zig` scans `@embedFile("build.zig.zon")` at build-script compile time and injects it with `b.addOptions()` (`addOption([]const u8, "version", …)`) as the `build_options` module; `flake.nix` parses the same field. `mdr --version` (alone; any other argument is usage, exit 2) writes `mdr <version>\n` with `std.Io.File.stdout().writeStreamingAll` and exits 0 in `main` before env/config/single-instance/SDL. (2) **Package** (`packages.x86_64-linux.default`/`mdr`, also `checks.x86_64-linux.mdr`): `stdenv.mkDerivation` with `zig_0_17.hook`, `pkg-config`, `glslang`, `makeWrapper`; `dontSetZigDefaultFlags = true`, `zigBuildFlags = [ "--release=small" "-Dcpu=baseline" ]` (the 3 MB budget and portable CPU; the hook adds `zigBuildFlags` to both build and install, so shared flags belong only there — duplicating `-Dcpu` in `zigInstallFlags` made it a list and failed configure); build inputs are SDL3, harfbuzz, freetype, fontconfig, libunibreak, vulkan-loader/headers. The six Zig dependencies plus translate-c's own `arocc` are `pkgs.fetchzip` fixed-output NAR sources keyed by the hash directory names in `build.zig.zon`; translate-c and arocc are filtered to their `build.zig.zon` `.paths`; `preConfigure` copies them into `$ZIG_LOCAL_PKG_DIR` so the sandboxed build never fetches. SDL3 is overridden to drop unused audio/tray backends, replace zenity with a tiny stub and link a libdecor built with `-Dgtk=disabled -Ddbus=disabled`: mdr only calls `SDL_INIT_VIDEO`, yet the default nixpkgs SDL3 closure is 957 MiB (pipewire→ffmpeg, zenity→GTK4→GStreamer→OpenAL, libdecor→GTK3); the package closure is 139.2 MiB. (3) **Wrapper and entries**: binary at `$out/libexec/mdr`; the `$out/bin/mdr` wrapper sets `MDR_GRAMMAR_DIR` to the 13-language `mdr-grammars` linkFarm and prepends `LD_LIBRARY_PATH` for SDL's dlopened libs (vulkan-loader, wayland, libxkbcommon, libdecorMinimal); `makeDesktopItem` installs `share/applications/mdr.desktop` (`Exec=mdr %f`, `MimeType=text/markdown;text/x-markdown`, `Icon=mdr`) and an SVG icon is installed under hicolor; `doInstallCheck` asserts the wrapper's `--version`. (4) **Also fixed**: the viewport layout-failure test leaked `log.warn` to stderr, which makes `zig build test` fail the app step; it now sets `std.testing.log_level = .err` like the other tests. (5) **Evidence (2026-12-22)**: `nix build .#mdr` and `nix flake check --no-build` succeed; packaged `mdr --version` prints `mdr 0.1.0` (extra arguments exit 2); `desktop-file-validate` passes with one Categories hint; a packaged `--render-png --width 900` of `tests/fixtures/m6-code.md` under lavapipe writes a 166 262 B PNG identical to the previous package build; RUNPATH lists only SDL3/freetype/fontconfig/harfbuzz/libunibreak; stripped binary 2 965 920 B; `zig build test` green, `zig build golden` 150/150 (0 updated), `zig build size` 2 956 336 B (2.82 MiB, 98 % of 3 MB), `zig build bench` within every budget (cold start 59.1 ms, open 3.8 ms, edit-to-photon p50 3.88 / p99 4.41 ms, 4K frame p99 ≤ 0.87 ms, 0 frame allocations). | `flake.nix`, `build.zig`, `build.zig.zon`, `src/main.zig`, `src/app/{app,document_view}.zig`, `AGENTS.md`, `docs/{ROADMAP,DESIGN,zig-0.17}.md` |
+| 092 | **Post-M9 §18 gap closure: code-block wrapping, root-relative images, image alt in `y`, conditional remote revalidation, nested footnote-list inline blocks and Mermaid fallback notes** (the six gaps named by the user; mechanics follow the existing layout/image patterns) | (1) **Code wrap**: `Document.wrap_code` + per-lane `LaneState.laid_wrap_code` + `FrameState.wrap_code`; `:set wrap/nowrap/wrap!` and config startup propagate it, preformatted layout uses the content width, and memo reuse compares the flag; tab stops inside a soft-wrapped line keep the preformatted rule (a tab stop from the line's start). (2) **Root-relative images**: `source.resolveLocalAt`/`keyAt` resolve leading `/` non-`file:` paths against `links.repoRoot` (the enclosing `.git` root, or `/` outside one), propagated through `ImagePlan.repo_root`, jobs and the watcher; `file:` URLs keep their filesystem semantics. (3) **Image alt in `y`**: reserved images record `Fragment.placeholder_byte`; `yank.renderedText` substitutes the IR image's alt text for that U+FFFC placeholder (search still sees the placeholder; intentionally unlike Chromium's `selection.toString()`, which omits alt). (4) **Remote validators**: `limits.image_validator_bytes_max` (256) bounds `ETag`/`Last-Modified`; disk-cache entries carry them in a `MDRIMG1` header while legacy raw entries still read; `Fetcher` sends conditional headers, takes `304` from cache, replaces on `200`, and serves cached bytes on network/timeout while HTTP status errors stay errors. (5) **Nested footnote lists**: a tight footnote item's paragraph carries trailing inline-block lists (`inline_.Style.trailing_boxes`, atomic spans aligned on their last-line baseline); a shadow layout measures each list and rolls back scratch, then the actual list boxes are shifted into the item's line, matching Chromium's 147×76 outer / 131×55 item / 78×39 nested geometry at 900 px. (6) **Mermaid note**: `Document.diagramFallbackAt` identifies a fallback source text and whether the header is unsupported or the diagram could not be drawn; fallback source text is owned by its diagram box and the status line shows the note while the caret is in it. Tests cover the new layout, yank, nested-footnote, diagram-note, root-relative image and remote-validator paths. **Evidence (2026-12-22)**: `zig build test` green, `zig build golden` 150/150 (0 updated), `zig build bench` within every budget (cold start 55.4 ms, open 3.6 ms, edit-to-photon p50 3.75 / p99 4.27 ms, 4K frame CPU p99 ≤ 0.99 ms with 0 frame allocations), ReleaseSmall stripped 2 967 408 B (98 % of 3 MB). | `src/layout/{document,inline,fragments,yank,layout_test}.zig`, `src/image/{source,disk_cache,remote,jobs}.zig`, `src/app/{app,images,document_view,frame_state,status}.zig`, `src/vim/config.zig`, `src/limits.zig`, `docs/DESIGN.md`, `docs/ROADMAP.md` |
 
 ---
 
@@ -605,7 +606,9 @@ Layout never reads colours, so a theme change only redraws (§10).
 **Tables:** CSS auto layout as Blink computes it (ADR-030, implemented in 5e below). If Σmax fits, every column
 gets its max; otherwise the spare width above Σmin is shared in proportion to (max − min). If Σmin overflows, the
 grid keeps Σmin and the table box scrolls horizontally (M4: a per-view offset; GitHub uses `overflow: auto`).
-**Code blocks:** no wrapping; horizontal scroll per block (`:set wrap` soft-wraps them).
+**Code blocks:** no wrapping by default; horizontal scroll per block. `:set wrap` soft-wraps code-block
+lines at the content width and re-lays out when toggled (a per-window setting; config's `set wrap` is the
+startup default).
 **Images:** the box is reserved from `width`/`height` attributes (px, or a whole percent of the content width;
 ADR-072), or from the intrinsic size once known (M5 task 1b: `layout/images.zig`, `max-width: 100%` keeps the
 ratio); until then the placeholder is measured
@@ -869,7 +872,7 @@ Lines starting with `"` or `#` are comments; a leading `:` is accepted; later li
 line is logged and skipped (the file is capped at `config_bytes_max`, a line at
 `config_line_bytes_max`). `set bg=` is the startup theme unless `--theme` was given; `set
 zoom=` is every new window's initial zoom; `set remoteimages=` applies before the first image
-plan; `set wrap` is recorded and warns until code-block wrapping exists. A mapping's lhs is
+plan; `set wrap` sets every new window's initial code-block soft wrap. A mapping's lhs is
 1–`keymap_lhs_keys_max` keys (no leading count digit, prefix-free across mappings,
 `keymap_entries_max` mappings) and its rhs is 0–32 keys (`<Nop>` = nothing); generated keys
 run through the machine in order (a rhs may open the command line or enter caret mode), are
@@ -1047,7 +1050,7 @@ become a run colour or a rect fill at placement.
 ## 13. Mermaid
 
 **Dispatch:** a fenced block with info `mermaid`. Its header keyword picks the diagram type. Unsupported → shown
-as its fence source in a muted code block (no note; §18).
+as its fence source in a muted code block; the status line explains the fallback when the caret is in it (§18).
 **Shared infra:** lexer helpers; `Scene { nodes (shape, bounds, label), edges (spline, markers, label),
 clusters, decorations }` → path/rect/glyph primitives. Colours and fonts come from Mermaid's `default` (light)
 and `dark` themes, which is what GitHub shows. Text is measured with our own shaper, which is exact.
@@ -1159,8 +1162,8 @@ size gets a box measured from its label (alt, source, reason) and 6 px padding. 
 (`bg_muted`, 1 px `border_default`, 6 px radius, `border_danger_emphasis` when broken). Hints on a standalone
 image target its source; on an image inside a link, the link. The app leaves the table empty until task 1c fills
 it, so the `m5-images` fixture shows pending placeholders. ADR-066.
-**M5 task 1c (implemented):** `image/source.zig` resolves local paths (relative to the document,
-query/fragment dropped, `%XX` decoded) and `file:`/base64 `data:` URLs into source keys;
+**M5 task 1c (implemented):** `image/source.zig` resolves local paths (relative to the document, with a
+leading `/` against the repository root, query/fragment dropped, `%XX` decoded) and `file:`/base64 `data:` URLs into source keys;
 `image/jobs.zig` reads and decodes them on the workers (≤ `image_encoded_bytes_max`, one job per
 image, 64 in flight). The app owns `Generation.image_plan` (entries, keys, kinds, per-image cursor)
 and the shared decoded-bitmap LRU (`image_cache_bytes`). `Generation.image_jobs` keeps a parse from
@@ -1429,22 +1432,27 @@ Content and bridge (M2 bridge; filled in through M7):
   Chromium; mdr draws GitHub.com's 1 px border. A heading's slug still includes its inline HTML's
   text, as before (GitHub's slug of a heading with tags not measured yet).
 - Images are one run carrying the alt text (its `link` is the enclosing link, ADR-032); the source and title
-  are in `Doc.images`. A local path is resolved relative to the document's directory (or as an absolute
-  filesystem path), with its query/fragment dropped and `%XX` escapes decoded; a leading `/` is filesystem-absolute, not GitHub's repository root, so `/images/x.png`
-  is not resolved against the repository. `file:` URLs to local files are accepted (mdr reads the local
-  filesystem; GitHub's proxy does not), `//host/path` image URLs are fetched as `https://host/path`, and a
+  are in `Doc.images`. A local path is resolved relative to the document's directory, with its
+  query/fragment dropped and `%XX` escapes decoded; a leading `/` resolves against the nearest enclosing
+  git repository root (or filesystem `/` outside a repository), matching GitHub's `/images/x.png`, while
+  `file:` URLs keep their filesystem-absolute or document-relative meaning. `file:` URLs to local files are
+  accepted (mdr reads the local filesystem; GitHub's proxy does not), `//host/path` image URLs are fetched
+  as `https://host/path`, and a
   `data:` URL must be base64-encoded (`;base64` anywhere in the metadata) — a raw or percent-encoded data
   URL is a placeholder. HTML `width`/`height` attributes (px or percent, ADR-072) win over the intrinsic
   size; a missing dimension comes from the intrinsic ratio, and `max-width: 100%` still caps the box. Since
   M5 task 1b (ADR-066) an image with a reserved box is an atomic placeholder (U+FFFC) and its
-  alt/source/reason are a marker label: the alt text is drawn but is not in `y` or search. An image with no
-  known size is measured from the same label, so its alt text is not in the flow either. The placeholder
+  alt/source/reason are a marker label: the alt text is drawn and `y` copies it in place of the U+FFFC
+  placeholder, but it is not searchable. An image with no known size is measured from the same label, so
+  its alt text is not in the flow either. The placeholder
   drawn for an unready or broken image is mdr's §17 design (a bordered box with a reason), not GitHub's
   blank/broken-image icon. A standalone image's hint opens its source with the desktop handler (or `yf`
   copies the href); inside a link the hint follows the link.
 - Since M5 task 1c (ADR-067) local, `file:` and base64 `data:` images draw, and since task 3 (ADR-068) remote
-  `http(s)` images do too (fetched and cached on disk; no ETag/Last-Modified revalidation yet, so a changed
-  remote image stays stale until the 512 MiB LRU prunes its file). Decoding supports PNG, JPEG, GIF (first
+  `http(s)` images do too (fetched and cached on disk; cached entries remember `ETag`/`Last-Modified` and
+  revalidate with a conditional GET, taking `304` as unchanged and `200` as replacement, and falling back to
+  the cached bytes on a network error or timeout, so a changed image refreshes instead of staying stale until
+  the 512 MiB LRU prunes its file). Decoding supports PNG, JPEG, GIF (first
   frame only; animated GIFs don't animate), BMP and SVG (ADR-071); WebP and AVIF are placeholders
   (`undecodable`), and EXIF orientation is ignored (stb doesn't apply it). Between `image_pixels_max`
   (64 MP) and a 2× hard cap an image is downscaled on decode; past the cap it is refused (`undecodable`).
@@ -1453,7 +1461,8 @@ Content and bridge (M2 bridge; filled in through M7):
   task 5, ADR-070) for the first 32 local images of the shown plan (the rest are not watched live): its
   bitmap and GPU texture are dropped and it re-decodes, or shows the missing placeholder.
   `#gh-dark-mode-only` / `#gh-light-mode-only` hide the other scheme's image entirely (no box, label or
-  decode). A reserved image's alt text still isn't part of selection or `y`. An image is rasterised at its
+  decode). A reserved image's alt text isn't searchable; `y` copies it in place of the placeholder (a
+  deliberate viewer difference from Chromium's `selection.toString()`, which omits alt). An image is rasterised at its
   intrinsic pixel size (downscaled past 64 MP) and scaled by the GPU at the display scale; it is not
   re-fetched or re-rasterised per scale (so a high-DPI view of a small raster can be softer than a browser
   choosing a 2× source).
@@ -1577,7 +1586,8 @@ Tables and footnote lists (M2 task 5e, ADR-030, against `m2-tables.md`, `m2-foot
   ADR-022 rounded the linear one (regular `O`, `Q` 13 px, not 12; SemiBold `t` 7, not 6; 1–3 of the 94 ASCII glyphs at
   other sizes and weights). `m2-tables` now matches at 1× too.
 - A nested bullet list in a tight item of a footnote's list is an inline-block after the item's text on GitHub (on that
-  text's line, its baseline on the nested list's last line); ours stacks it below the text.
+  text's line, its baseline on the nested list's last line); ours does the same (ADR-092), including the list's margin
+  box above the line.
 - `font-variant: tabular-nums` isn't applied: Noto Sans's default figures matched Chromium's on the fixture.
 - Page pixel diff at 1×: 1.30 % (tables; 1.58 % before ADR-031's hinted advances), 1.31 % (footnotes), on glyph edges.
 
@@ -1657,8 +1667,9 @@ Interaction and links (M4, ADR-050–065; GitHub's page is the visual reference,
 - **Copy (`y`/`Y`).** `y` matches Chrome's `selection.toString()` on GitHub's HTML byte for byte for the ten M2
   fixtures (`tests/reference/*.yank.txt`), including the visually hidden "Footnotes" heading, tabs between table
   cells and dropped generated content (footnote brackets, checkbox/back-link placeholders). Where the view has
-  no text it differs: an image's alt text is a marker label (not copied), and a math expression contributes
-  nothing (its U+FFFC placeholder is dropped; the TeX is not copied). Markers (list numbers) are left out as
+  no text it differs: `y` copies a reserved image's alt text in place of its placeholder (Chromium's
+  `selection.toString()` omits alt; intentional), and a math expression contributes nothing (its U+FFFC
+  placeholder is dropped; the TeX is not copied). Markers (list numbers) are left out as
   Chrome leaves out `::marker` content. `Y` copies the source lines of the leaf blocks the selection touches:
   mdr-only (no GitHub counterpart), one contiguous source slice, so a range reaching footnote definitions may
   take lines drawn elsewhere in the file (ADR-056). A yank over `clipboard_bytes_max` (32 MiB) fails with a
@@ -1699,8 +1710,10 @@ Mermaid diagrams (M8, ADR-082–088; reference renders are mermaid-cli 12's clas
   `xychart-beta`, `packet-beta`, `radar-beta`, `architecture-beta`, `kanban`, …), a parse error, an unsupported
   statement or a limit (`limits.diagram_*`, e.g. 1 024 nodes / 2 048 edges / 64 clusters, 256 gantt tasks; at
   most `diagrams_per_doc_max` = 32 diagrams per document) falls back to the fence's source drawn as a muted
-  code block — with no "unsupported diagram type" note (§13's planned note is not drawn; source fallbacks do
-  not spend a diagram slot, so they cannot starve later valid diagrams).
+  code block; when the caret is in that source the status line says `Mermaid: unsupported diagram type
+  (showing the source)` for an unknown type or `Mermaid: diagram could not be drawn (showing the source)` for a
+  parse/layout error or limit (source fallbacks do not spend a diagram slot, so they cannot starve later valid
+  diagrams).
 - **Shared.** Mermaid's classic light/dark palette and geometry are reproduced, but text is measured with
   mdr's body face (Noto Sans), not Mermaid's Trebuchet MS / browser fallback, so label and box widths and
   wraps can differ (a label can stay on one line where the reference wraps). Cylinder, double-circle and
