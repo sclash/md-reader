@@ -12,7 +12,7 @@ All capacities are compile-time constants in `src/limits.zig`. Hitting a limit p
 | Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | ≤ ~1 ms on tested rows, 0 allocations |
 | Idle CPU | 0% | no timers unless animating |
 | Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB | 2 967 408 B (≈ 2.83 MiB, 98%) |
-| RSS, 50 KB README open | ≤ 60 MB (excl. GPU driver) | checked by bench |
+| RSS, 50 KB README open | ≤ 60 MB (excl. GPU driver) | ≈ 44–53 MiB measured; tracked as a budget |
 
 These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check.
 

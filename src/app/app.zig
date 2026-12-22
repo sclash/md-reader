@@ -3634,7 +3634,7 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     session.images.decodeSync(io, session.content(0).shown());
     const height_px = try session.layout(0, 0, width_px, render_png.scale, null, false);
     if (height_px > limits.render_png_height_px_max) {
-        log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
+        log.err("the document is {d} px tall; headless renders stop at {d} px (tiling is not implemented)", .{ height_px, limits.render_png_height_px_max });
         return error.RenderTooLarge;
     }
     const size: sdl.SizePx = .{ .width_px = width_px, .height_px = @max(height_px, 1) };
