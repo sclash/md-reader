@@ -1314,9 +1314,9 @@ code_scrollbar:  none until M4, then a thin overlay thumb over the bottom paddin
                  rounded, 50 % black/white; shown while focused by h-scroll mode or scrolled, no fade (2026-12-09, ADR-054)
 hscroll_keys:    an own hint label per wide table/code (top-left); h/l 40 px at once, 0/$ smooth 120 ms; Esc keeps
                  the offset (2026-12-09, ADR-054)
-pan_keys:        TODO(user): confirm ADR-087's defaults: in-place zoom/pan inside the diagram's viewport, hjkl 40 px
-                 at once, +/- Chrome's zoom levels anchored at the viewport centre, 0 resets to 1x/top-left, Esc keeps
-                 the transform, one diagram per view (2026-12-21)
+pan_keys:        confirmed by the user (2026-12-22, ADR-087): in-place zoom/pan inside the diagram's viewport,
+                 hjkl 40 CSS px at once, +/- Chrome's zoom levels anchored at the viewport centre, 0 resets to
+                 1x/top-left, Esc keeps the transform, one diagram per view
 search_look:     Chrome's find colours in both themes: every match yellow #ffff00, the current one orange #ff9632,
                  matched text black (2026-12-07, ADR-052)
 search_case:     smart-case with Unicode simple case folding (Vim's utf_fold), not accent-insensitive (2026-12-07, ADR-052)
