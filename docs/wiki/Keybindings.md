@@ -1,0 +1,138 @@
+# Keybindings
+
+`mdr` uses a pure, prefix-free Vim key state machine. There are no key timeouts; a pending sequence waits for the next key.
+
+## Normal mode
+
+| Keys | Action |
+|---|---|
+| `j` / `k`, `C-e` / `C-y` | Scroll one line (with count) |
+| `C-d` / `C-u` | Half page down / up |
+| `C-f` / `C-b` | Page down / up |
+| `gg` / `G` / `{n}%` | Top / bottom / percentage |
+| `{` / `}` | Previous / next block |
+| `[[` / `]]` | Previous / next heading |
+| `/` / `?` | Search forward / backward (incremental smart-case) |
+| `n` / `N` | Next / previous match |
+| `f` / `F` / `yf` | Hint: activate / activate in new tab / yank target |
+| `v` | Enter caret mode at first visible word |
+| `gt` / `gT` / `{n}gt` | Next / previous / numbered tab |
+| `gO` | Outline overlay (type to fuzzy filter, `C-n`/`C-p` or `C-j`/`C-k`, Enter jumps, Esc closes) |
+| `C-o` / `C-i` | Jumplist back / forward |
+| `m{a-z}` / `'{a-z}` | Set / jump to a lowercase mark |
+| `za` | Toggle `<details>` at caret or containing viewport top |
+| `C-+` / `C--` / `C-0` | Zoom in / out / reset |
+| `r` | Reload from disk |
+| `q` | Close the current view |
+| `Esc` | Clear highlights / leave mode / cancel prefix or count |
+| `<leader>t` (`Space t`) | Cycle theme: system → dark → light → system |
+
+`Space` is the leader, so it does not page.
+
+## Caret mode
+
+Entered with `v` from normal mode.
+
+| Keys | Action |
+|---|---|
+| `h` `j` `k` `l` | Move caret left / down / up / right over rendered text |
+| `w` `b` `e` | Word motions |
+| `W` `B` `E` | WORD motions |
+| `0` `^` `$` | Line start / first non-blank / line end |
+| `gg` `G` | Document top / bottom |
+| `{` `}` | Previous / next block |
+| `zz` / `zt` / `zb` | Position caret line at center / top / bottom |
+| `v` | Start charwise visual selection |
+| `V` | Start linewise visual selection |
+| `y` | Yank rendered text |
+| `Y` | Yank Markdown source lines |
+| `Esc` | Return to normal mode |
+
+Caret stops are glyph clusters. `j`/`k` move to the nearest line below/above at the wanted screen x. Wide containers scroll to show the caret; live edits carry the caret.
+
+## Visual mode
+
+| Keys | Action |
+|---|---|
+| `o` | Swap selection ends |
+| `y` | Yank rendered text of the selection |
+| `Y` | Yank Markdown source lines behind the selection |
+| `v` / `V` | Switch between charwise and linewise visual |
+| `Esc` | Leave visual → caret → normal |
+
+A linewise `V` selection widens an end inside a table cell to the whole row. `V` + `y` adds no trailing newline.
+
+## Hint mode
+
+Entered with `f`, `F`, or `yf`. Labels use the Vimium alphabet (`fjdkslaghrueiwoqp`). Typing narrows labels; a unique match activates; a key no label starts leaves hint mode.
+
+Targets include:
+
+- Links, anchors, footnote references and back-links
+- Code blocks (copy the code text)
+- Standalone images (open source with desktop handler, or `yf` copies href)
+- Images inside links target the link
+- Mermaid diagrams (enter pan/zoom mode)
+- Wide tables and code blocks (enter h-scroll mode)
+
+Checkboxes are read-only and not hint targets.
+
+## H-scroll mode
+
+For wide tables and code blocks:
+
+| Keys | Action |
+|---|---|
+| `h` / `l` | Scroll 40 px left / right |
+| `0` / `$` | Scroll to start / end (animated) |
+| `Esc` | Leave mode |
+
+## Pan/zoom mode
+
+For a Mermaid diagram viewport:
+
+| Keys | Action |
+|---|---|
+| `h` `j` `k` `l` | Pan 40 CSS px |
+| `+` / `=` | Zoom in to next Chrome zoom level |
+| `-` | Zoom out |
+| `0` | Reset zoom to 1× and top-left |
+| `Esc` | Leave mode, keeping the current transform |
+
+The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. Pan/zoom state follows a diagram across layouts by its top-level memo key and drops with a note if the diagram disappears.
+
+## Outline (`gO`)
+
+- Type to fuzzy-filter headings (case-insensitive subsequence)
+- `C-n` / `C-j` move down; `C-p` / `C-k` move up
+- `Enter` jumps to the heading
+- `Esc` closes; a layout change also closes it
+- The status line shows `-- OUTLINE -- {filter}`
+
+## Marks and jumplist
+
+- Marks are per view and anchored like jumps.
+- `m{a-z}` sets the mark at the viewport's top.
+- `'{a-z}` jumps within the same document; a missing mark reports `E20`.
+- `:marks` lists marks in the message rows.
+- The jumplist is Vim's default model per view: a jump after `C-o` appends and keeps entries ahead; equal earlier entries are dropped; capacity is 100 entries.
+
+## Command line
+
+| Command | Action |
+|---|---|
+| `:e {path}` | Open path relative to current document (tab completion) |
+| `:tabnew {path}` | New tab (with path or current document) |
+| `:win {path}` | New OS window (with path or current document) |
+| `:b {n\|name}` | Switch buffer |
+| `:bn` / `:bp` | Next / previous buffer |
+| `:ls` | List buffers |
+| `:marks` | List marks |
+| `:q` / `:qa` | Close view / quit process |
+| `:reload` | Reload from disk |
+| `:set bg=dark\|light\|system` | Theme mode |
+| `:set remoteimages=on\|off` | Enable/disable remote image fetching |
+| `:set wrap` / `nowrap` / `wrap!` | Toggle code-block soft wrap |
+| `:set zoom=1.25` | Page zoom factor |
+
+Config files can also define normal-mode mappings; see [Configuration](Configuration).

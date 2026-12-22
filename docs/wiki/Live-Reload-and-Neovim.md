@@ -1,0 +1,57 @@
+# Live Reload and Neovim
+
+## File watching
+
+When a file is saved on disk, inotify wakes the running instance. The changed document is re-parsed (incrementally when safe) and laid out, reusing unchanged top-level blocks through memo keys. Unchanged code blocks also hit the highlighting span cache. The previous render stays visible while a new layout runs.
+
+Local image saves/deletes are watched for the first 32 local images of the shown plan; a save drops the decoded bitmap and GPU texture and re-decodes the image.
+
+`MDR_TRACE=1` prints one `trace:` line per shown version with per-stage timings.
+
+## Single instance and IPC
+
+- Default runtime socket: `$XDG_RUNTIME_DIR/mdr.sock` (fallback `/tmp/mdr-$UID.sock`).
+- Socket mode is 0600; peers are checked with `SO_PEERCRED`; the lock file is opened with `O_NOFOLLOW` and must be the user's own regular file.
+- `mdr file.md` hands the file to a running instance and exits. If no socket can be used, a window still opens standalone.
+- `mdr --daemon` starts a hidden instance with no window; the first file opens it. Closing the last window of a daemon hides it, keeping documents loaded and the socket alive; `:qa` ends the process.
+- Frames are length-capped (`ipc_frame_bytes_max`), paths must be absolute UTF-8, and a full request ring returns a busy error.
+
+## Neovim plugin (`mdr.nvim`)
+
+The Lua plugin lives in `editors/nvim/lua/mdr/init.lua`. It streams unsaved buffers and cursor position to a running mdr instance (or starts `mdr --daemon` if none is listening).
+
+### Setup
+
+```lua
+require("mdr").setup{
+  auto = true,              -- show Markdown buffers on BufEnter
+  throttle_ms = 16,         -- leading+trailing throttle for BUFFER/CURSOR frames
+  cmd = "mdr",              -- executable used to start the daemon
+  filetypes = { markdown = true },
+  write_queue_bytes_max = 8 * 1024 * 1024,
+}
+```
+
+With `auto = true`, entering a Markdown buffer shows it in mdr with an `OPEN` that does not steal focus from Neovim. Every buffer change sends a whole-buffer `BUFFER` frame; cursor motions send `CURSOR` frames with line/column. Both are throttled with a trailing edge so the last state always arrives. `:w` sends a final `BUFFER`, unloading the buffer with `CLOSE` (mdr goes back to the file).
+
+Without `auto`, only buffers explicitly attached with `:MdrOpen` are followed.
+
+### Commands
+
+| Command | Action |
+|---|---|
+| `:MdrOpen` | Show and follow the current buffer, raising mdr's window |
+| `:MdrClose` | Stop following this buffer (mdr shows the file again) |
+| `:MdrToggleSync` | Pause or resume all streaming |
+
+A buffer without a file on disk yet has no path to open; write it first. If no mdr listens, the plugin starts `mdr --daemon` once and retries for up to 2 seconds. While disconnected, nothing queues: on reconnect the current buffer is sent whole again.
+
+### Cursor sync
+
+Cursor motions send the buffer path and 0-based line/column. The mdr side maps the source line to the rendered view and scrolls/follows it. Opening from the plugin uses OPEN routing: if a tab already shows the file, that window is raised; otherwise the active tab of the last focused window shows it.
+
+### Testing the plugin
+
+```sh
+zig build nvim-test   # headless nvim against the real IPC server
+```

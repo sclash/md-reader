@@ -1,0 +1,90 @@
+# Usage
+
+## Opening documents
+
+```sh
+mdr README.md
+mdr --daemon                 # hidden single instance; waits for a file
+```
+
+`mdr` is single-instance by default: if an instance is already running, `mdr file.md` hands the file to it (usually showing it in the last focused window) and exits. `--render-png` and `--first-frame-and-exit` always run standalone.
+
+Documents are read-only. Changes on disk are picked up automatically through inotify; the Neovim plugin can additionally stream unsaved buffer edits.
+
+## The interface
+
+- **Page**: the document rendered with GitHub's light or dark styling, centered in the window.
+- **Tab bar**: appears when a window has two or more tabs. Labels are `{n} {file name}`, with `[deleted]` for a missing file.
+- **Status line**: always visible at the bottom. Left side shows the command/search line, mode messages, errors, and notes; right side shows the document path (`~` for home), flags, and Vim's ruler position (`Top`, `Bot`, `All`, or `NN%`).
+- **Outline**: `gO` opens a fuzzy-filtered heading list over the page.
+- **Hints**: `f`/`F`/`yf` label visible interactive targets.
+- **Mouse**: optional; every action has a keyboard path.
+
+## Documents, tabs, and windows
+
+- `:e {path}` opens a path relative to the current document's directory (with tab completion).
+- `:tabnew {path}` opens a new tab; `gt`/`gT`/`{n}gt` switch tabs.
+- `:win {path}` opens a new OS window; `:win` without a path shows the current document there.
+- `:b {n|name}`, `:bn`, `:bp`, `:ls` manage Vim-style buffers.
+- `:q` closes the current view; `:qa` exits the process (including a daemon).
+- Closing the last window of a `--daemon` hides it and keeps documents loaded; an instance started with `mdr file.md` exits.
+- Up to 64 documents are tracked; opening a 65th unloads the least recently shown hidden buffer. Shown documents are never unloaded.
+
+## Vim interaction
+
+Everything is driven by the Vim state machine in `src/vim/`. See [Keybindings](Keybindings) for the complete tables. The main groups are:
+
+- **Normal mode**: scrolling, search, hints, tabs, outline, marks/jumplist, details toggling, zoom, reload, close.
+- **Caret and visual mode**: move over rendered text, select characters or rendered lines, yank rendered text (`y`) or Markdown source (`Y`).
+- **Hint mode**: activate links, anchors, footnote references/back-links, code-block copy, image source, diagrams (pan/zoom), wide tables/code (h-scroll).
+- **H-scroll mode**: horizontally scroll wide code blocks and tables.
+- **Pan/zoom mode**: pan and zoom a Mermaid diagram viewport.
+- **Command line**: `:` ex commands, `/` and `?` search.
+
+## Searching
+
+`/` and `?` start incremental smart-case search over rendered text. All matches are highlighted; `n`/`N` move between matches and wrap with Vim-style messages. Search is shared process-wide (the last search register), but each window finds matches in its own layout. Esc cancels the line and restores the previous search position.
+
+Search matches are not reached in blocks that are only estimated in a viewport-first document until background refinement reaches them.
+
+## Links and external handlers
+
+Following links is always explicit (`f`/`F`/hint or yank):
+
+- `#anchor` jumps within the document and pushes the jumplist.
+- Relative `.md`/`.markdown` links open in the same view (`F` opens a new tab); `other.md#frag` lands on the heading after layout.
+- A path starting with `/` starts at the nearest enclosing git repository root (`.git`), or at `/` outside a repository.
+- `http:`, `https:`, and `mailto:` links and local non-Markdown files are passed to `xdg-open`, found on `PATH` at startup.
+- Other schemes (`file:`, `javascript:`, `vscode:`, `data:`, …), network-path references (`//host/x`), directories, non-regular files, and runnable files (any exec bit or `.desktop`) are refused with a status message.
+
+## Copying (`y` and `Y`)
+
+- `y` in visual mode copies rendered text the way Chrome's `selection.toString()` does for GitHub HTML: paragraph breaks, tabs between table cells, generated footnote brackets and checkbox placeholders omitted. A reserved image's U+FFFC placeholder is replaced by its alt text (intentional viewer difference from Chromium, which omits alt). A math expression contributes nothing (its placeholder is dropped; TeX is not copied).
+- `Y` copies the Markdown source lines of the leaf blocks touched by the selection.
+- Both clipboard and primary selection are set; while visual mode is active, primary follows the selection at most once per frame.
+- `V` + `y` adds no trailing newline.
+- A yank over `clipboard_bytes_max` (32 MiB) fails with a message instead of truncating.
+
+## Wide content and diagrams
+
+- Code blocks and tables wider than the column keep their full width in a clipped container and scroll horizontally when focused (`h`/`l` 40 px, `0`/`$` smooth). A thin overlay thumb appears while scrolled or focused.
+- `:set wrap` soft-wraps code blocks at the content width (also applies to Mermaid fallback source blocks).
+- Mermaid diagrams wider than the column keep 1× text in a clipped viewport and pan/zoom with `f`/`F`: `hjkl` pan 40 CSS px, `+`/`=`/`-` step Chrome zoom levels, `0` resets, Esc keeps the transform. One diagram per view.
+
+## Details and folds
+
+`za` toggles the `<details>` at the caret, or the one containing the viewport's top. Open/closed state belongs to the document and is shared by every tab and window; up to 256 details remember a toggle across reloads. A closed `<details>` lays out only its summary.
+
+## Themes and zoom
+
+- Theme modes: `system` (default), `light`, `dark`.
+- `:set bg=dark|light|system` or `<leader>t` (`Space t`) cycles system → dark → light → system.
+- Theme choice is process-wide: changing it in one window updates every window.
+- `C-+`, `C--`, `C-0` or `:set zoom=1.25` apply Chrome zoom levels to page content/layout; one zoom per window, leaving tab bar and status line unzoomed.
+
+## Live reload
+
+- File saves are noticed by inotify; the changed document is re-parsed and re-laid out, reusing unchanged blocks through memo keys.
+- Local image files are watched for the first 32 images of the shown plan.
+- `MDR_TRACE=1` prints one `trace:` line per shown version with per-stage timings.
+- See [Live Reload and Neovim](Live-Reload-and-Neovim).

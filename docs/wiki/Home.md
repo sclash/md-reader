@@ -1,0 +1,53 @@
+# mdr — Native GPU Markdown Reader
+
+`mdr` is a read-only Markdown viewer that renders documents the way GitHub / Gist does, without a browser engine. It uses its own layout and GPU renderer, is driven by Vim keys, updates live while you edit, and keeps multiple documents open in tabs and OS windows.
+
+## Highlights
+
+- **GitHub-flavoured Markdown**: CommonMark + GFM tables, task lists, strikethrough, autolinks, footnotes, GitHub alerts, emoji shortcodes, heading anchors, raw HTML subset, and syntax-highlighted code.
+- **Rich content**: LaTeX math (inline, display, and fenced), Mermaid diagrams (flowchart, sequence, pie, class, state, ER, gantt), images (local, repository-relative, remote, data URLs, SVG), and `<details>` folding.
+- **Native GPU rendering**: SDL3 + SDL_GPU (Vulkan on Linux), HarfBuzz/FreeType text layout, own block layout and draw list.
+- **Live update**: inotify file watching plus a Neovim plugin that streams the unsaved buffer and cursor.
+- **Vim everywhere**: scrolling, searching, hints, caret/visual selection, yanking, marks, jumplist, outline, tabs, windows, and command-line options.
+- **Multiple documents**: tabs and separate OS windows in one process, with a single-instance IPC daemon.
+- **Themes**: GitHub light and dark, following the system by default and switchable at runtime.
+- **Small and fast**: bounded memory, no frame-loop allocations, enforced performance budgets, ReleaseSmall binary under 3 MB.
+
+## Quick start
+
+```sh
+# Development shell (Zig 0.17.1, libraries, pinned fonts, grammars)
+nix develop --command zig build
+nix develop --command zig build run -- README.md
+
+# Packaged ReleaseSmall build with grammar wrapper and desktop entry
+nix build .#mdr
+./result/bin/mdr README.md
+```
+
+Without Nix, install the dependencies listed in [Installation](Installation) and run `zig build`.
+
+## Wiki pages
+
+- [Installation](Installation) — dependencies, Nix and non-Nix builds, CLI flags, packaging
+- [Usage](Usage) — opening documents, commands, links, tabs/windows, live reload, status line
+- [Keybindings](Keybindings) — normal, caret, visual, hint, outline, h-scroll, pan/zoom
+- [Configuration](Configuration) — config file, options, mappings, environment variables
+- [Markdown Features](Markdown-Features) — GFM, alerts, footnotes, HTML subset, code highlighting, details
+- [Math](Math) — TeX syntax, supported commands/environments/macros, errors
+- [Mermaid](Mermaid) — supported diagram types, fallbacks, pan/zoom, limits
+- [Images](Images) — local/root-relative/remote images, SVG, placeholders, caching
+- [Live Reload and Neovim](Live-Reload-and-Neovim) — watcher, IPC, `mdr.nvim` plugin
+- [Architecture](Architecture) — pipeline, IR, layout, rendering, memory model, security
+- [Development](Development) — tests, goldens, benchmarks, corpus, reference renders
+- [Limits and Performance](Limits-and-Performance) — capacity limits and budgets
+- [Known Differences](Known-Differences) — intentional differences from GitHub
+- [Troubleshooting](Troubleshooting) — common issues such as missing syntax highlighting
+
+## Project docs
+
+The full design and decision records live in [`docs/DESIGN.md`](../DESIGN.md), the build order in [`docs/ROADMAP.md`](../ROADMAP.md), and contributor rules in [`AGENTS.md`](../../AGENTS.md).
+
+## Status
+
+M0–M9 are complete (v0.1.0). The implementation includes the six post-M9 §18 gap fixes recorded in ADR-092: `:set wrap` code-block soft wrapping, root-relative image paths, image alt text in `y`, remote `ETag`/`Last-Modified` revalidation, nested footnote-list inline blocks, and Mermaid fallback status notes.
