@@ -47,5 +47,5 @@ commit. `SHA256SUMS` pins every byte; `tools/fetch_corpus.sh --check` verifies i
 Total: 33 READMEs, 50 files, 3,555,850 bytes.
 
 Known gaps, listed in DESIGN §18: a root-relative image path (`/images/x.png`) is not
-resolved against a repository root (no corpus README relies on it); WebP/AVIF, math and
-Mermaid are later milestones and no corpus README uses them.
+resolved against a repository root (no corpus README relies on it); WebP and AVIF are
+placeholders and no corpus README uses them (math and Mermaid are supported since M7/M8).

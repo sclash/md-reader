@@ -129,8 +129,8 @@ for repo, sha, slug, license, path in rows:
     out.append(f"| `{slug}` | [{repo}@{sha[:12]}](https://github.com/{repo}/tree/{sha}) | {license} | `{path}` | {len(files)} | {size:,} |")
 out += ["", f"Total: {len(rows)} READMEs, {total_files} files, {total_bytes:,} bytes.", "",
         "Known gaps, listed in DESIGN §18: a root-relative image path (`/images/x.png`) is not",
-        "resolved against a repository root (no corpus README relies on it); WebP/AVIF, math and",
-        "Mermaid are later milestones and no corpus README uses them.", ""]
+        "resolved against a repository root (no corpus README relies on it); WebP and AVIF are",
+        "placeholders and no corpus README uses them (math and Mermaid are supported since M7/M8).", ""]
 open(os.path.join(corpus, "SOURCES.md"), "w", encoding="utf-8").write("\n".join(out))
 hashes = []
 for base, dirs, names in os.walk(corpus):

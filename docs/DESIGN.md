@@ -1,6 +1,6 @@
 # mdr: Design
 
-Status: agreed design; M0 (foundation) is being implemented. Build order is in `ROADMAP.md`. Agent rules are in `../AGENTS.md`.
+Status: agreed design, implemented through M9 (v0.1.0). Build order is in `ROADMAP.md`. Agent rules are in `../AGENTS.md`.
 Numbers marked *(verify)* come from memory or estimates. Confirm them against the source or by measurement
 when you implement, then remove the marker.
 
@@ -1004,7 +1004,7 @@ table:
 - `hb_ot_math_get_glyph_variants` + `hb_ot_math_get_glyph_assembly` for stretchy delimiters and radicals
 
 Output: `MathBox { width, height, depth, items: [glyph | rule] }`. Inline boxes sit on the text baseline.
-Display boxes are centred, and scroll horizontally if wider than the column.
+Display boxes are centred; one wider than the column overflows it (no horizontal scroll; §18).
 
 **Font:** fontconfig `:lang=und-zmth` (New Computer Modern Math, then Latin Modern Math, then STIX Two Math). Inline size = surrounding text;
 display = the surrounding size (`\displaystyle` changes fractions, limits and spacing, not glyph size). Both are
@@ -1047,7 +1047,7 @@ become a run colour or a rect fill at placement.
 ## 13. Mermaid
 
 **Dispatch:** a fenced block with info `mermaid`. Its header keyword picks the diagram type. Unsupported → shown
-as a code block with a small "unsupported diagram type: X" note.
+as its fence source in a muted code block (no note; §18).
 **Shared infra:** lexer helpers; `Scene { nodes (shape, bounds, label), edges (spline, markers, label),
 clusters, decorations }` → path/rect/glyph primitives. Colours and fonts come from Mermaid's `default` (light)
 and `dark` themes, which is what GitHub shows. Text is measured with our own shaper, which is exact.
@@ -1073,7 +1073,7 @@ for side-by-side review.
 **8a implemented (ADR-082):** `src/diagram/{parser,layered,scene}.zig` and `src/diagram/diagram.zig`; dagre's
 50 px spacing with the label-rank dummy and `curveBasis`; node labels are 120 px content boxes, widened by an unbreakable word; the document
 emits rotated SDF quads (edges, dashes, markers and shapes) instead of tessellated paths; Mermaid's classic
-light/dark palette lives in `theme.Diagram`. Unsupported types and later diagrams fall back to their fence source.
+light/dark palette lives in `theme.Diagram`. Unsupported types fall back to their fence source.
 
 **8b implemented (ADR-083):** `diagram.headerKind` picks flowchart, sequence or pie; `src/diagram/sequence.zig`
 parses participants/actors, the ten documented arrows, `+`/`-` and explicit activations, notes, `loop`/`alt`/`opt`/`par`
@@ -1388,38 +1388,80 @@ remote_image_schemes: `http:` images are fetched like `https:` under the one `:s
 
 ---
 
-## 18. Known differences from GitHub (filled in during M2+)
+## 18. Known differences from GitHub (complete for v0.1.0; filled in during M2–M9)
 
-Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they are not mistaken for bugs):
-- Raw HTML (M5 task 4, ADR-069): the GitHub allowlist is supported with `align`, `open`, `src/srcset/media`,
-  `width/height` and table `thead`/cell `align`; other attributes are ignored (GitHub's sanitizer drops most too).
-  `width`/`height` take CSS px (`500`, `500px`) or a whole percent (`50%`, capped at 100); a percent is of the
-  containing block's content width and keeps the intrinsic ratio (ADR-072). An empty `<table>` has no columns and
-  lays out as an empty box.
-  `colspan` is parsed but not laid out, unknown tags keep their text, and a `data:` URL in `srcset` is the one
-  place its comma is not a candidate separator. `align="justify"` starts like left (no justified lines yet).
-  The `<summary>` marker is three bars, not Chrome's font/path glyph: same 8×8 px shape and position, slightly
-  harder edges at fractional scales. The `kbd` reference box
-  is 2 px narrower because the pinned reference page's `--borderColor-neutral-muted` does not resolve in
-  headless Chromium; mdr draws GitHub.com's 1 px border. A heading's slug still includes its inline HTML's text,
-  as before (GitHub's slug of a heading with tags not measured yet).
-- Images are one run carrying the alt text (its `link` is the enclosing link, ADR-032); the source and title are in
-  `Doc.images`. HTML `width`/`height` attributes (px or percent, ADR-072) win over the intrinsic size; a missing
-  dimension comes from the intrinsic ratio, and `max-width: 100%` still caps the box. Since M5 task 1b (ADR-066) an image with a reserved box is an atomic placeholder (U+FFFC) and its
-  alt/source/reason are a marker label: the alt text is drawn but is not in `y` or search. An image with no known
-  size is measured from the same label, so its alt text is not in the flow either.
+This is the complete accepted list as of M9 (2026-12-22): rendering gaps, measured tolerances and
+viewer choices that differ from GitHub's rendered Markdown. "GitHub" means GitHub's HTML in
+Chromium 158 with the pinned github-markdown-css 5.9.0 plus the ADR-025 overrides, mermaid-cli 12
+(classic theme) for Mermaid, MathJax 4.1.3 for math, and Chrome's find for search. User-chosen UX
+deviations are in §17; out-of-scope features (editing, GitHub repository context such as issue
+references, bidi, animated GIF, WebP/AVIF, Mermaid types outside the core set, GeoJSON/TopoJSON/STL)
+are in §0. Items marked *fixed* are kept where they ground a measurement quoted here.
+
+Content and bridge (M2 bridge; filled in through M7):
+- Raw HTML (M5 task 4, ADR-069): the GitHub allowlist is supported. Used attributes: `align`
+  (`left`/`center`/`right`/`justify`), `href`/`title` on links, `alt`/`src`/`srcset`/`title`/
+  `width`/`height` on images, `<picture><source>` `media`/`srcset`/`src`, `<details open>` and
+  `<ol start>`; every other attribute is ignored (GitHub's sanitizer drops most too). A tag keeps
+  at most 16 attributes and HTML nests at most 64 deep (`limits.html_depth_max`; deeper elements
+  are dropped, their text kept). Unknown tags are dropped and their text kept; comments and
+  declarations are dropped; malformed or unclosed tags close tolerantly at the block/document end.
+  Raw-HTML named character references use a ~55-name table (`&amp;`, `&nbsp;`, Latin-1, dashes,
+  arrows, a few symbols); other valid HTML5 named references stay literal where a browser decodes
+  them. Numeric references decode (`&#38;`, `&#x26;`; NUL/surrogates → U+FFFD). Table cells ignore
+  `colspan`/`rowspan` (one cell, one column); an empty `<table>` has no columns and lays out as an
+  empty box. `<ol type>` (a/A/i/I), `<li value>` and `ul.no-list` are ignored: markers come from
+  the nesting depth as in GitHub's CSS (decimal, lower-roman, lower-alpha; disc, circle, square).
+  `<q>` gets no browser quote marks; `<samp>`, `<tt>` and `<var>` get no monospace/italic styling;
+  `<ruby>`/`<rt>`/`<rp>` are plain inline text; `<dl>`/`<dt>`/`<dd>` get `dl`'s 16 px bottom margin
+  but not `dt`'s italic/1 rem top margin or `dd`'s indent/bottom margin. `align="justify"` starts
+  like left (no justified lines yet). `<details open="false">` is treated as closed (HTML treats
+  any `open` value as open). `<picture>` picks the first `<source>` whose `media` matches the
+  scheme (`prefers-color-scheme: dark|light`; a source without `media` matches either; any other
+  media query is unsupported and skipped), and a `srcset` only ever uses its first candidate —
+  there is no density/width selection and `sizes` is ignored (a `data:` URL's comma is not a
+  candidate separator). At most 8 `<source>`s per image are kept. `width`/`height` take CSS px
+  (`500`, `500px`) or a whole percent (`50%`, capped at 100); a percent is of the containing
+  block's content width and keeps the intrinsic ratio (ADR-072).
+  The `<summary>` marker is three bars, not Chrome's font/path glyph: same 8×8 px shape and
+  position, slightly harder edges at fractional scales. The `kbd` reference box is 2 px narrower
+  because the pinned reference page's `--borderColor-neutral-muted` does not resolve in headless
+  Chromium; mdr draws GitHub.com's 1 px border. A heading's slug still includes its inline HTML's
+  text, as before (GitHub's slug of a heading with tags not measured yet).
+- Images are one run carrying the alt text (its `link` is the enclosing link, ADR-032); the source and title
+  are in `Doc.images`. A local path is resolved relative to the document's directory (or as an absolute
+  filesystem path), with its query/fragment dropped and `%XX` escapes decoded; a leading `/` is filesystem-absolute, not GitHub's repository root, so `/images/x.png`
+  is not resolved against the repository. `file:` URLs to local files are accepted (mdr reads the local
+  filesystem; GitHub's proxy does not), `//host/path` image URLs are fetched as `https://host/path`, and a
+  `data:` URL must be base64-encoded (`;base64` anywhere in the metadata) — a raw or percent-encoded data
+  URL is a placeholder. HTML `width`/`height` attributes (px or percent, ADR-072) win over the intrinsic
+  size; a missing dimension comes from the intrinsic ratio, and `max-width: 100%` still caps the box. Since
+  M5 task 1b (ADR-066) an image with a reserved box is an atomic placeholder (U+FFFC) and its
+  alt/source/reason are a marker label: the alt text is drawn but is not in `y` or search. An image with no
+  known size is measured from the same label, so its alt text is not in the flow either. The placeholder
+  drawn for an unready or broken image is mdr's §17 design (a bordered box with a reason), not GitHub's
+  blank/broken-image icon. A standalone image's hint opens its source with the desktop handler (or `yf`
+  copies the href); inside a link the hint follows the link.
 - Since M5 task 1c (ADR-067) local, `file:` and base64 `data:` images draw, and since task 3 (ADR-068) remote
   `http(s)` images do too (fetched and cached on disk; no ETag/Last-Modified revalidation yet, so a changed
-  remote image stays stale until the 512 MiB LRU prunes its file). SVG rendering is integrated (ADR-071);
-  WebP/AVIF and EXIF orientation still don't. A local image save or delete is
-  noticed by the image watcher (M5 task 5, ADR-070): its bitmap and GPU texture are dropped and it
-  re-decodes, or shows the missing placeholder. `#gh-dark-mode-only` / `#gh-light-mode-only` hide the
-  other scheme's image entirely (no box, label or decode). A reserved image's alt text still isn't part
-  of selection or `y`.
+  remote image stays stale until the 512 MiB LRU prunes its file). Decoding supports PNG, JPEG, GIF (first
+  frame only; animated GIFs don't animate), BMP and SVG (ADR-071); WebP and AVIF are placeholders
+  (`undecodable`), and EXIF orientation is ignored (stb doesn't apply it). Between `image_pixels_max`
+  (64 MP) and a 2× hard cap an image is downscaled on decode; past the cap it is refused (`undecodable`).
+  At most `limits.document_images_max` (1 024) images per document are resolved; later ones stay pending
+  placeholders with a logged warning. A local image save or delete is noticed by the image watcher (M5
+  task 5, ADR-070) for the first 32 local images of the shown plan (the rest are not watched live): its
+  bitmap and GPU texture are dropped and it re-decodes, or shows the missing placeholder.
+  `#gh-dark-mode-only` / `#gh-light-mode-only` hide the other scheme's image entirely (no box, label or
+  decode). A reserved image's alt text still isn't part of selection or `y`. An image is rasterised at its
+  intrinsic pixel size (downscaled past 64 MP) and scaled by the GPU at the display scale; it is not
+  re-fetched or re-rasterised per scale (so a high-DPI view of a small raster can be softer than a browser
+  choosing a 2× source).
 - Math (M7 7a, ADR-077): a `$$…$$` paragraph that also holds text keeps the expression inline in that paragraph
   (GitHub makes it a block); a display expression wider than the column overflows instead of scrolling; the
-  expression's glyphs are a marker text (search, selection and `y` see the U+FFFC placeholder, not the TeX); a
-  refused expression shows its source in `fg_danger` and its error on the status line when the caret is in it; `\text` draws
+  expression's glyphs are a marker text (the paragraph holds a U+FFFC atomic placeholder: search, caret and
+  selection see it, not the TeX; `y` drops it, so copying a formula gives nothing); a refused expression shows
+  its source in `fg_danger` and its error on the status line when the caret is in it; `\text` draws
   its spaces as U+00A0. Since 7b (ADR-078) environments, `\overbrace`/`\underbrace`, `\stackrel`, `\boxed`,
   `\color`/`\textcolor` and `\newcommand`/`\def` draw; `\color` is a group switch (`\textcolor` takes a body),
   environment cells use no outer padding, a 1 em column gap and a 1.4 em matrix / 1.2 em `cases` row pitch
@@ -1454,31 +1496,39 @@ Bridge/IR gaps at M2 task 2 (each is a later task or milestone, listed so they a
   per scale).
 - Syntax highlighting (M6, ADR-074 and ADR-076): colours and line backgrounds come from the pinned
   `.pl-*` rules and GitHub's real prettylights spans (`gh api markdown` does return them, contrary
-  to ADR-074's original claim). `zig build gh-compare` includes `m6-code`: dark@1.25× differs in
-  1.31 % of pixels (0.016 % strong) and light@1× in 1.50 % (0.058 % strong), with identical content
-  bottoms. Remaining class differences: GitHub paints locals, parameters and fields as
-  `pl-smi`/`pl-s1` (default foreground), so `variable`/`field` are plain except Zig, whose `pl-v`
-  variables and keyword builtin types are special-cased; TOML keys are plain (`pl-smi`) while
-  JSON/YAML keys are `pl-ent` (`entity_tag`); JS/TS/Go/Python properties are `pl-c1`; in `diff`, `index` is
-  forced plain and `diff --git` is `pl-c1`. A code block's text is split into spans at token
-  boundaries, so a fallback face or ligature across a boundary can differ by a glyph run from
-  Chromium's single run (the §18 "runs stop at our span edges" rule, now inside code too).
-  `pl-corl`'s underline is not drawn (no shipped fixture emits it).
+  to ADR-074's original claim). Highlighting needs a tree-sitter grammar on the search path
+  (`$MDR_GRAMMAR_PATH`, `$XDG_DATA_HOME/mdr/grammars`, or the package's `$MDR_GRAMMAR_DIR`; the
+  Nix package ships 13 languages: zig, c, rust, python, javascript, typescript, bash, json, yaml,
+  toml, lua, go, diff) with an ABI-13–15 grammar and a valid `highlights.scm`; any other language
+  or fence alias is plain monospace where GitHub's highlighter would colour it, and a grammar's
+  unsupported query predicates fail closed (their captures keep the block's foreground). Inline
+  code is never highlighted (as on GitHub). `zig build gh-compare` includes `m6-code`: dark@1.25×
+  differs in 1.31 % of pixels (0.016 % strong) and light@1× in 1.50 % (0.058 % strong), with
+  identical content bottoms. Remaining class differences: GitHub paints locals, parameters and
+  fields as `pl-smi`/`pl-s1` (default foreground), so `variable`/`field` are plain except Zig,
+  whose `pl-v` variables and keyword builtin types are special-cased; TOML keys are plain
+  (`pl-smi`) while JSON/YAML keys are `pl-ent` (`entity_tag`); JS/TS/Go/Python properties are
+  `pl-c1`; in `diff`, `index` is forced plain and `diff --git` is `pl-c1`. A code block's text is
+  split into spans at token boundaries, so a fallback face or ligature across a boundary can
+  differ by a glyph run from Chromium's single run (the §18 "runs stop at our span edges" rule,
+  now inside code too). `pl-corl`'s underline is not drawn (no shipped fixture emits it).
 
 Passes (M2 task 3):
 - GitHub's custom image emoji (`:octocat:`, `:shipit:`, …) stay literal text (not in gemoji's JSON).
 - Emoji newer than Unicode 14 (gemoji v4.1.0): same as GitHub today (`:face_with_bags_under_eyes:` stays text).
 - The emoji boundary check sees one cmark text node, so `*a*:smile:` converts (GitHub not verified).
 - Slugs use the simple lowercase mapping: `İ` (U+0130) → `i`, where Ruby's full mapping gives `i̇`.
+- GitHub repository-context autolinks (`@user`, `#123`, commit SHAs) are not created (§0 non-goal);
+  URL, `www.` and e-mail autolinks come from cmark-gfm's GFM autolink extension, as on GitHub.
 - A task item whose first child is not a paragraph (e.g. a code block) shows no checkbox.
-- Tables carry columns + alignments; a cell's header-ness and spans wait for the table layout task.
+- GFM tables carry columns + alignments; HTML tables share the row/cell IR (see Raw HTML for ignored spans).
 
 Layout (M2 task 5a, against `tools/chrome-boxes.sh` and screenshots of the reference page):
 - Boxes and line positions match Chromium to 1/64 px at 1×, 1.25× and 2× (ADR-026). Line widths differ by up to
   5/64 px at 1.25× and 2× on lines with many kerned pairs or font switches (the kerning items below).
 - Glyph anti-aliasing differs at the edges: 0.28 % of the pixels of `m2-blocks.md` at 1×, all on glyphs (ADR-021).
-- Stand-in until 5e: tables as stacked cells. HTML blocks show their source as a paragraph and images their alt text
-  (M5); `kbd` and `sub` come with them (M5).
+- The early stand-ins (stacked table cells, HTML blocks as source paragraphs, images as alt text, no
+  `kbd`/`sub`) were replaced by task 5e and M5.
 
 Inline boxes (M2 task 5b, ADR-027, against `m2-inline.md`):
 - Pixel diff against Chromium 1.8 % at 1×, 1.8 % at 1.25×, 2.2 % at 2× (rows above the footnotes), all on glyph
@@ -1502,19 +1552,19 @@ Lists (M2 task 5c, ADR-028, against `m2-lists.md`):
 - Checkbox colours are Chrome's native-theme layers composited over the page background, stored opaque: exact on
   GitHub's page, off on another background (GFM puts task lists nowhere else). The frame's corner pixels differ by a
   few levels (one rounded quad instead of Skia's fill + inset stroke).
-- A list in a footnote is `ol ul` on GitHub (circle bullets, depth 1 since 5d's footnotes list); its inline-block
-  display is task 5e's (see the 5d notes).
-- `ol[type]`, `ul.no-list` and lists from inline HTML wait for M5.
+- A list in a footnote is `ol ul` on GitHub (circle bullets, depth 1 since 5d's footnotes list); its
+  inline-block display is implemented in 5e (ADR-030).
+- HTML list attributes and styles (`ol[type]`, `li[value]`, `ul.no-list`) do not change markers; lists built from
+  raw HTML use the same depth-based markers as Markdown lists (see Raw HTML).
 
 Code blocks, alerts, footnotes (M2 task 5d, ADR-029, against `m2-code.md`, `m2-alerts.md`, `m2-footnotes.md`):
 - Pixel diff against Chromium at 1×: 1.50 % (code), 1.63 % (alerts), 1.94 % (footnotes), on glyph edges. Octicon
   coverage differs by up to ≈ 7 % on anti-aliased edges (FreeType's exact area against Skia's, as for the check mark).
-- No scrollbar on a code block that overflows (user's choice, §17): GitHub on macOS has overlay scrollbars; Chrome on
-  Linux would add a 15 px bar under the block. From M4 task 3b an overlay thumb shows while it is scrolled or focused
-  (ADR-054). A code block's rounded corners don't clip its text (scissors are
-  rectangles; 16 px of padding keeps text away from a 6 px radius).
+- No persistent scrollbar on a code block or wide table that overflows (user's choice, §17): GitHub on macOS
+  has overlay scrollbars; Chrome on Linux would add a 15 px bar under the block or table. From M4 task 3b an
+  overlay thumb shows while it is scrolled or focused (ADR-054). A code block's rounded corners don't clip
+  its text (scissors are rectangles; 16 px of padding keeps text away from a 6 px radius).
 - A tab in inline code advances a space, where Chrome (`white-space: break-spaces`) uses tab stops from its line's start.
-- A bullet list in a footnote (`.footnotes ol ul`): done in 5e (ADR-030).
 - GitHub highlights fenced code in languages it knows inside `div.highlight` (no `code`, no final line feed): same
   geometry; colours are M6's.
 - Fallback faces (settled by ADR-033): the rounded advances were every system fallback face's, not CFF's. `→`, `∑`
@@ -1572,7 +1622,7 @@ Text layout (M1, measured against Chromium 158 with the pinned fonts):
   ("LTLTLTLTLT": 1 px narrower at 1×, 1.6 px at 2×); other kerned pairs at 2× come out up to 0.07 device px per
   pair narrower (AVAV: 0.32 px over 9 pairs). Every non-kerned word measured matches to 1/32 px.
 - Tabs (M1 review): a tab takes one space's advance wherever it reaches layout. Chrome collapses it to a space in
-  normal text (the same), but `pre` blocks advance to tab stops (`tab-size`): M2's code blocks.
+  normal text (the same); in `pre` blocks, tabs advance to tab stops (`tab-size: 8`, Blink's `TabWidth`, ADR-029).
 - Glyph tops (M1 task 5): on the fixture at 1×, the ink of each paragraph's second line starts 1 px lower than
   Chrome's (same baselines, same extents). Ink per line: +3–4 % on light, −3–4 % on dark (ADR-021).
 
@@ -1584,3 +1634,129 @@ Search (M4 task 2b, ADR-052; GitHub's find is the browser's, so Chrome's Ctrl+F 
 - After a live edit, the current match keeps its ordinal (clamped): an edit above it that adds or removes matches
   moves the orange highlight to a neighbour.
 - Matches never cross blocks, as in Chrome; markers ("1. ") aren't searched, as Chrome doesn't find `::marker` text.
+- Search is literal smart-case over rendered text: no regular-expression, whole-word or accent-insensitive
+  mode; markers (list numbers, image labels, checkboxes, footnote brackets) and math TeX are not searched. At most
+  `limits.search_matches_max` (65 536) matches are kept; the status line shows the count with `+` and later
+  matches are neither highlighted nor reached by `n`/`N`.
+- In a viewport-first document (M9 below), matches are searched in the refined layout only: blocks not yet
+  refined have no text until background refinement reaches them, so far-away matches appear as refinement
+  runs (each refinement bumps the layout serial and the search refreshes). Visible blocks are always refined
+  before a frame draws.
+
+Interaction and links (M4, ADR-050–065; GitHub's page is the visual reference, the viewer is keyboard-driven):
+- **Links.** GitHub navigates the page; mdr follows a link only on an explicit key (`f`/`F` or a hint) and keeps
+  its own Vim jumplist (`C-o`/`C-i`). A relative `.md`/`.markdown` link opens in the same view (`F` a new tab;
+  `other.md#frag` lands on the heading once laid out); other local files go to the desktop's handler
+  (`xdg-open`). A path starting with `/` starts at the nearest enclosing git repository root (`.git`), or at
+  filesystem `/` outside a repository — not at a GitHub repository URL path. Only `http:`, `https:` and
+  `mailto:` scheme links may reach the desktop handler; every other scheme (`file:`, `javascript:`, `vscode:`,
+  `data:`, …) and network-path references (`//host/x`, with no base URL in a local file) are refused with a
+  status-line message. Directories, non-regular files and runnable files (any exec bit or `.desktop`) are
+  refused; symlinks are stat-ed (a symlink to a program is a program). `#anchor` matches GitHub's heading
+  slugs and accepts GitHub's `user-content-` prefix. GitHub issue/user/commit references are not links (§0).
+- **Copy (`y`/`Y`).** `y` matches Chrome's `selection.toString()` on GitHub's HTML byte for byte for the ten M2
+  fixtures (`tests/reference/*.yank.txt`), including the visually hidden "Footnotes" heading, tabs between table
+  cells and dropped generated content (footnote brackets, checkbox/back-link placeholders). Where the view has
+  no text it differs: an image's alt text is a marker label (not copied), and a math expression contributes
+  nothing (its U+FFFC placeholder is dropped; the TeX is not copied). Markers (list numbers) are left out as
+  Chrome leaves out `::marker` content. `Y` copies the source lines of the leaf blocks the selection touches:
+  mdr-only (no GitHub counterpart), one contiguous source slice, so a range reaching footnote definitions may
+  take lines drawn elsewhere in the file (ADR-056). A yank over `clipboard_bytes_max` (32 MiB) fails with a
+  note instead of truncating. A linewise `V` selection widens an end inside a table cell to the whole row;
+  `V`+`y` adds no trailing newline (Chrome's copy neither).
+- **`<details>` toggles.** `za` toggles the `<details>` at the caret, else the one containing the viewport's
+  top; the open/closed state belongs to the document and is shared by every tab and window and kept across a
+  reload/reparse (up to `limits.details_max` = 256 details remember a toggle; later ones follow their `open`
+  attribute). A closed `<details>` lays out only its summary, so folded content is not searched or selected.
+  GitHub's DOM toggle resets on reload.
+- **Hints replace the pointer.** `f`/`F`/`yf` label links, anchors, footnote refs/back-links, code blocks
+  (copy the code), wide tables/code (enter h-scroll), standalone images (open the source or copy its href;
+  inside a link the link wins) and diagrams (pan/zoom). `<details>` folds are toggled with `za`, not a hint
+  target. Task-list checkboxes are read-only and not targets (no write-back). There is no hover, tooltip
+  (`title`), link preview, context menu or persistent copy button; a code block's copy hint sits in the
+  top-right corner where GitHub's copy button appears. Labels use Vimium's alphabet and look (§17).
+- **Wide content.** A code block or table wider than the column keeps its full width in a clipped container
+  and scrolls horizontally when focused (`h`/`l` 40 px, `0`/`$` animate); a thin overlay thumb shows while it
+  is scrolled or focused, never reserving layout space (GitHub's page uses browser scrollbars). A Mermaid
+  diagram wider than the column keeps 1× text in its clipped viewport and pans/zooms (see Mermaid below)
+  instead of scaling down.
+- **Scrolling and zoom.** `j`/`k`/`{n}%`/`{`/`}` are instant; page keys animate 120 ms (user choice, §17).
+  `C-+`/`C--`/`C-0` apply Chrome's zoom levels to the page content and layout (one zoom per window), leaving
+  the tab bar and status line unzoomed. Both are viewer behaviour with no GitHub page counterpart.
+- **Chrome.** The tab bar (shown with 2+ tabs) and the always-on status line are mdr's own rows in GitHub
+  Primer colours (§17); the page content below them is what `gh-compare` compares. Themes use GitHub's
+  light/dark tokens; the default follows the desktop's colour scheme, and `:set bg=`/`Space t` cycle it.
+  Marks, the `gO` outline, the jumplist, tabs/windows, the config file and keymaps are viewer features with no
+  GitHub page counterpart; mdr also re-renders on file saves and streamed nvim buffers where a GitHub page is
+  static until reloaded.
+- **Remote images and local files.** Fetching (default on, `:set remoteimages=off`), local image reads and
+  external-handler rules follow "Remote fetch" and §15, not GitHub's proxy and browser sandbox.
+
+Mermaid diagrams (M8, ADR-082–088; reference renders are mermaid-cli 12's classic theme):
+- **Types and fallback.** Seven types are drawn: `flowchart`/`graph`, `sequenceDiagram`, `pie`,
+  `classDiagram`, `stateDiagram-v2`, `erDiagram` and `gantt`. Any other Mermaid type (`sankey-beta`,
+  `gitGraph`, `mindmap`, `timeline`, `journey`, `quadrantChart`, `requirementDiagram`, `C4…`, `block-beta`,
+  `xychart-beta`, `packet-beta`, `radar-beta`, `architecture-beta`, `kanban`, …), a parse error, an unsupported
+  statement or a limit (`limits.diagram_*`, e.g. 1 024 nodes / 2 048 edges / 64 clusters, 256 gantt tasks; at
+  most `diagrams_per_doc_max` = 32 diagrams per document) falls back to the fence's source drawn as a muted
+  code block — with no "unsupported diagram type" note (§13's planned note is not drawn; source fallbacks do
+  not spend a diagram slot, so they cannot starve later valid diagrams).
+- **Shared.** Mermaid's classic light/dark palette and geometry are reproduced, but text is measured with
+  mdr's body face (Noto Sans), not Mermaid's Trebuchet MS / browser fallback, so label and box widths and
+  wraps can differ (a label can stay on one line where the reference wraps). Cylinder, double-circle and
+  asymmetric flowchart shapes and dashed strokes on non-rectangular shapes are approximations. Wide diagrams
+  keep 1× text in a clipped viewport instead of shrinking to the column as Mermaid's `useMaxWidth`/GitHub
+  does; `f` enters mdr-only pan/zoom (`hjkl` 40 px, `+`/`=`/`-` Chrome's zoom levels, `0` reset, Esc keeps
+  the transform; one diagram per view). GitHub has no pan/zoom.
+- **Flowchart and subgraphs.** Only the parser's subset: TB/BT/LR/RL, the 14 common node shapes (rect, round,
+  stadium, subroutine, cylinder, circle, double circle, diamond, hexagon, both parallelograms, both
+  trapezoids, asymmetric), `-->`/`---`/`-.->`/`==>`/`~~~`, labels, `&` chains, `o`/`x`/`<-->` markers, `:::`,
+  `classDef`/`class`/`style`/`linkStyle` subsets, and nested `subgraph id [title]`/`end`; `click`, `accTitle`,
+  `accDescr`, `title` and `direction` are ignored as presentation, and any other statement makes the whole
+  fence fall back to source.
+  Per-subgraph `direction` is ignored (the root `rankdir` applies); a cluster-endpoint edge is anchored at
+  its first descendant instead of using dagre's full shadow-vertex routing; disconnected components can rank
+  one step differently from Mermaid's tie-break. A cluster is widened to its title + 8 px.
+- **Sequence and pie.** Sequence uses our shaper's 1.2 line height (Mermaid's browser text box is ~18 px),
+  square block-label boxes without Mermaid's 7 px cut corner, and places the title above the actors rather
+  than at Mermaid's off-canvas y = −25; `box`/`rect`/`critical`/`break`/`create`/`destroy` blocks stay
+  unsupported (fall back to source). Pie uses the fixed 450 px chart (radius 185, labels at 0.75 r, 0.7
+  slice opacity, right-hand legend, `showData`); donut/highlight modes and other legend positions are
+  unsupported; slices under 1 % are not drawn (as Mermaid filters them).
+- **Class, state, ER.** Class boxes, the five relation markers, multiplicities, annotations and wrapped notes
+  follow Mermaid's geometry, but Noto Sans measures narrower boxes than the reference's Trebuchet; namespaces,
+  generics, `cssClass` and other unsupported statements fall back to source. State v2 draws pseudo-states,
+  transitions, labels and left/right notes; notes use a compact 25 px gap (no Mermaid cluster padding/title
+  margin; a note can be ~70 px shorter), and composites, forks/choices and `--` dividers fall back to source.
+  ER draws entities with typed attributes, keys, comments and the four cardinalities; row/column metrics
+  follow Mermaid's grid. Disconnected components can rank one step differently (dagre tie-break), as in
+  flowchart/class.
+- **Gantt.** UTC-day arithmetic with Mermaid's `dateFormat YYYY-MM-DD` subset, `axisFormat` subset
+  (`%Y/%m/%d/%y/%b/%B` plus literals), sections, `excludes`/`includes`/weekend shifts, inclusive ends,
+  `done`/`active`/`crit`/`milestone`, dates or `after`/`until` starts and `ms/s/m/h/d/w` durations. The
+  `todayMarker` is accepted but omitted for determinism (it would depend on the wall clock); month/year
+  durations and `click`/`href`/`call`/`tickInterval`/`topAxis`/`displayMode` return `Unsupported` and fall
+  back to source. A chart span over `diagram_gantt_span_days_max` (36 525 days) is `TooComplex` and falls
+  back to source (ADR-088).
+
+Huge documents (M9 task 2, ADR-090):
+- Documents under 1 MiB (`limits.layout_viewport_first_bytes_min`) and every headless render, tool and test
+  lay out in full. In a window, a document whose source is ≥ 1 MiB lays out viewport-first: top-level blocks
+  get cheap estimated heights, the viewport is laid out for real before the first frame, and up to
+  `layout_refine_blocks_max` (64) more blocks are refined per frame around the viewport (visible blocks
+  first) until no estimates remain. While estimates remain the page height is approximate — the scrollbar/ruler
+  percentage and jumps can shift as blocks refine, and scroll anchoring keeps the visible block stable while
+  it does. Until a block is refined its text and geometry are absent, so search sees only refined blocks
+  (matches in far-away blocks appear as refinement reaches them; it bumps the layout serial and the search
+  refreshes); selection and `y` act on refined blocks (visible blocks are always refined before drawing).
+  A block the layout engine refuses during refinement keeps its estimated height and is logged
+  (`refine_failed_count`), unlike a small document where a layout failure keeps the previous full layout and
+  shows `[layout failed]`. Once refinement completes the layout is exact and identical to a full layout.
+
+Hard caps visible while reading (all in `src/limits.zig`; hitting one is explicit, never silent growth):
+- Documents over `doc_bytes_max` (32 MiB) are refused; more than 1 024 images leave the rest as pending
+  placeholders; at most 32 diagrams render per document; up to 256 `<details>` remember a toggle; at most
+  1 024 hint targets and 65 536 search matches are kept; a page taller than `layout_height_px_max` (2^24
+  px) stops laying out past the cap with a warning; 64 documents, 16 windows and 64 tabs per window are kept.
+  Local image watching covers the first 32 local images of a shown plan; a remote body over 32 MiB is
+  `undecodable`; the decoded/texture image caches hold 256 MiB each and the disk cache 512 MiB / 16 384 files.

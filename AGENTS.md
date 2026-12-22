@@ -127,9 +127,13 @@ and unbounded `checkTaskDates` scan), fixed by `diagram_gantt_span_days_max` = 3
 fence source) and finite/range guards; the review's other findings (gantt fuzz coverage of parse+ticks+build, the
 cluster parser fuzz scratch, diagram slots counting only rendered scenes, the build.zig 123 KiB comment) are fixed
 too. `zig build golden` 150/150, bench within every budget, ReleaseSmall 2 926 224 B (97 % of 3 MB).
-M9 is in progress: the config file with keymap overrides (task 1, ADR-089) and viewport-first layout for
-documents ≥ 1 MiB (task 2, ADR-090) are done, and the Nix package, grammar wrapper, desktop entry and
-`mdr --version` are in (task 3, ADR-091); the last task is finishing DESIGN §18's known differences.
+M9 is closed (2026-12-22): the config file with keymap overrides (task 1, ADR-089), viewport-first layout for
+documents ≥ 1 MiB (task 2, ADR-090), the Nix package, grammar wrapper, desktop entry and `mdr --version`
+(task 3, ADR-091), and the finished DESIGN §18 known-differences list (task 4: M4 interaction/links/copy,
+M5–M7 content/HTML/images/math/highlighting, M8 Mermaid, M9 viewport-first layout and hard caps, stale
+M2-era notes removed; header status, §12/§13 and the corpus note aligned). Evidence: tests 99/99 steps, goldens 150/150
+(0 updated), bench within every budget, ReleaseSmall 2 956 336 B (98 % of 3 MB). M0–M9 are complete
+(v0.1.0); see the "Later" list in ROADMAP for unscheduled work.
 **Start at the "Next up" line in `docs/ROADMAP.md`.** All commands below work.
 
 ## Decisions (settled; change only by adding an ADR in `docs/DESIGN.md`)

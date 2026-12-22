@@ -1731,7 +1731,7 @@ const Context = struct {
 
     /// The flowchart path: cmark's fence text through the flowchart parser, Mermaid's measured
     /// labels through dagre's layered layout, then the scene's node shapes, edge curves and labels.
-    /// The scene is scaled down to the content width (Mermaid's `useMaxWidth`), never up.
+    /// The scene draws at 1× in a clip and pans/zooms if wider than the content width (ADR-085/087).
     fn layoutFlowchart(ctx: *Context, index: u32, source: []const u8, workspace: *diagram.Workspace, x_64: i32, y_64: i32, width_64: i32) Document.LayoutError!i32 {
         const graph = diagram.parser.parse(source, workspace.parser) catch {
             return ctx.layoutDiagramSource(index, x_64, y_64, width_64);

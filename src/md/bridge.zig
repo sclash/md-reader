@@ -4,9 +4,10 @@
 //! line-start table. Top-level blocks get memo keys (§4.5). Pure over explicit inputs; the only
 //! allocations are in the two borrowed arenas.
 //!
-//! Degradations until later milestones (listed in DESIGN §18): raw inline HTML stays a text run
-//! (M5 tokenizes it); an image's alt text is collected into the image run; tasklist checkboxes
-//! and emoji shortcodes are emitted here (task 3); alerts, footnotes and slugs are `passes.zig`.
+//! Raw HTML is tokenized into styles, images, blocks and `<details>` (except in the spec oracle's
+//! raw mode, where inline HTML stays a text run); an image's alt text is collected into the image
+//! run; tasklist checkboxes and emoji shortcodes are emitted here; alerts, footnotes and slugs are
+//! `passes.zig`.
 const std = @import("std");
 const core = @import("core");
 const limits = @import("limits");
