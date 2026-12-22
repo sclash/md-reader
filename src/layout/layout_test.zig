@@ -299,6 +299,84 @@ test "layout stops at the height limit and keeps the blocks before it" {
     try testing.expectEqual(@as(u32, 3), document.firstBelow(104 * 64));
 }
 
+test "viewport-first layout: estimates for off-screen blocks, refinement converges to the full layout" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    var count: u32 = 0;
+    while (source.items.len < limits.layout_viewport_first_bytes_min + 8 * 1024) : (count += 1) {
+        var line: [512]u8 = undefined;
+        const paragraph = try std.fmt.bufPrint(&line, "Paragraph {d}. The quick brown fox jumps over the lazy dog while a markdown reader lays out the visible viewport first and estimates the heights of the blocks far above and below, refining them in the background as the reader scrolls through a large document. {d}\n\n", .{ count, count });
+        try source.appendSlice(testing.allocator, paragraph);
+    }
+    try testing.expect(source.items.len >= limits.layout_viewport_first_bytes_min);
+    var parsed: Parsed = undefined;
+    try parsed.init(source.items);
+    defer parsed.deinit();
+    const width_64 = layout.Page.init(900, 1).content_width_64;
+
+    var full: layout.Document = try .init(&parsed.doc);
+    defer full.deinit();
+    try full.layout(&parsed.doc, f.pipeline(), width_64, 1);
+    try testing.expect(full.laid_count > 100);
+
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    try document.layoutViewport(&parsed.doc, f.pipeline(), width_64, 1, .{ .top_64 = 0, .height_64 = 800 * 64 });
+    try testing.expect(document.viewport_first);
+    try testing.expectEqual(full.laid_count, document.laid_count);
+    try testing.expect(document.estimated_count > 0);
+    // The first screen's blocks are laid out now; the last ones are still estimates.
+    try testing.expect(!document.laid[0].estimated);
+    try testing.expect(document.laid[document.laid_count - 1].estimated);
+    try testing.expectEqual(full.laid[0].height_64, document.laid[0].height_64);
+
+    // Jump into the middle (an estimated region): refinement lays that block out out of order,
+    // keeps texts in document order, and leaves the rest estimated for the next slice.
+    const middle = document.laid_count / 2;
+    const focus: layout.Document.Focus = .{ .top_64 = document.laid[middle].top_64, .height_64 = 400 * 64 };
+    const jumped = try document.refine(&parsed.doc, f.pipeline(), width_64, 1, focus, 8);
+    try testing.expect(jumped.refined > 0 and jumped.remaining > 0);
+    try testing.expect(!document.laid[middle].estimated);
+    try testing.expectEqual(full.laid[middle].height_64, document.laid[middle].height_64);
+
+    // Finish the background refinement.
+    var rounds: u32 = 0;
+    while (document.estimated_count > 0) : (rounds += 1) {
+        try testing.expect(rounds < 10_000);
+        _ = try document.refine(&parsed.doc, f.pipeline(), width_64, 1, focus, 128);
+    }
+    try testing.expectEqual(@as(u32, 0), document.estimated_count);
+    try testing.expectEqual(full.laid_count, document.laid_count);
+    try testing.expectEqual(full.height_64, document.height_64);
+    for (document.laid[0..document.laid_count], full.laid[0..full.laid_count]) |a, b| {
+        try testing.expect(!a.estimated);
+        try testing.expectEqual(b.top_64, a.top_64);
+        try testing.expectEqual(b.height_64, a.height_64);
+    }
+    try testing.expectEqual(full.counts.texts, document.counts.texts);
+    for (0..full.counts.texts) |index| {
+        try testing.expectEqualStrings(full.textBytes(@intCast(index)), document.textBytes(@intCast(index)));
+    }
+    var full_dump: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer full_dump.deinit();
+    try layout.dump.write(&full, &parsed.doc, .init(900, 1), &full_dump.writer);
+    var refined_dump: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer refined_dump.deinit();
+    try layout.dump.write(&document, &parsed.doc, .init(900, 1), &refined_dump.writer);
+    try testing.expectEqualStrings(full_dump.written(), refined_dump.written());
+
+    // A new layout reusing the refined one copies every block and lays none out again.
+    var next: layout.Document = try .init(&parsed.doc);
+    defer next.deinit();
+    try next.layoutViewportReusing(&parsed.doc, f.pipeline(), width_64, 1, .{ .top_64 = 0, .height_64 = 800 * 64 }, &document);
+    try testing.expectEqual(@as(u32, 0), next.estimated_count);
+    try testing.expectEqual(full.laid_count, next.memo_hits);
+    try testing.expectEqual(full.height_64, next.height_64);
+}
+
 test "containers past the nesting limit are laid out flat" {
     var f: Fixture = undefined;
     try f.init();

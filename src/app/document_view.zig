@@ -492,7 +492,20 @@ pub const DocumentView = struct {
     };
 
     /// A view's scroll in its lane's layout (`showNextAll`).
-    pub const LaneScroll = struct { lane: Lane, scroll_64: i32 };
+    pub const LaneScroll = struct {
+        lane: Lane,
+        scroll_64: i32,
+        /// The viewport's height in 1/64 px (0: use a default screen), so a viewport-first new
+        /// version lays out the blocks around this view first.
+        view_height_64: i32 = 0,
+    };
+
+    /// What one background refinement pass did.
+    pub const Refinement = struct {
+        refined: u32 = 0,
+        remaining: u32 = 0,
+        failed: u32 = 0,
+    };
 
     pub const InitError = Generation.InitError;
 
@@ -687,6 +700,7 @@ pub const DocumentView = struct {
         const current = view.shown();
         const next = view.back();
         var anchors: [scroll_views_max]?scroll_anchor.Anchor = undefined;
+        var focuses: [lanes_max]?layout.Document.Focus = @splat(null);
         for (scrolls, anchors[0..scrolls.len]) |scroll, *anchor| {
             anchor.* = if (!laid.isSet(scroll.lane)) null else scroll_anchor.capture(
                 current.laneDocument(scroll.lane),
@@ -694,12 +708,20 @@ pub const DocumentView = struct {
                 scroll.scroll_64 - view.lanes[scroll.lane].page.padding_64,
                 scroll.scroll_64 == 0,
             );
+            if (laid.isSet(scroll.lane) and focuses[scroll.lane] == null) {
+                const height_64 = @max(scroll.view_height_64, 1080 * 64);
+                focuses[scroll.lane] = .{
+                    .top_64 = scroll.scroll_64 - view.lanes[scroll.lane].page.padding_64,
+                    .height_64 = height_64,
+                };
+            }
         }
         var lanes = laid.iterator(.{});
         while (lanes.next()) |index| {
             const lane: Lane = @intCast(index);
             const state = &view.lanes[lane];
-            layoutLane(system, next, current, lane, state.*, view.details) catch |err| {
+            const focus: layout.Document.Focus = focuses[lane] orelse .{ .top_64 = 0, .height_64 = 1080 * 64 };
+            layoutLane(system, next, current, lane, state.*, view.details, focus) catch |err| {
                 state.layout_error = err;
                 return err;
             };
@@ -722,16 +744,24 @@ pub const DocumentView = struct {
 
     /// Lane `lane` of `next` laid out at `state`'s width and scale, copying the blocks of `current`'s
     /// layout in that lane whose memo key didn't change.
-    fn layoutLane(system: *TextSystem, next: *Generation, current: *const Generation, lane: Lane, state: LaneState, details: DetailsState) LayoutError!void {
+    fn layoutLane(system: *TextSystem, next: *Generation, current: *const Generation, lane: Lane, state: LaneState, details: DetailsState, focus: layout.Document.Focus) LayoutError!void {
         assert(state.laid_width_px > 0 and current.sized.isSet(lane));
         try next.sizeLane(lane);
         const document = next.laneMut(lane);
         document.images = next.images;
         document.details = .{ .states = details.states[0..], .serial = details.serial };
-        document.layoutReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, current.laneDocument(lane)) catch |err| switch (err) {
-            error.DocumentTooTall => {},
-            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
-        };
+        const previous = current.laneDocument(lane);
+        if (next.doc.source.len >= limits.layout_viewport_first_bytes_min) {
+            document.layoutViewportReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, focus, previous) catch |err| switch (err) {
+                error.DocumentTooTall => {},
+                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+            };
+        } else {
+            document.layoutReusing(&next.doc, system.pipeline(), state.page.content_width_64, state.laid_scale, previous) catch |err| switch (err) {
+                error.DocumentTooTall => {},
+                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+            };
+        }
         noteLimits(&next.doc, document, state.laid_width_px);
         log.debug("new version, lane {d}: {d} of {d} top-level blocks reused", .{ lane, document.memo_hits, document.laid_count });
     }
@@ -755,6 +785,13 @@ pub const DocumentView = struct {
     /// shown in the new window, `layout_error` says why, and that width and scale aren't tried again
     /// until another is asked for. Fails only when no layout ever succeeded, or the repeat fails too.
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
+        return view.ensureLayoutAt(system, width_px, scale, null);
+    }
+
+    /// `ensureLayout`, with `focus` (the viewport, content coordinates) enabling viewport-first
+    /// layout for documents ≥ `limits.layout_viewport_first_bytes_min` (M9 task 2). A null focus
+    /// lays the whole document out (headless renders, tools and tests).
+    pub fn ensureLayoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
         assert(view.shown().filled);
         assert(view.shownConst().lane == view.lane);
@@ -768,13 +805,13 @@ pub const DocumentView = struct {
         const images_stale = view.laid_width_px > 0 and view.shownConst().document.image_generation != view.shownConst().images.generation;
         const details_stale = view.laid_width_px > 0 and view.shownConst().document.details.serial != view.details.serial;
         if ((!same and !failed) or images_stale or details_stale) {
-            if (view.layoutAt(system, width_px, scale)) {
+            if (view.layoutAt(system, width_px, scale, focus)) {
                 view.layout_error = null;
                 view.failed_width_px = 0;
             } else |err| {
                 if (view.laid_width_px == 0) return err;
                 log.warn("cannot lay out at {d} px, scale {d} ({t}): showing the layout at {d} px, scale {d}", .{ width_px, scale, err, view.laid_width_px, view.laid_scale });
-                try view.layoutAt(system, view.laid_width_px, view.laid_scale);
+                try view.layoutAt(system, view.laid_width_px, view.laid_scale, null);
                 view.layout_error = err;
                 view.failed_width_px = width_px;
                 view.failed_scale = scale;
@@ -784,16 +821,24 @@ pub const DocumentView = struct {
     }
 
     /// Lays the shown generation out at `width_px` and `scale`; on success they are the laid ones.
-    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!void {
+    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus) LayoutError!void {
         const generation = view.shown();
         try generation.sizeLane(view.lane); // A lane's first layout, or its first of this version.
         generation.laneMut(view.lane).images = generation.images;
         generation.laneMut(view.lane).details = .{ .states = view.details.states[0..], .serial = view.details.serial };
         const page: layout.Page = .init(width_px, scale);
-        generation.document.layout(&generation.doc, system.pipeline(), page.content_width_64, scale) catch |err| switch (err) {
-            error.DocumentTooTall => {},
-            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
-        };
+        const viewport_first = focus != null and generation.doc.source.len >= limits.layout_viewport_first_bytes_min;
+        if (viewport_first) {
+            generation.document.layoutViewport(&generation.doc, system.pipeline(), page.content_width_64, scale, focus.?) catch |err| switch (err) {
+                error.DocumentTooTall => {},
+                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+            };
+        } else {
+            generation.document.layout(&generation.doc, system.pipeline(), page.content_width_64, scale) catch |err| switch (err) {
+                error.DocumentTooTall => {},
+                error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+            };
+        }
         noteLimits(&generation.doc, &generation.document, width_px);
         view.page = page;
         view.laid_width_px = width_px;
@@ -801,8 +846,26 @@ pub const DocumentView = struct {
         view.layout_serial = system.nextLayoutSerial();
     }
 
+    /// Lays out estimated top-level blocks of the shown layout around `focus`: every block in the
+    /// viewport, then up to `max_blocks` nearby ones (M9 task 2). Bumps `layout_serial` when a
+    /// block was laid out (the text order and geometry can change). Returns how many blocks were
+    /// laid out and how many estimates remain.
+    pub fn refineViewport(view: *DocumentView, system: *TextSystem, focus: layout.Document.Focus, max_blocks: u32) LayoutError!Refinement {
+        assert(view.shown().filled and view.laid_width_px > 0 and view.shownConst().lane == view.lane);
+        const generation = view.shown();
+        const document = &generation.document;
+        if (document.estimated_count == 0) return .{};
+        const result = document.refine(&generation.doc, system.pipeline(), view.page.content_width_64, view.laid_scale, focus, max_blocks) catch |err| switch (err) {
+            error.DocumentTooTall => return error.ShapeFailed, // not returned by `refine` today
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        if (result.refined > 0) view.layout_serial = system.nextLayoutSerial();
+        if (result.failed > 0) log.warn("{d} top-level blocks could not be refined; they keep their estimated height", .{result.failed});
+        return .{ .refined = result.refined, .remaining = result.remaining, .failed = result.failed };
+    }
+
     /// The height of the page (the laid-out blocks and the wrapper's padding), in physical px.
-    fn pageHeightPx(view: *const DocumentView) u32 {
+    pub fn pageHeightPx(view: *const DocumentView) u32 {
         const document = &view.shownConst().document;
         assert(document.height_64 <= @as(i64, limits.layout_height_px_max) * 64);
         const page_64: i64 = 2 * @as(i64, view.page.padding_64) + document.height_64;
@@ -1225,6 +1288,38 @@ test "an anchored view keeps its sub-pixel place: a fractional height inserted a
     const new_top_64 = view.shown().document.laid[21].top_64;
     try std.testing.expect(@rem(new_top_64 - old_top_64, 64) != 0); // a fraction of a pixel
     try std.testing.expectEqual(scroll_64 + (new_top_64 - old_top_64), new_scroll_64);
+}
+
+test "viewport-first layout: ensureLayoutAt estimates, refineViewport completes and bumps the serial" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(std.testing.allocator);
+    var index: u32 = 0;
+    while (source.items.len < limits.layout_viewport_first_bytes_min + 8 * 1024) : (index += 1) {
+        var line: [512]u8 = undefined;
+        const paragraph = try std.fmt.bufPrint(&line, "Paragraph {d}. The quick brown fox jumps over the lazy dog while a markdown reader lays out the visible viewport first and estimates the heights of the blocks far above and below, refining them in the background as the reader scrolls through a large document. {d}\n\n", .{ index, index });
+        try source.appendSlice(std.testing.allocator, paragraph);
+    }
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, source.items);
+    defer view.deinit();
+    const focus: layout.Document.Focus = .{ .top_64 = 0, .height_64 = 800 * 64 };
+    _ = try view.ensureLayoutAt(&system, 900, 1, focus);
+    const document = &view.shown().document;
+    try std.testing.expect(document.viewport_first);
+    try std.testing.expect(document.estimated_count > 0);
+    try std.testing.expect(!document.laid[0].estimated);
+    const serial = view.layout_serial;
+    var rounds: u32 = 0;
+    while (view.shownConst().document.estimated_count > 0) : (rounds += 1) {
+        try std.testing.expect(rounds < 10_000);
+        const refined = try view.refineViewport(&system, focus, 256);
+        try std.testing.expect(refined.refined > 0 or refined.remaining == 0);
+    }
+    try std.testing.expectEqual(@as(u32, 0), view.shownConst().document.estimated_count);
+    try std.testing.expect(view.layout_serial != serial);
 }
 
 test "a failed layout keeps the last good one on screen and says why" {

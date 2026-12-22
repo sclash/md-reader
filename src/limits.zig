@@ -332,6 +332,14 @@ pub const layout_height_px_max: u32 = 1 << 24;
 /// elements past 512 levels). Layout recurses once per level, so this bounds its stack (each level
 /// ≈ 0.5 KB). cmark puts no limit on `>` nesting.
 pub const layout_nesting_max: u32 = 64;
+/// Documents at least this large lay out viewport-first (M9 task 2): the top-level blocks around
+/// the viewport are laid out before the first frame, the rest get estimated heights and are
+/// refined in the background. Smaller documents lay out in full up front (fast, and exact for
+/// goldens and tests).
+pub const layout_viewport_first_bytes_min: u64 = 1024 * 1024;
+/// Top-level blocks one background refinement slice lays out before the app draws another frame.
+/// 64 small paragraphs ≈ 1 ms; visible blocks are always laid out before the frame regardless.
+pub const layout_refine_blocks_max: u32 = 64;
 
 // Diagrams (DESIGN §13).
 /// Nodes and edges of one Mermaid flowchart. A diagram past either is refused (drawn as its

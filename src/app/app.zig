@@ -43,6 +43,7 @@ const layout_selection = @import("layout").selection;
 const layout_yank = @import("layout").yank;
 const layout_status = @import("layout").status;
 const layout_tab_bar = @import("layout").tab_bar;
+const layout_page = @import("layout").Page;
 pub const status_mod = @import("status.zig");
 const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
@@ -1156,7 +1157,12 @@ const Session = struct {
         const view = session.viewIn(win);
         view.details = .{ .states = session.slot(state.view.doc).place.details.states, .serial = session.slot(state.view.doc).place.details.serial };
         // A failure is the next frame's to report (it lays out the same width and scale).
-        _ = view.ensureLayout(&session.text, state.size.width_px, state.layoutScale()) catch return;
+        const page = layout_page.init(state.size.width_px, state.layoutScale());
+        const focus: LayoutDocument.Focus = .{
+            .top_64 = state.view.scroll_64 - page.padding_64,
+            .height_64 = @as(i32, @intCast(state.viewSize().height_px)) * 64,
+        };
+        _ = view.ensureLayoutAt(&session.text, state.size.width_px, state.layoutScale(), focus) catch return;
         if (view.convertScroll(from, win.lane, state.view.scroll_64)) |scroll_64| {
             state.view.scroll_64 = scroll_64;
         } else log.debug("lane {d} has no layout of {s} any more: the scroll stays", .{ from, session.docPath(state.view.doc) });
@@ -2697,11 +2703,12 @@ const Session = struct {
     }
 
     /// Lays out for this window width and scale if needed; returns the document height in px.
-    fn layout(session: *Session, id: DocId, lane: document_view.Lane, width_px: u32, scale: f32) Error!u32 {
+    /// `focus` (M9 task 2) is the viewport, enabling viewport-first layout for huge documents.
+    fn layout(session: *Session, id: DocId, lane: document_view.Lane, width_px: u32, scale: f32, focus: ?LayoutDocument.Focus) Error!u32 {
         const view = session.content(id);
         view.selectLane(lane);
         view.details = .{ .states = session.slot(id).place.details.states, .serial = session.slot(id).place.details.serial };
-        const height_px = view.ensureLayout(&session.text, width_px, scale) catch |err| {
+        const height_px = view.ensureLayoutAt(&session.text, width_px, scale, focus) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
         };
@@ -2709,6 +2716,53 @@ const Session = struct {
             if (stamp.laid_ns == 0) stamp.laid_ns = core.trace.nowNs(session.io);
         }
         return height_px;
+    }
+
+    /// Lays out estimated blocks of a viewport-first document (M9 task 2): the visible ones and
+    /// a background slice around them, keeping the view on its block (scroll anchoring) and the
+    /// caret on its text. Returns whether estimates remain.
+    fn refineWindow(session: *Session, win: *Window, height_px: *u32) bool {
+        const view = session.viewIn(win);
+        const generation = view.shown();
+        const document = &generation.document;
+        if (document.estimated_count == 0) return false;
+        const state = &win.state;
+        const focus = refineFocus(state);
+        const padding_64 = view.page.padding_64;
+        const scroll_64 = state.view.scroll_64;
+        const anchor_before = if (scroll_64 > 0) scroll_anchor.capture(document, &generation.doc, scroll_64 - padding_64, false) else null;
+        const caret = &state.view.caret;
+        const pos_hold = holdCaretPos(document, caret.pos);
+        const anchor_hold = holdCaretPos(document, caret.anchor);
+        const refined = view.refineViewport(&session.text, focus, limits.layout_refine_blocks_max) catch |err| {
+            log.warn("cannot refine the layout around the viewport: {t}", .{err});
+            document.estimated_count = 0;
+            return false;
+        };
+        if (refined.refined == 0) return refined.remaining > 0;
+        if (refined.remaining == 0) {
+            log.debug("viewport-first layout complete: {d} blocks refined in the last slice", .{refined.refined});
+        }
+        if (caret.pos != null) {
+            if (restoreCaretPos(document, pos_hold)) |pos| {
+                caret.pos = pos;
+                caret.lost = false;
+            } else {
+                caret.pos = layout_caret.documentEdge(document, true);
+                caret.lost = caret.pos == null;
+            }
+            caret.anchor = restoreCaretPos(document, anchor_hold);
+            caret.layout_serial = view.layout_serial;
+            caret.want_x_64 = null;
+        }
+        if (anchor_before) |anchor| {
+            if (scroll_anchor.restore(anchor, document, &generation.doc)) |y_64| {
+                state.view.scroll_64 = @max(y_64 + padding_64, 0);
+            }
+        }
+        height_px.* = view.pageHeightPx();
+        state.dirty = true;
+        return refined.remaining > 0;
     }
 
     /// The frame showing the swapped-in version was presented: its stamp is complete (ADR-043).
@@ -3044,13 +3098,14 @@ const Session = struct {
         const state = &win.state;
         if (win.awaiting_open) {
             // Keep the shown (empty) layout at the window's size, so the file is laid out once.
-            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale());
+            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state));
             if (session.openSettled(win)) win.awaiting_open = false;
         }
         if (!win.mapped or win.awaiting_open or !state.wantsFrame()) return false;
         state.tick(core.trace.nowNs(session.io));
         const shown = state.view.doc;
-        const height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale());
+        var height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state));
+        const refine_pending = session.refineWindow(win, &height_px);
         session.syncHScroll(win);
         session.syncPan(win);
         session.syncCaret(win);
@@ -3091,8 +3146,9 @@ const Session = struct {
         if (result != .presented) return false;
         // Glyphs the deadline left out: draw again without waiting for an event (M3 task 7a),
         // unless the page is full of this screen's glyphs (more frames wouldn't add any). Glyphs
-        // left to the workers redraw on their wake instead (M3 task 7b).
-        win.catching_up = win.shortfall.glyphs_deferred > 0 and win.shortfall.glyphs_skipped == 0;
+        // left to the workers redraw on their wake instead (M3 task 7b). While viewport-first
+        // estimates remain (M9 task 2), draw the next refinement slice right away too.
+        win.catching_up = (win.shortfall.glyphs_deferred > 0 and win.shortfall.glyphs_skipped == 0) or refine_pending;
         // A texture created this frame makes the layout stale: draw again so it drops the
         // placeholder (the image is already drawn over it this frame).
         state.dirty = win.catching_up or session.frame_images_changed;
@@ -3169,7 +3225,8 @@ const Startup = struct {
         startup.durations_ms[0] = Phases.milliseconds(begin, set_up);
         const at = startup.layout_at orelse return;
         if (at.size.isEmpty()) return;
-        _ = try startup.session.layout(0, 0, at.size.width_px, at.scale);
+        const startup_focus: LayoutDocument.Focus = .{ .top_64 = 0, .height_64 = @as(i32, @intCast(at.size.height_px)) * 64 };
+        _ = try startup.session.layout(0, 0, at.size.width_px, at.scale, startup_focus);
         startup.session.content(0).warmGlyphs(&startup.session.text, &startup.session.list, .{
             .size = at.size,
             .scale = at.scale,
@@ -3461,6 +3518,38 @@ fn promptOf(direction: search_mod.Direction) u8 {
     return if (direction == .forward) '/' else '?';
 }
 
+/// The window's viewport in the document's content coordinates (M9 task 2), for viewport-first
+/// layout and refinement.
+fn refineFocus(state: *const FrameState) LayoutDocument.Focus {
+    const page = layout_page.init(state.size.width_px, state.layoutScale());
+    return .{
+        .top_64 = state.view.scroll_64 - page.padding_64,
+        .height_64 = @as(i32, @intCast(state.viewSize().height_px)) * 64,
+    };
+}
+
+/// A caret end held across in-place layout refinement (M9 task 2): the top-level block's memo key
+/// and its place, the text's ordinal within the block, and the byte. Compaction can move a text's
+/// index, so `restoreCaretPos` finds it again by the block and ordinal.
+const HeldCaretPos = struct { key: u64, near: u32, ordinal: u32, byte: u32 };
+
+fn holdCaretPos(document: *const LayoutDocument, pos: ?layout_caret.Pos) ?HeldCaretPos {
+    const p = pos orelse return null;
+    if (p.text >= document.counts.texts) return null;
+    const index = layout_caret.laidOfText(document, p.text);
+    const laid = document.laid[index];
+    return .{ .key = laid.key, .near = index, .ordinal = p.text - laid.from.texts, .byte = p.byte };
+}
+
+fn restoreCaretPos(document: *const LayoutDocument, held: ?HeldCaretPos) ?layout_caret.Pos {
+    const h = held orelse return null;
+    const index = document.findLaid(h.key, h.near) orelse return null;
+    const laid = document.laid[index];
+    const text = laid.from.texts + h.ordinal;
+    if (text < laid.from.texts or text >= laid.to.texts) return null;
+    return layout_caret.snap(document, .{ .text = text, .byte = h.byte });
+}
+
 /// The window's height in physical 1/64 px (no window is taller than the largest render).
 fn viewHeight64(state: *const FrameState) i32 {
     return @as(i32, @min(state.size.height_px, limits.render_png_height_px_max)) * 64;
@@ -3523,7 +3612,7 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     // Headless has no worker threads: decode the document's images here, before the layout whose
     // reserved boxes they size (M5 task 1c).
     session.images.decodeSync(io, session.content(0).shown());
-    const height_px = try session.layout(0, 0, width_px, render_png.scale);
+    const height_px = try session.layout(0, 0, width_px, render_png.scale, null);
     if (height_px > limits.render_png_height_px_max) {
         log.err("the document is {d} px tall; headless renders stop at {d} px until M2 tiles them", .{ height_px, limits.render_png_height_px_max });
         return error.RenderTooLarge;

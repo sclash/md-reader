@@ -268,6 +268,14 @@ pub const Laid = struct {
     links_base: u32 = 0,
     runs_base: u32 = 0,
     images_base: u32 = 0,
+    /// True while this top-level block is not laid out yet (viewport-first, M9 task 2):
+    /// `height_64` is an estimate and its slices into the layout arrays are empty. `refine` clears
+    /// it, lays the block out and recomputes the prefix-sum tops.
+    estimated: bool = false,
+    /// The collapsed margins the top-level stacking adds above and below this block (`edgeMargins`),
+    /// kept so refining a block out of order can recompute every later `top_64`.
+    margin_top_64: i32 = 0,
+    margin_bottom_64: i32 = 0,
 };
 
 /// How much of each layout array is used: the document's running totals, and the marks a block's
@@ -413,6 +421,17 @@ pub const Document = struct {
     counts: Counts = .{},
     /// Top-level blocks laid out by the last `layout`, from the first: all of them unless it failed.
     laid_count: u32 = 0,
+    /// True when this layout is viewport-first (M9 task 2): top-level blocks away from the
+    /// viewport are `estimated` until background `refine` lays them out.
+    viewport_first: bool = false,
+    /// Top-level blocks of `laid` that are still estimates (`Laid.estimated`).
+    estimated_count: u32 = 0,
+    /// Top-level blocks whose refinement failed (a block the layout engine refused); left with
+    /// their estimated height and empty slices, and counted in `refine_failed_count`.
+    refine_failed_count: u32 = 0,
+    /// Scratch for `compactTexts` (viewport-first documents only): reorders `texts` back into
+    /// document order after blocks are refined out of order. Empty for small documents.
+    text_scratch: []Text = &.{},
     /// Of the laid-out blocks, from the first's top to the last's bottom.
     height_64: i32 = 0,
     /// The display scale of the last `layout` (Chrome paints native controls in CSS px).
@@ -514,6 +533,7 @@ pub const Document = struct {
             .inline_rects_max = @intCast(4 * sizes.decoratedRunsMax()),
             .laid = allocator.alloc(Laid, sizes.blocks) catch return error.ArenaCapacity,
             .memo_slots = allocator.alloc(u32, std.math.ceilPowerOfTwoAssert(u32, 2 * sizes.blocks)) catch return error.ArenaCapacity,
+            .text_scratch = allocator.alloc(Text, sizes.texts) catch return error.ArenaCapacity,
             .column_mins = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
             .column_maxes = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
             .column_widths = allocator.alloc(i32, sizes.columns) catch return error.ArenaCapacity,
@@ -566,6 +586,9 @@ pub const Document = struct {
         document.counts = .{};
         document.laid_count = 0;
         document.height_64 = 0;
+        document.viewport_first = false;
+        document.estimated_count = 0;
+        document.refine_failed_count = 0;
         document.scale = scale;
         document.width_64 = width_64;
         document.memo_hits = 0;
@@ -622,6 +645,8 @@ pub const Document = struct {
                 document.counts = mark;
                 return error.DocumentTooTall;
             }
+            laid.margin_top_64 = edges.top_64;
+            laid.margin_bottom_64 = edges.bottom_64;
             if (hit != null) document.memo_hits += 1;
             laid.top_64 = @intCast(top_64);
             document.pushLaid(laid);
@@ -633,6 +658,319 @@ pub const Document = struct {
         if (end_64 > ctx.height_max_64) return error.DocumentTooTall;
         document.height_64 = @intCast(end_64);
         assert(document.laid_count == topLevelCount(doc));
+    }
+
+    /// The viewport a viewport-first layout focuses on (M9 task 2), in document content
+    /// coordinates (1/64 px from the content box's top).
+    pub const Focus = struct {
+        top_64: i32,
+        height_64: i32,
+    };
+
+    /// What one `refine` call did.
+    pub const Refined = struct {
+        /// Top-level blocks laid out for real in this call.
+        refined: u32 = 0,
+        /// Blocks still only estimated (0: the layout is complete).
+        remaining: u32 = 0,
+        /// Blocks refused by the layout engine this call (left at their estimated height).
+        failed: u32 = 0,
+    };
+
+    /// Lays out `doc` viewport-first (M9 task 2, huge documents): every top-level block gets an
+    /// estimated height, the blocks around `focus` are laid out for real, and the rest stay
+    /// estimates until `refine` reaches them. For small documents `layout` is used instead.
+    pub fn layoutViewport(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, focus: Focus) LayoutError!void {
+        return document.layoutViewportWith(doc, pipeline, width_64, scale, focus, null);
+    }
+
+    /// `layoutViewport` copying every refined top-level block whose memo key `previous` (same
+    /// width, scale, image generation and details state) holds, as `layoutReusing` does.
+    pub fn layoutViewportReusing(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, focus: Focus, previous: *const Document) LayoutError!void {
+        assert(previous != document);
+        return document.layoutViewportWith(doc, pipeline, width_64, scale, focus, previous);
+    }
+
+    fn layoutViewportWith(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, focus: Focus, previous: ?*const Document) LayoutError!void {
+        assert(width_64 > 0);
+        assert(doc.blocks.len == document.ir_blocks);
+        document.counts = .{};
+        document.laid_count = 0;
+        document.height_64 = 0;
+        document.viewport_first = true;
+        document.estimated_count = 0;
+        document.refine_failed_count = 0;
+        document.scale = scale;
+        document.width_64 = width_64;
+        document.memo_hits = 0;
+        document.diagram_count = 0;
+        document.image_generation = document.images.generation;
+        document.math_scratch.box_count = 0;
+        document.math_scratch.item_count = 0;
+        @memset(document.memo_slots, 0);
+        defer document.too_wide_count = document.counts.too_wide;
+        if (builtin.is_test and document.test_failures > 0) {
+            document.test_failures -= 1;
+            return error.TooManyGlyphs;
+        }
+        if (doc.blocks.len == 0) return;
+        document.hint_letters = hints.layoutLetters(pipeline, &document.lines_scratch, .init(scale), .forScale(scale)) catch |err| switch (err) {
+            error.ParagraphTooTall => return error.DocumentTooTall,
+            error.ShapeFailed, error.TooManyGlyphs => |other| return other,
+        };
+        const reuse: ?*const Document = if (previous) |p| (if (p.width_64 == width_64 and p.scale == scale and
+            p.image_generation == document.image_generation and p.details.serial == document.details.serial) p else null) else null;
+        assert(doc.blocks.items(.kind)[0] == .document);
+        var ctx: Context = .{
+            .document = document,
+            .doc = doc,
+            .pipeline = pipeline,
+            .units = .init(scale),
+            .positioning = .forScale(scale),
+            .height_max_64 = @as(i64, limits.layout_height_px_max) * 64,
+        };
+        const root: BoxStyle = .{ .zero_child_edges = true, .inherited = .{} };
+        var cursor_64: i64 = 0;
+        var previous_bottom_64: ?i32 = null;
+        var count: u32 = 0;
+        var estimated: u32 = 0;
+        var child = doc.blocks.items(.first_child)[0];
+        while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
+            const edges = ctx.edgeMargins(child, root, previous_bottom_64 == null, 0);
+            const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, edges.top_64) else edges.top_64;
+            const top_64 = cursor_64 + gap_64;
+            const key = doc.blocks.items(.key)[child];
+            const top_mark = doc.tops.items[count];
+            assert(top_mark.block == child);
+            var laid: Laid = undefined;
+            const hit: ?u32 = if (reuse) |p| p.findLaid(key, count) else null;
+            if (hit) |index| {
+                laid = try document.copyLaid(reuse.?, reuse.?.laid[index], child, doc.subtreeEnd(child), top_mark);
+            } else {
+                const estimate_64 = @max(ctx.estimateTopLevel(child, width_64, root.inherited, 0), 0);
+                laid = .{ .block = child, .key = key, .top_64 = 0, .height_64 = @intCast(@min(estimate_64, std.math.maxInt(i32))), .from = .{}, .to = .{}, .estimated = true };
+            }
+            if (top_64 + laid.height_64 > ctx.height_max_64) {
+                document.laid_count = count;
+                document.estimated_count = estimated;
+                document.height_64 = @intCast(@min(cursor_64, ctx.height_max_64));
+                document.compactTexts();
+                return error.DocumentTooTall;
+            }
+            laid.margin_top_64 = edges.top_64;
+            laid.margin_bottom_64 = edges.bottom_64;
+            laid.top_64 = @intCast(top_64);
+            count += 1;
+            document.laid_count = count;
+            document.laid[count - 1] = laid;
+            if (laid.estimated) {
+                estimated += 1;
+            } else {
+                if (hit != null) document.memo_hits += 1;
+                document.insertMemo(count - 1);
+            }
+            cursor_64 = top_64 + laid.height_64;
+            previous_bottom_64 = edges.bottom_64;
+        }
+        const end_64 = cursor_64 + (previous_bottom_64 orelse 0);
+        if (end_64 > ctx.height_max_64) {
+            document.estimated_count = estimated;
+            document.height_64 = @intCast(@min(cursor_64, ctx.height_max_64));
+            document.compactTexts();
+            return error.DocumentTooTall;
+        }
+        document.estimated_count = estimated;
+        document.height_64 = @intCast(end_64);
+        assert(document.laid_count == topLevelCount(doc));
+        // Lay the viewport's own blocks out for real before the first frame; the rest wait for
+        // background refinement (`refine`).
+        if (estimated > 0) {
+            _ = try document.refineInRange(doc, &ctx, focus, 0);
+        } else {
+            document.compactTexts();
+        }
+    }
+
+    /// Lays out up to `max_blocks` more estimated top-level blocks, starting with every estimated
+    /// block in `focus`'s viewport and then the nearest ones above and below it. `texts` is kept
+    /// in document order and the top-level tops are recomputed (scroll anchoring keeps the view
+    /// stable). Returns how many blocks were laid out and how many estimates remain.
+    pub fn refine(document: *Document, doc: *const ir.Doc, pipeline: lines.Pipeline, width_64: i32, scale: f32, focus: Focus, max_blocks: u32) LayoutError!Refined {
+        assert(doc.blocks.len == document.ir_blocks);
+        if (document.estimated_count == 0) return .{};
+        assert(document.width_64 == width_64 and document.scale == scale);
+        var ctx: Context = .{
+            .document = document,
+            .doc = doc,
+            .pipeline = pipeline,
+            .units = .init(scale),
+            .positioning = .forScale(scale),
+            .height_max_64 = @as(i64, limits.layout_height_px_max) * 64,
+        };
+        return document.refineInRange(doc, &ctx, focus, max_blocks);
+    }
+
+    fn refineInRange(document: *Document, doc: *const ir.Doc, ctx: *Context, focus: Focus, max_extra: u32) LayoutError!Refined {
+        assert(document.estimated_count > 0);
+        const batch_max = limits.layout_refine_blocks_max;
+        var result: Refined = .{};
+        // Visible blocks first, all of them, in document order.
+        while (true) {
+            var indices: [limits.layout_refine_blocks_max]u32 = undefined;
+            var count: u32 = 0;
+            const top_64 = focus.top_64;
+            const bottom_64 = @as(i64, focus.top_64) + @max(focus.height_64, 64);
+            var index = document.firstBelow(top_64);
+            while (index < document.laid_count and count < batch_max) : (index += 1) {
+                const laid = document.laid[index];
+                if (laid.top_64 >= bottom_64) break;
+                if (laid.estimated) {
+                    indices[count] = index;
+                    count += 1;
+                }
+            }
+            if (count == 0) break;
+            try document.refineBatch(ctx, doc, indices[0..count], &result);
+        }
+        // Then the nearest estimated blocks around the viewport, alternating downward and
+        // upward, up to `max_extra`.
+        var extra: u32 = 0;
+        var indices: [limits.layout_refine_blocks_max]u32 = undefined;
+        var count: u32 = 0;
+        const center = @min(document.firstBelow(focus.top_64), document.laid_count);
+        var down: u32 = center;
+        var up: u32 = center;
+        var choose_down = true;
+        while (extra < max_extra and (down < document.laid_count or up > 0)) {
+            if (choose_down or up == 0) {
+                while (down < document.laid_count and !document.laid[down].estimated) down += 1;
+                if (down < document.laid_count) {
+                    indices[count] = down;
+                    count += 1;
+                    down += 1;
+                    extra += 1;
+                } else if (up > 0) {
+                    choose_down = false;
+                    continue;
+                }
+            } else {
+                while (up > 0 and !document.laid[up - 1].estimated) up -= 1;
+                if (up > 0) {
+                    indices[count] = up - 1;
+                    count += 1;
+                    up -= 1;
+                    extra += 1;
+                } else if (down < document.laid_count) {
+                    choose_down = true;
+                    continue;
+                }
+            }
+            choose_down = !choose_down;
+            if (count == batch_max) {
+                try document.refineBatch(ctx, doc, indices[0..count], &result);
+                count = 0;
+            }
+        }
+        if (count > 0) try document.refineBatch(ctx, doc, indices[0..count], &result);
+        result.remaining = document.estimated_count;
+        return result;
+    }
+
+    fn refineBatch(document: *Document, ctx: *Context, doc: *const ir.Doc, indices: []u32, result: *Refined) LayoutError!void {
+        // Sort by document order so new slices are appended in a predictable order (compaction
+        // still fixes `texts` for any block refined after its later siblings).
+        std.mem.sort(u32, indices, {}, std.sort.asc(u32));
+        var refined: u32 = 0;
+        for (indices) |index| {
+            if (document.refineOne(ctx, doc, index)) {
+                refined += 1;
+            } else {
+                result.failed += 1;
+            }
+        }
+        if (refined == 0) return;
+        result.refined += refined;
+        document.compactTexts();
+        document.recomputeTops(ctx.height_max_64);
+    }
+
+    /// Lays out one estimated top-level block for real. False: the layout engine refused it (it
+    /// keeps its estimated height and empty slices, and later refinements skip it).
+    fn refineOne(document: *Document, ctx: *Context, doc: *const ir.Doc, index: u32) bool {
+        assert(index < document.laid_count);
+        if (!document.laid[index].estimated) return false;
+        const top_mark = doc.tops.items[index];
+        assert(top_mark.block == document.laid[index].block);
+        const mark = document.counts;
+        ctx.current_diagram = no_diagram;
+        ctx.backlink_text = ir.none;
+        const height_64 = ctx.layoutBox(document.laid[index].block, 0, 0, document.width_64, .{}, 0, 0) catch {
+            document.counts = mark;
+            document.laid[index].estimated = false;
+            document.estimated_count -|= 1;
+            document.refine_failed_count += 1;
+            return false;
+        };
+        document.linkTextBoxes(mark.boxes, document.counts.boxes);
+        var laid = &document.laid[index];
+        laid.height_64 = height_64;
+        laid.from = mark;
+        laid.to = document.counts;
+        laid.links_base = top_mark.links;
+        laid.runs_base = top_mark.runs;
+        laid.images_base = top_mark.images;
+        laid.estimated = false;
+        document.estimated_count -|= 1;
+        document.insertMemo(index);
+        return true;
+    }
+
+    /// Recomputes every top-level block's `top_64` and the document height from the stored
+    /// margins and heights. Caps `height_64` at `height_max_64` if the refined heights pass the
+    /// limit (the blocks past it are no longer reachable).
+    fn recomputeTops(document: *Document, height_max_64: i64) void {
+        var cursor_64: i64 = 0;
+        var previous_bottom_64: ?i32 = null;
+        for (document.laid[0..document.laid_count]) |*laid| {
+            const gap_64: i64 = if (previous_bottom_64) |bottom| @max(bottom, laid.margin_top_64) else laid.margin_top_64;
+            const top_64 = cursor_64 + gap_64;
+            laid.top_64 = @intCast(std.math.clamp(top_64, std.math.minInt(i32), std.math.maxInt(i32)));
+            cursor_64 = top_64 + laid.height_64;
+            previous_bottom_64 = laid.margin_bottom_64;
+        }
+        const end_64 = cursor_64 + (previous_bottom_64 orelse 0);
+        document.height_64 = @intCast(std.math.clamp(end_64, 0, height_max_64));
+    }
+
+    /// Puts `Document.texts` back into document order after blocks were refined out of order and
+    /// fixes every index into `texts` (`Box.text`, `MathError.text`, each `Laid`'s text range).
+    /// The other arrays are append-only and each `Laid` points at its own slices, so only `texts`
+    /// has to be ordered (search, caret, selection and yank walk it as the document's text).
+    fn compactTexts(document: *Document) void {
+        const total = document.counts.texts;
+        if (total == 0 or document.text_scratch.len == 0) return;
+        assert(total <= document.text_scratch.len);
+        var new_pos: u32 = 0;
+        for (document.laid[0..document.laid_count]) |*laid| {
+            const old_start = laid.from.texts;
+            const old_end = laid.to.texts;
+            const length = old_end - old_start;
+            if (length > 0) {
+                @memcpy(document.text_scratch[new_pos..][0..length], document.texts[old_start..old_end]);
+                const delta: i64 = @as(i64, new_pos) - @as(i64, old_start);
+                for (document.boxes[laid.from.boxes..laid.to.boxes]) |*box| {
+                    if (box.text != ir.none) box.text = @intCast(@as(i64, box.text) + delta);
+                }
+                for (document.math_errors[laid.from.math_errors..laid.to.math_errors]) |*error_| {
+                    error_.text = @intCast(@as(i64, error_.text) + delta);
+                }
+            }
+            laid.from.texts = new_pos;
+            laid.to.texts = new_pos + length;
+            new_pos += length;
+        }
+        assert(new_pos == total);
+        @memcpy(document.texts[0..total], document.text_scratch[0..total]);
     }
 
     /// Points each text a box owns back at it (`Text.box`); markers keep `ir.none`.
@@ -652,6 +990,14 @@ pub const Document = struct {
         const index = document.laid_count;
         document.laid[index] = laid;
         document.laid_count += 1;
+        document.insertMemo(index);
+    }
+
+    /// Files the (now laid-out) top-level block at `index` under its memo key. Estimated blocks
+    /// aren't filed: a next layout's reuse must only copy blocks with real geometry.
+    fn insertMemo(document: *Document, index: u32) void {
+        assert(index < document.laid_count and !document.laid[index].estimated);
+        const laid = document.laid[index];
         const mask = document.memo_slots.len - 1;
         var slot: usize = @intCast(laid.key & mask);
         // At most half full (`init` sizes it at twice the blocks): an empty slot is always ahead.
@@ -872,6 +1218,172 @@ const Context = struct {
     /// The back-link line `layoutFlow` just laid out for a footnote (its text), for the
     /// footnote's box to own; `ir.none` otherwise.
     backlink_text: u32 = ir.none,
+
+    /// The estimated border-box height (1/64 px) of a top-level block (M9 task 2): cheap and
+    /// text-metric based, used until `refineOne` lays the block out for real.
+    fn estimateTopLevel(ctx: *Context, index: u32, width_64: i32, inherited: Inherited, depth: u16) i64 {
+        const height = ctx.estimateBlock(index, width_64, inherited, depth);
+        return std.math.clamp(height, 0, ctx.height_max_64);
+    }
+
+    fn estimateBlock(ctx: *Context, index: u32, width_64: i32, inherited: Inherited, depth: u16) i64 {
+        const doc = ctx.doc;
+        const block = doc.blocks.get(index);
+        if (block.kind == .table) return ctx.estimateTable(index, width_64, inherited, depth);
+        const s = ctx.boxStyle(index, inherited);
+        const content_width_64 = @max(width_64 - s.border_left_64 - s.padding_left_64 - s.padding_right_64, 64);
+        var content: i64 = 0;
+        if (block.kind == .diagram) {
+            content = ctx.estimateDiagram(block, content_width_64);
+        } else if (s.content) |content_style| {
+            content = ctx.estimateText(index, block, content_width_64, content_style);
+        } else if (s.fixed_height_64) |fixed_64| {
+            content = fixed_64;
+        } else if (depth + 1 >= limits.layout_nesting_max) {
+            content = ctx.estimateFlat(index, content_width_64, s.inherited, depth);
+        } else {
+            content = ctx.estimateFlow(index, content_width_64, s, depth);
+        }
+        const height = @as(i64, s.border_top_64) + s.padding_top_64 + content + s.padding_bottom_64 + s.border_bottom_64;
+        return std.math.clamp(height, 0, ctx.height_max_64);
+    }
+
+    fn estimateFlow(ctx: *Context, parent: u32, width_64: i32, s: BoxStyle, depth: u16) i64 {
+        const doc = ctx.doc;
+        const through_top = s.padding_top_64 == 0 and s.border_top_64 == 0;
+        const through_bottom = s.padding_bottom_64 == 0 and s.border_bottom_64 == 0;
+        var cursor: i64 = 0;
+        var previous_bottom: ?i32 = null;
+        if (doc.blocks.items(.kind)[parent] == .alert) {
+            // The title row: one line of the body face plus its 16 px bottom margin.
+            cursor += ctx.units.length(metrics.body.size_px * metrics.body.line_height + metrics.block.margin_bottom_px);
+            previous_bottom = ctx.units.length(metrics.block.margin_bottom_px);
+        }
+        const details_closed = doc.blocks.items(.kind)[parent] == .details and !ctx.document.details.isOpen(doc, parent);
+        var child = doc.blocks.items(.first_child)[parent];
+        while (child != ir.none) : (child = doc.blocks.items(.next_sibling)[child]) {
+            if (skipped(doc, child)) continue;
+            if (details_closed and doc.blocks.items(.kind)[child] != .summary) continue;
+            if (footnoteInlineBlock(doc, child)) {
+                cursor += previous_bottom orelse 0;
+                cursor += ctx.estimateBlock(child, width_64, s.inherited, depth + 1);
+                previous_bottom = 0;
+                continue;
+            }
+            const edges = ctx.edgeMargins(child, s, previous_bottom == null, depth + 1);
+            const gap: i64 = if (previous_bottom) |bottom| @max(bottom, edges.top_64) else if (through_top) 0 else edges.top_64;
+            const height = ctx.estimateBlock(child, width_64, s.inherited, depth + 1);
+            cursor += gap + height;
+            if (cursor > ctx.height_max_64) return ctx.height_max_64;
+            previous_bottom = edges.bottom_64;
+        }
+        if (backlinkLine(doc, parent) != null) {
+            cursor += previous_bottom orelse 0;
+            previous_bottom = 0;
+            cursor += ctx.units.length(metrics.body.size_px * metrics.body.line_height);
+        }
+        if (!through_bottom) cursor += previous_bottom orelse 0;
+        return std.math.clamp(cursor, 0, ctx.height_max_64);
+    }
+
+    fn estimateFlat(ctx: *Context, parent: u32, width_64: i32, inherited: Inherited, depth: u16) i64 {
+        const doc = ctx.doc;
+        const gap = ctx.units.length(metrics.block.margin_bottom_px);
+        _ = depth;
+        const flat_style: inline_.Style = .{ .font_css_px = inherited.font_css_px, .line_height = inherited.line_height, .family = .body, .paint = inherited.paint };
+        var cursor: i64 = 0;
+        var first = true;
+        for (parent + 1..doc.subtreeEnd(parent)) |index| {
+            const block = doc.blocks.get(index);
+            if (block.run_len == 0) continue;
+            if (!first) cursor += gap;
+            first = false;
+            cursor += ctx.estimateText(@intCast(index), block, width_64, flat_style);
+            if (cursor > ctx.height_max_64) return ctx.height_max_64;
+        }
+        return cursor;
+    }
+
+    fn estimateText(ctx: *Context, index: u32, block: ir.Block, width_64: i32, content: inline_.Style) i64 {
+        _ = index;
+        const doc = ctx.doc;
+        if (block.run_len == 0) {
+            if (content.leading_box) |leading| return @as(i64, leading.box.line_height_64);
+            return 0;
+        }
+        var bytes: u64 = 0;
+        var hard_breaks: u64 = 0;
+        var newlines: u64 = 0;
+        var image_count: u64 = 0;
+        for (block.run_start..block.run_start + block.run_len) |run_index| {
+            const run = doc.runs.get(run_index);
+            switch (run.kind) {
+                .soft_break => {},
+                .hard_break => hard_breaks += 1,
+                .image => image_count += 1,
+                .checkbox_unchecked, .checkbox_checked => {},
+                else => {
+                    const run_bytes = doc.str(run.text_start, run.text_len);
+                    bytes += run_bytes.len;
+                    newlines += std.mem.countScalar(u8, run_bytes, '\n');
+                },
+            }
+        }
+        if (bytes == 0 and image_count == 0 and hard_breaks == 0) return 0;
+        const scale = ctx.units.scale;
+        const font_css_px = @max(content.font_css_px, 1);
+        const line_px = @max(font_css_px * @max(content.line_height, 0.1) * scale, 1);
+        const line_64: i64 = @intFromFloat(@max(@round(line_px * 64), 64));
+        if (content.preformatted) {
+            const pre_lines = @max(newlines + 1, 1);
+            const multiline = std.math.clamp(pre_lines, 1, @as(u64, 1 << 20));
+            return @as(i64, @intCast(multiline)) * line_64;
+        }
+        const available_css = @max(@as(f32, @floatFromInt(width_64)) / 64.0 / @max(scale, 0.01), 1.0);
+        const char_factor: f32 = if (content.family == .mono) 0.6 else if (content.bold) 0.55 else 0.52;
+        const char_px = @max(font_css_px * char_factor, 1.0);
+        const per_line = @max(available_css / char_px, 1.0);
+        const text_bytes = bytes + image_count * 12;
+        const wrapped: f64 = @ceil(@as(f64, @floatFromInt(text_bytes)) / @as(f64, per_line));
+        const line_count: u64 = @max(@as(u64, @intFromFloat(@min(wrapped, @as(f64, 1 << 20)))) + newlines + hard_breaks, 1);
+        return @as(i64, @intCast(@min(line_count, 1 << 20))) * line_64;
+    }
+
+    fn estimateTable(ctx: *Context, index: u32, width_64: i32, inherited: Inherited, depth: u16) i64 {
+        const doc = ctx.doc;
+        const block = doc.blocks.get(index);
+        const columns: i64 = @max(doc.tables.items(.columns)[block.attr], 1);
+        const column_width_64: i32 = @max(@divTrunc(width_64, @as(i32, @intCast(@min(columns, 1024)))), 64);
+        const padding = ctx.units.length(metrics.table.cell_padding_y_px * 2) + ctx.units.border(metrics.table.border_px);
+        var total: i64 = 0;
+        var row = doc.blocks.items(.first_child)[index];
+        while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            if (doc.blocks.items(.kind)[row] != .row) continue;
+            var row_height: i64 = 0;
+            var cell = doc.blocks.items(.first_child)[row];
+            while (cell != ir.none) : (cell = doc.blocks.items(.next_sibling)[cell]) {
+                if (doc.blocks.items(.kind)[cell] != .cell) continue;
+                row_height = @max(row_height, ctx.estimateBlock(cell, column_width_64, inherited, depth + 2));
+            }
+            total += row_height + padding;
+            if (total > ctx.height_max_64) return ctx.height_max_64;
+        }
+        return @max(total, padding);
+    }
+
+    fn estimateDiagram(ctx: *Context, block: ir.Block, width_64: i32) i64 {
+        _ = width_64;
+        const doc = ctx.doc;
+        var source_lines: u64 = 1;
+        if (block.run_len > 0) {
+            const run = doc.runs.get(block.run_start);
+            const source = doc.str(run.text_start, run.text_len);
+            source_lines += std.mem.countScalar(u8, source, '\n');
+        }
+        const css = @min(@as(f64, @floatFromInt(source_lines)), 1 << 16) * 24.0 + 80.0;
+        const physical = css * ctx.units.scale * 64.0;
+        return std.math.clamp(@as(i64, @intFromFloat(@round(physical))), 64, ctx.height_max_64);
+    }
 
     /// Lays out block `index` with its border box's top-left at (x, y), `width_64` wide; returns
     /// its border-box height. `depth` is its level below the top-level block; `ordinal` its place
@@ -3725,7 +4237,8 @@ const Sizes = struct {
             limits.shape_glyphs_max * @sizeOf(text.hb.Glyph);
         const per_block = @as(usize, @intCast(sizes.bytes)) + @as(usize, sizes.texts) * @sizeOf(Text) + @as(usize, sizes.blocks) * @sizeOf(Laid) + sizes.boxesMax() * @sizeOf(Box) + @as(usize, sizes.clips) * @sizeOf(Clip) +
             @as(usize, @max(sizes.diagrams, 1)) * @sizeOf(Diagram) +
-            @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Counts)) + @sizeOf(Counts);
+            @as(usize, sizes.columns) * (4 * @sizeOf(i32) + @sizeOf(Counts)) + @sizeOf(Counts) +
+            @as(usize, sizes.texts) * @sizeOf(Text);
         const output = sizes.glyphsMax() * (@sizeOf(lines.Glyph) + @sizeOf(lines.Line)) + sizes.runsMax() * @sizeOf(lines.Run) +
             sizes.rectsMax() * @sizeOf(Rect) + sizes.fragmentsMax() * @sizeOf(Fragment) +
             @as(usize, sizes.math_items) * @sizeOf(math_engine.Item) +

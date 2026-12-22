@@ -291,17 +291,13 @@ fn containerIn(old: *const Document, old_doc: *const md.ir.Doc, new: *const Docu
     return if (new_clip < new_laid.to.clips) new_clip else null;
 }
 
-/// The top-level block whose containers include `clip` (their ranges are prefix sums).
+/// The top-level block whose containers include `clip` (a linear scan: refinement can append a
+/// viewport-first block after later ones, so the clip ranges are not monotonic by block).
 fn laidOfClip(document: *const Document, clip: u32) u32 {
-    var low: u32 = 0;
-    var high: u32 = document.laid_count;
-    while (low < high) {
-        const middle = low + (high - low) / 2;
-        if (document.laid[middle].to.clips <= clip) low = middle + 1 else high = middle;
+    for (document.laid[0..document.laid_count], 0..) |laid, index| {
+        if (clip >= laid.from.clips and clip < laid.to.clips) return @intCast(index);
     }
-    assert(low < document.laid_count);
-    assert(document.laid[low].from.clips <= clip and clip < document.laid[low].to.clips);
-    return low;
+    unreachable; // The caller checked `clip < old.counts.clips`.
 }
 
 const testing = std.testing;
