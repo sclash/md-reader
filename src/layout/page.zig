@@ -10,6 +10,16 @@ const assert = std.debug.assert;
 const metrics = style.metrics;
 
 pub const Page = struct {
+    /// Configurable geometry overrides (the `[layout]` config table). Defaults are GitHub's
+    /// pinned wrapper metrics.
+    pub const Params = struct {
+        width_px_max: u32 = metrics.page.width_px_max,
+        padding_px: u32 = metrics.page.padding_px,
+        padding_narrow_px: u32 = metrics.page.padding_narrow_px,
+        narrow_width_px_max: u32 = metrics.page.narrow_width_px_max,
+        width_px_min: u32 = metrics.page.min_width_px,
+    };
+
     /// The content box's left edge and width, in physical 1/64 px from the window's left.
     content_x_64: i32,
     content_width_64: i32,
@@ -17,13 +27,17 @@ pub const Page = struct {
     padding_64: i32,
 
     pub fn init(window_width_px: u32, scale: f32) Page {
+        return initWith(window_width_px, scale, .{});
+    }
+
+    pub fn initWith(window_width_px: u32, scale: f32, params: Params) Page {
         const u: units_zig.Units = .init(scale);
         const viewport_64: i32 = @intCast(@as(u64, window_width_px) * 64);
-        const narrow = @as(f32, @floatFromInt(window_width_px)) / scale <= metrics.page.narrow_width_px_max;
-        const padding_64 = u.length(if (narrow) metrics.page.padding_narrow_px else metrics.page.padding_px);
-        const article_64 = std.math.clamp(viewport_64, u.length(page_width_css_px_min), u.length(metrics.page.width_px_max));
+        const narrow = @as(f32, @floatFromInt(window_width_px)) / scale <= @as(f32, @floatFromInt(params.narrow_width_px_max));
+        const padding_64 = u.length(@floatFromInt(if (narrow) params.padding_narrow_px else params.padding_px));
+        const article_64 = std.math.clamp(viewport_64, u.length(@floatFromInt(params.width_px_min)), u.length(@floatFromInt(params.width_px_max)));
         // `margin: 0 auto`: half the free space each side (LayoutUnit division truncates); none
-        // when the 200 px minimum overflows the window.
+        // when the minimum width overflows the window.
         const left_64 = @divTrunc(@max(viewport_64 - article_64, 0), 2);
         const page: Page = .{
             .content_x_64 = left_64 + padding_64,
@@ -34,9 +48,6 @@ pub const Page = struct {
         return page;
     }
 };
-
-/// The wrapper's `min-width`.
-const page_width_css_px_min = 200;
 
 test "Page: the readme wrapper at 1×, 1.25× and 2×" {
     // 900 px at 1×: 45 px padding, 810 px of content (Chromium's boxes for m2-blocks.md).
@@ -51,4 +62,11 @@ test "Page: the readme wrapper at 1×, 1.25× and 2×" {
     try std.testing.expectEqual(@as(i32, 15 * 128), Page.init(1534, 2).padding_64);
     // Below the 200 px minimum the page overflows the window, from its left edge.
     try std.testing.expectEqual(Page{ .content_x_64 = 15 * 64, .content_width_64 = 170 * 64, .padding_64 = 15 * 64 }, Page.init(120, 1));
+}
+
+test "Page: configurable wrapper geometry" {
+    const custom: Page.Params = .{ .width_px_max = 1200, .padding_px = 20, .padding_narrow_px = 10, .narrow_width_px_max = 600, .width_px_min = 300 };
+    try std.testing.expectEqual(Page{ .content_x_64 = 20 * 64, .content_width_64 = 860 * 64, .padding_64 = 20 * 64 }, Page.initWith(900, 1, custom));
+    try std.testing.expectEqual(Page{ .content_x_64 = 120 * 64, .content_width_64 = 1160 * 64, .padding_64 = 20 * 64 }, Page.initWith(1400, 1, custom));
+    try std.testing.expectEqual(Page{ .content_x_64 = 10 * 64, .content_width_64 = 480 * 64, .padding_64 = 10 * 64 }, Page.initWith(500, 1, custom));
 }

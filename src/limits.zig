@@ -39,10 +39,21 @@ pub const command_line_bytes_max: u32 = 256;
 /// The config file (`$XDG_CONFIG_HOME/mdr/config`, DESIGN §9, ADR-089): 64 KiB is far more
 /// than a keymap and a few `:set` lines. A larger file is ignored with a message.
 pub const config_bytes_max: u32 = 64 * 1024;
-/// One config line (trimmed): the same bound as a command line, since `set` lines go through
-/// `vim.cmdline.parse` and the vim machine's line buffer. A longer line is skipped with a
-/// message.
-pub const config_line_bytes_max: u32 = command_line_bytes_max;
+/// One config line (`config.toml` is read as bounded TOML, not Vim lines): a key/value, array
+/// or table header. 1 KiB holds every valid line this schema emits; a longer line is refused
+/// with a diagnostic.
+pub const config_line_bytes_max: u32 = 1024;
+/// Segments in one `[a.b.c]` table header, e.g. `themes.default.light`; a deeper header is
+/// refused with a diagnostic, never silently truncated.
+pub const config_table_segments_max: u32 = 8;
+/// Named custom themes one config file may define (`[themes.<name>]`). More are refused with a
+/// diagnostic.
+pub const config_themes_max: u32 = 8;
+/// Token overrides one theme variant may set (`[themes.<name>.light]`, `.dark`). Past it the
+/// extra overrides are refused with a diagnostic.
+pub const config_theme_overrides_max: u32 = 256;
+/// Bytes of one custom theme name (`[A-Za-z0-9_-]`). A longer name is refused with a diagnostic.
+pub const config_theme_name_bytes_max: u32 = 32;
 /// Key mappings from the config (`map`/`unmap`, ADR-089). A full personal keymap fits in 64;
 /// the 65th is refused with a message.
 pub const keymap_entries_max: u32 = 64;
@@ -173,6 +184,11 @@ pub const hinted_advances_max: u32 = 8192;
 /// full NixOS desktop). Faces past the cap are dropped with a warning; what only they cover
 /// renders as tofu.
 pub const font_faces_max: u32 = 512;
+/// Family names in one font role's stack (`[fonts]` `body`/`mono`/`emoji`/`math`). Past this
+/// the extra names are refused with a diagnostic.
+pub const font_families_max: u32 = 16;
+/// Bytes of one configured font family name. A longer name is refused with a diagnostic.
+pub const font_family_bytes_max: u32 = 128;
 /// Longest text HarfBuzz shapes in one call. Longer items are split at a grapheme boundary.
 pub const shape_item_bytes_max: u32 = 4096;
 /// Glyphs one shaped word may produce (some scripts decompose a character into several glyphs).
@@ -343,6 +359,16 @@ pub const layout_viewport_first_bytes_min: u64 = 1024 * 1024;
 /// Top-level blocks one background refinement slice lays out before the app draws another frame.
 /// 64 small paragraphs ≈ 1 ms; visible blocks are always laid out before the frame regardless.
 pub const layout_refine_blocks_max: u32 = 64;
+/// Page wrapper (`[layout]`, `layout/page.zig`) bounds, in CSS px: `max_width_px` accepts
+/// 200..16 384, `min_width_px` 64..16 384, `padding_px`/`padding_narrow_px` 0..4 096 and
+/// `narrow_max_width_px` 0..16 384. Values outside (or `min_width_px > max_width_px`) are
+/// refused with a diagnostic.
+pub const layout_page_max_width_px_min: u32 = 200;
+pub const layout_page_max_width_px_max: u32 = 16_384;
+pub const layout_page_min_width_px_min: u32 = 64;
+pub const layout_page_min_width_px_max: u32 = 16_384;
+pub const layout_page_padding_px_max: u32 = 4_096;
+pub const layout_page_narrow_width_px_max: u32 = 16_384;
 
 // Diagrams (DESIGN §13).
 /// Nodes and edges of one Mermaid flowchart. A diagram past either is refused (drawn as its

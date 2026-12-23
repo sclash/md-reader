@@ -27,6 +27,9 @@ pub const page = struct {
     pub const padding_narrow_px = 15;
     /// Windows at most this wide use `padding_narrow_px` (`@media (max-width: 767px)`).
     pub const narrow_width_px_max = 767;
+    /// `min-width: 200px` of the wrapper (`layout/page.zig`); configurable in the range
+    /// `limits.layout_page_min_width_px_min`..`layout_page_min_width_px_max`.
+    pub const min_width_px = 200;
 };
 
 /// `fg_default` on `bg_default`, `font-weight: 400`.

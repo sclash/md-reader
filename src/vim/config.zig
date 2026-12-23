@@ -127,7 +127,9 @@ fn parseLine(raw: []const u8, line: u32, config: *Config, diags: *Diagnostics) v
         text = std.mem.trim(u8, text[1..], " \t");
         if (text.len == 0) return;
     }
-    if (text.len > limits.config_line_bytes_max) {
+    // The legacy Vim-line format predates `limits.config_line_bytes_max`'s widening:
+    // `vim.cmdline.parse` and the keymap parsers take at most `limits.command_line_bytes_max`.
+    if (text.len > limits.command_line_bytes_max) {
         diags.add(line, .line_too_long);
         return;
     }
@@ -143,7 +145,7 @@ fn parseLine(raw: []const u8, line: u32, config: *Config, diags: *Diagnostics) v
         return;
     }
     // Everything else is a command-line `set` line (`set`/`se` and its argument), tabs as spaces.
-    var normalized: [limits.config_line_bytes_max]u8 = undefined;
+    var normalized: [limits.command_line_bytes_max]u8 = undefined;
     for (text, 0..) |byte, index| normalized[index] = if (byte == '\t') ' ' else byte;
     const command = cmdline.parse(normalized[0..text.len]) catch |err| {
         diags.add(line, switch (err) {
