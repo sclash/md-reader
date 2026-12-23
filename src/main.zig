@@ -12,12 +12,14 @@ const usage =
     \\usage: mdr [--theme system|light|dark] [--] <file.md>
     \\       mdr --daemon [--theme system|light|dark]
     \\       mdr --version
+    \\       mdr --write-config [--force]
     \\       mdr --first-frame-and-exit [--theme system|light|dark] [--] <file.md>
     \\       mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
     \\A running mdr shows <file.md> in place of its document and this process exits; --daemon
     \\starts one without a window until the first file arrives. --version prints the version
-    \\and exits. --first-frame-and-exit and --render-png always run on their own. Each flag
-    \\at most once; `--` ends the flags.
+    \\and exits. --write-config writes the default config file (--force replaces an existing
+    \\one). --first-frame-and-exit and --render-png always run on their own. Each flag at
+    \\most once; `--` ends the flags.
     \\
 ;
 
@@ -46,6 +48,21 @@ pub fn main(init: std.process.Init) !void {
     options.home = init.environ_map.get("HOME");
     options.cache_dir = cacheDir(arena, init.environ_map);
     options.config_path = configPath(arena, init.environ_map);
+    if (options.write_config) {
+        // `--write-config` touches only the config file: no IPC, window or GPU.
+        const path = options.config_path orelse {
+            std.debug.print("mdr: cannot determine the config path\n", .{});
+            std.process.exit(1);
+        };
+        app.default_config.writeFile(init.io, path, options.write_config_force) catch |err| {
+            switch (err) {
+                error.PathAlreadyExists => std.debug.print("mdr: {s} already exists (use --force)\n", .{path}),
+                else => std.debug.print("mdr: cannot write {s}\n", .{path}),
+            }
+            std.process.exit(1);
+        };
+        return;
+    }
     // The SVG face: read here, before SDL or any worker thread exists (ADR-013, ADR-018).
     options.svg_font = init.environ_map.get("MDR_SVG_FONT");
     // Grammar discovery (DESIGN §11): the same "read the environment once" rule. nvim-treesitter's
@@ -93,16 +110,16 @@ fn cacheDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?
     return std.fmt.allocPrint(arena, "{s}/.cache/mdr/img", .{home}) catch null;
 }
 
-/// `$XDG_CONFIG_HOME/mdr/config` (the spec requires an absolute XDG path), else
-/// `$HOME/.config/mdr/config`; null when neither is usable. Allocated once in the process arena.
+/// `$XDG_CONFIG_HOME/mdr/config.toml` (the spec requires an absolute XDG path), else
+/// `$HOME/.config/mdr/config.toml`; null when neither is usable. Allocated once in the process arena.
 fn configPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?[]const u8 {
     if (environ.get("XDG_CONFIG_HOME")) |base| {
         if (!std.fs.path.isAbsolute(base)) return null;
-        return std.fmt.allocPrint(arena, "{s}/mdr/config", .{base}) catch null;
+        return std.fmt.allocPrint(arena, "{s}/mdr/config.toml", .{base}) catch null;
     }
     const home = environ.get("HOME") orelse return null;
     if (!std.fs.path.isAbsolute(home)) return null;
-    return std.fmt.allocPrint(arena, "{s}/.config/mdr/config", .{home}) catch null;
+    return std.fmt.allocPrint(arena, "{s}/.config/mdr/config.toml", .{home}) catch null;
 }
 
 /// `$XDG_DATA_HOME/mdr/grammars`, else `$HOME/.local/share/mdr/grammars`; null when neither is an
@@ -184,6 +201,8 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
     var scale: ?f32 = null;
     var theme_mode: ?@TypeOf(options.theme_mode) = null;
     var version = false;
+    var write_config = false;
+    var write_config_force = false;
     var flags_ended = false;
     var index: usize = 0;
     while (index < args.len) : (index += 1) {
@@ -196,6 +215,12 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
         } else if (std.mem.eql(u8, arg, "--version")) {
             if (version) return error.Usage;
             version = true;
+        } else if (std.mem.eql(u8, arg, "--write-config")) {
+            if (write_config) return error.Usage;
+            write_config = true;
+        } else if (std.mem.eql(u8, arg, "--force")) {
+            if (write_config_force) return error.Usage;
+            write_config_force = true;
         } else if (std.mem.eql(u8, arg, "--daemon")) {
             if (daemon) return error.Usage;
             daemon = true;
@@ -218,6 +243,14 @@ fn parseArgs(args: []const [:0]const u8) error{Usage}!app.Options {
         } else {
             return error.Usage;
         }
+    }
+    if (write_config or write_config_force) {
+        // `--write-config` is a whole invocation: only `--force` may accompany it.
+        if (!write_config or version or path != null or daemon or options.first_frame_and_exit or
+            render_png_path != null or width_px != null or scale != null or theme_mode != null) return error.Usage;
+        options.write_config = true;
+        options.write_config_force = write_config_force;
+        return options;
     }
     if (version) {
         // `--version` is a whole invocation: no other flag and no file.
@@ -284,6 +317,20 @@ test parseArgs {
     const version = try parseArgs(&.{"--version"});
     try std.testing.expect(version.version);
     try std.testing.expectEqual(null, version.path);
+
+    const written = try parseArgs(&.{"--write-config"});
+    try std.testing.expect(written.write_config and !written.write_config_force);
+    try std.testing.expectEqual(null, written.path);
+    const forced = try parseArgs(&.{ "--write-config", "--force" });
+    try std.testing.expect(forced.write_config and forced.write_config_force);
+    for ([_][]const [:0]const u8{
+        &.{"--force"},
+        &.{ "--write-config", "a.md" },
+        &.{ "--write-config", "--daemon" },
+        &.{ "--write-config", "--version" },
+        &.{ "--write-config", "--write-config" },
+        &.{ "--write-config", "--force", "--force" },
+    }) |bad| try std.testing.expectError(error.Usage, parseArgs(bad));
 
     for ([_][]const [:0]const u8{
         &.{},
