@@ -449,3 +449,13 @@ test "FontSet initWith resolves a custom family stack" {
     try expectFile(&set, FontSet.primaryId(.body, .regular), "NotoSans.ttf");
     try expectFile(&set, FontSet.primaryId(.mono, .regular), "LiberationMono-Regular.ttf");
 }
+
+test "FontSet initWith threads each role's family stack" {
+    // Cross-role stacks: the defaults resolve body to Noto Sans and mono to Liberation Mono, so
+    // only a set that actually uses `families` swaps them.
+    var set: FontSet = undefined;
+    try set.initWith(.{ .body = &.{"Liberation Mono"}, .mono = &.{"Noto Sans"} });
+    defer set.deinit();
+    try expectFile(&set, FontSet.primaryId(.body, .regular), "LiberationMono-Regular.ttf");
+    try expectFile(&set, FontSet.primaryId(.mono, .regular), "NotoSans.ttf");
+}
