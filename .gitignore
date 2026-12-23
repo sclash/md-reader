@@ -7,3 +7,7 @@ zig-pkg/
 result
 result-*
 outputs/
+
+
+FEATURES.md
+TODO.md
