@@ -8,6 +8,31 @@
 
 `mdr` is a read-only Markdown viewer written in Zig. It parses documents with vendored `cmark-gfm`, lays them out with its own text and block layout engine, and draws them with SDL3 + SDL_GPU (Vulkan). There is no embedded browser, JavaScript runtime, or webview.
 
+## Contents
+
+- [Highlights](#highlights)
+- [Requirements](#requirements)
+- [Build](#build)
+  - [With the Nix flake](#with-the-nix-flake)
+  - [From source](#from-source)
+  - [Syntax-highlighting grammars](#syntax-highlighting-grammars)
+- [Command-line interface](#command-line-interface)
+- [In-app commands](#in-app-commands)
+- [Default keybindings](#default-keybindings)
+  - [Normal mode](#normal-mode)
+  - [Caret mode](#caret-mode)
+  - [Visual mode](#visual-mode)
+  - [Hint mode](#hint-mode)
+  - [H-scroll mode](#h-scroll-mode)
+  - [Pan and zoom mode](#pan-and-zoom-mode)
+  - [Outline overlay](#outline-overlay)
+  - [Search and command line](#search-and-command-line)
+- [Configuration](#configuration)
+- [Environment variables](#environment-variables)
+- [Live reload and Neovim](#live-reload-and-neovim)
+- [Development](#development)
+- [Documentation](#documentation)
+
 ## Highlights
 
 - **GitHub-flavored Markdown** — GFM tables, task lists, strikethrough, autolinks, footnotes, GitHub alerts, emoji shortcodes, heading anchors, raw HTML subset, `<details>` folding, and tree-sitter syntax highlighting.
@@ -97,14 +122,14 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
        mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
 ```
 
-| Command | Description |
-|---|---|
-| `mdr [--theme system\|light\|dark] [--] <file.md>` | Open a Markdown document. If an instance is already running, hand the file to it and exit; otherwise open a window. |
-| `mdr --daemon [--theme system\|light\|dark]` | Start a hidden single instance without a window. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process. |
-| `mdr --version` | Print `mdr <version>` and exit. Must be the only argument. |
-| `mdr --first-frame-and-exit [--theme system\|light\|dark] [--] <file.md>` | Draw one frame and exit (used for cold-start measurements). Always runs standalone. |
-| `mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light\|dark] [--] <file.md>` | Render headlessly to a PNG and exit. Always runs standalone and skips the config file. |
-| `--` | End flag parsing; use before a file name that begins with `-`. |
+| Command                                                                                              | Description                                                                                                                                                            |
+| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mdr [--theme system\|light\|dark] [--] <file.md>`                                                   | Open a Markdown document. If an instance is already running, hand the file to it and exit; otherwise open a window.                                                    |
+| `mdr --daemon [--theme system\|light\|dark]`                                                         | Start a hidden single instance without a window. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process. |
+| `mdr --version`                                                                                      | Print `mdr <version>` and exit. Must be the only argument.                                                                                                             |
+| `mdr --first-frame-and-exit [--theme system\|light\|dark] [--] <file.md>`                            | Draw one frame and exit (used for cold-start measurements). Always runs standalone.                                                                                    |
+| `mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light\|dark] [--] <file.md>` | Render headlessly to a PNG and exit. Always runs standalone and skips the config file.                                                                                 |
+| `--`                                                                                                 | End flag parsing; use before a file name that begins with `-`.                                                                                                         |
 
 Additional CLI notes:
 
@@ -126,24 +151,24 @@ mdr --render-png out.png --width 900 --scale 1.25 --theme dark README.md
 
 Press `:` in normal mode, type a command, and press `Enter`. Path arguments to `:e`, `:tabnew`, and `:win` resolve relative to the current document's directory. `:se` is accepted as an abbreviation for `:set`. An empty command line does nothing.
 
-| Command | Action |
-|---|---|
-| `:e [path]`, `:edit [path]` | With a path, open it in the current view (relative to the current document's directory); without a path, reload the current file. |
-| `:reload` | Reload the current file from disk. |
-| `:tabnew [path]`, `:tabe[dit] [path]` | Open a new tab. Without a path, show the current document in the new tab; with a path, open that path. |
-| `:win [path]` | Open a new OS window. Without a path, show the current document; with a path, open that path. |
-| `:b {n}`, `:buffer {n}` | Switch to buffer number `n` (1-based, as listed by `:ls`). |
-| `:b {name}`, `:buffer {name}` | Switch to a buffer by name using Vim's match order: exact file name or path, basename prefix, path suffix, then path substring. Ambiguous or missing matches are refused. |
-| `:bn`, `:bnext` | Switch to the next buffer. |
-| `:bp`, `:bprevious`, `:bN`, `:bNext` | Switch to the previous buffer. |
-| `:ls`, `:buffers`, `:files` | List buffers in an overlay. |
-| `:marks` | List the current view's lowercase marks in an overlay. |
-| `:q`, `:quit`, `:close` | Close the current view/tab. Closing the last tab closes the window; a `--daemon` window hides and keeps its buffers loaded. |
-| `:qa`, `:qall`, `:quitall` | Exit `mdr`, including a daemon. |
-| `:set bg=dark\|light\|system` | Set the theme mode (`:set background=...` is also accepted). |
-| `:set zoom=<value>` | Set page zoom; valid range is 0.5–3. |
-| `:set remoteimages=on\|off` | Enable or disable remote image fetching. |
-| `:set wrap`, `:set nowrap`, `:set wrap!` | Enable, disable, or toggle code-block soft wrap for the current window. `:set invwrap` is an alias for `:set wrap!`. |
+| Command                                  | Action                                                                                                                                                                    |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `:e [path]`, `:edit [path]`              | With a path, open it in the current view (relative to the current document's directory); without a path, reload the current file.                                         |
+| `:reload`                                | Reload the current file from disk.                                                                                                                                        |
+| `:tabnew [path]`, `:tabe[dit] [path]`    | Open a new tab. Without a path, show the current document in the new tab; with a path, open that path.                                                                    |
+| `:win [path]`                            | Open a new OS window. Without a path, show the current document; with a path, open that path.                                                                             |
+| `:b {n}`, `:buffer {n}`                  | Switch to buffer number `n` (1-based, as listed by `:ls`).                                                                                                                |
+| `:b {name}`, `:buffer {name}`            | Switch to a buffer by name using Vim's match order: exact file name or path, basename prefix, path suffix, then path substring. Ambiguous or missing matches are refused. |
+| `:bn`, `:bnext`                          | Switch to the next buffer.                                                                                                                                                |
+| `:bp`, `:bprevious`, `:bN`, `:bNext`     | Switch to the previous buffer.                                                                                                                                            |
+| `:ls`, `:buffers`, `:files`              | List buffers in an overlay.                                                                                                                                               |
+| `:marks`                                 | List the current view's lowercase marks in an overlay.                                                                                                                    |
+| `:q`, `:quit`, `:close`                  | Close the current view/tab. Closing the last tab closes the window; a `--daemon` window hides and keeps its buffers loaded.                                               |
+| `:qa`, `:qall`, `:quitall`               | Exit `mdr`, including a daemon.                                                                                                                                           |
+| `:set bg=dark\|light\|system`            | Set the theme mode (`:set background=...` is also accepted).                                                                                                              |
+| `:set zoom=<value>`                      | Set page zoom; valid range is 0.5–3.                                                                                                                                      |
+| `:set remoteimages=on\|off`              | Enable or disable remote image fetching.                                                                                                                                  |
+| `:set wrap`, `:set nowrap`, `:set wrap!` | Enable, disable, or toggle code-block soft wrap for the current window. `:set invwrap` is an alias for `:set wrap!`.                                                      |
 
 A trailing `!` is accepted where Vim allows it on these commands (`:e!`, `:tabnew!`, `:b!`, `:q!`, `:qa!`, and similar) and has no additional effect here.
 
@@ -153,28 +178,28 @@ Bindings use Vim notation: `C-x` means `Ctrl+x`, `{n}` is an optional count (for
 
 ### Normal mode
 
-| Keys | Action |
-|---|---|
-| `j` / `k`, `C-e` / `C-y` | Scroll down / up one line (count supported). |
-| `C-d` / `C-u` | Scroll half a page down / up. |
-| `C-f` / `C-b` | Scroll a page down / up. |
-| `gg` / `G` / `{n}%` | Jump to the top / bottom / percentage of the document. |
-| `{` / `}` | Previous / next block. |
-| `[[` / `]]` | Previous / next heading. |
-| `/` / `?` | Search forward / backward (incremental, smart-case). |
-| `n` / `N` | Next / previous search match. |
-| `f` / `F` / `yf` | Hints: activate target / activate in a new tab / yank target. |
-| `v` | Enter caret mode at the first visible word. |
-| `gt` / `gT` / `{n}gt` | Next tab / previous tab / go to tab `n` (1-based). |
-| `gO` | Open the outline overlay. |
-| `C-o` / `C-i` | Jumplist back / forward. |
-| `m{a-z}` / `'{a-z}` | Set a mark at the viewport top / jump to a mark. |
-| `za` | Toggle the `<details>` element at the caret, or containing the viewport top. |
-| `C-+` / `C-=` / `C--` / `C-0` | Zoom page in (`C-+` or `C-=`) / zoom out (`C--`) / reset zoom (`C-0`). |
-| `r` | Reload the current file from disk. |
-| `q` | Close the current view/tab. |
-| `Esc` | Cancel a pending prefix or count; when idle, clear search highlights. |
-| `<leader>t` (`Space t`) | Cycle theme: system → dark → light → system. |
+| Keys                          | Action                                                                       |
+| ----------------------------- | ---------------------------------------------------------------------------- |
+| `j` / `k`, `C-e` / `C-y`      | Scroll down / up one line (count supported).                                 |
+| `C-d` / `C-u`                 | Scroll half a page down / up.                                                |
+| `C-f` / `C-b`                 | Scroll a page down / up.                                                     |
+| `gg` / `G` / `{n}%`           | Jump to the top / bottom / percentage of the document.                       |
+| `{` / `}`                     | Previous / next block.                                                       |
+| `[[` / `]]`                   | Previous / next heading.                                                     |
+| `/` / `?`                     | Search forward / backward (incremental, smart-case).                         |
+| `n` / `N`                     | Next / previous search match.                                                |
+| `f` / `F` / `yf`              | Hints: activate target / activate in a new tab / yank target.                |
+| `v`                           | Enter caret mode at the first visible word.                                  |
+| `gt` / `gT` / `{n}gt`         | Next tab / previous tab / go to tab `n` (1-based).                           |
+| `gO`                          | Open the outline overlay.                                                    |
+| `C-o` / `C-i`                 | Jumplist back / forward.                                                     |
+| `m{a-z}` / `'{a-z}`           | Set a mark at the viewport top / jump to a mark.                             |
+| `za`                          | Toggle the `<details>` element at the caret, or containing the viewport top. |
+| `C-+` / `C-=` / `C--` / `C-0` | Zoom page in (`C-+` or `C-=`) / zoom out (`C--`) / reset zoom (`C-0`).       |
+| `r`                           | Reload the current file from disk.                                           |
+| `q`                           | Close the current view/tab.                                                  |
+| `Esc`                         | Cancel a pending prefix or count; when idle, clear search highlights.        |
+| `<leader>t` (`Space t`)       | Cycle theme: system → dark → light → system.                                 |
 
 `Space` is the leader, so it does not page.
 
@@ -182,18 +207,18 @@ Bindings use Vim notation: `C-x` means `Ctrl+x`, `{n}` is an optional count (for
 
 Entered with `v` from normal mode. Motions accept counts.
 
-| Keys | Action |
-|---|---|
-| `h` `j` `k` `l` | Move the caret left / down / up / right over rendered text. |
-| `w` `b` `e` | Next word / previous word / end of word. |
-| `W` `B` `E` | Next WORD / previous WORD / end of WORD. |
-| `0` `^` `$` | Line start / first non-blank / line end. |
-| `gg` `G` | Document top / bottom. |
-| `{` `}` | Previous / next block. |
+| Keys               | Action                                                             |
+| ------------------ | ------------------------------------------------------------------ |
+| `h` `j` `k` `l`    | Move the caret left / down / up / right over rendered text.        |
+| `w` `b` `e`        | Next word / previous word / end of word.                           |
+| `W` `B` `E`        | Next WORD / previous WORD / end of WORD.                           |
+| `0` `^` `$`        | Line start / first non-blank / line end.                           |
+| `gg` `G`           | Document top / bottom.                                             |
+| `{` `}`            | Previous / next block.                                             |
 | `zz` / `zt` / `zb` | Place the caret line at the center / top / bottom of the viewport. |
-| `v` | Start a charwise visual selection. |
-| `V` | Start a linewise visual selection. |
-| `Esc` | Cancel a pending prefix or count; otherwise return to normal mode. |
+| `v`                | Start a charwise visual selection.                                 |
+| `V`                | Start a linewise visual selection.                                 |
+| `Esc`              | Cancel a pending prefix or count; otherwise return to normal mode. |
 
 Caret stops are glyph clusters. `j`/`k` move to the nearest line at the wanted screen column, and wide containers scroll to keep the caret visible. Yank keys (`y`/`Y`) apply only once a visual selection is active.
 
@@ -201,13 +226,13 @@ Caret stops are glyph clusters. `j`/`k` move to the nearest line at the wanted s
 
 Start with `v` (charwise) or `V` (linewise) from caret mode. Caret motions extend the selection.
 
-| Keys | Action |
-|---|---|
-| `o` | Swap the selection ends. |
-| `y` | Yank the rendered text of the selection. |
-| `Y` | Yank the Markdown source lines behind the selection. |
+| Keys      | Action                                                                                          |
+| --------- | ----------------------------------------------------------------------------------------------- |
+| `o`       | Swap the selection ends.                                                                        |
+| `y`       | Yank the rendered text of the selection.                                                        |
+| `Y`       | Yank the Markdown source lines behind the selection.                                            |
 | `v` / `V` | Switch between charwise and linewise selection; pressing the active kind returns to caret mode. |
-| `Esc` | Leave visual mode to caret mode; press `Esc` again to return to normal mode. |
+| `Esc`     | Leave visual mode to caret mode; press `Esc` again to return to normal mode.                    |
 
 `y` copies rendered text the way Chrome copies a selection: paragraph breaks are preserved, table cells are tab-separated, image alt text replaces image placeholders, and generated footnote brackets, checkbox placeholders, and math markup are omitted. `Y` copies the Markdown source lines of touched leaf blocks. Both `y` and `Y` set the clipboard and primary selection. `V` followed by `y` adds no trailing newline. A yank larger than 32 MiB fails with a message instead of truncating.
 
@@ -234,23 +259,23 @@ Task-list checkboxes are read-only and are not hint targets.
 
 Entered from a hint on a wide table or code block. The full-width content stays in a clipped viewport with an overlay thumb showing horizontal position.
 
-| Keys | Action |
-|---|---|
-| `h` / `l` | Scroll left / right by 40 CSS px. |
+| Keys      | Action                              |
+| --------- | ----------------------------------- |
+| `h` / `l` | Scroll left / right by 40 CSS px.   |
 | `0` / `$` | Smoothly scroll to the start / end. |
-| `Esc` | Leave h-scroll mode. |
+| `Esc`     | Leave h-scroll mode.                |
 
-### Pan/zoom mode
+### Pan and zoom mode
 
 Entered from a hint on a Mermaid diagram. One diagram per view is focused; its transform survives layout changes and is dropped with a status note if the diagram disappears.
 
-| Keys | Action |
-|---|---|
-| `h` `j` `k` `l` | Pan left / down / up / right by 40 CSS px. |
-| `+` / `=` | Zoom in to the next Chrome zoom level. |
-| `-` | Zoom out to the previous Chrome zoom level. |
-| `0` | Reset zoom to 1× and the top-left position. |
-| `Esc` | Leave pan/zoom mode, keeping the current transform. |
+| Keys            | Action                                                  |
+| --------------- | ------------------------------------------------------- |
+| `h` `j` `k` `l` | Pan left / down / up / right by 40 CSS px.              |
+| `+` / `=`       | Zoom in to the next Chrome zoom level.                  |
+| `-`             | Zoom out to the previous Chrome zoom level.             |
+| `0`             | Reset zoom to 1× and the top-left position.             |
+| `Esc`           | Leave pan and zoom mode, keeping the current transform. |
 
 The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`.
 
@@ -258,27 +283,27 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`.
 
 Open the current document's heading list with `gO`.
 
-| Keys | Action |
-|---|---|
+| Keys                 | Action                         |
+| -------------------- | ------------------------------ |
 | Typing / `Backspace` | Edit the fuzzy heading filter. |
-| `C-n` / `C-j` | Move down. |
-| `C-p` / `C-k` | Move up. |
-| `Enter` | Jump to the selected heading. |
-| `Esc` | Close the outline. |
+| `C-n` / `C-j`        | Move down.                     |
+| `C-p` / `C-k`        | Move up.                       |
+| `Enter`              | Jump to the selected heading.  |
+| `Esc`                | Close the outline.             |
 
 The status line shows `-- OUTLINE -- {filter}`. A layout change also closes the outline.
 
 ### Search and command line
 
-| Keys | Action |
-|---|---|
-| `:` | Open the command line. |
-| `/` / `?` | Start incremental smart-case search forward / backward. |
-| `Enter` | Execute the command, or commit the search. An empty search repeats the last pattern. |
-| `Esc` | Cancel the line. Cancelling a search restores the previous scroll position. |
-| `Backspace` | Delete the previous character; on an empty line, close the line. |
-| `C-u` | Clear the line. |
-| `C-w` | Delete the previous word. |
+| Keys        | Action                                                                               |
+| ----------- | ------------------------------------------------------------------------------------ |
+| `:`         | Open the command line.                                                               |
+| `/` / `?`   | Start incremental smart-case search forward / backward.                              |
+| `Enter`     | Execute the command, or commit the search. An empty search repeats the last pattern. |
+| `Esc`       | Cancel the line. Cancelling a search restores the previous scroll position.          |
+| `Backspace` | Delete the previous character; on an empty line, close the line.                     |
+| `C-u`       | Clear the line.                                                                      |
+| `C-w`       | Delete the previous word.                                                            |
 
 Search matches wrap around with a status-line message. Command and search lines hold up to 256 bytes; keys past the limit are dropped with a message. `n`/`N` move to the next/previous match in normal mode.
 
@@ -313,16 +338,16 @@ noremap gg G
 
 ## Environment variables
 
-| Variable | Purpose |
-|---|---|
-| `MDR_GRAMMAR_PATH` | Colon-separated grammar roots, searched first. |
-| `MDR_GRAMMAR_DIR` | Grammar root injected by the Nix package wrapper and development shell, searched last. |
-| `MDR_SVG_FONT` | Font file used for SVG text; defaults to the body face. |
-| `MDR_TRACE=1` | Print one `trace:` line per shown version with per-stage timings. |
-| `XDG_CONFIG_HOME` / `HOME` | Locate `mdr/config`. |
-| `XDG_DATA_HOME` / `HOME` | Locate `mdr/grammars`. |
-| `XDG_CACHE_HOME` / `HOME` | Locate the remote-image disk cache (`mdr/img`). |
-| `XDG_RUNTIME_DIR` | Directory for the IPC socket (`mdr.sock`); fallback is `/tmp/mdr-$UID.sock`. |
+| Variable                   | Purpose                                                                                |
+| -------------------------- | -------------------------------------------------------------------------------------- |
+| `MDR_GRAMMAR_PATH`         | Colon-separated grammar roots, searched first.                                         |
+| `MDR_GRAMMAR_DIR`          | Grammar root injected by the Nix package wrapper and development shell, searched last. |
+| `MDR_SVG_FONT`             | Font file used for SVG text; defaults to the body face.                                |
+| `MDR_TRACE=1`              | Print one `trace:` line per shown version with per-stage timings.                      |
+| `XDG_CONFIG_HOME` / `HOME` | Locate `mdr/config`.                                                                   |
+| `XDG_DATA_HOME` / `HOME`   | Locate `mdr/grammars`.                                                                 |
+| `XDG_CACHE_HOME` / `HOME`  | Locate the remote-image disk cache (`mdr/img`).                                        |
+| `XDG_RUNTIME_DIR`          | Directory for the IPC socket (`mdr.sock`); fallback is `/tmp/mdr-$UID.sock`.           |
 
 Remote images are fetched by default and can be disabled with `:set remoteimages=off`. Fetched images are cached under `$XDG_CACHE_HOME/mdr/img` (or `$HOME/.cache/mdr/img`) with a 512 MiB / 16,384-file LRU cap; `ETag` and `Last-Modified` validators are kept for conditional revalidation.
 
@@ -340,11 +365,11 @@ require("mdr").setup({
 
 Plugin commands:
 
-| Command | Action |
-|---|---|
-| `:MdrOpen` | Show and follow the current buffer, raising `mdr`'s window. |
-| `:MdrClose` | Stop following the current buffer; `mdr` shows the file on disk again. |
-| `:MdrToggleSync` | Pause or resume buffer streaming. |
+| Command          | Action                                                                 |
+| ---------------- | ---------------------------------------------------------------------- |
+| `:MdrOpen`       | Show and follow the current buffer, raising `mdr`'s window.            |
+| `:MdrClose`      | Stop following the current buffer; `mdr` shows the file on disk again. |
+| `:MdrToggleSync` | Pause or resume buffer streaming.                                      |
 
 See [Live Reload and Neovim](docs/wiki/Live-Reload-and-Neovim.md) for setup details and options.
 
@@ -352,14 +377,14 @@ See [Live Reload and Neovim](docs/wiki/Live-Reload-and-Neovim.md) for setup deta
 
 Run these inside `nix develop` (or with the build dependencies installed):
 
-| Command | Purpose |
-|---|---|
-| `zig build test` | Run all unit and snapshot tests. Use `-Dtest-filter=Name` to filter. |
-| `zig build golden` | Render fixtures headless and compare them with the golden PNGs. |
-| `zig build bench` | Run micro-benchmarks and check performance budgets. |
-| `zig build size` | Build a stripped ReleaseSmall binary and check the 3 MB budget. |
-| `zig build corpus` | Render the pinned 33-README corpus through the production path. |
-| `zig build nvim-test` | Test the Neovim plugin headless against the real IPC server. |
+| Command               | Purpose                                                              |
+| --------------------- | -------------------------------------------------------------------- |
+| `zig build test`      | Run all unit and snapshot tests. Use `-Dtest-filter=Name` to filter. |
+| `zig build golden`    | Render fixtures headless and compare them with the golden PNGs.      |
+| `zig build bench`     | Run micro-benchmarks and check performance budgets.                  |
+| `zig build size`      | Build a stripped ReleaseSmall binary and check the 3 MB budget.      |
+| `zig build corpus`    | Render the pinned 33-README corpus through the production path.      |
+| `zig build nvim-test` | Test the Neovim plugin headless against the real IPC server.         |
 
 Additional development targets include `ir-dump`, `layout-dump`, `math-dump`, `math-spans`, `atlas-dump`, `gh-compare`, and `nvim-test`. The `nix develop .#refs` shell adds Chromium-based reference tooling and `mermaid-cli`. See [Development](docs/wiki/Development.md) and [Architecture](docs/wiki/Architecture.md) for details.
 
