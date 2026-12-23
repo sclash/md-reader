@@ -236,6 +236,8 @@ const ParseState = struct {
     diags: Diagnostics = .{},
     table: Table = .root,
     seen_root: u8 = 0,
+    seen_layout: u8 = 0,
+    seen_fonts: u8 = 0,
     theme_key_seen: bool = false,
     theme_name: [limits.config_theme_name_bytes_max]u8 = undefined,
     theme_name_len: u8 = 0,
@@ -478,6 +480,9 @@ fn parseLayoutPair(pair: toml.Pair, line: u32, state: *ParseState) void {
         state.diags.add(line, .unknown_key);
         return;
     };
+    const bit: u8 = @as(u8, 1) << @backingInt(field);
+    if ((state.seen_layout & bit) != 0) state.diags.add(line, .duplicate_key);
+    state.seen_layout |= bit;
     const value = scalarOf(pair.value, state, line) orelse return;
     const number = switch (value) {
         .integer => |n| n,
@@ -513,20 +518,35 @@ fn parseLayoutPair(pair: toml.Pair, line: u32, state: *ParseState) void {
     }
 }
 
-fn fontList(config: *Config, key: []const u8) ?*FontList {
-    if (std.mem.eql(u8, key, "body")) return &config.fonts.body;
-    if (std.mem.eql(u8, key, "mono")) return &config.fonts.mono;
-    if (std.mem.eql(u8, key, "emoji")) return &config.fonts.emoji;
-    if (std.mem.eql(u8, key, "math")) return &config.fonts.math;
+const FontField = enum { body, mono, emoji, math };
+
+fn fontsField(name: []const u8) ?FontField {
+    if (std.mem.eql(u8, name, "body")) return .body;
+    if (std.mem.eql(u8, name, "mono")) return .mono;
+    if (std.mem.eql(u8, name, "emoji")) return .emoji;
+    if (std.mem.eql(u8, name, "math")) return .math;
     return null;
+}
+
+fn fontList(config: *Config, field: FontField) *FontList {
+    return switch (field) {
+        .body => &config.fonts.body,
+        .mono => &config.fonts.mono,
+        .emoji => &config.fonts.emoji,
+        .math => &config.fonts.math,
+    };
 }
 
 fn parseFontsPair(pair: toml.Pair, line: u32, state: *ParseState) void {
     const key = decodeKey(pair.key, state, line) orelse return;
-    const target = fontList(state.config, key) orelse {
+    const field = fontsField(key) orelse {
         state.diags.add(line, .unknown_key);
         return;
     };
+    const bit: u8 = @as(u8, 1) << @backingInt(field);
+    if ((state.seen_fonts & bit) != 0) state.diags.add(line, .duplicate_key);
+    state.seen_fonts |= bit;
+    const target = fontList(state.config, field);
     var names: [limits.font_families_max][]const u8 = undefined;
     const count = toml.stringArray(pair.value, &state.value_scratch, &names) catch {
         state.diags.add(line, .invalid_value);
@@ -1039,18 +1059,16 @@ test "config: wrong types and out-of-range values are refused, prior values stay
         \\remote_images = "no"
         \\wrap = 1
         \\[layout]
-        \\padding_px = 20
         \\padding_px = 5000
-        \\max_width_px = 100
+        \\padding_narrow_px = -1
         \\max_width_px = "wide"
         \\min_width_px = 20000
         \\narrow_max_width_px = 16385
-        \\padding_narrow_px = -1
     , &config);
-    try testing.expectEqual(@as(u32, 9), diags.total);
+    try testing.expectEqual(@as(u32, 8), diags.total);
     try testing.expectEqual(@as(usize, 8), diags.slice().len);
-    try testing.expectEqual(@as(u32, 1), diags.dropped());
-    const expected_lines = [_]u32{ 1, 2, 3, 6, 7, 8, 9, 10 };
+    try testing.expectEqual(@as(u32, 0), diags.dropped());
+    const expected_lines = [_]u32{ 1, 2, 3, 5, 6, 7, 8, 9 };
     for (diags.slice(), expected_lines) |diag, line| {
         try testing.expectEqual(Problem.invalid_value, diag.problem);
         try testing.expectEqual(line, diag.line);
@@ -1058,11 +1076,39 @@ test "config: wrong types and out-of-range values are refused, prior values stay
     try testing.expectEqual(@as(f32, 1), config.zoom);
     try testing.expectEqual(true, config.remote_images);
     try testing.expectEqual(false, config.wrap);
-    try testing.expectEqual(@as(u32, 20), config.layout.padding_px);
-    try testing.expectEqual(@as(u32, 15), config.layout.padding_narrow_px);
+    try testing.expectEqual(style.metrics.page.padding_px, config.layout.padding_px);
+    try testing.expectEqual(style.metrics.page.padding_narrow_px, config.layout.padding_narrow_px);
     try testing.expectEqual(style.metrics.page.width_px_max, config.layout.max_width_px);
     try testing.expectEqual(style.metrics.page.min_width_px, config.layout.min_width_px);
     try testing.expectEqual(style.metrics.page.narrow_width_px_max, config.layout.narrow_max_width_px);
+}
+
+test "config: duplicate layout keys warn and the last valid value wins" {
+    var config: Config = .{};
+    const diags = parse(
+        \\[layout]
+        \\padding_px = 20
+        \\padding_px = 30
+        \\max_width_px = 1000
+        \\max_width_px = 1100
+        \\padding_narrow_px = 10
+        \\padding_narrow_px = 5000
+    , &config);
+    try testing.expectEqual(@as(u32, 4), diags.total);
+    try testing.expectEqual(@as(usize, 4), diags.slice().len);
+    const expected = [_]struct { line: u32, problem: Problem }{
+        .{ .line = 3, .problem = .duplicate_key },
+        .{ .line = 5, .problem = .duplicate_key },
+        .{ .line = 7, .problem = .duplicate_key },
+        .{ .line = 7, .problem = .invalid_value },
+    };
+    for (diags.slice(), expected) |diag, want| {
+        try testing.expectEqual(want.line, diag.line);
+        try testing.expectEqual(want.problem, diag.problem);
+    }
+    try testing.expectEqual(@as(u32, 30), config.layout.padding_px);
+    try testing.expectEqual(@as(u32, 1100), config.layout.max_width_px);
+    try testing.expectEqual(@as(u32, 10), config.layout.padding_narrow_px);
 }
 
 test "config: min_width_px over max_width_px resets min to the metrics default" {
@@ -1295,9 +1341,11 @@ test "config: font family lists reject too many, too long and NUL entries" {
         \\body = ["Arial", "Helvetica"]
         \\body = ["f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15", "f16", "f17"]
     , &config);
-    try testing.expectEqual(@as(u32, 1), too_many.total);
-    try testing.expectEqual(Problem.invalid_value, too_many.slice()[0].problem);
+    try testing.expectEqual(@as(u32, 2), too_many.total);
+    try testing.expectEqual(Problem.duplicate_key, too_many.slice()[0].problem);
     try testing.expectEqual(@as(u32, 3), too_many.slice()[0].line);
+    try testing.expectEqual(Problem.invalid_value, too_many.slice()[1].problem);
+    try testing.expectEqual(@as(u32, 3), too_many.slice()[1].line);
     try testing.expectEqual(@as(u8, 2), config.fonts.body.len);
     try testing.expectEqualStrings("Arial", config.fonts.body.slice(0));
     try testing.expectEqualStrings("Helvetica", config.fonts.body.slice(1));
@@ -1308,9 +1356,11 @@ test "config: font family lists reject too many, too long and NUL entries" {
     @memset(long_family[0..], 'x');
     const long_text = try std.fmt.bufPrint(&text, "[fonts]\nbody = [\"Arial\"]\nbody = [\"{s}\"]\n", .{long_family[0..]});
     const long_diags = parse(long_text, &config);
-    try testing.expectEqual(@as(u32, 1), long_diags.total);
-    try testing.expectEqual(Problem.invalid_value, long_diags.slice()[0].problem);
+    try testing.expectEqual(@as(u32, 2), long_diags.total);
+    try testing.expectEqual(Problem.duplicate_key, long_diags.slice()[0].problem);
     try testing.expectEqual(@as(u32, 3), long_diags.slice()[0].line);
+    try testing.expectEqual(Problem.invalid_value, long_diags.slice()[1].problem);
+    try testing.expectEqual(@as(u32, 3), long_diags.slice()[1].line);
     try testing.expectEqual(@as(u8, 1), config.fonts.body.len);
     try testing.expectEqualStrings("Arial", config.fonts.body.slice(0));
 
@@ -1322,7 +1372,7 @@ test "config: font family lists reject too many, too long and NUL entries" {
     try testing.expectEqual(@as(u8, 0), config.fonts.body.len);
 
     config = .{};
-    try expectClean("[fonts]\nbody = [\"Arial\"]\nbody = []\n", &config);
+    try expectClean("[fonts]\nbody = []\n", &config);
     try testing.expectEqual(@as(u8, 0), config.fonts.body.len);
 
     config = .{};
@@ -1330,6 +1380,33 @@ test "config: font family lists reject too many, too long and NUL entries" {
     try testing.expectEqual(@as(u32, 1), type_diags.total);
     try testing.expectEqual(Problem.invalid_value, type_diags.slice()[0].problem);
     try testing.expectEqual(@as(u8, 0), config.fonts.body.len);
+}
+
+test "config: duplicate font keys warn and the last valid list wins" {
+    var config: Config = .{};
+    const diags = parse(
+        \\[fonts]
+        \\body = ["Arial"]
+        \\body = ["Helvetica", "Verdana"]
+        \\mono = ["Liberation Mono"]
+        \\mono = ["DejaVu Sans Mono"]
+        \\emoji = ["Noto Color Emoji"]
+        \\emoji = ["Segoe UI Emoji"]
+    , &config);
+    try testing.expectEqual(@as(u32, 3), diags.total);
+    try testing.expectEqual(@as(usize, 3), diags.slice().len);
+    const expected_lines = [_]u32{ 3, 5, 7 };
+    for (diags.slice(), expected_lines) |diag, line| {
+        try testing.expectEqual(Problem.duplicate_key, diag.problem);
+        try testing.expectEqual(line, diag.line);
+    }
+    try testing.expectEqual(@as(u8, 2), config.fonts.body.len);
+    try testing.expectEqualStrings("Helvetica", config.fonts.body.slice(0));
+    try testing.expectEqualStrings("Verdana", config.fonts.body.slice(1));
+    try testing.expectEqual(@as(u8, 1), config.fonts.mono.len);
+    try testing.expectEqualStrings("DejaVu Sans Mono", config.fonts.mono.slice(0));
+    try testing.expectEqual(@as(u8, 1), config.fonts.emoji.len);
+    try testing.expectEqualStrings("Segoe UI Emoji", config.fonts.emoji.slice(0));
 }
 
 test "config: keymap diagnostics and the mapping limit" {
