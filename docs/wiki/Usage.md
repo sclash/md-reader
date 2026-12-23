@@ -22,7 +22,7 @@ Documents are read-only. Changes on disk are picked up automatically through ino
 
 ## Documents, tabs, and windows
 
-- `:e {path}` opens a path relative to the current document's directory (with tab completion).
+- `:e {path}` opens a path relative to the current document's directory; without a path it reloads.
 - `:tabnew {path}` opens a new tab; `gt`/`gT`/`{n}gt` switch tabs.
 - `:win {path}` opens a new OS window; `:win` without a path shows the current document there.
 - `:b {n|name}`, `:bn`, `:bp`, `:ls` manage Vim-style buffers.

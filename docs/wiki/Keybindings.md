@@ -21,7 +21,7 @@
 | `C-o` / `C-i` | Jumplist back / forward |
 | `m{a-z}` / `'{a-z}` | Set / jump to a lowercase mark |
 | `za` | Toggle `<details>` at caret or containing viewport top |
-| `C-+` / `C--` / `C-0` | Zoom in / out / reset |
+| `C-+` / `C-=` / `C--` / `C-0` | Zoom in / out / reset |
 | `r` | Reload from disk |
 | `q` | Close the current view |
 | `Esc` | Clear highlights / leave mode / cancel prefix or count |
@@ -44,8 +44,6 @@ Entered with `v` from normal mode.
 | `zz` / `zt` / `zb` | Position caret line at center / top / bottom |
 | `v` | Start charwise visual selection |
 | `V` | Start linewise visual selection |
-| `y` | Yank rendered text |
-| `Y` | Yank Markdown source lines |
 | `Esc` | Return to normal mode |
 
 Caret stops are glyph clusters. `j`/`k` move to the nearest line below/above at the wanted screen x. Wide containers scroll to show the caret; live edits carry the caret.
@@ -121,7 +119,7 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. P
 
 | Command | Action |
 |---|---|
-| `:e {path}` | Open path relative to current document (tab completion) |
+| `:e [path]` | Open path relative to current document; without a path, reload |
 | `:tabnew {path}` | New tab (with path or current document) |
 | `:win {path}` | New OS window (with path or current document) |
 | `:b {n\|name}` | Switch buffer |

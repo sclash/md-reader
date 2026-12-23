@@ -1,0 +1,373 @@
+<p align="center">
+  <img src="assets/mdr.svg" width="96" height="96" alt="mdr application icon">
+</p>
+
+# mdr
+
+**A native GPU Markdown reader for Linux that renders GitHub-flavored Markdown without a browser engine.**
+
+`mdr` is a read-only Markdown viewer written in Zig. It parses documents with vendored `cmark-gfm`, lays them out with its own text and block layout engine, and draws them with SDL3 + SDL_GPU (Vulkan). There is no embedded browser, JavaScript runtime, or webview.
+
+## Highlights
+
+- **GitHub-flavored Markdown** — GFM tables, task lists, strikethrough, autolinks, footnotes, GitHub alerts, emoji shortcodes, heading anchors, raw HTML subset, `<details>` folding, and tree-sitter syntax highlighting.
+- **Rich content** — LaTeX math through an OpenType MATH layout engine, Mermaid diagrams (flowchart, sequence, pie, class, state, ER, gantt), and local, root-relative, remote, data-URL, and SVG images.
+- **Live update** — inotify reloads saved files; the bundled Neovim plugin streams unsaved buffer edits and cursor position.
+- **Vim-style interaction** — scrolling, incremental smart-case search, hints, caret and visual selection, yanking rendered text or Markdown source, marks, jumplist, outline, tabs, buffers, and OS windows.
+- **Themes and zoom** — GitHub light and dark styles, following the system by default and switchable at runtime; page zoom and Mermaid pan/zoom.
+- **Single instance** — `mdr file.md` hands the file to a running instance; `--daemon` keeps a hidden instance ready for fast opens.
+- **Bounded and fast** — explicit limits for memory and input, no frame-loop allocations, and enforced performance and binary-size budgets.
+
+## Requirements
+
+- Linux with a Vulkan-capable GPU driver. Wayland with Hyprland is the primary tested environment.
+- Runtime: `xdg-open` on `PATH` for opening external links and local files with desktop applications.
+- Source build: Zig **0.17.1**, SDL3, HarfBuzz, FreeType, Fontconfig, libunibreak, Vulkan loader/headers, `glslang` (GLSL → SPIR-V at build time), and `pkg-config`.
+- Optional: tree-sitter grammars for syntax highlighting, and Neovim for the live buffer plugin.
+
+The Nix flake provides the toolchain, build and runtime libraries, and grammars; its development shell also pins the test fonts.
+
+## Build
+
+### With the Nix flake
+
+```sh
+# Build the packaged ReleaseSmall binary, wrapper, desktop entry and icon
+nix build .#mdr
+./result/bin/mdr README.md
+```
+
+`nix build .#mdr` produces:
+
+- `result/bin/mdr` — wrapper around `result/libexec/mdr`; it sets `MDR_GRAMMAR_DIR` to the bundled 13-language grammar set and supplies the libraries SDL loads at runtime.
+- `result/share/applications/mdr.desktop` — desktop entry for the Markdown file types.
+- `result/share/icons/hicolor/scalable/apps/mdr.svg` — the application icon.
+
+For development, enter the flake's development shell:
+
+```sh
+nix develop
+zig build
+./zig-out/bin/mdr README.md
+```
+
+Or build and run in one command:
+
+```sh
+nix develop --command zig build run -- README.md
+```
+
+The development shell includes Zig 0.17.1, the system libraries, `glslang`, pinned fonts for tests, the grammar set, and a software Vulkan driver for headless tests. `nix build` without `.#mdr` builds the same default package.
+
+### From source
+
+Install the build dependencies listed under [Requirements](#requirements), make sure they are visible to `pkg-config`, and run:
+
+```sh
+zig build
+./zig-out/bin/mdr README.md
+```
+
+`zig build run -- README.md` builds and runs in one step. For an optimized build:
+
+```sh
+zig build -Doptimize=ReleaseSmall
+./zig-out/bin/mdr README.md
+```
+
+### Syntax-highlighting grammars
+
+Syntax highlighting is optional and loaded lazily. `mdr` searches for grammar roots in this order:
+
+1. Every colon-separated directory in `MDR_GRAMMAR_PATH`
+2. `$XDG_DATA_HOME/mdr/grammars`, else `$HOME/.local/share/mdr/grammars`
+3. `$MDR_GRAMMAR_DIR` (set by the Nix package wrapper and development shell)
+
+Each root may contain `<lang>/parser` with `<lang>/queries/highlights.scm`, or a flat `<lang>.so` / `libtree-sitter-<lang>.so` with `queries/<lang>/highlights.scm`.
+
+The Nix package ships grammars for `zig`, `c`, `rust`, `python`, `javascript`, `typescript`, `bash`, `json`, `yaml`, `toml`, `lua`, `go`, and `diff`. A language without a grammar renders as plain monospace. Grammars are never loaded from paths relative to a document.
+
+## Command-line interface
+
+```text
+usage: mdr [--theme system|light|dark] [--] <file.md>
+       mdr --daemon [--theme system|light|dark]
+       mdr --version
+       mdr --first-frame-and-exit [--theme system|light|dark] [--] <file.md>
+       mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
+```
+
+| Command | Description |
+|---|---|
+| `mdr [--theme system\|light\|dark] [--] <file.md>` | Open a Markdown document. If an instance is already running, hand the file to it and exit; otherwise open a window. |
+| `mdr --daemon [--theme system\|light\|dark]` | Start a hidden single instance without a window. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process. |
+| `mdr --version` | Print `mdr <version>` and exit. Must be the only argument. |
+| `mdr --first-frame-and-exit [--theme system\|light\|dark] [--] <file.md>` | Draw one frame and exit (used for cold-start measurements). Always runs standalone. |
+| `mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light\|dark] [--] <file.md>` | Render headlessly to a PNG and exit. Always runs standalone and skips the config file. |
+| `--` | End flag parsing; use before a file name that begins with `-`. |
+
+Additional CLI notes:
+
+- Each flag may appear at most once. Unknown flags, repeated flags, or invalid combinations print the usage text and exit with status 2.
+- `--theme` defaults to `system` for windows. Headless `--render-png` renders default to light for reproducibility; pass `--theme dark` for dark output.
+- `--render-png` requires `--width` between 1 and 8192 CSS px and optional `--scale` between 0.25 and 4 (default 1). The physical width (`--width × --scale`) must be at most 8192 px, and the rendered height must be at most 16384 px.
+- `--render-png` and `--first-frame-and-exit` never hand off to a running instance. `--first-frame-and-exit`, `--render-png`, and `--daemon` are mutually exclusive.
+
+Examples:
+
+```sh
+mdr README.md
+mdr --theme dark README.md
+mdr --daemon
+mdr --render-png out.png --width 900 --scale 1.25 --theme dark README.md
+```
+
+## In-app commands
+
+Press `:` in normal mode, type a command, and press `Enter`. Path arguments to `:e`, `:tabnew`, and `:win` resolve relative to the current document's directory. `:se` is accepted as an abbreviation for `:set`. An empty command line does nothing.
+
+| Command | Action |
+|---|---|
+| `:e [path]`, `:edit [path]` | With a path, open it in the current view (relative to the current document's directory); without a path, reload the current file. |
+| `:reload` | Reload the current file from disk. |
+| `:tabnew [path]`, `:tabe[dit] [path]` | Open a new tab. Without a path, show the current document in the new tab; with a path, open that path. |
+| `:win [path]` | Open a new OS window. Without a path, show the current document; with a path, open that path. |
+| `:b {n}`, `:buffer {n}` | Switch to buffer number `n` (1-based, as listed by `:ls`). |
+| `:b {name}`, `:buffer {name}` | Switch to a buffer by name using Vim's match order: exact file name or path, basename prefix, path suffix, then path substring. Ambiguous or missing matches are refused. |
+| `:bn`, `:bnext` | Switch to the next buffer. |
+| `:bp`, `:bprevious`, `:bN`, `:bNext` | Switch to the previous buffer. |
+| `:ls`, `:buffers`, `:files` | List buffers in an overlay. |
+| `:marks` | List the current view's lowercase marks in an overlay. |
+| `:q`, `:quit`, `:close` | Close the current view/tab. Closing the last tab closes the window; a `--daemon` window hides and keeps its buffers loaded. |
+| `:qa`, `:qall`, `:quitall` | Exit `mdr`, including a daemon. |
+| `:set bg=dark\|light\|system` | Set the theme mode (`:set background=...` is also accepted). |
+| `:set zoom=<value>` | Set page zoom; valid range is 0.5–3. |
+| `:set remoteimages=on\|off` | Enable or disable remote image fetching. |
+| `:set wrap`, `:set nowrap`, `:set wrap!` | Enable, disable, or toggle code-block soft wrap for the current window. `:set invwrap` is an alias for `:set wrap!`. |
+
+A trailing `!` is accepted where Vim allows it on these commands (`:e!`, `:tabnew!`, `:b!`, `:q!`, `:qa!`, and similar) and has no additional effect here.
+
+## Default keybindings
+
+Bindings use Vim notation: `C-x` means `Ctrl+x`, `{n}` is an optional count (for example `5j`, `2C-d`, or `3gt`), and `<leader>` is `Space`. The keymap is prefix-free and has no timeout: a pending prefix waits for the next key, and `Esc` cancels it. The mouse is optional; every action has a keyboard path.
+
+### Normal mode
+
+| Keys | Action |
+|---|---|
+| `j` / `k`, `C-e` / `C-y` | Scroll down / up one line (count supported). |
+| `C-d` / `C-u` | Scroll half a page down / up. |
+| `C-f` / `C-b` | Scroll a page down / up. |
+| `gg` / `G` / `{n}%` | Jump to the top / bottom / percentage of the document. |
+| `{` / `}` | Previous / next block. |
+| `[[` / `]]` | Previous / next heading. |
+| `/` / `?` | Search forward / backward (incremental, smart-case). |
+| `n` / `N` | Next / previous search match. |
+| `f` / `F` / `yf` | Hints: activate target / activate in a new tab / yank target. |
+| `v` | Enter caret mode at the first visible word. |
+| `gt` / `gT` / `{n}gt` | Next tab / previous tab / go to tab `n` (1-based). |
+| `gO` | Open the outline overlay. |
+| `C-o` / `C-i` | Jumplist back / forward. |
+| `m{a-z}` / `'{a-z}` | Set a mark at the viewport top / jump to a mark. |
+| `za` | Toggle the `<details>` element at the caret, or containing the viewport top. |
+| `C-+` / `C-=` / `C--` / `C-0` | Zoom page in (`C-+` or `C-=`) / zoom out (`C--`) / reset zoom (`C-0`). |
+| `r` | Reload the current file from disk. |
+| `q` | Close the current view/tab. |
+| `Esc` | Cancel a pending prefix or count; when idle, clear search highlights. |
+| `<leader>t` (`Space t`) | Cycle theme: system → dark → light → system. |
+
+`Space` is the leader, so it does not page.
+
+### Caret mode
+
+Entered with `v` from normal mode. Motions accept counts.
+
+| Keys | Action |
+|---|---|
+| `h` `j` `k` `l` | Move the caret left / down / up / right over rendered text. |
+| `w` `b` `e` | Next word / previous word / end of word. |
+| `W` `B` `E` | Next WORD / previous WORD / end of WORD. |
+| `0` `^` `$` | Line start / first non-blank / line end. |
+| `gg` `G` | Document top / bottom. |
+| `{` `}` | Previous / next block. |
+| `zz` / `zt` / `zb` | Place the caret line at the center / top / bottom of the viewport. |
+| `v` | Start a charwise visual selection. |
+| `V` | Start a linewise visual selection. |
+| `Esc` | Cancel a pending prefix or count; otherwise return to normal mode. |
+
+Caret stops are glyph clusters. `j`/`k` move to the nearest line at the wanted screen column, and wide containers scroll to keep the caret visible. Yank keys (`y`/`Y`) apply only once a visual selection is active.
+
+### Visual mode
+
+Start with `v` (charwise) or `V` (linewise) from caret mode. Caret motions extend the selection.
+
+| Keys | Action |
+|---|---|
+| `o` | Swap the selection ends. |
+| `y` | Yank the rendered text of the selection. |
+| `Y` | Yank the Markdown source lines behind the selection. |
+| `v` / `V` | Switch between charwise and linewise selection; pressing the active kind returns to caret mode. |
+| `Esc` | Leave visual mode to caret mode; press `Esc` again to return to normal mode. |
+
+`y` copies rendered text the way Chrome copies a selection: paragraph breaks are preserved, table cells are tab-separated, image alt text replaces image placeholders, and generated footnote brackets, checkbox placeholders, and math markup are omitted. `Y` copies the Markdown source lines of touched leaf blocks. Both `y` and `Y` set the clipboard and primary selection. `V` followed by `y` adds no trailing newline. A yank larger than 32 MiB fails with a message instead of truncating.
+
+### Hint mode
+
+Entered with `f` (activate), `F` (activate in a new tab where applicable), or `yf` (yank target). Labels use the alphabet `fjdkslaghrueiwoqp`.
+
+- Type a label to narrow matches; letters match case-insensitively. A unique match activates immediately.
+- `Backspace` deletes the last typed key.
+- `Esc` cancels; a key that does not continue any label also leaves hint mode.
+- A new layout closes hint mode.
+
+Targets include:
+
+- Links, anchors, footnote references, and footnote back-links.
+- Code blocks (copy the code text).
+- Standalone images (`f` opens the source with the desktop handler; `yf` copies its href). Images inside links target the link.
+- Mermaid diagrams (enter pan/zoom mode).
+- Wide tables and code blocks (enter h-scroll mode).
+
+Task-list checkboxes are read-only and are not hint targets.
+
+### H-scroll mode
+
+Entered from a hint on a wide table or code block. The full-width content stays in a clipped viewport with an overlay thumb showing horizontal position.
+
+| Keys | Action |
+|---|---|
+| `h` / `l` | Scroll left / right by 40 CSS px. |
+| `0` / `$` | Smoothly scroll to the start / end. |
+| `Esc` | Leave h-scroll mode. |
+
+### Pan/zoom mode
+
+Entered from a hint on a Mermaid diagram. One diagram per view is focused; its transform survives layout changes and is dropped with a status note if the diagram disappears.
+
+| Keys | Action |
+|---|---|
+| `h` `j` `k` `l` | Pan left / down / up / right by 40 CSS px. |
+| `+` / `=` | Zoom in to the next Chrome zoom level. |
+| `-` | Zoom out to the previous Chrome zoom level. |
+| `0` | Reset zoom to 1× and the top-left position. |
+| `Esc` | Leave pan/zoom mode, keeping the current transform. |
+
+The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`.
+
+### Outline overlay
+
+Open the current document's heading list with `gO`.
+
+| Keys | Action |
+|---|---|
+| Typing / `Backspace` | Edit the fuzzy heading filter. |
+| `C-n` / `C-j` | Move down. |
+| `C-p` / `C-k` | Move up. |
+| `Enter` | Jump to the selected heading. |
+| `Esc` | Close the outline. |
+
+The status line shows `-- OUTLINE -- {filter}`. A layout change also closes the outline.
+
+### Search and command line
+
+| Keys | Action |
+|---|---|
+| `:` | Open the command line. |
+| `/` / `?` | Start incremental smart-case search forward / backward. |
+| `Enter` | Execute the command, or commit the search. An empty search repeats the last pattern. |
+| `Esc` | Cancel the line. Cancelling a search restores the previous scroll position. |
+| `Backspace` | Delete the previous character; on an empty line, close the line. |
+| `C-u` | Clear the line. |
+| `C-w` | Delete the previous word. |
+
+Search matches wrap around with a status-line message. Command and search lines hold up to 256 bytes; keys past the limit are dropped with a message. `n`/`N` move to the next/previous match in normal mode.
+
+## Configuration
+
+At windowed startup, `mdr` reads one optional config file:
+
+- `$XDG_CONFIG_HOME/mdr/config` when `XDG_CONFIG_HOME` is an absolute path, otherwise
+- `$HOME/.config/mdr/config`.
+
+`--render-png` skips the config so renders stay reproducible. A missing file is silent. The file is capped at 64 KiB and each line at 256 bytes; unreadable or oversized files are logged and ignored, and invalid lines are logged and skipped while the rest still applies.
+
+Lines are `:set` commands (with or without a leading `:`) or normal-mode mappings. Later lines win. Lines whose first non-blank character is `"` or `#` are comments.
+
+```vim
+" Theme and display
+set bg=dark
+set zoom=1.25
+set remoteimages=off
+set wrap
+
+" Normal-mode mappings
+map J 5j
+nmap <C-d> <C-f>
+noremap gg G
+```
+
+- Config options are `bg=dark|light|system`, `zoom=<value>`, `remoteimages=on|off`, and `wrap` / `nowrap` / `wrap!`. `--theme` on the command line overrides `set bg=`. `zoom` sets the initial zoom of every window opened after startup; `wrap` sets the initial code-block soft wrap for every window.
+- `map`, `nmap`, `noremap`, and `nnoremap` define normal-mode mappings; `unmap` and `nunmap` remove them. Defining an existing left-hand side replaces it.
+- Mapping left-hand sides are 1–4 keys; right-hand sides are 0–32 keys, with `<Nop>` as an empty right-hand side. Mappings are non-recursive, capped at 64 entries, and must be prefix-free (no mapping may be a prefix of another). A mapping cannot start with a count digit.
+- Key notation accepts printable UTF-8 text, `<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Backspace>`, `<Tab>`, `<Space>`, `<leader>`, `<lt>`, and `<C-x>`. `<Nop>` is not a key and is valid only as a mapping right-hand side.
+
+## Environment variables
+
+| Variable | Purpose |
+|---|---|
+| `MDR_GRAMMAR_PATH` | Colon-separated grammar roots, searched first. |
+| `MDR_GRAMMAR_DIR` | Grammar root injected by the Nix package wrapper and development shell, searched last. |
+| `MDR_SVG_FONT` | Font file used for SVG text; defaults to the body face. |
+| `MDR_TRACE=1` | Print one `trace:` line per shown version with per-stage timings. |
+| `XDG_CONFIG_HOME` / `HOME` | Locate `mdr/config`. |
+| `XDG_DATA_HOME` / `HOME` | Locate `mdr/grammars`. |
+| `XDG_CACHE_HOME` / `HOME` | Locate the remote-image disk cache (`mdr/img`). |
+| `XDG_RUNTIME_DIR` | Directory for the IPC socket (`mdr.sock`); fallback is `/tmp/mdr-$UID.sock`. |
+
+Remote images are fetched by default and can be disabled with `:set remoteimages=off`. Fetched images are cached under `$XDG_CACHE_HOME/mdr/img` (or `$HOME/.cache/mdr/img`) with a 512 MiB / 16,384-file LRU cap; `ETag` and `Last-Modified` validators are kept for conditional revalidation.
+
+## Live reload and Neovim
+
+- File saves are detected with inotify. The changed document is re-parsed and re-laid out while unchanged blocks are reused; local image files for the first 32 images of the shown plan are watched too.
+- The Lua plugin in `editors/nvim/lua/mdr/init.lua` streams unsaved buffer text and cursor position to `mdr` over the single-instance IPC socket. It can start `mdr --daemon` automatically if no instance is listening.
+
+```lua
+require("mdr").setup({
+  auto = true, -- show Markdown buffers on BufEnter
+  cmd = "mdr", -- executable used to start the daemon
+})
+```
+
+Plugin commands:
+
+| Command | Action |
+|---|---|
+| `:MdrOpen` | Show and follow the current buffer, raising `mdr`'s window. |
+| `:MdrClose` | Stop following the current buffer; `mdr` shows the file on disk again. |
+| `:MdrToggleSync` | Pause or resume buffer streaming. |
+
+See [Live Reload and Neovim](docs/wiki/Live-Reload-and-Neovim.md) for setup details and options.
+
+## Development
+
+Run these inside `nix develop` (or with the build dependencies installed):
+
+| Command | Purpose |
+|---|---|
+| `zig build test` | Run all unit and snapshot tests. Use `-Dtest-filter=Name` to filter. |
+| `zig build golden` | Render fixtures headless and compare them with the golden PNGs. |
+| `zig build bench` | Run micro-benchmarks and check performance budgets. |
+| `zig build size` | Build a stripped ReleaseSmall binary and check the 3 MB budget. |
+| `zig build corpus` | Render the pinned 33-README corpus through the production path. |
+| `zig build nvim-test` | Test the Neovim plugin headless against the real IPC server. |
+
+Additional development targets include `ir-dump`, `layout-dump`, `math-dump`, `math-spans`, `atlas-dump`, `gh-compare`, and `nvim-test`. The `nix develop .#refs` shell adds Chromium-based reference tooling and `mermaid-cli`. See [Development](docs/wiki/Development.md) and [Architecture](docs/wiki/Architecture.md) for details.
+
+## Documentation
+
+- [Wiki home](docs/wiki/Home.md)
+- [Installation](docs/wiki/Installation.md) · [Usage](docs/wiki/Usage.md) · [Keybindings](docs/wiki/Keybindings.md) · [Configuration](docs/wiki/Configuration.md)
+- [Markdown Features](docs/wiki/Markdown-Features.md) · [Math](docs/wiki/Math.md) · [Mermaid](docs/wiki/Mermaid.md) · [Images](docs/wiki/Images.md)
+- [Live Reload and Neovim](docs/wiki/Live-Reload-and-Neovim.md) · [Known Differences](docs/wiki/Known-Differences.md) · [Troubleshooting](docs/wiki/Troubleshooting.md)
+- [Architecture](docs/wiki/Architecture.md) · [Development](docs/wiki/Development.md) · [Limits and Performance](docs/wiki/Limits-and-Performance.md)
+- Design and decisions: [`docs/DESIGN.md`](docs/DESIGN.md) · [`docs/ROADMAP.md`](docs/ROADMAP.md)
