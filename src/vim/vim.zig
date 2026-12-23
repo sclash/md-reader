@@ -6,6 +6,7 @@ pub const machine = @import("machine.zig");
 pub const cmdline = @import("cmdline.zig");
 pub const keymap = @import("keymap.zig");
 pub const config = @import("config.zig");
+pub const toml = @import("toml.zig");
 pub const hint_labels = @import("hint_labels.zig");
 const style = @import("style");
 
@@ -14,6 +15,7 @@ test {
     _ = cmdline;
     _ = keymap;
     _ = config;
+    _ = toml;
     _ = hint_labels;
 }
 
