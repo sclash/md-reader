@@ -64,10 +64,21 @@ pub const Error = error{ FontConfigLoad, FontMatch, OutOfMemory };
 /// GitHub's CSS stacks (github-markdown-css `font-family`), minus the CSS keywords that aren't
 /// family names (`-apple-system`, `BlinkMacSystemFont`, `ui-monospace`). The last name is
 /// fontconfig's generic family, matching what Chrome on Linux falls back to.
-const body_families = [_][:0]const u8{ "Segoe UI", "Noto Sans", "Helvetica", "Arial", "sans-serif" };
-const mono_families = [_][:0]const u8{ "SFMono-Regular", "SF Mono", "Menlo", "Consolas", "Liberation Mono", "monospace" };
-const emoji_families = [_][:0]const u8{ "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "emoji" };
-const math_families = [_][:0]const u8{ "NewComputerModernMath", "Latin Modern Math", "STIX Two Math", "math" };
+pub const default_body_families = [_][:0]const u8{ "Segoe UI", "Noto Sans", "Helvetica", "Arial", "sans-serif" };
+pub const default_mono_families = [_][:0]const u8{ "SFMono-Regular", "SF Mono", "Menlo", "Consolas", "Liberation Mono", "monospace" };
+pub const default_emoji_families = [_][:0]const u8{ "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "emoji" };
+/// NewCM Math's family name has a blank (`fc-query` reports `NewComputerModern Math`); fontconfig
+/// ignores blanks when matching, and the substitution check compares the resolved family exactly
+/// (case-insensitively), so the default names the face as fontconfig reports it.
+pub const default_math_families = [_][:0]const u8{ "NewComputerModern Math", "Latin Modern Math", "STIX Two Math", "math" };
+/// The four ordered family stacks a font set is resolved from. Each defaults to GitHub's stacks;
+/// a custom stack replaces any of them (DESIGN §5).
+pub const Families = struct {
+    body: []const [:0]const u8 = default_body_families[0..],
+    mono: []const [:0]const u8 = default_mono_families[0..],
+    emoji: []const [:0]const u8 = default_emoji_families[0..],
+    math: []const [:0]const u8 = default_math_families[0..],
+};
 /// Fonts declaring the math "language" (`und-zmth`) win if no named math family is installed.
 const math_lang = "und-zmth";
 
@@ -95,6 +106,12 @@ pub const FontSet = struct {
     pub const primaries_len = styles.len + mono_styles.len + 2;
     pub const emoji_id: FaceId = styles.len + mono_styles.len;
     pub const math_id: FaceId = emoji_id + 1;
+    /// Role name for every primary, in primary-id order, for the logs.
+    const names = [primaries_len][]const u8{
+        "body regular", "body bold", "body italic", "body bold italic", "body medium",
+        "mono regular", "mono bold", "mono italic", "mono bold italic", "emoji",
+        "math",
+    };
 
     /// The primary face for a family and style: body 0–4, mono 5–8.
     pub fn primaryId(family: Family, style: Style) FaceId {
@@ -118,8 +135,15 @@ pub const FontSet = struct {
     }
 
     /// Loads fontconfig's configuration (it reads `FONTCONFIG_FILE`, which the dev shell pins)
-    /// and resolves every primary plus the chain. In place, because the set is ~6 KiB.
+    /// and resolves every primary plus the chain from GitHub's default family stacks. In place,
+    /// because the set is ~6 KiB.
     pub fn init(set: *FontSet) Error!void {
+        return set.initWith(.{});
+    }
+
+    /// Like `init`, resolving `families` instead of the defaults. A primary that fontconfig
+    /// substitutes with a family outside its requested stack is logged.
+    pub fn initWith(set: *FontSet, families: Families) Error!void {
         const config = c.FcInitLoadConfigAndFonts() orelse return error.FontConfigLoad;
         errdefer c.FcConfigDestroy(config);
         set.config = config;
@@ -129,22 +153,26 @@ pub const FontSet = struct {
         var matched_len: usize = 0;
         errdefer for (set.matched[0..matched_len]) |pattern| c.FcPatternDestroy(pattern);
         for ([_]Family{ .body, .mono }) |family| {
-            const families: []const [:0]const u8 = switch (family) {
-                .body => &body_families,
-                .mono => &mono_families,
+            const stack: []const [:0]const u8 = switch (family) {
+                .body => families.body,
+                .mono => families.mono,
             };
             const family_styles: []const Style = switch (family) {
                 .body => &styles,
                 .mono => mono_styles,
             };
             for (family_styles) |style| {
-                set.matched[matched_len] = try match(config, try stylePattern(families, style));
+                const pattern = try match(config, try stylePattern(stack, style));
+                set.matched[matched_len] = pattern;
+                warnSubstituted(names[matched_len], pattern, stack);
                 matched_len += 1;
             }
         }
-        set.matched[matched_len] = try match(config, try familyPattern(&emoji_families));
+        set.matched[matched_len] = try match(config, try familyPattern(families.emoji));
+        warnSubstituted(names[matched_len], set.matched[matched_len], families.emoji);
         matched_len += 1;
-        set.matched[matched_len] = try match(config, try mathPattern());
+        set.matched[matched_len] = try match(config, try mathPattern(families.math));
+        warnSubstituted(names[matched_len], set.matched[matched_len], families.math);
         matched_len += 1;
         assert(matched_len == primaries_len);
         for (set.matched) |pattern| {
@@ -153,7 +181,7 @@ pub const FontSet = struct {
         }
         assert(set.entries_len == primaries_len);
 
-        set.sorted = try sort(config, try stylePattern(&body_families, .regular));
+        set.sorted = try sort(config, try stylePattern(families.body, .regular));
         set.fillChain();
         set.logResolved();
     }
@@ -222,17 +250,30 @@ pub const FontSet = struct {
     }
 
     fn logResolved(set: *const FontSet) void {
-        const names = [primaries_len][]const u8{
-            "body regular", "body bold", "body italic", "body bold italic", "body medium",
-            "mono regular", "mono bold", "mono italic", "mono bold italic", "emoji",
-            "math",
-        };
         for (names, set.entries[0..primaries_len]) |name, entry| {
             log.debug("{s}: {s} (index {d})", .{ name, std.fs.path.basename(entry.face.path), entry.face.index });
         }
         log.debug("fallback chain: {d} faces, {d} distinct", .{ set.chain_len, set.entries_len });
     }
 };
+
+/// Whether `resolved` equals one of `requested` (ASCII case-insensitive).
+fn familyInList(resolved: []const u8, requested: []const [:0]const u8) bool {
+    for (requested) |family| {
+        if (std.ascii.eqlIgnoreCase(resolved, family)) return true;
+    }
+    return false;
+}
+
+/// Logs when fontconfig matched `pattern` to a family outside `requested` (a substitution).
+fn warnSubstituted(role: []const u8, pattern: *const c.FcPattern, requested: []const [:0]const u8) void {
+    var family: [*c]c.FcChar8 = null;
+    if (c.FcPatternGetString(pattern, c.FC_FAMILY, 0, &family) != c.FcResultMatch or family == null) return;
+    const resolved = std.mem.span(@as([*:0]const u8, @ptrCast(family)));
+    if (!familyInList(resolved, requested)) {
+        log.warn("{s}: fontconfig resolved '{s}', which is not in the configured font family stack", .{ role, resolved });
+    }
+}
 
 fn entryOf(pattern: *const c.FcPattern) Error!FontSet.Entry {
     var file: [*c]c.FcChar8 = null;
@@ -293,8 +334,8 @@ fn stylePattern(families: []const [:0]const u8, style: Style) Error!*c.FcPattern
     return pattern;
 }
 
-fn mathPattern() Error!*c.FcPattern {
-    const pattern = try familyPattern(&math_families);
+fn mathPattern(families: []const [:0]const u8) Error!*c.FcPattern {
+    const pattern = try familyPattern(families);
     errdefer c.FcPatternDestroy(pattern);
     const langs = c.FcLangSetCreate() orelse return error.OutOfMemory;
     defer c.FcLangSetDestroy(langs);
@@ -392,4 +433,19 @@ test "FontSet coverage and the fallback chain" {
         const b = set.face(@intCast(j));
         try testing.expect(a.index != b.index or !std.mem.eql(u8, a.path, b.path));
     };
+}
+
+test "familyInList compares ASCII families case-insensitively" {
+    const list: []const [:0]const u8 = &.{ "Noto Sans", "Arial" };
+    try std.testing.expect(familyInList("noto sans", list));
+    try std.testing.expect(familyInList("ARIAL", list));
+    try std.testing.expect(!familyInList("Liberation Mono", list));
+}
+
+test "FontSet initWith resolves a custom family stack" {
+    var set: FontSet = undefined;
+    try set.initWith(.{ .body = &.{ "Noto Sans", "Helvetica", "Arial", "sans-serif" }, .mono = &.{ "Liberation Mono", "monospace" } });
+    defer set.deinit();
+    try expectFile(&set, FontSet.primaryId(.body, .regular), "NotoSans.ttf");
+    try expectFile(&set, FontSet.primaryId(.mono, .regular), "LiberationMono-Regular.ttf");
 }

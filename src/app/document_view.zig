@@ -54,10 +54,15 @@ pub const TextSystem = struct {
     pub const InitError = fonts.Error || text.FaceTable.Error || text.hb.Error || error{ArenaReserve};
 
     pub fn init(system: *TextSystem) InitError!void {
+        return system.initWith(.{});
+    }
+
+    /// Like `init`, with custom font family stacks (DESIGN §5).
+    pub fn initWith(system: *TextSystem, families: fonts.Families) InitError!void {
         text.unibreak.init();
         system.epoch = 0;
         system.layout_serial_last = 0;
-        try system.set.init();
+        try system.set.initWith(families);
         errdefer system.set.deinit();
         system.memo = text.FaceMemo.init() catch return error.ArenaReserve;
         errdefer system.memo.deinit();
