@@ -118,25 +118,28 @@ The Nix package ships grammars for `zig`, `c`, `rust`, `python`, `javascript`, `
 usage: mdr [--theme system|light|dark] [--] <file.md>
        mdr --daemon [--theme system|light|dark]
        mdr --version
+       mdr --write-config [--force]
        mdr --first-frame-and-exit [--theme system|light|dark] [--] <file.md>
        mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
 ```
 
-| Command                                                                                              | Description                                                                                                                                                            |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mdr [--theme system\|light\|dark] [--] <file.md>`                                                   | Open a Markdown document. If an instance is already running, hand the file to it and exit; otherwise open a window.                                                    |
-| `mdr --daemon [--theme system\|light\|dark]`                                                         | Start a hidden single instance without a window. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process. |
-| `mdr --version`                                                                                      | Print `mdr <version>` and exit. Must be the only argument.                                                                                                             |
-| `mdr --first-frame-and-exit [--theme system\|light\|dark] [--] <file.md>`                            | Draw one frame and exit (used for cold-start measurements). Always runs standalone.                                                                                    |
-| `mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light\|dark] [--] <file.md>` | Render headlessly to a PNG and exit. Always runs standalone and skips the config file.                                                                                 |
-| `--`                                                                                                 | End flag parsing; use before a file name that begins with `-`.                                                                                                         |
+| Command                                                                                              | Description                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mdr [--theme system\|light\|dark] [--] <file.md>`                                                   | Open a Markdown document. If an instance is already running, hand the file to it and exit; otherwise open a window.                                                                                         |
+| `mdr --daemon [--theme system\|light\|dark]`                                                         | Start a hidden single instance without a window. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process.                                      |
+| `mdr --version`                                                                                      | Print `mdr <version>` and exit. Must be the only argument.                                                                                                                                                  |
+| `mdr --write-config [--force]`                                                                       | Write the full default TOML config (`$XDG_CONFIG_HOME/mdr/config.toml` or `$HOME/.config/mdr/config.toml`) and exit without IPC, SDL, or a window. `--force` replaces an existing file atomically.            |
+| `mdr --first-frame-and-exit [--theme system\|light\|dark] [--] <file.md>`                            | Draw one frame and exit (used for cold-start measurements). Always runs standalone and skips the config file.                                                                                                |
+| `mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light\|dark] [--] <file.md>` | Render headlessly to a PNG and exit. Always runs standalone and skips the config file.                                                                                                                       |
+| `--`                                                                                                 | End flag parsing; use before a file name that begins with `-`.                                                                                                                                              |
 
 Additional CLI notes:
 
 - Each flag may appear at most once. Unknown flags, repeated flags, or invalid combinations print the usage text and exit with status 2.
-- `--theme` defaults to `system` for windows. Headless `--render-png` renders default to light for reproducibility; pass `--theme dark` for dark output.
+- `--write-config` is a whole invocation: only `--force` may accompany it (no file or other flag), and it never hands off to a running instance. It exits 0 after writing, 1 when the file already exists without `--force` (contents preserved) or the write fails, and 2 on usage errors such as `--write-config --version`.
+- `--theme` defaults to `system` for windows and overrides the config file's `theme` startup mode; headless `--render-png` renders default to light for reproducibility, so pass `--theme dark` for dark output.
 - `--render-png` requires `--width` between 1 and 8192 CSS px and optional `--scale` between 0.25 and 4 (default 1). The physical width (`--width × --scale`) must be at most 8192 px, and the rendered height must be at most 16384 px.
-- `--render-png` and `--first-frame-and-exit` never hand off to a running instance. `--first-frame-and-exit`, `--render-png`, and `--daemon` are mutually exclusive.
+- `--render-png` and `--first-frame-and-exit` never hand off to a running instance and never read or generate the config file. `--first-frame-and-exit`, `--render-png`, and `--daemon` are mutually exclusive.
 
 Examples:
 
@@ -144,6 +147,7 @@ Examples:
 mdr README.md
 mdr --theme dark README.md
 mdr --daemon
+mdr --write-config --force
 mdr --render-png out.png --width 900 --scale 1.25 --theme dark README.md
 ```
 
@@ -311,32 +315,57 @@ Search matches wrap around with a status-line message. Command and search lines 
 
 ## Configuration
 
-At windowed startup, `mdr` reads one optional config file:
+At windowed startup, `mdr` reads one optional TOML config file:
 
-- `$XDG_CONFIG_HOME/mdr/config` when `XDG_CONFIG_HOME` is an absolute path, otherwise
-- `$HOME/.config/mdr/config`.
+- `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise
+- `$HOME/.config/mdr/config.toml`.
 
-`--render-png` skips the config so renders stay reproducible. A missing file is silent. The file is capped at 64 KiB and each line at 256 bytes; unreadable or oversized files are logged and ignored, and invalid lines are logged and skipped while the rest still applies.
+The old `mdr/config` Vim-line file is never parsed; if it exists while `config.toml` is missing, startup logs one deprecation notice. `--render-png` and `--first-frame-and-exit` skip the config entirely (they neither read nor generate it) so renders stay reproducible. A missing file is auto-created on windowed startup with the full active defaults (parents `0700`, atomic, never overwriting; a write failure warns and startup continues with built-in defaults). The config is read once — edit and restart; there is no live reload and no `--config` flag.
 
-Lines are `:set` commands (with or without a leading `:`) or normal-mode mappings. Later lines win. Lines whose first non-blank character is `"` or `#` are comments.
+`mdr --write-config` writes the generated full active snapshot (root options, `[layout]`, default `[fonts]`, a commented `[keymap]` example, and all 116 palette tokens for both schemes under `[themes.default.light]`/`.dark`) and exits without starting SDL, GPU, or IPC. It fails with status 1 if the file already exists (preserving it) unless `--force` is passed; `--force` replaces it atomically. Combine it with no other argument except `--force` (otherwise status 2).
 
-```vim
-" Theme and display
-set bg=dark
-set zoom=1.25
-set remoteimages=off
-set wrap
+The file is parsed as a bounded TOML subset: `#` comments, `[table.path]` headers, bare or quoted keys, single-line basic/literal strings, booleans, signed integers/finite floats, and single-line arrays of quoted strings. Limits are 64 KiB per file and 1 KiB per line. Invalid syntax, unknown tables/keys, wrong types, invalid colours/keys and out-of-range values are logged with their line number and skipped while valid entries still apply; duplicates warn and the later value wins. Unreadable or oversized files are logged and ignored wholesale.
 
-" Normal-mode mappings
-map J 5j
-nmap <C-d> <C-f>
-noremap gg G
+```toml
+theme = "default"      # "system", "light", "dark", or a named custom theme
+zoom = 1.25            # 0.5..3.0, initial zoom of new windows
+remote_images = true   # fetch remote images (runtime :set remoteimages=... still works)
+wrap = false           # initial code-block soft wrap (runtime :set wrap/nowrap/wrap! still works)
+
+[layout]               # CSS px, startup-only
+max_width_px = 980     # 200..16384
+padding_px = 45        # 0..4096 (wide windows)
+padding_narrow_px = 15 # 0..4096 (windows <= narrow_max_width_px)
+narrow_max_width_px = 767
+min_width_px = 200     # 64..16384, must be <= max_width_px
+
+[fonts]                # ordered installed family names via fontconfig; no paths or sizes
+body = ["Segoe UI", "Noto Sans", "Helvetica", "Arial", "sans-serif"]
+mono = ["SFMono-Regular", "SF Mono", "Menlo", "Consolas", "Liberation Mono", "monospace"]
+emoji = ["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "emoji"]
+math = ["NewComputerModern Math", "Latin Modern Math", "STIX Two Math", "math"]
+
+[keymap]               # normal-mode mappings in Vim key notation
+"J" = "5j"
+"<C-d>" = "<C-f>"
+"<Space>t" = "<Nop>"
+
+[themes.mine.light]    # optional named custom theme, selected by theme = "mine"
+bg_default = "#fdf6e3"
+fg_default = "#657b83"
+[themes.mine.light.syntax]
+keyword = "#859900"
+[themes.mine.light.diagram]
+node_fill = "#eee8d5"
 ```
 
-- Config options are `bg=dark|light|system`, `zoom=<value>`, `remoteimages=on|off`, and `wrap` / `nowrap` / `wrap!`. `--theme` on the command line overrides `set bg=`. `zoom` sets the initial zoom of every window opened after startup; `wrap` sets the initial code-block soft wrap for every window.
-- `map`, `nmap`, `noremap`, and `nnoremap` define normal-mode mappings; `unmap` and `nunmap` remove them. Defining an existing left-hand side replaces it.
-- Mapping left-hand sides are 1–4 keys; right-hand sides are 0–32 keys, with `<Nop>` as an empty right-hand side. Mappings are non-recursive, capped at 64 entries, and must be prefix-free (no mapping may be a prefix of another). A mapping cannot start with a count digit.
-- Key notation accepts printable UTF-8 text, `<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Backspace>`, `<Tab>`, `<Space>`, `<leader>`, `<lt>`, and `<C-x>`. `<Nop>` is not a key and is valid only as a mapping right-hand side.
+- **Root keys:** `theme` (`system`, `light`, `dark` or a defined theme name; unknown names warn and fall back to `system`), `zoom` (0.5–3.0), `remote_images` (bool), and `wrap` (bool). `--theme` overrides the config's startup theme mode only.
+- **`[layout]`:** page wrapper geometry in CSS px (`max_width_px`, `min_width_px`, `padding_px`, `padding_narrow_px`, `narrow_max_width_px`); startup-only, not a layout cache key.
+- **`[fonts]`:** `body`, `mono`, `emoji`, and `math` are ordered single-line arrays of installed fontconfig family names (at most 16 families × 128 bytes per role). Omitted/empty uses the built-in stack; fontconfig substitutions still render and log a startup warning.
+- **`[keymap]`:** quoted normal-mode left-hand side → quoted right-hand side, using Vim key notation (`<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Tab>`, `<Space>`, `<leader>`, `<lt>`, `<C-x>`, printable text). LHS is 1–4 keys and cannot start with a count digit; RHS is 0–32 keys, with `""` or `<Nop>` doing nothing. At most 64 mappings, prefix-free across the table; duplicate LHS warns and last wins. Generated keys are not re-mapped (`noremap` semantics), a typed count carries into the RHS, and a dead-end LHS replays built-ins. Mappings apply in normal mode only.
+- **Named themes:** `[themes.<name>.light]` and/or `[themes.<name>.dark]` with optional `.syntax` and `.diagram` nested tables. Names are `[A-Za-z0-9_-]{1,32}`, at most 8 per file; `system`, `light`, and `dark` are reserved. Values are strict `#rrggbb` or `#rrggbbaa` (straight sRGB, alpha last); other values/keys warn and skip. Root tables override the 24 UI/control tokens, `.syntax` the 30 HTML/code syntax tokens, and `.diagram` the 62 Mermaid tokens with the `diagram_` prefix dropped. Omitted tokens inherit the built-in light/dark scheme; a missing variant applies the other variant's overrides to its own built-in scheme. A custom theme follows the desktop at startup; `:set bg=` and `<leader>t` still switch the light/dark/system axis (picking the configured variant), `--theme` overrides only the startup mode, and there is no runtime palette switch.
+
+The generated file is a full active snapshot with all 116 tokens per scheme (about 7.5 KiB). See [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the complete token lists, all limits, precedence, and diagnostics details.
 
 ## Environment variables
 
@@ -346,7 +375,7 @@ noremap gg G
 | `MDR_GRAMMAR_DIR`          | Grammar root injected by the Nix package wrapper and development shell, searched last. |
 | `MDR_SVG_FONT`             | Font file used for SVG text; defaults to the body face.                                |
 | `MDR_TRACE=1`              | Print one `trace:` line per shown version with per-stage timings.                      |
-| `XDG_CONFIG_HOME` / `HOME` | Locate `mdr/config`.                                                                   |
+| `XDG_CONFIG_HOME` / `HOME` | Locate `mdr/config.toml`.                                                              |
 | `XDG_DATA_HOME` / `HOME`   | Locate `mdr/grammars`.                                                                 |
 | `XDG_CACHE_HOME` / `HOME`  | Locate the remote-image disk cache (`mdr/img`).                                        |
 | `XDG_RUNTIME_DIR`          | Directory for the IPC socket (`mdr.sock`); fallback is `/tmp/mdr-$UID.sock`.           |
