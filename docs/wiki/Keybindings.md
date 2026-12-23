@@ -17,7 +17,7 @@
 | `f` / `F` / `yf` | Hint: activate / activate in new tab / yank target |
 | `v` | Enter caret mode at first visible word |
 | `gt` / `gT` / `{n}gt` | Next / previous / numbered tab |
-| `gO` | Outline overlay (type to fuzzy filter, `C-n`/`C-p` or `C-j`/`C-k`, Enter jumps, Esc closes) |
+| `gO` | Outline overlay (`j`/`k` move; typing or `/` starts fuzzy filtering; `C-n`/`C-p` or `C-j`/`C-k` move; Enter jumps; Esc leaves typing, then closes) |
 | `C-o` / `C-i` | Jumplist back / forward |
 | `m{a-z}` / `'{a-z}` | Set / jump to a lowercase mark |
 | `za` | Toggle `<details>` at caret or containing viewport top |
