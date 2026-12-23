@@ -12,7 +12,7 @@ All capacities are compile-time constants in `src/limits.zig`. Hitting a limit p
 | Inline-math edit-to-photon, 200 KB doc | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.52 ms, p99 3.91 ms |
 | Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | p99 ≤ 2.39 ms worst row (README rows 0.46–0.94 ms), 0 allocations |
 | Idle CPU | 0% | no timers unless animating |
-| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 047 328 B (2.91 MiB, 101% — 47 328 B over the soft 3 MB target) |
+| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 047 312 B (2.91 MiB, 101% — 47 312 B over the soft 3 MB target) |
 | RSS, 50 KB README open | ≤ 60 MB (excl. GPU driver) | ≈ 44–53 MiB measured; tracked as a budget |
 
 These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check (for Feature 5 the user noted the 3 MB binary target is soft; `zig build size` still reports the overage).

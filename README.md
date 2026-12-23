@@ -327,7 +327,7 @@ The old `mdr/config` Vim-line file is never parsed; if it exists while `config.t
 The file is parsed as a bounded TOML subset: `#` comments, `[table.path]` headers, bare or quoted keys, single-line basic/literal strings, booleans, signed integers/finite floats, and single-line arrays of quoted strings. Limits are 64 KiB per file and 1 KiB per line. Invalid syntax, unknown tables/keys, wrong types, invalid colours/keys and out-of-range values are logged with their line number and skipped while valid entries still apply; duplicates warn and the later value wins. Unreadable or oversized files are logged and ignored wholesale.
 
 ```toml
-theme = "default"      # "system", "light", "dark", or a named custom theme
+theme = "mine"         # "system", "light", "dark", or a named custom theme
 zoom = 1.25            # 0.5..3.0, initial zoom of new windows
 remote_images = true   # fetch remote images (runtime :set remoteimages=... still works)
 wrap = false           # initial code-block soft wrap (runtime :set wrap/nowrap/wrap! still works)
