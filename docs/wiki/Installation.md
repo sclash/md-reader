@@ -85,7 +85,7 @@ Or pass `MDR_GRAMMAR_DIR=/path/to/grammars` explicitly.
 
 The companion Neovim plugin is published as the installable mirror [`sclash/md-reader.nvim`](https://github.com/sclash/md-reader.nvim) (canonical source: `editors/nvim/lua/mdr/init.lua`). It requires `mdr` installed and on `PATH` (or set `cmd` in `setup()`).
 
-- lazy.nvim: `{ "sclash/md-reader.nvim", opts = { auto = true } }`
+- lazy.nvim: `{ "sclash/md-reader.nvim", main = "mdr", opts = { auto = true } }`
 - Native package manager (Neovim 0.12+): `vim.pack.add({ "https://github.com/sclash/md-reader.nvim" })`
 - Built-in packages: `git clone https://github.com/sclash/md-reader.nvim ~/.local/share/nvim/site/pack/mdr/start/md-reader.nvim`
 

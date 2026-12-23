@@ -363,6 +363,7 @@ Install it with lazy.nvim:
 ```lua
 {
   "sclash/md-reader.nvim",
+  main = "mdr",
   opts = { auto = true },
 }
 ```
