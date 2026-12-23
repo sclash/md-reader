@@ -1403,10 +1403,12 @@ test "gO queues its keys; marks queue sets and jumps; za queues a details toggle
     typeChar(&state, 'g');
     typeChar(&state, 'O');
     try testing.expectEqual(vim.machine.Mode.outline, state.vim.mode);
+    typeChar(&state, 'j');
+    typeChar(&state, 'k');
     typeChar(&state, 'a');
     pressCtrl(&state, 'n');
     press(&state, sdl.keycode.enter, false);
-    const outline = [_]FrameState.OutlineEvent{ .open, .{ .key = 'a' }, .{ .step = 1 }, .choose };
+    const outline = [_]FrameState.OutlineEvent{ .open, .{ .step = 1 }, .{ .step = -1 }, .{ .key = 'a' }, .{ .step = 1 }, .choose };
     try testing.expectEqualSlices(FrameState.OutlineEvent, &outline, state.outlineEvents());
     try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
     state.outline_events_len = 0;

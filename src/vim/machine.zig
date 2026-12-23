@@ -34,8 +34,10 @@ pub const Mode = enum {
     command_line,
     /// Typing after `/` or `?`.
     search,
-    /// `gO`: a filter over the document's headings (M4 task 7). Typing narrows it, `C-n`/`C-p`
-    /// (and `C-j`/`C-k`) move, Enter jumps, Esc closes.
+    /// `gO`: a fuzzy filter over the document's headings (M4 task 7, ADR-065). Opens in
+    /// navigation (`j`/`k` move; other printable keys or `/` start filter typing); while typing
+    /// keys narrow the filter and Esc returns to navigation keeping it; `C-n`/`C-j` and
+    /// `C-p`/`C-k` move in both states, Enter jumps, Esc in navigation closes (ADR-093).
     outline,
 };
 
@@ -87,7 +89,7 @@ pub const Command = union(enum) {
     tab_goto: u32,
     /// `{n}gT`: n tabs back.
     tab_previous: u32,
-    /// `gO`: open the outline overlay (M4 task 7).
+    /// `gO`: open the outline overlay (M4 task 7) in navigation (ADR-093).
     outline,
     outline_key: u21,
     outline_backspace,
@@ -156,6 +158,10 @@ const injected_capacity: usize = @max(limits.keymap_rhs_keys_max, limits.keymap_
 
 pub const Machine = struct {
     mode: Mode = .normal,
+    /// `gO`'s filter-typing state (ADR-093): false = navigation (`j`/`k` move; other printable
+    /// keys and `/` start the filter), true = printable keys narrow the filter (`Esc` returns to
+    /// navigation keeping the filter). Reset when the outline opens or the mode is left.
+    outline_typing: bool = false,
     /// The count typed so far; 0 = none.
     count: u32 = 0,
     pending: Pending = .none,
@@ -241,6 +247,7 @@ pub const Machine = struct {
         machine.mode = mode;
         machine.count = 0;
         machine.pending = .none;
+        machine.outline_typing = false;
         // An app-driven mode change drops an unfinished mapping match and any generated keys
         // (the app drains `pump` before it handles commands, so normally both are empty).
         machine.map_buf_len = 0;
@@ -510,11 +517,20 @@ pub const Machine = struct {
         return .{ .hint_key = key.char };
     }
 
-    /// `gO`'s overlay: typing narrows the filter, `C-n`/`C-j` and `C-p`/`C-k` move the selection,
-    /// Enter jumps, Esc closes (M4 task 7).
+    /// `gO`'s overlay (DESIGN §9, ADR-065, ADR-093). In navigation, `j`/`k` step, any other
+    /// printable key starts filter typing with it, and `/` starts filter typing without adding a
+    /// character (so a filter may begin with `j`/`k`). While typing, every printable key narrows
+    /// the filter and Esc returns to navigation with the filter kept. `C-n`/`C-j` and `C-p`/`C-k`
+    /// always step; Enter jumps; Esc in navigation closes.
     fn feedOutline(machine: *Machine, key: Key) ?Command {
         switch (key.named) {
-            .escape => return machine.switchTo(.normal, .outline_close),
+            .escape => {
+                if (machine.outline_typing) {
+                    machine.outline_typing = false;
+                    return null;
+                }
+                return machine.switchTo(.normal, .outline_close);
+            },
             .backspace => return .outline_backspace,
             .enter => return machine.switchTo(.normal, .outline_choose),
             else => {},
@@ -525,7 +541,19 @@ pub const Machine = struct {
             else => null,
         };
         if (key.named != .none) return null;
-        return .{ .outline_key = key.char };
+        if (machine.outline_typing) return .{ .outline_key = key.char };
+        switch (key.char) {
+            'j' => return .{ .outline_step = 1 },
+            'k' => return .{ .outline_step = -1 },
+            '/' => {
+                machine.outline_typing = true;
+                return null;
+            },
+            else => {
+                machine.outline_typing = true;
+                return .{ .outline_key = key.char };
+            },
+        }
     }
 
     fn feedPan(machine: *Machine, key: Key) ?Command {
@@ -610,6 +638,7 @@ pub const Machine = struct {
         machine.mode = mode;
         machine.count = 0;
         machine.pending = .none;
+        machine.outline_typing = false;
         machine.map_buf_len = 0;
         return command;
     }
@@ -758,9 +787,20 @@ test "normal mode: the viewport keys of DESIGN §9" {
     for (rows) |row| try runRow(row);
 }
 
-test "gO: typing filters, C-n/C-p move, Enter chooses, Esc closes" {
+test "gO: j/k move, typing filters, / starts typing, Esc steps back, Enter chooses" {
     const rows = [_]Row{
+        .{ .keys = "jk", .from = .outline, .expected = &.{ .{ .outline_step = 1 }, .{ .outline_step = -1 } } },
         .{ .keys = "abc", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .{ .outline_key = 'b' }, .{ .outline_key = 'c' } } },
+        .{ .keys = "ajk", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .{ .outline_key = 'j' }, .{ .outline_key = 'k' } } },
+        .{ .keys = "/jk", .from = .outline, .expected = &.{ .{ .outline_key = 'j' }, .{ .outline_key = 'k' } } },
+        .{ .keys = "a<Esc>j", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .{ .outline_step = 1 } } },
+        .{ .keys = "/<Esc>k", .from = .outline, .expected = &.{.{ .outline_step = -1 }} },
+        .{ .keys = "a<BS>j", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .outline_backspace, .{ .outline_key = 'j' } } },
+        .{ .keys = "a<C-n><C-j><C-p><C-k>", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .{ .outline_step = 1 }, .{ .outline_step = 1 }, .{ .outline_step = -1 }, .{ .outline_step = -1 } } },
+        .{ .keys = "a<CR>", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .outline_choose }, .to = .normal },
+        .{ .keys = "a<Esc><Esc>", .from = .outline, .expected = &.{ .{ .outline_key = 'a' }, .outline_close }, .to = .normal },
+        .{ .keys = "gOj", .from = .normal, .expected = &.{ .outline, .{ .outline_step = 1 } }, .to = .outline },
+        .{ .keys = "gOa<Esc><Esc>gOjk", .from = .normal, .expected = &.{ .outline, .{ .outline_key = 'a' }, .outline_close, .outline, .{ .outline_step = 1 }, .{ .outline_step = -1 } }, .to = .outline },
         .{ .keys = "<BS>", .from = .outline, .expected = &.{.outline_backspace} },
         .{ .keys = "<C-n><C-j><C-p><C-k>", .from = .outline, .expected = &.{ .{ .outline_step = 1 }, .{ .outline_step = 1 }, .{ .outline_step = -1 }, .{ .outline_step = -1 } } },
         .{ .keys = "<CR>", .from = .outline, .expected = &.{.outline_choose}, .to = .normal },
@@ -768,6 +808,18 @@ test "gO: typing filters, C-n/C-p move, Enter chooses, Esc closes" {
         .{ .keys = "<Tab>", .from = .outline, .expected = &.{} },
     };
     for (rows) |row| try runRow(row);
+}
+
+test "gO: enter(normal) after a layout change resets the outline to navigation" {
+    var machine: Machine = .{};
+    _ = machine.feed(.{ .char = 'g' });
+    _ = machine.feed(.{ .char = 'O' });
+    _ = machine.feed(.{ .char = 'a' }); // Starts filter typing.
+    machine.enter(.normal); // The app closes the outline on a layout change.
+    _ = machine.feed(.{ .char = 'g' });
+    _ = machine.feed(.{ .char = 'O' });
+    const command = machine.feed(.{ .char = 'j' }) orelse return error.TestExpectedCommand;
+    try testing.expectEqualDeep(Command{ .outline_step = 1 }, command);
 }
 
 test "a pending prefix or a count is cancelled, never half-run" {

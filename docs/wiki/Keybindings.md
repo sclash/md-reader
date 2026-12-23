@@ -101,10 +101,12 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. P
 
 ## Outline (`gO`)
 
-- Type to fuzzy-filter headings (case-insensitive subsequence)
-- `C-n` / `C-j` move down; `C-p` / `C-k` move up
-- `Enter` jumps to the heading
-- `Esc` closes; a layout change also closes it
+- Opens in navigation: `j` / `k` move down / up; `C-n` / `C-j` move down and `C-p` / `C-k` move up in both states
+- Typing any printable character other than `j` / `k` starts the fuzzy filter (case-insensitive subsequence) with that character
+- `/` starts filter typing without adding a character, so a filter can begin with `j` or `k`
+- While filter typing, all printable characters including `j` / `k` narrow the filter; `Backspace` edits it
+- `Esc` returns to navigation with the filter kept; `Esc` in navigation closes; a layout change also closes it
+- `Enter` jumps to the selected heading
 - The status line shows `-- OUTLINE -- {filter}`
 
 ## Marks and jumplist

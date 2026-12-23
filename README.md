@@ -281,15 +281,17 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`.
 
 ### Outline overlay
 
-Open the current document's heading list with `gO`.
+Open the current document's heading list with `gO`. The outline opens in navigation; typing any printable key other than `j`/`k` (or `/` first) starts the fuzzy heading filter.
 
-| Keys                 | Action                         |
-| -------------------- | ------------------------------ |
-| Typing / `Backspace` | Edit the fuzzy heading filter. |
-| `C-n` / `C-j`        | Move down.                     |
-| `C-p` / `C-k`        | Move up.                       |
-| `Enter`              | Jump to the selected heading.  |
-| `Esc`                | Close the outline.             |
+| Keys | Action |
+| --- | --- |
+| `j` / `k` | Move down / up (navigation). |
+| Typing / `Backspace` | Edit the fuzzy heading filter (while typing, `j`/`k` filter too). |
+| `/` | Start filter typing without adding a character, so a filter can begin with `j`/`k`. |
+| `C-n` / `C-j` | Move down. |
+| `C-p` / `C-k` | Move up. |
+| `Enter` | Jump to the selected heading. |
+| `Esc` | Leave filter typing, keeping the filter; in navigation, close the outline. |
 
 The status line shows `-- OUTLINE -- {filter}`. A layout change also closes the outline.
 
