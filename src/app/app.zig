@@ -14,6 +14,8 @@ const render = @import("render");
 const image = @import("image");
 /// Public for `zig build bench` (frame CPU), which drives a view without a window.
 pub const document_view = @import("document_view.zig");
+/// The generated default config (`mdr --write-config`, DESIGN §9, ADR-093).
+pub const default_config = @import("default_config.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
 const View = @import("frame_state.zig").View;
@@ -3788,4 +3790,5 @@ test {
     _ = docs;
     _ = images_mod;
     _ = image_jobs_mod;
+    _ = default_config;
 }
