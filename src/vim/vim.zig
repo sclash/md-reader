@@ -8,7 +8,6 @@ pub const keymap = @import("keymap.zig");
 pub const config = @import("config.zig");
 pub const toml = @import("toml.zig");
 pub const hint_labels = @import("hint_labels.zig");
-const style = @import("style");
 
 test {
     _ = machine;
@@ -19,15 +18,15 @@ test {
     _ = hint_labels;
 }
 
-test "config file text drives the machine: `set` options and a mapped key" {
+test "config file text drives the machine: TOML theme and a mapped key" {
     var parsed: config.Config = .{};
     const diagnostics = config.parse(
-        \\set bg=dark
-        \\map x 3j
-        \\map <Space>t <Nop>
+        \\theme = "dark"
+        \\[keymap]
+        \\"x" = "3j"
     , &parsed);
     try std.testing.expectEqual(@as(u32, 0), diagnostics.total);
-    try std.testing.expectEqual(style.theme.Mode.dark, parsed.theme_mode.?);
+    try std.testing.expectEqualDeep(config.ThemeChoice.dark, parsed.theme_choice);
 
     var vim: machine.Machine = .{ .keymap = &parsed.keymap };
     var keys_buffer: [8]machine.Key = undefined;

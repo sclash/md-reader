@@ -178,7 +178,11 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
         if (options.config_path) |path| loadConfig(io, path, &config);
     }
     if (!options.theme_given) {
-        if (config.theme_mode) |mode| options.theme_mode = mode;
+        options.theme_mode = switch (config.theme_choice) {
+            .light => .light,
+            .dark => .dark,
+            .system, .custom => .system,
+        };
     }
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
     var narrowing = platform.vulkan_drivers.narrowToBootGpu(io);
@@ -602,7 +606,7 @@ const Session = struct {
             .list = undefined,
             .windows = undefined,
             .keymap = config.keymap,
-            .startup_zoom = config.zoom orelse 1,
+            .startup_zoom = config.zoom,
             .startup_wrap = config.wrap,
         };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
@@ -613,7 +617,7 @@ const Session = struct {
         };
         const gpa = counting.allocator();
         session.images = images_mod.Store.init(io, cache_dir);
-        if (config.remote_images) |on| session.images.remote.setEnabled(on);
+        session.images.remote.setEnabled(config.remote_images);
         session.text.init() catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
@@ -3310,18 +3314,21 @@ test "loadConfig reads options and keymaps; a missing file leaves the defaults" 
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config", .{tmp.sub_path});
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = path,
-        .data = "set bg=dark\nset zoom=1.25\nset remoteimages=off\nmap J 5j\n",
+        .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\n[keymap]\n\"J\" = \"5j\"\n",
     });
     var config: vim.config.Config = .{};
     loadConfig(io, path, &config);
-    try std.testing.expectEqual(theme.Mode.dark, config.theme_mode.?);
-    try std.testing.expectEqual(@as(f32, 1.25), config.zoom.?);
-    try std.testing.expectEqual(false, config.remote_images.?);
+    try std.testing.expectEqualDeep(vim.config.ThemeChoice.dark, config.theme_choice);
+    try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
+    try std.testing.expectEqual(false, config.remote_images);
+    try std.testing.expectEqual(true, config.wrap);
     try std.testing.expectEqual(@as(u32, 1), config.keymap.len);
 
     var missing: vim.config.Config = .{};
     loadConfig(io, ".zig-cache/tmp/this-mdr-config-does-not-exist", &missing);
-    try std.testing.expect(missing.theme_mode == null and missing.zoom == null and missing.keymap.len == 0);
+    try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, missing.theme_choice);
+    try std.testing.expectEqual(@as(f32, 1), missing.zoom);
+    try std.testing.expect(missing.remote_images and !missing.wrap and missing.keymap.len == 0);
 }
 
 /// A missing, unreadable or oversized file is reported before any SDL or GPU work (and, from
