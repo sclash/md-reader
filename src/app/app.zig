@@ -534,6 +534,13 @@ const WindowRequest = struct {
     }
 };
 
+/// The configured family stack for one `[fonts]` list: the list's entries in order, or the
+/// built-in default when the config left it empty (DESIGN §5, ADR-093).
+fn familySlices(list: *const vim.config.FontList, out: *[limits.font_families_max][:0]const u8, default: []const [:0]const u8) []const [:0]const u8 {
+    if (list.len == 0) return default;
+    return list.fillSlices(out);
+}
+
 /// Everything the windows and their documents need, created at startup.
 const Session = struct {
     counting: *core.CountingAllocator,
@@ -591,6 +598,11 @@ const Session = struct {
     startup_zoom: f32 = 1,
     /// The config file's `wrap` (default false): the initial code-block wrap of every window.
     startup_wrap: bool = false,
+    /// The config file's page geometry (DESIGN §9, ADR-093): startup-only, not a layout cache key.
+    page_params: layout_page.Params = .{},
+    /// The config file's palettes (`[themes]`, DESIGN §9, ADR-093): both schemes, shared by every
+    /// window's frames.
+    palettes: document_view.Palettes = undefined,
     /// The process's theme mode (§17 `theme_scope`), handed over the same way, and the desktop's
     /// last reported scheme (every window resolves the mode against it).
     mode: theme.Mode = .system,
@@ -631,6 +643,17 @@ const Session = struct {
         };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
+        // Startup-only: the configured palettes and page geometry are copied into the session
+        // (the config's arena and stack need not outlive `run`), and are never layout cache keys.
+        const theme_palettes = config.themePalettes();
+        session.palettes = .init(&theme_palettes);
+        session.page_params = .{
+            .width_px_max = config.layout.max_width_px,
+            .padding_px = config.layout.padding_px,
+            .padding_narrow_px = config.layout.padding_narrow_px,
+            .narrow_width_px_max = config.layout.narrow_max_width_px,
+            .width_px_min = config.layout.min_width_px,
+        };
         if (path) |given| if (given.len > limits.ipc_path_bytes_max) {
             log.err("the path {s} is {d} bytes; the limit is {d}", .{ given, given.len, limits.ipc_path_bytes_max });
             return error.DocumentOpen;
@@ -638,7 +661,17 @@ const Session = struct {
         const gpa = counting.allocator();
         session.images = images_mod.Store.init(io, cache_dir);
         session.images.remote.setEnabled(config.remote_images);
-        session.text.init() catch |err| {
+        var body_families: [limits.font_families_max][:0]const u8 = undefined;
+        var mono_families: [limits.font_families_max][:0]const u8 = undefined;
+        var emoji_families: [limits.font_families_max][:0]const u8 = undefined;
+        var math_families: [limits.font_families_max][:0]const u8 = undefined;
+        const families: fonts.Families = .{
+            .body = familySlices(&config.fonts.body, &body_families, fonts.default_body_families[0..]),
+            .mono = familySlices(&config.fonts.mono, &mono_families, fonts.default_mono_families[0..]),
+            .emoji = familySlices(&config.fonts.emoji, &emoji_families, fonts.default_emoji_families[0..]),
+            .math = familySlices(&config.fonts.math, &math_families, fonts.default_math_families[0..]),
+        };
+        session.text.initWith(families) catch |err| {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
         };
@@ -1200,12 +1233,12 @@ const Session = struct {
         const view = session.viewIn(win);
         view.details = .{ .states = session.slot(state.view.doc).place.details.states, .serial = session.slot(state.view.doc).place.details.serial };
         // A failure is the next frame's to report (it lays out the same width and scale).
-        const page = layout_page.init(state.size.width_px, state.layoutScale());
+        const page = layout_page.initWith(state.size.width_px, state.layoutScale(), session.page_params);
         const focus: LayoutDocument.Focus = .{
             .top_64 = state.view.scroll_64 - page.padding_64,
             .height_64 = @as(i32, @intCast(state.viewSize().height_px)) * 64,
         };
-        _ = view.ensureLayoutAt(&session.text, state.size.width_px, state.layoutScale(), focus, state.wrap_code) catch return;
+        _ = view.ensureLayoutAt(&session.text, state.size.width_px, state.layoutScale(), focus, state.wrap_code, session.page_params) catch return;
         if (view.convertScroll(from, win.lane, state.view.scroll_64)) |scroll_64| {
             state.view.scroll_64 = scroll_64;
         } else log.debug("lane {d} has no layout of {s} any more: the scroll stays", .{ from, session.docPath(state.view.doc) });
@@ -2752,7 +2785,7 @@ const Session = struct {
         const view = session.content(id);
         view.selectLane(lane);
         view.details = .{ .states = session.slot(id).place.details.states, .serial = session.slot(id).place.details.serial };
-        const height_px = view.ensureLayoutAt(&session.text, width_px, scale, focus, wrap_code) catch |err| {
+        const height_px = view.ensureLayoutAt(&session.text, width_px, scale, focus, wrap_code, session.page_params) catch |err| {
             log.err("layout failed: {t}", .{err});
             return error.DocumentLayout;
         };
@@ -2771,7 +2804,7 @@ const Session = struct {
         const document = &generation.document;
         if (document.estimated_count == 0) return false;
         const state = &win.state;
-        const focus = refineFocus(state);
+        const focus = refineFocus(state, session.page_params);
         const padding_64 = view.page.padding_64;
         const scroll_64 = state.view.scroll_64;
         const anchor_before = if (scroll_64 > 0) scroll_anchor.capture(document, &generation.doc, scroll_64 - padding_64, false) else null;
@@ -3143,13 +3176,13 @@ const Session = struct {
         const state = &win.state;
         if (win.awaiting_open) {
             // Keep the shown (empty) layout at the window's size, so the file is laid out once.
-            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state), state.wrap_code);
+            _ = try session.layout(state.view.doc, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state, session.page_params), state.wrap_code);
             if (session.openSettled(win)) win.awaiting_open = false;
         }
         if (!win.mapped or win.awaiting_open or !state.wantsFrame()) return false;
         state.tick(core.trace.nowNs(session.io));
         const shown = state.view.doc;
-        var height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state), state.wrap_code);
+        var height_px = try session.layout(shown, win.lane, state.size.width_px, state.layoutScale(), refineFocus(state, session.page_params), state.wrap_code);
         const refine_pending = session.refineWindow(win, &height_px);
         session.syncHScroll(win);
         session.syncPan(win);
@@ -3162,6 +3195,7 @@ const Session = struct {
             .scale = state.layoutScale(),
             .scheme = state.scheme,
             .scroll_64 = state.view.scroll_64,
+            .palette = &session.palettes,
             .raster_cap = .{
                 .io = session.io,
                 .deadline_ns = core.trace.nowNs(session.io) + limits.frame_raster_ns_max,
@@ -3371,6 +3405,19 @@ fn noteLegacyConfig(io: std.Io, path: []const u8) void {
     const stat = std.Io.Dir.cwd().statFile(io, legacy, .{}) catch return;
     if (stat.kind != .file) return;
     log.warn("the legacy config file {s} is no longer read; {s} replaces it", .{ legacy, path });
+}
+
+test "familySlices: an empty list uses the default stack, a configured list copies in order" {
+    var config: vim.config.Config = .{};
+    var out: [limits.font_families_max][:0]const u8 = undefined;
+    const defaults = familySlices(&config.fonts.body, &out, fonts.default_body_families[0..]);
+    try std.testing.expectEqual(fonts.default_body_families.len, defaults.len);
+    try std.testing.expectEqual(fonts.default_body_families[0..].ptr, defaults.ptr);
+    _ = vim.config.parse("[fonts]\nbody = [\"Fira Sans\", \"Arial\"]\n", &config);
+    const configured = familySlices(&config.fonts.body, &out, fonts.default_body_families[0..]);
+    try std.testing.expectEqual(@as(usize, 2), configured.len);
+    try std.testing.expectEqualStrings("Fira Sans", configured[0]);
+    try std.testing.expectEqualStrings("Arial", configured[1]);
 }
 
 test "loadConfig reads options and keymaps from TOML" {
@@ -3681,8 +3728,8 @@ fn promptOf(direction: search_mod.Direction) u8 {
 
 /// The window's viewport in the document's content coordinates (M9 task 2), for viewport-first
 /// layout and refinement.
-fn refineFocus(state: *const FrameState) LayoutDocument.Focus {
-    const page = layout_page.init(state.size.width_px, state.layoutScale());
+fn refineFocus(state: *const FrameState, page_params: layout_page.Params) LayoutDocument.Focus {
+    const page = layout_page.initWith(state.size.width_px, state.layoutScale(), page_params);
     return .{
         .top_64 = state.view.scroll_64 - page.padding_64,
         .height_64 = @as(i32, @intCast(state.viewSize().height_px)) * 64,
@@ -3784,7 +3831,7 @@ fn runHeadless(io: std.Io, gpu: Gpu, session: *Session, scheme: theme.Scheme, re
     var renderer = try gpu.createOffscreenRenderer();
     defer renderer.destroy();
     var shortfall: document_view.Shortfall = .{};
-    const frame = session.buildFrame(0, 0, .{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0 }, &shortfall);
+    const frame = session.buildFrame(0, 0, .{ .size = size, .scale = render_png.scale, .scheme = scheme, .scroll_64 = 0, .palette = &session.palettes }, &shortfall);
     const rgba = try gpu.renderAndRead(offscreen, &renderer, frame);
     defer gpu.unmapOffscreen(offscreen);
     try writePng(io, session.counting.allocator(), render_png.output_path, size, rgba);

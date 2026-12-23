@@ -133,6 +133,31 @@ pub const Footprint = struct {
     }
 };
 
+/// A scheme's colours as the draw list stores them, indexed by `@intFromEnum(Paint)`.
+pub const Palette = [style.theme.paint_count]render.draw_list.Rgba8;
+
+/// Both schemes' palettes from the config file (`Config.themePalettes`), shared by every window.
+pub const Palettes = struct {
+    light: Palette,
+    dark: Palette,
+
+    /// Converts the config's palettes into the draw list's colour type.
+    pub fn init(pair: *const style.theme.PalettePair) Palettes {
+        return .{
+            .light = convertPalette(pair.light),
+            .dark = convertPalette(pair.dark),
+        };
+    }
+
+    /// `scheme`'s palette.
+    pub fn of(palettes: *const Palettes, scheme: style.theme.Scheme) *const Palette {
+        return switch (scheme) {
+            .light => &palettes.light,
+            .dark => &palettes.dark,
+        };
+    }
+};
+
 /// Where a frame goes and how it looks.
 pub const Viewport = struct {
     /// The document's area: `top_px` below the window's top (under the tab bar), `size` big.
@@ -142,6 +167,8 @@ pub const Viewport = struct {
     scheme: style.theme.Scheme,
     /// From the page's top to the viewport's top, in physical 1/64 px.
     scroll_64: i32,
+    /// The configured palettes (custom themes, DESIGN §9); null: the built-in GitHub ones.
+    palette: ?*const Palettes = null,
     /// The frame's rasterisation deadline (M3 task 7a); null: rasterise every glyph it needs
     /// (headless renders, the startup warm-up).
     raster_cap: ?text.glyph_cache.RasterBudget.Cap = null,
@@ -803,14 +830,14 @@ pub const DocumentView = struct {
     /// shown in the new window, `layout_error` says why, and that width and scale aren't tried again
     /// until another is asked for. Fails only when no layout ever succeeded, or the repeat fails too.
     pub fn ensureLayout(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32) LayoutError!u32 {
-        return view.ensureLayoutAt(system, width_px, scale, null, false);
+        return view.ensureLayoutAt(system, width_px, scale, null, false, .{});
     }
 
     /// `ensureLayout`, with `focus` (the viewport, content coordinates) enabling viewport-first
-    /// layout for documents ≥ `limits.layout_viewport_first_bytes_min` (M9 task 2) and `wrap_code`
-    /// (`:set wrap`, soft-wrapping code blocks). A null focus lays the whole document out
-    /// (headless renders, tools and tests).
-    pub fn ensureLayoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus, wrap_code: bool) LayoutError!u32 {
+    /// layout for documents ≥ `limits.layout_viewport_first_bytes_min` (M9 task 2), `wrap_code`
+    /// (`:set wrap`, soft-wrapping code blocks) and the config's page geometry (`page_params`,
+    /// startup-only). A null focus lays the whole document out (headless renders, tools and tests).
+    pub fn ensureLayoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus, wrap_code: bool, page_params: layout.Page.Params) LayoutError!u32 {
         assert(scale >= limits.display_scale_min and scale <= limits.display_scale_max);
         assert(view.shown().filled);
         assert(view.shownConst().lane == view.lane);
@@ -824,13 +851,13 @@ pub const DocumentView = struct {
         const images_stale = view.laid_width_px > 0 and view.shownConst().document.image_generation != view.shownConst().images.generation;
         const details_stale = view.laid_width_px > 0 and view.shownConst().document.details.serial != view.details.serial;
         if ((!same and !failed) or images_stale or details_stale) {
-            if (view.layoutAt(system, width_px, scale, focus, wrap_code)) {
+            if (view.layoutAt(system, width_px, scale, focus, wrap_code, page_params)) {
                 view.layout_error = null;
                 view.failed_width_px = 0;
             } else |err| {
                 if (view.laid_width_px == 0) return err;
                 log.warn("cannot lay out at {d} px, scale {d}, wrap {any} ({t}): showing the layout at {d} px, scale {d}, wrap {any}", .{ width_px, scale, wrap_code, err, view.laid_width_px, view.laid_scale, view.laid_wrap_code });
-                try view.layoutAt(system, view.laid_width_px, view.laid_scale, null, view.laid_wrap_code);
+                try view.layoutAt(system, view.laid_width_px, view.laid_scale, null, view.laid_wrap_code, page_params);
                 view.layout_error = err;
                 view.failed_width_px = width_px;
                 view.failed_scale = scale;
@@ -840,15 +867,15 @@ pub const DocumentView = struct {
         return view.pageHeightPx();
     }
 
-    /// Lays the shown generation out at `width_px`, `scale` and `wrap_code`; on success they are
-    /// the laid ones.
-    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus, wrap_code: bool) LayoutError!void {
+    /// Lays the shown generation out at `width_px`, `scale`, `wrap_code` and the config's page
+    /// geometry; on success they are the laid ones.
+    fn layoutAt(view: *DocumentView, system: *TextSystem, width_px: u32, scale: f32, focus: ?layout.Document.Focus, wrap_code: bool, page_params: layout.Page.Params) LayoutError!void {
         const generation = view.shown();
         try generation.sizeLane(view.lane); // A lane's first layout, or its first of this version.
         generation.laneMut(view.lane).images = generation.images;
         generation.laneMut(view.lane).details = .{ .states = view.details.states[0..], .serial = view.details.serial };
         generation.laneMut(view.lane).wrap_code = wrap_code;
-        const page: layout.Page = .init(width_px, scale);
+        const page: layout.Page = .initWith(width_px, scale, page_params);
         const viewport_first = focus != null and generation.doc.source.len >= limits.layout_viewport_first_bytes_min;
         if (viewport_first) {
             generation.document.layoutViewport(&generation.doc, system.pipeline(), page.content_width_64, scale, focus.?) catch |err| switch (err) {
@@ -900,7 +927,9 @@ pub const DocumentView = struct {
     /// `shortfall` and drawn as nothing; the rest of the frame is still drawn.
     pub fn buildFrame(view: *DocumentView, system: *TextSystem, list: *render.DrawList, viewport: Viewport, shortfall: *Shortfall) gpu.Frame {
         view.drawVisible(system, list, viewport, shortfall);
-        const canvas = style.theme.tokens(viewport.scheme).bg_default;
+        var builtin: Palette = undefined;
+        const colors = activePalette(viewport, &builtin);
+        const canvas = colors[@backingInt(style.theme.Paint.bg_default)];
         return .{
             .instances = list.items(),
             .segments = list.finish(),
@@ -987,12 +1016,13 @@ pub const DocumentView = struct {
             .viewport_height_px = @intCast(viewport.top_px + viewport.size.height_px),
         };
         assert((viewport.tab_bar != null) == (viewport.top_px > 0));
-        const colors = paletteOf(viewport.scheme);
+        var builtin: Palette = undefined;
+        const colors = activePalette(viewport, &builtin);
         const top_64: i32 = @intCast(viewport.top_px * 64);
         const origin_y_64 = top_64 + view.page.padding_64 - viewport.scroll_64;
         const bottom_px: i32 = @intCast(viewport.top_px + viewport.size.height_px);
         const document = &view.shown().document;
-        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, &colors, viewport.highlights, viewport.scrolls, viewport.pan, viewport.images) catch blk: {
+        shortfall.glyphs_skipped = render.block_draw.drawDocument(target, document, view.page.content_x_64, origin_y_64, colors, viewport.highlights, viewport.scrolls, viewport.pan, viewport.images) catch blk: {
             shortfall.segments_full = list.segments_dropped > 0;
             shortfall.instances_full = !shortfall.segments_full;
             break :blk 0;
@@ -1005,21 +1035,21 @@ pub const DocumentView = struct {
         };
         // Last, opaque: the message rows and the status row cover whatever of the page reaches under them.
         if (viewport.status) |status| if (viewport.listing) |listing| {
-            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, bottom_px, status.rule_px, &colors, viewport.listing_highlight, viewport.listing_anchor, viewport.listing_fill) catch blk: {
+            shortfall.glyphs_skipped += render.status_draw.drawListing(target, listing, bottom_px, status.rule_px, colors, viewport.listing_highlight, viewport.listing_anchor, viewport.listing_fill) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
                 shortfall.instances_full = !shortfall.segments_full;
                 break :blk 0;
             };
         };
         if (viewport.status) |status| {
-            shortfall.glyphs_skipped += render.status_draw.draw(target, status, bottom_px, &colors) catch blk: {
+            shortfall.glyphs_skipped += render.status_draw.draw(target, status, bottom_px, colors) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
                 shortfall.instances_full = !shortfall.segments_full;
                 break :blk 0;
             };
         }
         if (viewport.tab_bar) |bar| {
-            shortfall.glyphs_skipped += render.tab_bar_draw.draw(target, bar, &colors, viewport.tab_underline) catch blk: {
+            shortfall.glyphs_skipped += render.tab_bar_draw.draw(target, bar, colors, viewport.tab_underline) catch blk: {
                 shortfall.segments_full = list.segments_dropped > 0;
                 shortfall.instances_full = !shortfall.segments_full;
                 break :blk 0;
@@ -1039,10 +1069,18 @@ fn noteLimits(doc: *const md.ir.Doc, document: *const layout.Document, width_px:
     });
 }
 
+/// The frame's colours: the configured palette when the viewport has one, else the built-in
+/// GitHub palette for its scheme, converted into `builtin`.
+fn activePalette(viewport: Viewport, builtin: *Palette) *const Palette {
+    if (viewport.palette) |palettes| return palettes.of(viewport.scheme);
+    builtin.* = convertPalette(style.theme.palette(viewport.scheme));
+    return builtin;
+}
+
 /// The theme's colour for every layout paint, as the draw list stores colours.
-fn paletteOf(scheme: style.theme.Scheme) [style.theme.paint_count]render.draw_list.Rgba8 {
-    var colors: [style.theme.paint_count]render.draw_list.Rgba8 = undefined;
-    for (style.theme.palette(scheme), &colors) |from, *to| to.* = .{ .r = from.r, .g = from.g, .b = from.b, .a = from.a };
+fn convertPalette(palette: style.theme.Palette) Palette {
+    var colors: Palette = undefined;
+    for (palette, &colors) |from, *to| to.* = .{ .r = from.r, .g = from.g, .b = from.b, .a = from.a };
     return colors;
 }
 
@@ -1058,6 +1096,61 @@ test "the page height covers the laid-out blocks and the wrapper's padding" {
     try std.testing.expectEqual(@as(u32, 3), view.shown().document.laid_count);
     // At 1.25× (56.25 px padding, 30 px lines, 20 px gaps): 112.5 + 130 = 242.5 → 243.
     try std.testing.expectEqual(@as(u32, 243), try view.ensureLayout(&system, 1125, 1.25));
+}
+
+test "custom palette: the frame clears with the configured canvas colour" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "one\n");
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    var pair: style.theme.PalettePair = .{
+        .light = style.theme.palette(.light),
+        .dark = style.theme.palette(.dark),
+    };
+    pair.light[@backingInt(style.theme.Paint.bg_default)] = .{ .r = 0x12, .g = 0x34, .b = 0x56 };
+    var palettes = Palettes.init(&pair);
+    var instances: [2048]render.draw_list.Instance = undefined;
+    var segments: [32]render.draw_list.Segment = undefined;
+    var list: render.DrawList = .{ .instances = &instances, .segments = &segments };
+    var shortfall: Shortfall = .{};
+    const frame = view.buildFrame(&system, &list, .{
+        .size = .{ .width_px = 900, .height_px = 700 },
+        .scale = 1,
+        .scheme = .light,
+        .scroll_64 = 0,
+        .palette = &palettes,
+    }, &shortfall);
+    try std.testing.expectEqualDeep([4]u8{ 0x12, 0x34, 0x56, 0xff }, frame.clear_srgba);
+    try std.testing.expect(!shortfall.any());
+}
+
+test "custom page params: ensureLayoutAt uses the configured wrapper geometry" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "one\n");
+    defer view.deinit();
+    const params: layout.Page.Params = .{
+        .width_px_max = 600,
+        .padding_px = 20,
+        .padding_narrow_px = 8,
+        .narrow_width_px_max = 400,
+        .width_px_min = 200,
+    };
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, params);
+    try std.testing.expectEqual(@as(i32, 560 * 64), view.page.content_width_64);
+    try std.testing.expectEqual(@as(i32, 20 * 64), view.page.padding_64);
+    // Page params are startup-only and not a layout cache key: a fresh view gets GitHub's defaults.
+    var defaults: DocumentView = undefined;
+    try defaults.initFromSource(std.testing.io, "one\n");
+    defer defaults.deinit();
+    _ = try defaults.ensureLayout(&system, 900, 1);
+    try std.testing.expectEqual(@as(i32, 810 * 64), defaults.page.content_width_64);
+    try std.testing.expectEqual(@as(i32, 45 * 64), defaults.page.padding_64);
 }
 
 /// `count` one-line paragraphs "Paragraph i." from `first`, leaving out `skip`, with `insert`
@@ -1329,7 +1422,7 @@ test "viewport-first layout: ensureLayoutAt estimates, refineViewport completes 
     try view.initFromSource(std.testing.io, source.items);
     defer view.deinit();
     const focus: layout.Document.Focus = .{ .top_64 = 0, .height_64 = 800 * 64 };
-    _ = try view.ensureLayoutAt(&system, 900, 1, focus, false);
+    _ = try view.ensureLayoutAt(&system, 900, 1, focus, false, .{});
     const document = &view.shown().document;
     try std.testing.expect(document.viewport_first);
     try std.testing.expect(document.estimated_count > 0);
