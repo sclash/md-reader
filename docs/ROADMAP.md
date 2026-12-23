@@ -4,6 +4,8 @@ Work top to bottom. Tick a box only when the task meets the Definition of Done i
 Each milestone ends with **exit criteria** that someone can check. A milestone is closed only when all of them hold.
 
 **Next up:** No scheduled task remains: M9 is closed (2026-12-22) and M0–M9 are complete (v0.1.0). The last task finished DESIGN §18 (known differences from GitHub): the list now covers M4 interaction, links and copy, M5–M7 content/HTML/images/math/highlighting, M8 Mermaid, M9 viewport-first layout and the hard caps; the stale M2-era "wait for M5"/`colspan` notes are gone; the header status, §12 display math and §13 Mermaid fallback wording match the implementation, and the corpus note no longer calls math and Mermaid future milestones. Evidence: `nix develop -c zig build test` 99/99 steps, `zig build golden` 150/150 (0 updated), `zig build size` 2 956 336 B (2.82 MiB, 98 % of 3 MB), `zig build bench` within every budget (cold start 62.4 ms, open 2.7 ms, edit-to-photon p50 3.78 / p99 4.08 ms, inline math p50 3.50 / p99 3.95 ms, 4K frame rows ≤ 4 ms with 0 allocations). Unscheduled work is in "Later" below.
+Post-M9 note: the Neovim plugin is published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094); `editors/nvim/` remains canonical and the mirror is synced manually.
+
 *Update this line at the end of every session, so the next fresh session knows where to resume and what's half-done.*
 
 ## Traceability: `PROMPT.md` → milestones

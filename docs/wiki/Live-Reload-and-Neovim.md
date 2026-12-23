@@ -20,6 +20,33 @@ Local image saves/deletes are watched for the first 32 local images of the shown
 
 The Lua plugin lives in `editors/nvim/lua/mdr/init.lua`. It streams unsaved buffers and cursor position to a running mdr instance (or starts `mdr --daemon` if none is listening).
 
+The plugin is published as the installable mirror [`sclash/md-reader.nvim`](https://github.com/sclash/md-reader.nvim). The canonical source is `editors/nvim/lua/mdr/init.lua` in this repository; the mirror is synced manually (no helper script).
+
+### Installation
+
+With lazy.nvim:
+
+```lua
+{
+  "sclash/md-reader.nvim",
+  opts = { auto = true },
+}
+```
+
+With Neovim 0.12+'s native package manager (`vim.pack`):
+
+```lua
+vim.pack.add({ "https://github.com/sclash/md-reader.nvim" })
+require("mdr").setup({ auto = true })
+```
+
+Or with built-in packages:
+
+```sh
+git clone https://github.com/sclash/md-reader.nvim \
+  ~/.local/share/nvim/site/pack/mdr/start/md-reader.nvim
+```
+
 ### Setup
 
 ```lua

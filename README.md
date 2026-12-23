@@ -356,7 +356,24 @@ Remote images are fetched by default and can be disabled with `:set remoteimages
 ## Live reload and Neovim
 
 - File saves are detected with inotify. The changed document is re-parsed and re-laid out while unchanged blocks are reused; local image files for the first 32 images of the shown plan are watched too.
-- The Lua plugin in `editors/nvim/lua/mdr/init.lua` streams unsaved buffer text and cursor position to `mdr` over the single-instance IPC socket. It can start `mdr --daemon` automatically if no instance is listening.
+- The Lua plugin in `editors/nvim/lua/mdr/init.lua` streams unsaved buffer text and cursor position to `mdr` over the single-instance IPC socket. It can start `mdr --daemon` automatically if no instance is listening. The plugin is published as the installable mirror [`sclash/md-reader.nvim`](https://github.com/sclash/md-reader.nvim) (canonical source `editors/nvim/lua/mdr/init.lua`, synced manually).
+
+Install it with lazy.nvim:
+
+```lua
+{
+  "sclash/md-reader.nvim",
+  opts = { auto = true },
+}
+```
+
+Or with Neovim 0.12+'s native package manager (or clone the same URL into `~/.local/share/nvim/site/pack/mdr/start/md-reader.nvim`):
+
+```lua
+vim.pack.add({ "https://github.com/sclash/md-reader.nvim" })
+```
+
+Then configure it:
 
 ```lua
 require("mdr").setup({

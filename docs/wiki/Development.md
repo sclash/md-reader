@@ -13,7 +13,7 @@ tests/         fixtures/, golden/, reference/, math/, mermaid/, corpus/, bench/
 tools/         reference render scripts, dumps, bench helpers (dev-only)
 vendor/        tree-sitter runtime source
 shaders/       GLSL sources compiled to SPIR-V at build time
-editors/nvim/  Lua plugin
+editors/nvim/  Lua plugin (canonical; installable mirror: sclash/md-reader.nvim, manual sync)
 ```
 
 ## Common commands

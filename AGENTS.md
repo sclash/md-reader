@@ -179,7 +179,7 @@ src/math/          TeX parser → math list → layout → glyphs + rules
 src/diagram/       mermaid parsers, layered graph layout, scene → primitives
 src/image/         decode, SVG raster, remote fetch + disk cache
 shaders/           GLSL sources
-editors/nvim/      Lua plugin (lua/mdr/init.lua)
+editors/nvim/      Lua plugin (lua/mdr/init.lua; canonical; installable mirror sclash/md-reader.nvim, ADR-094)
 tests/             fixtures/*.md · golden/*.png · math/ · mermaid/ · corpus/ (33 pinned READMEs, ADR-072)
 tools/             gh-reference.sh, bench helpers (dev-only, never shipped)
 ```
