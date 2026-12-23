@@ -130,9 +130,9 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. P
 | `:marks` | List marks |
 | `:q` / `:qa` | Close view / quit process |
 | `:reload` | Reload from disk |
-| `:set bg=dark\|light\|system` | Theme mode |
+| `:set bg=dark\|light\|system` | Theme mode (picks the light/dark variant of the configured theme) |
 | `:set remoteimages=on\|off` | Enable/disable remote image fetching |
 | `:set wrap` / `nowrap` / `wrap!` | Toggle code-block soft wrap |
 | `:set zoom=1.25` | Page zoom factor |
 
-Config files can also define normal-mode mappings; see [Configuration](Configuration).
+The config file's `[keymap]` table can also define normal-mode mappings (Vim key notation); see [Configuration](Configuration).

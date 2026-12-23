@@ -1,4 +1,4 @@
-//! The config file (`$XDG_CONFIG_HOME/mdr/config.toml`, DESIGN §9, ADR-089): a bounded
+//! The config file (`$XDG_CONFIG_HOME/mdr/config.toml`, DESIGN §9, ADR-095): a bounded
 //! TOML subset (`toml.zig`) parsed into a typed, fixed-size `Config`. Pure, no allocator: the
 //! app reads the bytes and logs the returned diagnostics; any byte string yields a `Config`
 //! and a bounded list of problems, never a crash.

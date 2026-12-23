@@ -93,6 +93,14 @@ notes · **[unverified]** inferred, so check it before relying on it.
   .{ .replace = true })`; `defer af.deinit(io)` (always, it deletes the temp file if not committed); write
   through `af.file`; commit with `af.replace(io)` (needs `.replace = true`, asserted) or `af.link(io)` (fails
   with `PathAlreadyExists`). There is no `finish`.
+- **[src]** Exact signatures for config generation (ADR-095, verified against the 0.17.1 std source):
+  - `Dir.createDirPathStatus(dir: Dir, io: Io, sub_path: []const u8, permissions: Permissions) CreateDirPathError!CreatePathStatus` (Io/Dir.zig:854; `CreatePathStatus = enum { existed, created }` :850). `createDirPath(dir, io, path)` (:846) is the no-status form using `.default_dir`.
+  - `Dir.createFileAtomic(dir: Dir, io: Io, sub_path: []const u8, options: CreateFileAtomicOptions) CreateFileAtomicError!File.Atomic` (Io/Dir.zig:1932; `CreateFileAtomicOptions{ permissions: File.Permissions = .default_file, make_path: bool = false, replace: bool = false }` :1877).
+  - `File.Atomic.deinit(af: *Atomic, io: Io) void` (Io/File/Atomic.zig:23), `link(af: *Atomic, io: Io) LinkError!void` (:48; hard-links/renames in place, `error.PathAlreadyExists` if the destination exists), `replace(af: *Atomic, io: Io) ReplaceError!void` (:77; asserts `replace = true` and renames over the destination). Call `deinit` always, after a successful `link`/`replace` too.
+  - `File.Writer.init(file: File, io: Io, buffer: []u8) Writer` (Io/File/Writer.zig:36); write through `writer.interface` (`std.Io.Writer`): `interface.writeAll(bytes: []const u8) Error!void` (Io/Writer.zig:625), `interface.flush() Error!void` (:387), `interface.print(fmt, args)` (:698). After a failed file write, the cause is in `writer.err: ?File.Writer.Error` (File/Writer.zig field `err`).
+  - `std.Io.Writer.fixed(buffer: []u8) Writer` (Io/Writer.zig:125; writes into the caller buffer and returns `error.WriteFailed` when full); `buffered(w: *const Writer) []u8` (:155) returns the bytes not yet drained.
+  - `File.Permissions.fromMode(mode: std.posix.mode_t) @This()` (Io/File.zig:381; `.toMode()` is the inverse). On POSIX `File.Permissions` is an enum over `mode_t` (`default_file = 0o666`, `default_dir = 0o777`).
+  - `Dir.statFile(dir: Dir, io: Io, sub_path: []const u8, flags) !Stat` (used to detect the legacy file; `Stat.kind == .file`).
 - **[src]** After `error.WriteFailed` from a `File.Writer`, the cause is in `file_writer.err: ?File.Writer.Error`.
 - **[src]** Child environment: `std.process.run`/`spawn` without `.environ_map` pass the environment block
   **captured at startup** (Io/Threaded.zig ~15449 in spawn, `t.environ.process_environ`), not libc's live `environ`.

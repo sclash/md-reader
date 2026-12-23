@@ -14,7 +14,7 @@ const render = @import("render");
 const image = @import("image");
 /// Public for `zig build bench` (frame CPU), which drives a view without a window.
 pub const document_view = @import("document_view.zig");
-/// The generated default config (`mdr --write-config`, DESIGN §9, ADR-093).
+/// The generated default config (`mdr --write-config`, DESIGN §9, ADR-095).
 pub const default_config = @import("default_config.zig");
 
 pub const FrameState = @import("frame_state.zig").FrameState;
@@ -107,7 +107,7 @@ pub const Options = struct {
     /// DESIGN §11's grammar roots, read from the environment in `main` before any thread.
     grammars: GrammarPaths = .{},
     /// `$XDG_CONFIG_HOME/mdr/config.toml` (or `$HOME/.config/mdr/config.toml`), from `main`:
-    /// startup options and keymaps (DESIGN §9, ADR-093). Read in `run` only when
+    /// startup options and keymaps (DESIGN §9, ADR-095). Read in `run` only when
     /// `loadsConfig` is true (windowed runs and `--daemon`), never for headless renders.
     config_path: ?[]const u8 = null,
     /// `--theme` was passed: it wins over the config file's theme choice.
@@ -170,13 +170,13 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Runs that load the config file (DESIGN §9, ADR-093): windowed runs and `--daemon`, not
+/// Runs that load the config file (DESIGN §9, ADR-095): windowed runs and `--daemon`, not
 /// headless renders (which stay reproducible from the built-in defaults).
 pub fn loadsConfig(options: Options) bool {
     return options.render_png == null and !options.first_frame_and_exit;
 }
 
-/// The startup theme mode (DESIGN §9, ADR-093): `--theme` wins, else the config's built-in
+/// The startup theme mode (DESIGN §9, ADR-095): `--theme` wins, else the config's built-in
 /// light/dark choice; `.system` and custom themes follow the desktop.
 pub fn startupThemeMode(options: Options, config: *const vim.config.Config) theme.Mode {
     if (options.theme_given) return options.theme_mode;
@@ -196,7 +196,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
     if (options.path) |path| try checkDocument(io, path);
     assert(options.path != null or (options.render_png == null and !options.first_frame_and_exit));
     if (options.render_png) |render_png| try checkRenderSize(render_png);
-    // The config file (DESIGN §9, ADR-093): windowed runs and --daemon only, so headless
+    // The config file (DESIGN §9, ADR-095): windowed runs and --daemon only, so headless
     // renders and the golden corpus stay reproducible whatever `~/.config/mdr/config.toml`
     // holds. `--theme` wins over the file's theme choice for the startup mode.
     var config: vim.config.Config = .{};
@@ -535,7 +535,7 @@ const WindowRequest = struct {
 };
 
 /// The configured family stack for one `[fonts]` list: the list's entries in order, or the
-/// built-in default when the config left it empty (DESIGN §5, ADR-093).
+/// built-in default when the config left it empty (DESIGN §5, ADR-095).
 fn familySlices(list: *const vim.config.FontList, out: *[limits.font_families_max][:0]const u8, default: []const [:0]const u8) []const [:0]const u8 {
     if (list.len == 0) return default;
     return list.fillSlices(out);
@@ -591,16 +591,16 @@ const Session = struct {
     /// The process's last search (§17 `search_scope`, Vim's last-search register and
     /// `hlsearch`): a window that changes it hands it to the others (`shareSearchAndMode`).
     shared_search: FrameState.Search = .{},
-    /// The config file's `[keymap]` mappings (DESIGN §9, ADR-093): one process-wide table;
+    /// The config file's `[keymap]` mappings (DESIGN §9, ADR-095): one process-wide table;
     /// every window's machine points at it.
     keymap: vim.keymap.Keymap = .{},
     /// The config file's `zoom` (default 1): the initial zoom of every window opened.
     startup_zoom: f32 = 1,
     /// The config file's `wrap` (default false): the initial code-block wrap of every window.
     startup_wrap: bool = false,
-    /// The config file's page geometry (DESIGN §9, ADR-093): startup-only, not a layout cache key.
+    /// The config file's page geometry (DESIGN §9, ADR-095): startup-only, not a layout cache key.
     page_params: layout_page.Params = .{},
-    /// The config file's palettes (`[themes]`, DESIGN §9, ADR-093): both schemes, shared by every
+    /// The config file's palettes (`[themes]`, DESIGN §9, ADR-095): both schemes, shared by every
     /// window's frames.
     palettes: document_view.Palettes = undefined,
     /// The process's theme mode (§17 `theme_scope`), handed over the same way, and the desktop's
@@ -627,7 +627,7 @@ const Session = struct {
     /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
     /// images' disk cache (null disables it). `svg_font`: `$MDR_SVG_FONT`, read in `main` before
     /// any thread existed. `grammars`: DESIGN §11's search roots, likewise read in `main`.
-    /// `config`: the config file (DESIGN §9, ADR-093), parsed before the worker: its keymap,
+    /// `config`: the config file (DESIGN §9, ADR-095), parsed before the worker: its keymap,
     /// zoom, wrap and remote-images switch are the startup defaults.
     fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths, config: *const vim.config.Config) Error!void {
         session.* = .{
@@ -3279,7 +3279,7 @@ const Startup = struct {
     session: *Session,
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
-    /// The parsed config file (DESIGN §9, ADR-093); lives on `run`'s stack until the worker is joined.
+    /// The parsed config file (DESIGN §9, ADR-095); lives on `run`'s stack until the worker is joined.
     config: *const vim.config.Config,
     result: Error!void = {},
     /// `session` was set up and must be torn down.
@@ -3336,7 +3336,7 @@ const Worker = struct {
     }
 };
 
-/// Reads the config file (DESIGN §9, ADR-093) into `config`. A missing `config.toml` is
+/// Reads the config file (DESIGN §9, ADR-095) into `config`. A missing `config.toml` is
 /// auto-generated from `default_config.writeFile` (after noting an existing legacy
 /// `mdr/config`) and then read; a write or read failure warns and leaves the internal
 /// defaults. Oversized or unreadable files are ignored with a warning; bad lines are logged

@@ -97,6 +97,7 @@ See [Live Reload and Neovim](Live-Reload-and-Neovim) for setup, commands and opt
 usage: mdr [--theme system|light|dark] [--] <file.md>
        mdr --daemon [--theme system|light|dark]
        mdr --version
+       mdr --write-config [--force]
        mdr --first-frame-and-exit [--theme system|light|dark] [--] <file.md>
        mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
 ```
@@ -104,8 +105,14 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
 - A running `mdr` shows `<file.md>` in place of its current document; the second process exits.
 - `--daemon` starts a hidden single instance without a window until the first file arrives.
 - `--version` prints `mdr <version>` and exits.
+- `--write-config` writes the full default TOML config to `$XDG_CONFIG_HOME/mdr/config.toml` (or `$HOME/.config/mdr/config.toml`) and exits; it refuses to overwrite an existing file (exit 1) unless `--force` is passed. It takes no file and starts no window/IPC.
 - `--first-frame-and-exit` draws one frame (for cold-start measurements) and exits.
 - `--render-png` renders headlessly to a PNG; `--width` is in CSS px and `--scale` is the device scale (0.25–4). PNG renders use light theme when `--theme` is omitted, so they stay reproducible.
+- `--render-png` and `--first-frame-and-exit` skip the config file entirely (they never read or create it).
 - Each flag may appear at most once; `--` ends flag parsing.
 
 `--render-png` and `--first-frame-and-exit` never hand off to a running instance.
+
+## Configuration
+
+Windowed runs read `~/.config/mdr/config.toml` (or `$XDG_CONFIG_HOME/mdr/config.toml`), auto-generating it with the active defaults when missing. The TOML file can select or define named light/dark themes, custom font family stacks, page width/padding, and normal-mode keymaps, plus startup theme/zoom/remote-images/wrap options. See [Configuration](Configuration) for the schema and `--write-config` behavior.

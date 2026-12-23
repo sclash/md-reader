@@ -4,17 +4,18 @@ All capacities are compile-time constants in `src/limits.zig`. Hitting a limit p
 
 ## Performance budgets
 
-| Metric | Budget | Current status (v0.1.0) |
+| Metric | Budget | Current status (2026-12-23) |
 |---|---|---|
-| Cold start → first frame, 50 KB README | ≤ 100 ms | ≈ 55 ms |
-| Open in running instance (IPC) → first frame | ≤ 30 ms | ≈ 3.6 ms |
-| Edit-to-photon, 200 KB doc, one paragraph changed | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 ≈ 3.8 ms, p99 ≈ 4.3 ms |
-| Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | ≤ ~1 ms on tested rows, 0 allocations |
+| Cold start → first frame, 50 KB README | ≤ 100 ms | 55.0 ms |
+| Open in running instance (IPC) → first frame | ≤ 30 ms | 3.8 ms |
+| Edit-to-photon, 200 KB doc, one paragraph changed | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.76 ms, p99 4.27 ms |
+| Inline-math edit-to-photon, 200 KB doc | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.52 ms, p99 3.91 ms |
+| Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | p99 ≤ 2.39 ms worst row (README rows 0.46–0.94 ms), 0 allocations |
 | Idle CPU | 0% | no timers unless animating |
-| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB | 2 967 408 B (≈ 2.83 MiB, 98%) |
+| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 047 328 B (2.91 MiB, 101% — 47 328 B over the soft 3 MB target) |
 | RSS, 50 KB README open | ≤ 60 MB (excl. GPU driver) | ≈ 44–53 MiB measured; tracked as a budget |
 
-These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check.
+These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check (for Feature 5 the user noted the 3 MB binary target is soft; `zig build size` still reports the overage).
 
 ## Selected limits
 
@@ -45,8 +46,11 @@ These are enforced by `zig build bench` and `zig build size`; a regression past 
 | `highlight_cache_entries_max` / `highlight_cache_spans_max` | bounded fixed pools | Highlight span cache |
 | `diagrams_per_doc_max` | 32 | Rendered Mermaid scenes per document |
 | `diagram_nodes_max` / `diagram_edges_max` / `diagram_clusters_max` | 1 024 / 2 048 / 64 | Mermaid graph limits |
-| `config_bytes_max` / `config_line_bytes_max` | 64 KiB / 256 B | Config file/line caps |
-| `keymap_entries_max` / `keymap_lhs_keys_max` / `keymap_rhs_keys_max` | 64 / 4 / 32 | Normal-mode maps |
+| `config_bytes_max` / `config_line_bytes_max` | 64 KiB / 1 KiB | TOML config file / line caps |
+| `config_table_segments_max` / `config_themes_max` / `config_theme_overrides_max` / `config_theme_name_bytes_max` | 8 / 8 / 256 / 32 B | Table path depth, named custom themes, token overrides per variant, theme name (`[A-Za-z0-9_-]`) |
+| `font_families_max` / `font_family_bytes_max` | 16 / 128 B | Configured font families per role (`body`/`mono`/`emoji`/`math`) |
+| `layout_page_max_width_px_min`/`_max`, `layout_page_min_width_px_min`/`_max`, `layout_page_padding_px_max`, `layout_page_narrow_width_px_max` | max 200–16 384 / min 64–16 384 / padding 0–4 096 / narrow 0–16 384 | `[layout]` page wrapper geometry in CSS px |
+| `keymap_entries_max` / `keymap_lhs_keys_max` / `keymap_rhs_keys_max` | 64 / 4 / 32 | Configured normal-mode mappings |
 | `clipboard_bytes_max` | 32 MiB | Maximum yank; larger yanks fail with a note |
 | `details_max` | 256 | Remembered `<details>` toggles |
 | `display_scale_min` / `display_scale_max` | 0.25 / 4 | Display/CLI scale range |

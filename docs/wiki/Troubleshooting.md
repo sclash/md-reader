@@ -35,7 +35,7 @@ A language missing from the grammar set also renders plain monospace by design. 
 
 ## `:set wrap` does nothing visible
 
-`:set wrap` soft-wraps code blocks only. It has no effect on prose paragraphs (which already wrap). Toggle it with `:set wrap`, `:set nowrap`, or `:set wrap!`; the setting is per window and starts from config `set wrap`.
+`:set wrap` soft-wraps code blocks only. It has no effect on prose paragraphs (which already wrap). Toggle it with `:set wrap`, `:set nowrap`, or `:set wrap!`; the setting is per window and starts from the root config key `wrap = true`.
 
 ## A document shows `[layout failed]` or `[deleted]`
 
@@ -79,16 +79,31 @@ Either the type is unsupported, the input has a parse error/unsupported statemen
 - A buffer without a file on disk has no path to open; write it first.
 - `:MdrToggleSync` pauses/resumes streaming.
 
+## Config problems, legacy `mdr/config`, or regenerating defaults
+
+- The config file is `$XDG_CONFIG_HOME/mdr/config.toml` (or `~/.config/mdr/config.toml`). The old `mdr/config` Vim-line file is never read; if it sits beside a missing `config.toml`, startup logs a one-line deprecation notice and generates `config.toml`.
+- A missing `config.toml` is auto-created at windowed startup. `mdr --write-config` writes the full default snapshot; it refuses (exit 1) if the file exists. `mdr --write-config --force` replaces it atomically. Combine `--write-config` with no other argument except `--force` (otherwise exit 2).
+- Config warnings are logged as `path:line: problem` (first 8, then a count). Valid entries still apply; bad lines are skipped. Fix or delete the offending line. An unreadable file or one over 64 KiB is ignored wholesale.
+- An unknown `theme = "name"` warns and falls back to `system`. Check the theme name matches a `[themes.<name>.light|dark]` table and is not a reserved system/light/dark name.
+- Headless `--render-png` and `--first-frame-and-exit` skip the config file entirely, so config edits have no effect there; this is intentional so renders stay reproducible.
+- Edit the config and restart `mdr`; there is no live config reload.
+
+## Custom fonts are substituted or look wrong
+
+- `[fonts]` takes installed fontconfig family names only (no file paths, no sizes, no `svg` role). Check the family is installed (`fc-list | grep "Family Name"`).
+- Fontconfig may substitute a missing face: `mdr` still renders with the substitute and logs `font: fontconfig resolved '…', which is not in the configured font family stack` at startup. Include the resolved family or a generic fallback in the list.
+
 ## Headless render fails
 
 - `--width` must be 1–8192 CSS px and `--width × --scale` ≤ 8192 physical px.
 - Height limit is 16 384 px; taller documents need tiling or a narrower/lower-scale render.
 - `--scale` must be within 0.25–4.
-- `--render-png` skips the config and uses light theme unless `--theme dark` is passed.
+- `--render-png` and `--first-frame-and-exit` skip the config; `--render-png` uses the light theme unless `--theme dark` is passed.
 
 ## Where to get more detail
 
 - Full design and ADRs: [`docs/DESIGN.md`](../DESIGN.md)
+- Configuration schema and themes: [Configuration](Configuration)
 - Complete limits: [`docs/DESIGN.md` §3](../DESIGN.md#3-limits-and-memory-model)
 - Known differences: [Known Differences](Known-Differences)
 - Development commands: [Development](Development)

@@ -36,8 +36,8 @@ pub const doc_bytes_max: u64 = 32 * MiB;
 /// directory, and 256 B holds a deep relative path with room to spare (tab completion means
 /// long ones aren't typed in full). A key past the limit is dropped with a message.
 pub const command_line_bytes_max: u32 = 256;
-/// The config file (`$XDG_CONFIG_HOME/mdr/config`, DESIGN §9, ADR-089): 64 KiB is far more
-/// than a keymap and a few `:set` lines. A larger file is ignored with a message.
+/// The config file (`$XDG_CONFIG_HOME/mdr/config.toml`, DESIGN §9, ADR-095): 64 KiB is far more
+/// than a full keymap, custom palettes and font stacks. A larger file is ignored with a message.
 pub const config_bytes_max: u32 = 64 * 1024;
 /// One config line (`config.toml` is read as bounded TOML, not Vim lines): a key/value, array
 /// or table header. 1 KiB holds every valid line this schema emits; a longer line is refused
@@ -54,7 +54,7 @@ pub const config_themes_max: u32 = 8;
 pub const config_theme_overrides_max: u32 = 256;
 /// Bytes of one custom theme name (`[A-Za-z0-9_-]`). A longer name is refused with a diagnostic.
 pub const config_theme_name_bytes_max: u32 = 32;
-/// Key mappings from the config (`map`/`unmap`, ADR-089). A full personal keymap fits in 64;
+/// Key mappings from the config (`[keymap]`, ADR-095). A full personal keymap fits in 64;
 /// the 65th is refused with a message.
 pub const keymap_entries_max: u32 = 64;
 /// Keys in a mapping's left-hand side (a normal-mode key sequence, e.g. `gg`, `<Space>t`).

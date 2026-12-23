@@ -120,6 +120,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 092 | **Post-M9 §18 gap closure: code-block wrapping, root-relative images, image alt in `y`, conditional remote revalidation, nested footnote-list inline blocks and Mermaid fallback notes** (the six gaps named by the user; mechanics follow the existing layout/image patterns) | (1) **Code wrap**: `Document.wrap_code` + per-lane `LaneState.laid_wrap_code` + `FrameState.wrap_code`; `:set wrap/nowrap/wrap!` and config startup propagate it, preformatted layout uses the content width, and memo reuse compares the flag; tab stops inside a soft-wrapped line keep the preformatted rule (a tab stop from the line's start). (2) **Root-relative images**: `source.resolveLocalAt`/`keyAt` resolve leading `/` non-`file:` paths against `links.repoRoot` (the enclosing `.git` root, or `/` outside one), propagated through `ImagePlan.repo_root`, jobs and the watcher; `file:` URLs keep their filesystem semantics. (3) **Image alt in `y`**: reserved images record `Fragment.placeholder_byte`; `yank.renderedText` substitutes the IR image's alt text for that U+FFFC placeholder (search still sees the placeholder; intentionally unlike Chromium's `selection.toString()`, which omits alt). (4) **Remote validators**: `limits.image_validator_bytes_max` (256) bounds `ETag`/`Last-Modified`; disk-cache entries carry them in a `MDRIMG1` header while legacy raw entries still read; `Fetcher` sends conditional headers, takes `304` from cache, replaces on `200`, and serves cached bytes on network/timeout while HTTP status errors stay errors. (5) **Nested footnote lists**: a tight footnote item's paragraph carries trailing inline-block lists (`inline_.Style.trailing_boxes`, atomic spans aligned on their last-line baseline); a shadow layout measures each list and rolls back scratch, then the actual list boxes are shifted into the item's line, matching Chromium's 147×76 outer / 131×55 item / 78×39 nested geometry at 900 px. (6) **Mermaid note**: `Document.diagramFallbackAt` identifies a fallback source text and whether the header is unsupported or the diagram could not be drawn; fallback source text is owned by its diagram box and the status line shows the note while the caret is in it. Tests cover the new layout, yank, nested-footnote, diagram-note, root-relative image and remote-validator paths. **Evidence (2026-12-22)**: `zig build test` green, `zig build golden` 150/150 (0 updated), `zig build bench` within every budget (cold start 55.4 ms, open 3.6 ms, edit-to-photon p50 3.75 / p99 4.27 ms, 4K frame CPU p99 ≤ 0.99 ms with 0 frame allocations), ReleaseSmall stripped 2 967 408 B (98 % of 3 MB). | `src/layout/{document,inline,fragments,yank,layout_test}.zig`, `src/image/{source,disk_cache,remote,jobs}.zig`, `src/app/{app,images,document_view,frame_state,status}.zig`, `src/vim/config.zig`, `src/limits.zig`, `docs/DESIGN.md`, `docs/ROADMAP.md` |
 | 093 | **`gO` outline: `j`/`k` move in navigation; typing or `/` starts the fuzzy filter; `Esc` steps out of filter typing** (user's choice, Option A, after asking for NavBuddy-like `j`/`k` navigation in the existing `-- OUTLINE --`) | Typing-to-filter and `j`/`k` movement collide because every printable key previously went into the filter. The machine gains an `outline_typing` flag: opening `gO` starts in navigation (`j`/`k` step; any other printable key starts the filter with that character; `/` starts filter typing without adding a character, so a filter may begin with `j`/`k`); while typing every printable key including `j`/`k` narrows the filter, `Backspace` edits, and `Esc` returns to navigation with the filter kept (a second `Esc` closes). `C-n`/`C-j` down and `C-p`/`C-k` up work in both states; `Enter` jumps; a layout change still closes it. `Machine.switchTo`/`enter` reset the flag. | Navigation is Vim-like without losing type-to-filter; a filter starting with `j`/`k` needs `/` first (or type another character first). `gO`'s look, `-- OUTLINE --` status message, limits, jump behavior and existing movement keys are unchanged; §17 `outline_keys` updated. Tests cover both states, `/`, `Esc` stepping, and reopen/layout-change resets. |
 | 094 | **Neovim plugin published as mirror repo `sclash/md-reader.nvim`** (FEATURES.md #2; mirror layout, README scope and docs updates are Claude's) | Installation through lazy.nvim and Neovim's native package manager needs a repository whose root is the plugin (`lua/mdr/init.lua`), while `md-reader` keeps one canonical copy in `editors/nvim/`; the public repo is a manually synced mirror. | `sclash/md-reader.nvim` (public, `main`): byte-identical `lua/mdr/init.lua` and `assets/mdr.svg` copies, `README.md` (icon, lazy.nvim/`vim.pack`/pack install, setup options, 3 commands, recommended keymaps, condensed `mdr` command/keybinding summary linking the original repo), `doc/mdr.txt` + `doc/tags`, MIT `LICENSE`. Main repo gains MIT `LICENSE`, plugin-repo links in README/wiki/DESIGN §8/AGENTS repo map and a ROADMAP status note. No Lua/Zig/behavior change; sync manual/documented. |
+| 095 | **Feature 5: TOML config with custom themes, keymaps, fonts and page layout** (replaces ADR-089's Vim-line config; the user asked for `~/.config/mdr/config.toml` with custom themes, keybindings, fonts, and window content layout, generated from defaults) | (1) **Path and compat**: `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is absolute, else `$HOME/.config/mdr/config.toml`. The legacy `mdr/config` is never parsed; one deprecation warning is logged when it exists and `config.toml` is missing. Loaded once at windowed startup and `--daemon`; headless `--render-png` and `--first-frame-and-exit` skip it entirely so renders and goldens stay hermetic. (2) **Generation and CLI**: a missing `config.toml` is auto-created on windowed startup (`default_config.writeFile`: missing directories `0700`, temp file + atomic link, never overwrites; failure warns and startup continues with built-in defaults); `mdr --write-config` writes the full active snapshot (root options, `[layout]`, `[fonts]`, commented `[keymap]` examples, every token under `[themes.default.light]`/`.dark` plus `.syntax`/`.diagram`) with no IPC/SDL/GPU, exits 1 without overwriting an existing file, `--write-config --force` replaces atomically and exits 0; any other flag or file with `--write-config` is usage (exit 2). (3) **Bounded TOML subset** (`src/vim/toml.zig`, pure, fixed buffers, no allocator): `#` comments, `[a.b]` table headers (≤ `config_table_segments_max` = 8), bare (`[A-Za-z0-9_-]`) or quoted keys, single-line basic (`"…"` with standard escapes incl. `\uXXXX`) and literal (`'…'`) strings, booleans, signed integers and finite decimal floats, single-line arrays of quoted strings (trailing comma allowed). No multi-line strings/arrays, non-string arrays, `nan`/`inf` or `_` digit separators. (4) **Error policy**: a pure parser returns a `Config` plus bounded diagnostics (first 8 with 1-based line numbers, then one `and N more` count); valid entries always apply while malformed/unknown/wrong-typed/out-of-range entries warn and are skipped; duplicate keys warn and the later value wins (including `[keymap]` lhs redefinitions); an unreadable or > `config_bytes_max` file is logged and ignored wholesale; a > `config_line_bytes_max` line is diagnosed and skipped; startup never crashes or aborts because of the file. (5) **New limits** (`src/limits.zig`): `config_bytes_max` 64 KiB, `config_line_bytes_max` 1 KiB, `config_table_segments_max` 8, `config_themes_max` 8, `config_theme_overrides_max` 256 per variant, `config_theme_name_bytes_max` 32, `font_families_max` 16 per role, `font_family_bytes_max` 128, keymap 64 entries / 4 lhs / 32 rhs unchanged, and `[layout]` bounds: `max_width_px` 200–16 384 (default 980), `min_width_px` 64–16 384 (default 200), `padding_px`/`padding_narrow_px` 0–4 096 (defaults 45/15), `narrow_max_width_px` 0–16 384 (default 767), `min_width_px > max_width_px` diagnosing the later line and resetting min to the default. (6) **Schema**: root `theme` (`system`|`light`|`dark`|custom name, default `system`), `zoom` 0.5–3.0 (default 1.0; startup zoom of new windows), `remote_images` bool (default true; startup switch), `wrap` bool (default false; startup code-block soft wrap); `[layout]` keys above (CSS px, startup-only); `[fonts]` `body`/`mono`/`emoji`/`math` ordered installed-family lists via fontconfig (no paths, no `svg` role, no sizes; empty/omitted uses the built-in stack; fontconfig substitutions log a startup warning); `[keymap]` = quoted lhs → quoted rhs in Vim key notation, with ADR-089's retained mapping semantics (1–4 lhs keys, no leading count digit, prefix-free across the table, rhs 0–32 keys with `""`/`<Nop>` as no-op, generated keys not re-mapped, count carries, dead-end lhs replays built-ins). (7) **Themes**: named `[themes.<name>.light]`/`.dark` with optional `.syntax`/`.diagram` sub-tables; names `[A-Za-z0-9_-]{1,32}` (system/light/dark reserved); 24 root keys (the 20 non-syntax `Tokens` + 4 checkbox `Controls`), 30 `.syntax` keys, 62 `.diagram` keys without the `diagram_` prefix = all 116 `Paint` slots overridable; values strict `#rrggbb`/`#rrggbbaa` (case-insensitive hex, straight sRGB, alpha last); omitted tokens inherit the built-in scheme; a missing variant applies the other variant's overrides to its own built-in scheme; top-level `theme` selects a theme whose `PalettePair` is shared by every window; `theme = "light"|"dark"` pins the startup mode while `"system"` and custom themes follow the desktop, and `--theme` wins over the file. Runtime `:set bg=` and `<leader>t` keep switching the light/dark/system axis over the configured palette pair (no runtime palette switch and no separate background key); §17-pinned search/hint/selection/scrollbar/tab-underline looks stay fixed. **Evidence (2026-12-23)**: Debug build and `zig build test` 99/99 steps, 689/689 tests passed; `zig build golden` 150/150 (0 updated); `zig build bench` within every budget (cold start 55.0 ms, open 3.8 ms, edit-to-photon p50 3.76 / p99 4.27 ms, inline math p50 3.52 / p99 3.91 ms, 4K frame CPU p99 ≤ 0.94 ms with 0 frame allocations); ReleaseSmall stripped 3 047 328 B (2.91 MiB, 101 % of the 3 MB soft target, +47 328 B); CLI smoke in a temp `XDG_CONFIG_HOME`: `--write-config` created `mdr/config.toml` (exit 0), second call exited 1 preserving the file, `--write-config --force` exited 0 rewriting identical bytes, headless `--render-png` skipped config and wrote a 42 483 B PNG, `--write-config --version` exited 2 usage. | `src/limits.zig`, `src/style/{theme,metrics}.zig`, `src/vim/{toml,config,keymap}.zig`, `src/layout/page.zig`, `src/platform/fonts.zig`, `src/app/{app,default_config,document_view}.zig`, `src/main.zig`, `docs/DESIGN.md`, `docs/wiki/` |
 
 ---
 
@@ -165,7 +166,11 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `ir_arena_bytes` / `ir_strings_bytes` | 1 GiB / 64 MiB | the IR's MultiArrayLists, and the text copies (run text, links, code info, labels) |
 | `ir_blocks_max` / `ir_runs_max` / `ir_links_max` / `ir_headings_max` | 8 M / 16 M / 2 M / 512 k | explicit IR count caps: hitting one is `error.DocumentTooComplex` |
 | `marks_max` / `outline_entries_max` / `outline_rows_max` / `outline_text_bytes_max` | 26 / 128 / 128 / 96 | a view's lowercase marks; `gO`'s collected and composed heading rows and one row's text (ADR-065) |
-| `config_bytes_max` / `config_line_bytes_max` / `keymap_entries_max` / `keymap_lhs_keys_max` / `keymap_rhs_keys_max` | 64 KiB / 256 / 64 / 4 / 32 | the config file and one line; normal-mode mappings, their lhs keys and rhs keys (ADR-089) |
+| `config_bytes_max` / `config_line_bytes_max` / `config_table_segments_max` | 64 KiB / 1 KiB / 8 | the TOML config (`config.toml`, DESIGN §9, ADR-095) and one line; table-header segments (`themes.<name>.light.syntax`) |
+| `config_themes_max` / `config_theme_overrides_max` / `config_theme_name_bytes_max` | 8 / 256 / 32 | named custom themes, token overrides per theme variant, and one theme name (`[A-Za-z0-9_-]`) |
+| `font_families_max` / `font_family_bytes_max` | 16 / 128 | configured font families per role (`body`/`mono`/`emoji`/`math`), max bytes per family (ADR-095) |
+| `keymap_entries_max` / `keymap_lhs_keys_max` / `keymap_rhs_keys_max` | 64 / 4 / 32 | configured normal-mode mappings, their lhs keys and rhs keys (ADR-095) |
+| `layout_page_max_width_px_min`/`_max`, `layout_page_min_width_px_min`/`_max`, `layout_page_padding_px_max`, `layout_page_narrow_width_px_max` | 200–16 384 / 64–16 384 / 4 096 / 16 384 | `[layout]` page geometry bounds in CSS px, startup-only (ADR-095) |
 | `layout_viewport_first_bytes_min` / `layout_refine_blocks_max` | 1 MiB / 64 | documents at least this large use viewport-first layout with estimated off-screen heights; one background refinement slice lays out at most this many extra top-level blocks (ADR-090) |
 | `ipc_clients_max` | 16 | one more is told "too many clients" |
 | `ipc_frame_bytes_max` / `ipc_path_bytes_max` | `doc_bytes_max` + 4 KiB / 4095 | a longer frame is refused from its header (ADR-041) |
@@ -330,6 +335,14 @@ math, diagrams, images) are cached by content hash, so moving a block never reco
 - mono: `ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace` → Liberation Mono
 - emoji: Noto Color Emoji (CBDT/COLR → RGBA atlas). Math: `:lang=und-zmth` → New Computer Modern Math (ADR-081), Latin Modern Math, STIX Two Math as fallback
 - Mermaid: `"trebuchet ms", verdana, arial, sans-serif` (Mermaid's default) → whatever fontconfig resolves
+
+**Custom font stacks (`[fonts]`, ADR-095).** The config file may replace the ordered family list of
+any role (`body`, `mono`, `emoji`, `math`) with installed family names, at most
+`font_families_max` (16) per role × `font_family_bytes_max` (128) bytes each; no file paths, no
+size options, no `svg` role. Omitted or empty roles use the built-in stacks above. Each list is
+handed to fontconfig in order (`FontSet.initWith`), first covering family wins; a family that
+fontconfig substitutes with one outside the configured list logs a startup warning (still renders
+with the substitute), and missing families do not abort startup.
 
 **Resolution (module `fonts`, `src/platform/fonts.zig`, M1).** At startup fontconfig resolves 10 primaries
 (body and mono × regular/bold/italic/bold italic, then emoji and math) and the fallback chain: `FcFontSort` of
@@ -502,6 +515,14 @@ tests). Summary (all verified against Chromium computed styles of GitHub's HTML)
   an alignment (UA `th` default; GitHub doesn't override it)
 - **links underlined** (offset .2rem); **hr 1 px** filled with the border colour, margin 24 px; VS16 emoji
   (`g-emoji`) 1.25em; footnotes 12 px muted with a 1 px top rule; images: max-width 100 %
+
+**Page wrapper parameters (ADR-095).** `layout.Page.Params` carries the wrapper geometry
+(`width_px_max` 980, `padding_px` 45, `padding_narrow_px` 15, `narrow_width_px_max` 767,
+`width_px_min` 200 defaults); the config file's `[layout]` overrides them at startup
+(`style.metrics.page` keeps the GitHub defaults). `Page.initWith` clamps the article width
+between `width_px_min` and `width_px_max`, and switches to the narrow padding at or below
+`narrow_width_px_max` CSS px. The parameters are process-wide and startup-only, so they are not
+layout cache keys.
 
 **Box model:** vertical stacking with simplified CSS margin collapsing (adjacent siblings → max).
 
@@ -861,23 +882,40 @@ Labels sit at a target's first visible fragment; a code block's 8 px inside its 
 (new OS window) · `:b {n|name}` `:bn` `:bp` `:ls` `:marks` · `:q` `:qa` · `:reload` ·
 `:set bg=dark|light|system` · `:set remoteimages=on|off` · `:set wrap` · `:set zoom=1.25`.
 
-**Config file (M9 task 1, ADR-089):** `$XDG_CONFIG_HOME/mdr/config` (when absolute), else
-`$HOME/.config/mdr/config`, read once at windowed startup (headless `--render-png` skips it so
-renders stay hermetic). Lines are `:set` lines as typed after `:` (`set bg=dark`,
-`se zoom=1.25`, `set remoteimages=off`, `set wrap`), or normal-mode maps:
-`map`/`nmap`/`noremap`/`nnoremap` `{lhs} {rhs}` and `unmap`/`nunmap` `{lhs}`, in Vim notation
-(`<Esc>`, `<CR>`, `<BS>`, `<Tab>`, `<Space>`, `<leader>`, `<lt>`, `<C-x>`, printable text).
-Lines starting with `"` or `#` are comments; a leading `:` is accepted; later lines win; a bad
-line is logged and skipped (the file is capped at `config_bytes_max`, a line at
-`config_line_bytes_max`). `set bg=` is the startup theme unless `--theme` was given; `set
-zoom=` is every new window's initial zoom; `set remoteimages=` applies before the first image
-plan; `set wrap` sets every new window's initial code-block soft wrap. A mapping's lhs is
-1–`keymap_lhs_keys_max` keys (no leading count digit, prefix-free across mappings,
-`keymap_entries_max` mappings) and its rhs is 0–32 keys (`<Nop>` = nothing); generated keys
-run through the machine in order (a rhs may open the command line or enter caret mode), are
-not re-mapped (`noremap` semantics), and a count typed before the lhs carries into them. A
-lhs that dead-ends replays through the built-ins, so a sibling map never shadows `gg`,
-`<Space>t` or another built-in sequence.
+**Config file (ADR-095; supersedes ADR-089's `mdr/config` Vim-line syntax):**
+`$XDG_CONFIG_HOME/mdr/config.toml` (when absolute), else `$HOME/.config/mdr/config.toml`,
+read once at windowed startup and `--daemon` (`--render-png` and `--first-frame-and-exit` skip it
+so renders stay hermetic). The legacy `mdr/config` is never parsed; if it exists while
+`config.toml` is missing, one deprecation warning is logged. A missing `config.toml` is generated
+from the active defaults on windowed startup (dirs `0700`, atomic, never overwrites; failure
+warns and startup continues). `mdr --write-config` writes the same full snapshot without IPC/SDL
+and exits 1 when a file exists; `--force` replaces it atomically. Syntax is a bounded TOML subset
+(`src/vim/toml.zig`): `#` comments, `[a.b]` headers up to 8 segments, bare or quoted keys,
+single-line basic/literal strings, booleans, signed integers/finite floats, and single-line
+arrays of quoted strings. Root keys are `theme = "system"|"light"|"dark"|<custom name>`,
+`zoom = <0.5..3.0>`, `remote_images = true|false`, `wrap = true|false`; `[layout]`
+`max_width_px` (200–16 384), `min_width_px` (64–16 384), `padding_px`/`padding_narrow_px`
+(0–4 096), `narrow_max_width_px` (0–16 384); `[fonts]` `body`/`mono`/`emoji`/`math` arrays (up to
+16 families × 128 B); `[keymap]` quoted lhs → quoted rhs mappings; and named themes
+`[themes.<name>.light|dark]` with optional `.syntax`/`.diagram` sub-tables (≤ 8 names of
+`[A-Za-z0-9_-]{1,32}`, system/light/dark reserved; ≤ 256 overrides per variant). Theme token
+keys cover all 116 `Paint` slots: 24 root (the 20 non-syntax `Tokens` + 4 checkbox `Controls`), 30
+`.syntax`, and 62 `.diagram` without the `diagram_` prefix; values are strict
+`#rrggbb`/`#rrggbbaa` (straight sRGB, alpha last), omitted tokens inherit the built-in scheme,
+and a missing variant applies the other variant's overrides to its own built-in scheme. A custom
+theme selected by `theme` supplies the palette pair for both schemes; `theme = "light"|"dark"`
+pins the startup mode, `"system"` and custom themes follow the desktop, and `--theme` wins over
+the file. Runtime `:set bg=` and `<leader>t` still switch the light/dark/system axis over that
+pair. `[keymap]` retains ADR-089's semantics: lhs 1–`keymap_lhs_keys_max` keys (no leading count
+digit, prefix-free across the table, `keymap_entries_max` mappings), rhs 0–32 keys (`""` or
+`<Nop>` = nothing), generated keys run through the machine in order without re-mapping, a typed
+count carries into them, and a dead-ending lhs replays through the built-ins. `[layout]` and
+root option keys are startup-only (`min_width_px > max_width_px` diagnoses the later line and
+resets min to its default). A bad entry is logged with its 1-based line and skipped (first 8
+details, then a count); duplicates warn and the later value wins; unknown tables/keys, bad types,
+invalid colours/keys and out-of-range values warn and leave defaults; an unreadable or > 64 KiB
+file is ignored wholesale; a line > 1 KiB is skipped. A valid partial file still applies its
+valid entries; startup never crashes on config bytes.
 
 **Links:** `#anchor` → jump (pushes the jumplist). A relative `.md` → opens in the same view with a jumplist push
 (like `gf`; `C-o` goes back); `F` opens it in a new tab; `other.md#frag` lands on the heading once laid out; a
@@ -920,6 +958,15 @@ per scheme: 20 UI colours (`bg_*`, `fg_*`, `border_*`, `focus_outline`, incl. th
 prettylights syntax palette (`syntax.*`). Names mirror the CSS custom properties; a test checks every value
 against the pin (ADR-025). Stored sRGB-encoded with straight alpha (`border_muted` and `bg_neutral_muted` are
 translucent). Colours are applied at draw time only.
+**Named custom palettes (ADR-095).** The full draw palette is 116 `Paint` slots: those 20 UI colours +
+`focus_outline`, 4 checkbox controls, the 30 syntax colours and 62 Mermaid diagram tokens. The config's
+`[themes.<name>.light|dark]` (and `.syntax`/`.diagram`) tables override any subset with strict
+`#rrggbb`/`#rrggbbaa` values; `theme = "<name>"` selects a `PalettePair` (both schemes, shared by every
+window, startup-only) and omitted slots inherit the built-in GitHub scheme. Mode switching stays the
+light/dark/system axis: `:set bg=` and `<leader>t` select which configured variant is drawn (a custom theme
+follows the desktop at startup; `theme = "light"`/`"dark"` pins the mode; `--theme` overrides the file).
+No runtime palette switch and no separate background key; §17-pinned search/hint/selection/scrollbar/
+tab-underline looks are not overridable.
 Theme-conditional content (`#gh-dark-mode-only`, `#gh-light-mode-only`,
 `<picture><source media="(prefers-color-scheme: dark)">`) is resolved when the image plan is made for the
 effective scheme (ADR-070): `<picture>` picks its source, a suffix marker makes the entry `hidden` so layout

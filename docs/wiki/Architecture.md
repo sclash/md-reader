@@ -38,8 +38,8 @@ Queues are fixed-capacity MPSC/SPSC rings. Each document has at most one in-flig
 | `src/style/` | GitHub light/dark tokens, typography metrics, prettylights palette |
 | `src/layout/` | Block layout, tables, lists, images, math placement, hit testing, selection, yank |
 | `src/render/` | Pure draw list, PNG encode/decode, block/text/status drawing |
-| `src/vim/` | Pure key → command state machine, command-line parser, config/keymaps |
-| `src/app/` | Control plane: docs, views, tabs, windows, command execution, scheduler, status |
+| `src/vim/` | Pure key → command state machine, command-line parser, bounded TOML subset parser, typed config, keymaps |
+| `src/app/` | Control plane: docs, views, tabs, windows, command execution, scheduler, status, default-config generation |
 | `src/highlight/` | tree-sitter loader, query compilation, highlight passes, span cache |
 | `src/math/` | TeX parser → math list → OpenType MATH layout |
 | `src/diagram/` | Mermaid parsers, dagre port, scene → primitives |
@@ -60,6 +60,10 @@ Queues are fixed-capacity MPSC/SPSC rings. Each document has at most one in-flig
 - `render/` builds a viewport-only draw list; `platform/gpu.zig` submits it through SDL_GPU. A frame has no allocations.
 - Code blocks and tables clip with scissor segments; wide content uses a horizontal scroll offset.
 - Glyph atlas: 2048² R8 plus 2048² RGBA8 emoji page; LRU eviction; glyphs are rasterized on workers with prefetch.
+
+## Configuration flow
+
+At windowed startup (and `--daemon`), `main.zig` resolves `$XDG_CONFIG_HOME/mdr/config.toml` (or `$HOME/.config/mdr/config.toml`) and `app/app.zig` loads it once before SDL and workers start: a missing file is generated atomically from `app/default_config.zig` (full defaults), then `vim/config.zig` parses the bounded TOML subset into a fixed-size `Config` with line-numbered diagnostics. The resolved pieces are wired into existing seams at startup only: theme overrides become a `PalettePair` shared by every window, `[fonts]` family lists feed fontconfig in `platform/fonts.zig`, `[layout]` feeds `layout.Page.Params`, and `[keymap]` feeds the pure Vim machine. Headless `--render-png`/`--first-frame-and-exit` skip both loading and generation so renders stay hermetic. Config is never reloaded live and runtime `:set` state is not written back.
 
 ## Memory model
 
