@@ -636,8 +636,22 @@ pub const Paint = enum(u8) {
 
 pub const paint_count = @typeInfo(Paint).@"enum".field_names.len;
 
+/// One scheme's colours, indexed by `@intFromEnum(paint)`.
+pub const Palette = [paint_count]Rgba8;
+
+/// Both schemes' palettes after config overrides (`Config.themePalettes`).
+pub const PalettePair = struct { light: Palette, dark: Palette };
+
+/// One configured token replacement: `paint` is set to `color`.
+pub const Override = struct { paint: Paint, color: Rgba8 };
+
+/// The `[themes.<name>.<variant>]` table a token key came from. `root` holds `Tokens` (minus
+/// `syntax`) and `Controls` names; `syntax` holds `Syntax` names; `diagram` holds `Diagram` names
+/// without the `diagram_` prefix.
+pub const Section = enum { root, syntax, diagram };
+
 /// Every paint's colour in `scheme`, indexed by `@intFromEnum(paint)`.
-pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
+pub fn palette(scheme: Scheme) Palette {
     const t = tokens(scheme);
     const native = controls(scheme);
     const mermaid = diagram(scheme);
@@ -653,6 +667,38 @@ pub fn palette(scheme: Scheme) [paint_count]Rgba8 {
             @field(t, name);
     }
     return colors;
+}
+
+/// `palette(scheme)` with `replacements` applied in order (later entries win).
+pub fn paletteWith(scheme: Scheme, replacements: []const Override) Palette {
+    var colors = palette(scheme);
+    for (replacements) |o| colors[@intFromEnum(o.paint)] = o.color;
+    return colors;
+}
+
+/// The paint a config token key names in `section`, or null when it belongs elsewhere (or is
+/// not a paint at all). `diagram` accepts `Diagram` names without their `diagram_` prefix.
+pub fn paintFor(section: Section, name: []const u8) ?Paint {
+    switch (section) {
+        .root => {
+            inline for (@typeInfo(Tokens).@"struct".field_names) |field| {
+                if (comptime std.mem.eql(u8, field, "syntax")) continue;
+                if (std.mem.eql(u8, name, field)) return @field(Paint, field);
+            }
+            inline for (@typeInfo(Controls).@"struct".field_names) |field| {
+                if (std.mem.eql(u8, name, field)) return @field(Paint, field);
+            }
+        },
+        .syntax => inline for (@typeInfo(Syntax).@"struct".field_names) |field| {
+            if (std.mem.eql(u8, name, field)) return @field(Paint, field);
+        },
+        .diagram => inline for (@typeInfo(Diagram).@"struct".field_names) |field| {
+            if (comptime std.mem.startsWith(u8, field, "diagram_")) {
+                if (std.mem.eql(u8, name, field["diagram_".len..])) return @field(Paint, field);
+            }
+        },
+    }
+    return null;
 }
 
 test "Paint names every colour token once" {
@@ -671,6 +717,23 @@ test "Paint names every colour token once" {
     try std.testing.expectEqual(dark.fg_muted, palette(.dark)[@backingInt(Paint.fg_muted)]);
     try std.testing.expectEqual(dark.syntax.keyword, palette(.dark)[@backingInt(Paint.keyword)]);
     try std.testing.expectEqual(light.syntax.markup_inserted_bg, palette(.light)[@backingInt(Paint.markup_inserted_bg)]);
+}
+
+test "custom palette overrides one token and keeps the rest" {
+    const changed = Rgba8{ .r = 1, .g = 2, .b = 3 };
+    const p = paletteWith(.light, &.{.{ .paint = .bg_default, .color = changed }});
+    try std.testing.expectEqual(changed, p[@intFromEnum(Paint.bg_default)]);
+    try std.testing.expectEqual(light.fg_accent, p[@intFromEnum(Paint.fg_accent)]);
+    try std.testing.expectEqual(palette(.light).len, p.len);
+}
+test "paintFor maps every section name and rejects cross-section names" {
+    try std.testing.expectEqual(Paint.bg_default, paintFor(.root, "bg_default").?);
+    try std.testing.expectEqual(Paint.control_accent, paintFor(.root, "control_accent").?);
+    try std.testing.expectEqual(Paint.keyword, paintFor(.syntax, "keyword").?);
+    try std.testing.expectEqual(Paint.diagram_node_fill, paintFor(.diagram, "node_fill").?);
+    try std.testing.expectEqual(@as(?Paint, null), paintFor(.root, "keyword"));
+    try std.testing.expectEqual(@as(?Paint, null), paintFor(.syntax, "bg_default"));
+    try std.testing.expectEqual(@as(?Paint, null), paintFor(.diagram, "diagram_node_fill"));
 }
 
 /// Resolves the mode to a scheme. `system_scheme` is null when the desktop doesn't report one;
