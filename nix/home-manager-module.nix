@@ -1,5 +1,5 @@
 # Home Manager module (ADR-096): installs mdr and manages the per-user config.toml from typed
-# Nix settings, or points it at an external file via mkOutOfStoreSymLink.
+# Nix settings, or points it at an external file via mkOutOfStoreSymlink.
 { config, lib, pkgs, ... }:
 let
   cfg = config.programs.mdr;
@@ -33,7 +33,7 @@ in
       description = ''
         Absolute path to an existing config.toml (for example
         ~/dotfiles/mdr/config.toml); linked into
-        $XDG_CONFIG_HOME/mdr/config.toml with mkOutOfStoreSymLink. Mutually exclusive with
+        $XDG_CONFIG_HOME/mdr/config.toml with mkOutOfStoreSymlink. Mutually exclusive with
         settings.
       '';
     };
@@ -42,7 +42,7 @@ in
   config = lib.mkIf cfg.enable {
     home.packages = [ cfg.package ];
     home.file = lib.optionalAttrs (cfg.configFile != null) {
-      "${configTarget}".source = config.lib.file.mkOutOfStoreSymLink cfg.configFile;
+      "${configTarget}".source = config.lib.file.mkOutOfStoreSymlink cfg.configFile;
     } // lib.optionalAttrs (cfg.settings != null) {
       "${configTarget}".source =
         pkgs.writeText "mdr-config.toml" (configLib.render (configLib.validate cfg.settings));

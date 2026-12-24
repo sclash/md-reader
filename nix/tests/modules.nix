@@ -16,7 +16,7 @@ let
       lib = lib.mkOption {
         type = lib.types.raw;
         default = {
-          file.mkOutOfStoreSymLink = path: "mkOutOfStoreSymLink:${path}";
+          file.mkOutOfStoreSymlink = path: "mkOutOfStoreSymlink:${path}";
         };
       };
     };
@@ -79,7 +79,7 @@ let
     (builtins.length homeEnabled.home.packages == 1 && (builtins.head homeEnabled.home.packages).pname == "mdr")
     (homeSettings.home.file ? ${target})
     (homeSettings.home.file.${target}.source.text == expected)
-    (homeConfigFile.home.file.${target}.source == "mkOutOfStoreSymLink:/home/u/dotfiles/mdr/config.toml")
+    (homeConfigFile.home.file.${target}.source == "mkOutOfStoreSymlink:/home/u/dotfiles/mdr/config.toml")
     (builtins.length (failedAssertions homeBoth) == 1)
     (lib.hasInfix "mutually exclusive" (builtins.head (failedAssertions homeBoth)).message)
     (builtins.length (failedAssertions homeRelative) == 1)

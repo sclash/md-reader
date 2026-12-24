@@ -37,14 +37,14 @@ The repository flake also exposes `nixosModules.default` and `homeManagerModules
 
 ### Install from a GitHub release
 
-The release source (`v0.1.0`, created and pushed by the maintainer) can be consumed by a system flake without this checkout. `lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation:
+The release source (`v0.1.1`, public) can be consumed by a system flake without this checkout. `lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation:
 
 ```nix
 let
   mdrSrc = pkgs.fetchFromGitHub {
     owner = "sclash";
     repo = "md-reader";
-    rev = "v0.1.0";
+    rev = "v0.1.1";
     hash = lib.fakeHash;
   };
   mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
@@ -79,7 +79,31 @@ programs.mdr = {
 };
 ```
 
-`settings` accepts the full `config.toml` schema (root options, `[layout]`, `[fonts]`, `[keymap]`, named `[themes]` with the 116 tokens) under snake_case names, validated at evaluation time, and writes `$XDG_CONFIG_HOME/mdr/config.toml`. To use a hand-edited file instead, set `programs.mdr.configFile = "${config.home.homeDirectory}/dotfiles/mdr/config.toml"`: it is linked with `mkOutOfStoreSymLink`, must be absolute, and is mutually exclusive with `settings`. `programs.mdr.package` overrides the package. A standalone configured package is `mdr.override { settings = { ... }; }`; it installs `share/mdr/config.toml` and wraps the binary with `MDR_CONFIG`.
+`settings` accepts the full `config.toml` schema (root options, `[layout]`, `[fonts]`, `[keymap]`, named `[themes]` with the 116 tokens) under snake_case names, validated at evaluation time, and writes `$XDG_CONFIG_HOME/mdr/config.toml`. To use a hand-edited file instead, set `programs.mdr.configFile = "${config.home.homeDirectory}/dotfiles/mdr/config.toml"`: it is linked with `mkOutOfStoreSymlink`, must be absolute, and is mutually exclusive with `settings`. `programs.mdr.package` overrides the package. A standalone configured package is `mdr.override { settings = { ... }; }`; it installs `share/mdr/config.toml` and wraps the binary with `MDR_CONFIG`.
+
+### Using a config file from your dotfiles
+
+The `home-manager` module can link an existing `config.toml` with `mkOutOfStoreSymlink`; edits apply on the next `mdr` start without rebuilding Home Manager. The path must be absolute and is mutually exclusive with `settings`:
+
+```nix
+programs.mdr = {
+  enable = true;
+  package = pkgs-unstable.callPackage (import (mdrSrc + "/nix/package.nix")) {
+    pkgs = pkgs-unstable;
+  };
+  configFile = "${config.home.homeDirectory}/dotfiles/mdr/config.toml";
+};
+```
+
+Build the package with a nixpkgs that has `zig_0_17` (`pkgs-unstable` in this example). A ready-to-edit default `config.toml` can be created with `mdr --write-config` (or taken from a checkout's `mdr/config.toml`); see [Configuration](Configuration).
+
+Or install the package directly and link the file with `home.file`:
+
+```nix
+home.packages = [ mdr ];
+home.file.".config/mdr/config.toml".source =
+  config.lib.file.mkOutOfStoreSymlink "${config.home.homeDirectory}/dotfiles/mdr/config.toml";
+```
 
 Useful targets:
 

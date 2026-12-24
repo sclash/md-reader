@@ -86,14 +86,14 @@ The development shell includes Zig 0.17.1, the system libraries, `glslang`, pinn
 
 ### Install from a release (system flake / home-manager)
 
-Release `v0.1.0` can be consumed from a system flake without this checkout. Fetch the release source tarball (`hash = lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation):
+Release `v0.1.1` can be consumed from a system flake without this checkout. Fetch the public release source tarball (`lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation):
 
 ```nix
 let
   mdrSrc = pkgs.fetchFromGitHub {
     owner = "sclash";
     repo = "md-reader";
-    rev = "v0.1.0";
+    rev = "v0.1.1";
     hash = lib.fakeHash;
   };
   mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
@@ -126,7 +126,7 @@ programs.mdr = {
 
 To keep a hand-edited config in `~/dotfiles/mdr/config.toml` instead, set
 `programs.mdr.configFile = "${config.home.homeDirectory}/dotfiles/mdr/config.toml"`; the module
-links it to `~/.config/mdr/config.toml` with `mkOutOfStoreSymLink` and it is mutually exclusive
+links it to `~/.config/mdr/config.toml` with `mkOutOfStoreSymlink` and it is mutually exclusive
 with `settings`. The package can also be configured standalone with
 `(mdr.override { settings = { ... }; })`, which installs `share/mdr/config.toml` and sets
 `MDR_CONFIG` in the wrapper. Option keys match the `config.toml` schema in
@@ -417,7 +417,7 @@ node_fill = "#eee8d5"
 - **`[keymap]`:** quoted normal-mode left-hand side → quoted right-hand side, using Vim key notation (`<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Tab>`, `<Space>`, `<leader>`, `<lt>`, `<C-x>`, printable text). LHS is 1–4 keys and cannot start with a count digit; RHS is 0–32 keys, with `""` or `<Nop>` doing nothing. At most 64 mappings, prefix-free across the table; duplicate LHS warns and last wins. Generated keys are not re-mapped (`noremap` semantics), a typed count carries into the RHS, and a dead-end LHS replays built-ins. Mappings apply in normal mode only.
 - **Named themes:** `[themes.<name>.light]` and/or `[themes.<name>.dark]` with optional `.syntax` and `.diagram` nested tables. Names are `[A-Za-z0-9_-]{1,32}`, at most 8 per file; `system`, `light`, and `dark` are reserved. Values are strict `#rrggbb` or `#rrggbbaa` (straight sRGB, alpha last); other values/keys warn and skip. Root tables override the 24 UI/control tokens, `.syntax` the 30 HTML/code syntax tokens, and `.diagram` the 62 Mermaid tokens with the `diagram_` prefix dropped. Omitted tokens inherit the built-in light/dark scheme; a missing variant applies the other variant's overrides to its own built-in scheme. A custom theme follows the desktop at startup; `:set bg=` and `<leader>t` still switch the light/dark/system axis (picking the configured variant), `--theme` overrides only the startup mode, and there is no runtime palette switch.
 
-The generated file is a full active snapshot with all 116 tokens per scheme (about 7.5 KiB). The Nix package/home-manager module can instead generate a minimal `config.toml` from typed `settings` (ADR-096); the home-manager module's `configFile` can link an external file via `mkOutOfStoreSymLink`. The full snapshot is what `mdr --write-config` writes; see [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the complete token lists, all limits, precedence, and diagnostics details.
+The generated file is a full active snapshot with all 116 tokens per scheme (about 7.5 KiB). The Nix package/home-manager module can instead generate a minimal `config.toml` from typed `settings` (ADR-096); the home-manager module's `configFile` can link an external file via `mkOutOfStoreSymlink`. The full snapshot is what `mdr --write-config` writes; see [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the complete token lists, all limits, precedence, and diagnostics details.
 
 ## Environment variables
 
