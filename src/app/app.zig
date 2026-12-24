@@ -4126,6 +4126,7 @@ test {
     _ = @import("incoming.zig");
     _ = @import("cursor_sync.zig");
     _ = @import("status.zig");
+    _ = @import("buffers_list.zig");
     _ = @import("tabs.zig");
     _ = @import("jumplist.zig");
     _ = @import("links.zig");

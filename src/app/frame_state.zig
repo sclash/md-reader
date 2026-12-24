@@ -180,6 +180,10 @@ pub const FrameState = struct {
     /// the shown layout (`app/outline.zig`), then empties this.
     outline_events: [outline_events_max]OutlineEvent = undefined,
     outline_events_len: u8 = 0,
+    /// `:ls` and its keys (ADR-097): the app builds the buffer rows and resolves each against the
+    /// buffer table (`app/buffers_list.zig`), then empties this.
+    listing_events: [listing_events_max]ListingEvent = undefined,
+    listing_events_len: u8 = 0,
     /// Key commands run so far: a note in the title (a hint's result) lasts until the next one,
     /// as Vim's messages do.
     keys_run: u32 = 0,
@@ -315,6 +319,28 @@ pub const FrameState = struct {
         }
         state.outline_events[state.outline_events_len] = event;
         state.outline_events_len += 1;
+    }
+
+    pub const ListingEvent = union(enum) {
+        key: u21,
+        backspace,
+        step: i32,
+        choose,
+        close,
+    };
+    pub const listing_events_max = 16;
+
+    pub fn listingEvents(state: *const FrameState) []const ListingEvent {
+        return state.listing_events[0..state.listing_events_len];
+    }
+
+    fn pushListing(state: *FrameState, event: ListingEvent) void {
+        if (state.listing_events_len == listing_events_max) {
+            state.command_error = error.ListingKeysDropped;
+            return;
+        }
+        state.listing_events[state.listing_events_len] = event;
+        state.listing_events_len += 1;
     }
 
     pub const CaretEvent = union(enum) {
@@ -657,6 +683,11 @@ pub const FrameState = struct {
             .outline_step => |steps| state.pushOutline(.{ .step = steps }),
             .outline_choose => state.pushOutline(.choose),
             .outline_close => state.pushOutline(.close),
+            .listing_key => |char| state.pushListing(.{ .key = char }),
+            .listing_backspace => state.pushListing(.backspace),
+            .listing_step => |steps| state.pushListing(.{ .step = steps }),
+            .listing_choose => state.pushListing(.choose),
+            .listing_close => state.pushListing(.close),
             .details_toggle => {
                 state.details_toggle_requested = true;
                 state.dirty = true;
@@ -859,6 +890,8 @@ pub const CommandError = vim.cmdline.ParseError || error{
     MarkKeysDropped,
     /// More `gO` keys arrived in one batch than `FrameState.outline_events_max`.
     OutlineKeysDropped,
+    /// More `:ls` keys arrived in one batch than `FrameState.listing_events_max`.
+    ListingKeysDropped,
     /// `za` with no `<details>` under the caret or the viewport's top.
     NoDetails,
     /// `za` past `limits.details_max` in one document (the extras have no toggle state).
@@ -1416,6 +1449,19 @@ test "Marks.forget clears only the deleted document's marks" {
     marks.forget(1);
     try testing.expectEqual(@as(?Mark, null), marks.get('a'));
     try testing.expect(marks.get('b') != null);
+}
+
+test ":ls mode queues listing events" {
+    var state = stateTest();
+    state.vim.enter(.listing);
+    try testing.expectEqual(vim.machine.Mode.listing, state.vim.mode);
+    typeChar(&state, 'j');
+    typeChar(&state, 'a');
+    pressCtrl(&state, 'n');
+    press(&state, sdl.keycode.enter, false);
+    const events = [_]FrameState.ListingEvent{ .{ .step = 1 }, .{ .key = 'a' }, .{ .step = 1 }, .choose };
+    try testing.expectEqualSlices(FrameState.ListingEvent, &events, state.listingEvents());
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
 }
 
 test "gO queues its keys; marks queue sets and jumps; za queues a details toggle" {
