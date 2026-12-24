@@ -845,7 +845,7 @@ recently shown hidden one; a document keeps the `Place` (scroll, h-scroll) a vie
 
 **Machine** (`src/vim/machine.zig`): pure, no allocator. Input `Key { char, named, ctrl }` (the typed
 character, ADR-050). State: mode, count, pending prefix (`g z [ ] m ' y <leader>`; caret/visual: `g z`), the
-`:`/`/` line and `outline_typing` (ADR-093). Output `?Command`; the app reports back only when a hint resolves (`Machine.enter`). The grammar is
+`:`/`/` line and the shared overlay filter-typing flag (`overlay_typing`, ADR-093/ADR-097). Output `?Command`; the app reports back only when a hint resolves (`Machine.enter`). The grammar is
 prefix-free, so no key waits on a timer. The command line (`:`) is parsed by `src/vim/cmdline.zig`. Both are covered
 by exhaustive table-driven tests and never allocate. Hint mode passes typed characters through (`hint_key`): the app
 owns the labels. Pan mode (ADR-087): `hjkl` pan, `+`/`=`/`-` zoom Chrome's levels, `0` reset; one diagram per view,
@@ -870,6 +870,13 @@ each mode one level (visual → caret → normal), after first cancelling a type
 | `r` | reload from disk · `q`: close view · `Esc`: clear highlights / leave mode |
 | `<leader>t` (`Space t`) | cycle theme: system → dark → light → system (§17) |
 
+**Overlays:** `gO` and `:ls` share one key grammar (`OverlayInput` in the machine): `j`/`k` and `C-n`/`C-j`/
+`C-p`/`C-k` step (clamped); in navigation any other printable key or `/` starts the case-insensitive ASCII
+subsequence fuzzy filter; while typing every printable key narrows the filter, Backspace edits, Esc returns to
+navigation keeping it, Esc again closes; Enter chooses. `gO` jumps to the selected heading (a layout change closes
+it); `:ls` switches to the selected buffer like `:b`, keeps the first row selected, closes when the buffer table's
+version changes, and shows `-- BUFFERS -- {filter}` on the status line (ADR-097, §17 `ls_look`).
+
 **Caret mode:** `h j k l w b e W B E 0 ^ $ gg G { }` move the caret over rendered text; the viewport follows
 (ADR-055: stops are glyph clusters, `j`/`k` go to the nearest line below/above at the wanted screen x, a wide
 container scrolls to show the caret, a live edit carries it).
@@ -888,7 +895,8 @@ Labels sit at a target's first visible fragment; a code block's 8 px inside its 
 
 **Command line:** `:e {path}` (relative to the doc's dir, tab completion) · `:tabnew {path}` · `:win {path}`
 (new OS window) · `:b {n|name}` `:bd [n|name]` `:bn` `:bp` `:ls` `:marks` · `:q` `:qa` · `:reload` ·
-`:set bg=dark|light|system` · `:set remoteimages=on|off` · `:set wrap` · `:set zoom=1.25`.
+`:set bg=dark|light|system` · `:set remoteimages=on|off` · `:set wrap` · `:set zoom=1.25`. `:ls` opens the
+navigable buffer list (same keys as `gO`; Enter switches buffers, Esc closes; ADR-097).
 
 **Config file (ADR-095; supersedes ADR-089's `mdr/config` Vim-line syntax):**
 `$XDG_CONFIG_HOME/mdr/config.toml` (when absolute), else `$HOME/.config/mdr/config.toml`,
@@ -944,7 +952,7 @@ no allocation, no shell, no zombie, and it doesn't hold mdr's descriptors (ADR-0
 Vim's, per view (ADR-063).
 
 **Status line** (ADR-057, §17 `status_line`): one row at the window's bottom, always shown. Left, newest first: the
-open `:`/`/` line (its end in view), `:ls`'s prompt, a hint's note, a buffer command's message (ADR-058), a failed command's message (until the next key), the mode message
+open `:`/`/` line (its end in view), `:ls`'s `-- BUFFERS -- {filter}` prompt (or static `:marks`'s hit-enter prompt), a hint's note, a buffer command's message (ADR-058), a failed command's message (until the next key), the mode message
 (`-- VISUAL --`, `-- VISUAL LINE --`, `-- H-SCROLL --`, `-- PAN -- NN%`), the last search's note; errors in `fg.danger`. Right: the
 document's path (`~` for home), `[deleted]` / `[layout failed]`, and Vim's ruler position `Top`/`Bot`/`All`/`NN%`.
 
@@ -1404,8 +1412,12 @@ buffer_return:   going back to a document (`:b`, `:bn`, `:bp`, an OPEN) lands wh
                  position per buffer (2026-12-09, ADR-058)
 buffers_full:    a 65th document unloads the least recently shown hidden one, with a message; nothing shown is ever
                  unloaded (2026-12-09, ADR-058)
-ls_look:         Vim's message rows over the page, one per buffer with Vim's flags and columns, "Press any key to
-                 continue"; any key dismisses them (2026-12-09, ADR-058)
+ls_look:         `:ls` uses Vim's message rows over the page, one row per buffer with Vim's flags and columns;
+                 opens with the first row selected and is navigable like `gO` (`j`/`k` and `C-n`/`C-j` down,
+                 `C-p`/`C-k` up, typing or `/` fuzzy-filters by buffer number and displayed name, Backspace edits,
+                 Esc steps out of typing then closes, Enter switches to the selected buffer); selected row in
+                 Neovim's `Visual` grey; status line shows `-- BUFFERS -- {filter}`; `:marks` keeps any-key
+                 dismissal (2026-12-24, ADR-097, user's request).
 zoom_scope:      one zoom per window, whatever document it shows (2026-12-09, ADR-058)
 tab_bar_look:    GitHub's UnderlineNav (the repo tabs) as a row at the window's top, only with 2+ tabs: labels packed
                  left at their natural width, the active one fg.default semibold over a 2 px underline in Primer's

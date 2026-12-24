@@ -22,6 +22,7 @@ Documents are read-only. Changes on disk are picked up automatically through ino
 - **Tab bar**: appears when a window has two or more tabs. Labels are `{n} {file name}`, with `[deleted]` for a missing file.
 - **Status line**: always visible at the bottom. Left side shows the command/search line, mode messages, errors, and notes; right side shows the document path (`~` for home), flags, and Vim's ruler position (`Top`, `Bot`, `All`, or `NN%`).
 - **Outline**: `gO` opens a fuzzy-filtered heading list over the page.
+- **Buffer list**: `:ls` opens a fuzzy-filtered buffer list over the page, navigated like the outline.
 - **Hints**: `f`/`F`/`yf` label visible interactive targets.
 - **Mouse**: optional; every action has a keyboard path.
 
@@ -30,7 +31,7 @@ Documents are read-only. Changes on disk are picked up automatically through ino
 - `:e {path}` opens a path relative to the current document's directory; without a path it reloads.
 - `:tabnew {path}` opens a new tab; `gt`/`gT`/`{n}gt` switch tabs.
 - `:win {path}` opens a new OS window; `:win` without a path shows the current document there.
-- `:b {n|name}`, `:bn`, `:bp`, `:bd [n|name]`, `:ls` manage Vim-style buffers. `:bd` deletes the current buffer (or the numbered/named one); tabs showing it close while at least one tab remains, and a sole tab switches to another buffer or the empty page.
+- `:b {n|name}`, `:bn`, `:bp`, `:bd [n|name]`, `:ls` manage Vim-style buffers. `:bd` deletes the current buffer (or the numbered/named one); tabs showing it close while at least one tab remains, and a sole tab switches to another buffer or the empty page. `:ls` opens a navigable buffer list with the same keys as `gO` (`j`/`k`, `C-n`/`C-j`/`C-p`/`C-k` step; typing or `/` fuzzy-filters by buffer number and displayed name; `Backspace` edits; `Esc` steps out of typing then closes; `Enter` switches to the selected buffer); the status line shows `-- BUFFERS -- {filter}` and the list closes if the buffer table changes.
 - `:q` closes the current view; `:qa` exits the process (including a daemon).
 - Closing the last window of a `--daemon` hides it and keeps documents loaded; an instance started with `mdr file.md` exits.
 - Up to 64 documents are tracked; opening a 65th unloads the least recently shown hidden buffer. Shown documents are never unloaded.

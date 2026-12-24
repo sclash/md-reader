@@ -50,6 +50,7 @@ pub const status_mod = @import("status.zig");
 const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
 const outline_mod = @import("outline.zig");
+const buffers_list_mod = @import("buffers_list.zig");
 const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
 const layout_hints = @import("layout").hints;
@@ -385,6 +386,10 @@ const Window = struct {
     outline: outline_mod.Outline = .{},
     /// The outline's rows must be composed into `listing` again (the filter changed).
     outline_rows_dirty: bool = false,
+    /// `:ls`'s interactive buffer list (ADR-097): the snapshot, filter and selection.
+    buffer_list: buffers_list_mod.BuffersList = .{},
+    /// The buffer list's rows must be composed into `listing` again (the filter changed).
+    buffer_list_rows_dirty: bool = false,
     /// `FrameState.keys_run` when `hint_note` was set: the next key clears it (Vim's messages).
     hint_note_keys: u32 = 0,
     /// The visual selection this window last put on the primary selection (`publishPrimary`).
@@ -424,12 +429,15 @@ const Window = struct {
     wake: Session.Wake = .{},
 
     /// The window's view is about to show something else (another document, another tab): hints,
-    /// caret, visual, h-scroll and pan/zoom mode end (they belong to the layout left), an animation lands.
+    /// caret, visual, h-scroll, pan/zoom and overlay modes end (they belong to the layout left),
+    /// an animation lands.
     fn leaveView(win: *Window) void {
         win.hints.close();
         win.outline.close();
+        win.buffer_list.close();
+        win.buffer_list_rows_dirty = false;
         switch (win.state.vim.mode) {
-            .hint, .caret, .visual_char, .visual_line, .hscroll, .pan => win.state.vim.enter(.normal),
+            .hint, .caret, .visual_char, .visual_line, .hscroll, .pan, .listing => win.state.vim.enter(.normal),
             else => {},
         }
         const view = &win.state.view;
@@ -1448,11 +1456,11 @@ const Session = struct {
         session.window_request = request;
     }
 
-    /// `:ls`: a row per buffer in number order (`status_mod.composeListing`), over the page until
-    /// the next key.
+    /// `:ls`: a snapshot of the buffer table in number order (ADR-097), opened as an interactive
+    /// overlay with the same keys as `gO`; Enter switches buffers. With no buffers, E85.
     fn openListing(session: *Session, win: *Window, home: ?[]const u8) void {
         const buffers = &session.table.buffers;
-        var entries: [limits.docs_max]status_mod.ListingEntry = undefined;
+        var entries: [limits.docs_max]buffers_list_mod.Entry = undefined;
         var count: usize = 0;
         for (0..limits.docs_max) |index| {
             const id: DocId = @intCast(index);
@@ -1462,19 +1470,32 @@ const Session = struct {
             const shown = session.showing(win, id);
             const place = &session.slot(id).place;
             const line = if (shown) |at| session.topLine(id, at.lane, at.view.scroll_64) else session.topLine(id, place.lane, place.scroll_64);
-            entries[count] = .{ .number = buffers.number(id), .current = id == win.state.view.doc, .visible = shown != null, .alternate = win.alternate == id, .path = buffers.path(id), .line = line };
+            var entry: buffers_list_mod.Entry = .{
+                .doc = id,
+                .number = buffers.number(id),
+                .current = id == win.state.view.doc,
+                .visible = shown != null,
+                .alternate = win.alternate == id,
+                .line = line,
+            };
+            const name = status_mod.displayName(buffers.path(id), home, &entry.name);
+            entry.name_len = @intCast(name.len);
+            entries[count] = entry;
             count += 1;
         }
         if (count == 0) return win.setBufferNote(.withText(.no_buffers, 0, ""));
-        std.mem.sortUnstable(status_mod.ListingEntry, entries[0..count], {}, struct {
-            fn lessThan(_: void, a: status_mod.ListingEntry, b: status_mod.ListingEntry) bool {
+        std.mem.sortUnstable(buffers_list_mod.Entry, entries[0..count], {}, struct {
+            fn lessThan(_: void, a: buffers_list_mod.Entry, b: buffers_list_mod.Entry) bool {
                 return a.number < b.number;
             }
         }.lessThan);
-        win.listing.set(entries[0..count], home);
-        win.listing_open = true;
-        win.listing_keys = win.state.keys_run;
+        win.listing_open = false; // One overlay at a time; the outline is modal while open.
+        win.buffer_list.openOn(entries[0..count], buffers.version);
+        win.buffer_list_rows_dirty = true;
+        win.state.vim.enter(.listing);
+        win.state.dirty = true;
         win.state.status_dirty = true;
+        log.debug(":ls: {d} buffers", .{count});
     }
 
     /// `:marks` (M4 task 7, the user's choice of look): the view's marks as Vim's rows, over the
@@ -1521,7 +1542,7 @@ const Session = struct {
     }
 
     /// The overlay rows for the next frame (null: none, or not shaped): `gO`'s outline while it is
-    /// open, else `:ls`'s or `:marks`' rows while one is shown.
+    /// open, else `:ls`'s interactive buffer list, else static `:marks` rows while shown.
     fn listingRows(session: *Session, win: *Window) ?*const layout_status.Listing {
         if (win.outline.isOpen()) {
             if (win.outline_rows_dirty) {
@@ -1529,6 +1550,15 @@ const Session = struct {
                 win.outline.compose(&out) catch unreachable; // ≤ `outline_entries_max` rows.
                 win.listing.setComposed(out.buffered().len);
                 win.outline_rows_dirty = false;
+            }
+            return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
+        }
+        if (win.buffer_list.isOpen()) {
+            if (win.buffer_list_rows_dirty) {
+                var out: std.Io.Writer = .fixed(&win.listing.text_buffer);
+                win.buffer_list.compose(&out) catch unreachable; // Sized for `docs_max` rows.
+                win.listing.setComposed(out.buffered().len);
+                win.buffer_list_rows_dirty = false;
             }
             return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
         }
@@ -1714,6 +1744,7 @@ const Session = struct {
             .math_error = session.mathErrorNote(win),
             .diagram_note = session.diagramNote(win),
             .listing = win.listing_open,
+            .buffers_filter = if (win.buffer_list.isOpen()) win.buffer_list.filterText() else null,
             .outline_filter = if (win.outline.isOpen()) win.outline.filterText() else null,
             .pan_zoom = if (win.state.vim.mode == .pan) win.state.view.pan.zoom else null,
             .path = session.docPath(id),
@@ -2390,6 +2421,58 @@ const Session = struct {
         state.outline_events_len = 0;
     }
 
+    /// `:ls`'s interactive events (ADR-097): the list closes when the buffer table changes; typed
+    /// keys filter it, `C-n`/`C-j`/`C-p`/`C-k` or `j`/`k` step, Enter switches to the chosen
+    /// buffer like `:b`, Esc closes.
+    fn resolveListing(session: *Session, win: *Window) void {
+        const state = &win.state;
+        if (win.buffer_list.isOpen() and win.buffer_list.tableChanged(session.table.buffers.version)) {
+            win.buffer_list.close();
+            win.buffer_list_rows_dirty = false;
+            if (state.vim.mode == .listing) state.vim.enter(.normal);
+            state.dirty = true;
+            state.status_dirty = true;
+        }
+        for (state.listingEvents()) |event| {
+            if (!win.buffer_list.isOpen()) continue;
+            switch (event) {
+                .key => |char| {
+                    if (!win.buffer_list.feedChar(char)) win.setHintNote(.{ .kind = .buffers_filter_full });
+                    win.buffer_list_rows_dirty = true;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+                .backspace => {
+                    win.buffer_list.backspace();
+                    win.buffer_list_rows_dirty = true;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+                .step => |steps| {
+                    win.buffer_list.step(steps);
+                    win.buffer_list_rows_dirty = true;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+                .choose => {
+                    const target = win.buffer_list.chosen();
+                    win.buffer_list.close();
+                    win.buffer_list_rows_dirty = false;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                    if (target) |id| if (id != state.view.doc) session.switchTo(win, id);
+                },
+                .close => {
+                    win.buffer_list.close();
+                    win.buffer_list_rows_dirty = false;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+            }
+        }
+        state.listing_events_len = 0;
+    }
+
     /// `gO`'s first event: copies the shown document's headings and opens the overlay. None means
     /// the key did nothing and the mode goes back to normal (there is nothing to show).
     fn openOutline(session: *Session, win: *Window) void {
@@ -2404,7 +2487,9 @@ const Session = struct {
             state.vim.enter(.normal);
             return win.setHintNote(.{ .kind = .no_headings });
         }
-        win.listing_open = false; // One overlay at a time; the outline has its own rows.
+        win.buffer_list.close(); // One overlay at a time; the outline has its own rows.
+        win.buffer_list_rows_dirty = false;
+        win.listing_open = false;
         win.outline_rows_dirty = true;
         state.dirty = true;
         state.status_dirty = true;
@@ -3221,6 +3306,7 @@ const Session = struct {
         const state = &win.state;
         session.resolveMarks(win);
         session.resolveOutline(win);
+        session.resolveListing(win);
         session.resolveJumps(win);
         if (state.navigate_request) |request| {
             if (session.navigateTarget(win, request)) |scroll_64| {
@@ -3326,6 +3412,7 @@ const Session = struct {
         session.syncCaret(win);
         state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
         session.landPendingJump(win);
+        const overlay_selected = if (win.outline.isOpen()) win.outline.selectedRow() else win.buffer_list.selectedRow();
         const viewport: document_view.Viewport = .{
             .size = state.viewSize(),
             .top_px = state.tabBarHeightPx(),
@@ -3341,8 +3428,8 @@ const Session = struct {
             .highlights = session.highlights(win),
             .hints = session.hintOverlay(win),
             .listing = session.listingRows(win),
-            .listing_highlight = win.outline.selectedRow(),
-            .listing_anchor = win.outline.selectedRow(),
+            .listing_highlight = overlay_selected,
+            .listing_anchor = overlay_selected,
             .listing_fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
             .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
             .pan = panTransform(&state.view.pan),
