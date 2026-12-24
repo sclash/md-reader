@@ -792,19 +792,21 @@ window, mapped by the first `OPEN` (used by the nvim plugin). Until M4 task 5d-2
 active tab (ADR-058, ADR-059).
 The bench and headless renders never use IPC.
 
-**Wire protocol v1.** Frame = `u32 LE length (type + payload) | u8 type | payload`. Max frame =
+**Wire protocol v2 (ADR-097; adds BDELETE/QUIT, v1 is refused).** Frame = `u32 LE length (type + payload) | u8 type | payload`. Max frame =
 `doc_bytes_max + 4 KiB`. Paths are absolute UTF-8.
 | type | name | payload |
 |---|---|---|
-| 0x01 | HELLO | u16 protocol version, u8 client kind (cli=0, nvim=1) |
+| 0x01 | HELLO | u16 protocol version (must be 2), u8 client kind (cli=0, nvim=1) |
 | 0x02 | OPEN | u8 flags (bit0 new window, bit1 focus) ‖ path |
 | 0x03 | BUFFER | path ‖ 0x00 ‖ u32 changedtick ‖ full buffer text |
 | 0x04 | CURSOR | path ‖ 0x00 ‖ u32 line (1-based) ‖ u32 col |
 | 0x05 | CLOSE | path. The buffer was detached, so revert to the disk contents |
 | 0x06 | FOCUS | path |
+| 0x07 | BDELETE | path. Delete the buffer like `:bd` (v2; the server releases its incoming slot) |
+| 0x08 | QUIT | empty payload. End mdr like `:qa` (v2) |
 | 0x7F | ERROR | (server → client) UTF-8 message |
 An unknown type, an oversize or malformed frame, or a first frame other than `HELLO` → `ERROR`, then close the
-connection. The frame parser is fuzzed. Validation rules: ADR-041 (3).
+connection. The frame parser is fuzzed. Validation rules: ADR-041 (3), updated for v2 in ADR-097.
 
 **Source of truth.** While an nvim client streams `BUFFER` for a doc, its contents win. A later disk event is
 applied only if its content hash differs from the last buffer. `CLOSE` reverts to disk, and so does the client

@@ -38,7 +38,7 @@ const socket = platform.ipc_socket;
 const assert = std.debug.assert;
 const log = std.log.scoped(.ipc);
 
-pub const protocol_version: u16 = 1;
+pub const protocol_version: u16 = 2;
 
 /// Where the socket and the lock live: `$XDG_RUNTIME_DIR/mdr.{sock,lock}` (a 0700 directory of
 /// the user's), else `/tmp/mdr-$UID.{sock,lock}`.
@@ -197,6 +197,10 @@ pub const Request = struct {
         /// The buffer at the path was detached (CLOSE, or its client disconnected): its slot is
         /// released, and the disk is the source again.
         close,
+        /// BDELETE (v2): delete the buffer at the path like `:bd`.
+        bdelete,
+        /// QUIT (v2): end the process like `:qa` (no path).
+        quit,
     };
 
     pub fn path(request: *const Request) []const u8 {
@@ -363,6 +367,11 @@ pub const Server = struct {
             },
             .cursor => |cursor| server.forward(fd, .{ .kind = .cursor, .line = cursor.line, .column = cursor.column, .path_len = undefined, .path_buffer = undefined }, cursor.path),
             .close => |path| if (server.incoming.find(path)) |id| server.closeBuffer(fd, id),
+            .bdelete => |path| {
+                if (server.incoming.find(path)) |id| server.incoming.release(id);
+                server.forward(fd, .{ .kind = .bdelete, .path_len = undefined, .path_buffer = undefined }, path);
+            },
+            .quit => server.forward(fd, .{ .kind = .quit, .path_len = undefined, .path_buffer = undefined }, ""),
             .@"error" => return false,
         }
         return true;
@@ -495,15 +504,18 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     try testing.expectEqualStrings("/x/doc.md", request.path());
 
     var replies: [1024]u8 = undefined;
-    // HELLO first; versions other than 1 are refused.
+    // HELLO first; versions other than 2 are refused.
     try testing.expectEqualStrings("the first frame must be HELLO|", try talk(&paths, &.{.{ .focus = "/a" }}, &replies));
-    try testing.expectEqualStrings("protocol version 2 is not supported; this mdr speaks 1|", try talk(&paths, &.{
-        .{ .hello = .{ .version = 2, .client = .nvim } },
+    try testing.expectEqualStrings("protocol version 1 is not supported; this mdr speaks 2|", try talk(&paths, &.{
+        .{ .hello = .{ .version = 1, .client = .nvim } },
+    }, &replies));
+    try testing.expectEqualStrings("protocol version 3 is not supported; this mdr speaks 2|", try talk(&paths, &.{
+        .{ .hello = .{ .version = 3, .client = .nvim } },
     }, &replies));
     // An nvim session: BUFFER puts its text in a slot, CURSOR and FOCUS pass through, CLOSE
     // releases the slot. The second buffer is never closed: the disconnect releases it.
     try testing.expectEqualStrings("", try talk(&paths, &.{
-        .{ .hello = .{ .version = 1, .client = .nvim } },
+        .{ .hello = .{ .version = protocol_version, .client = .nvim } },
         .{ .buffer = .{ .path = "/a", .changedtick = 1, .text = "x" } },
         .{ .cursor = .{ .path = "/a", .line = 4, .column = 2 } },
         .{ .buffer = .{ .path = "/b", .changedtick = 9, .text = "b" } },
@@ -542,6 +554,45 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     try testing.expectEqualStrings("bad frame: UnknownType", (try ipc_frame.parse(raw[0..got.bytes])).?.frame.@"error");
 }
 
+test "Server: BDELETE releases the streamed slot and QUIT forwards an empty-path request" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &dir_buffer);
+    var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const paths = try Paths.init(try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path }));
+    var first = try claim(io, paths, null);
+    try testing.expect(first == .instance);
+    defer first.instance.release();
+    const server = try testing.allocator.create(Server);
+    defer testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    defer server.stop();
+
+    var replies: [256]u8 = undefined;
+    try testing.expectEqualStrings("", try talk(&paths, &.{
+        .{ .hello = .{ .version = protocol_version, .client = .nvim } },
+        .{ .buffer = .{ .path = "/a", .changedtick = 1, .text = "x" } },
+        .{ .bdelete = "/a" },
+        .{ .quit = {} },
+    }, &replies));
+    const expected = [_]Request.Kind{ .buffer, .bdelete, .quit };
+    var got: [3]Request = undefined;
+    var count: usize = 0;
+    while (count < expected.len) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| : (count += 1) got[count] = request;
+    }
+    for (expected, 0..) |kind, index| {
+        try testing.expectEqual(kind, got[index].kind);
+        try testing.expectEqualStrings(if (kind == .quit) "" else "/a", got[index].path());
+    }
+    try testing.expectEqual(@as(?incoming_mod.SlotId, null), server.incoming.find("/a"));
+}
+
 test "Server: frames split across receives, garbage after HELLO, an oversized BUFFER, a full ring (M3 review)" {
     try platform.sdl.initHeadless();
     defer platform.sdl.deinit();
@@ -563,7 +614,7 @@ test "Server: frames split across receives, garbage after HELLO, an oversized BU
 
     // A frame cut in two sends (and a third mid-header) arrives whole.
     var bytes: [256]u8 = undefined;
-    const hello_bytes = (try ipc_frame.encode(&bytes, .{ .hello = .{ .version = 1, .client = .nvim } })).len;
+    const hello_bytes = (try ipc_frame.encode(&bytes, .{ .hello = .{ .version = protocol_version, .client = .nvim } })).len;
     var filled: usize = hello_bytes;
     filled += (try ipc_frame.encode(bytes[filled..], .{ .cursor = .{ .path = "/split", .line = 7, .column = 3 } })).len;
     // HELLO and 2 bytes of the CURSOR's header; most of it; its last 5 bytes.
@@ -589,7 +640,7 @@ test "Server: frames split across receives, garbage after HELLO, an oversized BU
     defer testing.allocator.free(text);
     @memset(text, 'x');
     var at: usize = 0;
-    at += (try ipc_frame.encode(big_frame[at..], .{ .hello = .{ .version = 1, .client = .nvim } })).len;
+    at += (try ipc_frame.encode(big_frame[at..], .{ .hello = .{ .version = protocol_version, .client = .nvim } })).len;
     at += (try ipc_frame.encode(big_frame[at..], .{ .buffer = .{ .path = "/big", .changedtick = 1, .text = text } })).len;
     at += (try ipc_frame.encode(big_frame[at..], .{ .cursor = .{ .path = "/big", .line = 1, .column = 0 } })).len;
     try testing.expectEqualStrings("cannot take the buffer of /big: BufferTooLarge|", try talkRaw(&paths, &.{big_frame[0..at]}, &replies));
@@ -600,7 +651,7 @@ test "Server: frames split across receives, garbage after HELLO, an oversized BU
     // The UI not keeping up: past the ring's capacity, each request is answered "busy".
     const extra = 3; // HELLO + 2 CURSORs past the ring: 2 answers.
     var many: [limits.ipc_requests_ring_capacity + extra]ipc_frame.Frame = undefined;
-    many[0] = .{ .hello = .{ .version = 1, .client = .nvim } };
+    many[0] = .{ .hello = .{ .version = protocol_version, .client = .nvim } };
     for (many[1..]) |*frame| frame.* = .{ .cursor = .{ .path = "/a", .line = 1, .column = 0 } };
     try testing.expectEqualStrings("busy: try again|busy: try again|", try talk(&paths, &many, &replies));
     var popped: u32 = 0;

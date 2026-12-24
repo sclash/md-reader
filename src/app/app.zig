@@ -1071,12 +1071,17 @@ const Session = struct {
         return win;
     }
 
-    /// One request from another process (policy, ADR-041, ADR-042 and ADR-058). An OPEN shows its
-    /// file in the routed window's view (opening it first if it isn't in the table) and reloads
-    /// it unless nvim streams it. FOCUS shows its document and raises that window. BUFFER, CURSOR
-    /// and CLOSE apply to their document, shown or hidden; a request for a file that isn't open
-    /// is ignored.
+    /// One request from another process (policy, ADR-041, ADR-042, ADR-058 and ADR-097). An OPEN
+    /// shows its file in the routed window's view (opening it first if it isn't in the table) and
+    /// reloads it unless nvim streams it. FOCUS shows its document and raises that window. BUFFER,
+    /// CURSOR, CLOSE and BDELETE apply to their document, shown or hidden; a request for a file
+    /// that isn't open is ignored. QUIT ends the process like `:qa`.
     fn onRequest(session: *Session, request: *const ipc.Request) void {
+        if (request.kind == .quit) {
+            log.info(":qa from IPC: ending the process", .{});
+            session.quit_requested = true;
+            return;
+        }
         const path = request.path();
         const found = session.table.buffers.find(path);
         if (request.kind != .open) {
@@ -1106,7 +1111,11 @@ const Session = struct {
                     target.buffer_dirty = false;
                     session.requestReload(id);
                 },
-                .open => unreachable, // Handled below.
+                .bdelete => {
+                    log.info("{s}: nvim deleted its buffer, deleting it", .{path});
+                    session.deleteBuffer(id);
+                },
+                .open, .quit => unreachable, // Handled above.
             }
             return;
         }
