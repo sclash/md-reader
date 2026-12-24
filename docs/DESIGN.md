@@ -810,7 +810,8 @@ connection. The frame parser is fuzzed. Validation rules: ADR-041 (3), updated f
 
 **Source of truth.** While an nvim client streams `BUFFER` for a doc, its contents win. A later disk event is
 applied only if its content hash differs from the last buffer. `CLOSE` reverts to disk, and so does the client
-disconnecting without one. The text travels through a per-path incoming slot (latest wins), not the request ring
+disconnecting without one. `BDELETE` (`:MdrClose`) deletes the buffer like `:bd`, and `QUIT` (`:MdrQuit`) ends the
+process like `:qa`. The text travels through a per-path incoming slot (latest wins), not the request ring
 (ADR-042).
 
 **Scroll anchoring.** Before swapping in a new layout, record (top-visible block key, offset inside it). After,
@@ -822,10 +823,12 @@ band per source line and the line's band is kept visible instead (`app/cursor_sy
 
 **Neovim plugin** (`editors/nvim/lua/mdr/init.lua`): `require("mdr").setup{ auto = true }` (`auto`: entering a
 Markdown buffer OPENs it without focus; otherwise only `:MdrOpen`'s buffers are followed). Commands `:MdrOpen`,
-`:MdrClose`, `:MdrToggleSync`. On markdown buffers: `TextChanged`/`TextChangedI` → `BUFFER`, throttled to one
+`:MdrClose` (detach locally and send `BDELETE`, deleting the buffer like `:bd`), `:MdrQuit` (clear all attachments
+and timers, send `QUIT` like `:qa` on the pipe or connect once without spawning; never starts mdr), `:MdrToggleSync`.
+On markdown buffers: `TextChanged`/`TextChangedI` → `BUFFER`, throttled to one
 per 16 ms (leading edge at once, then one trailing-edge `vim.uv` timer). `CursorMoved`/`CursorMovedI` → `CURSOR` (throttled).
-`BufWritePost` → final `BUFFER`. `BufUnload` → `CLOSE`. Transport: `vim.uv.new_pipe()`; if the socket is missing,
-spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`. The canonical source is `editors/nvim/lua/mdr/init.lua`; the plugin is also published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094), synced manually.
+`BufWritePost` → final `BUFFER`. `BufUnload`/`BufDelete` → `CLOSE` (revert to disk). Transport: `vim.uv.new_pipe()`; if the socket is missing,
+spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`. Protocol v2 (ADR-097, strict: HELLO must be 2). The canonical source is `editors/nvim/lua/mdr/init.lua`; the plugin is also published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094), synced manually.
 
 ---
 

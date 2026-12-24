@@ -471,7 +471,8 @@ Plugin commands:
 | Command          | Action                                                                 |
 | ---------------- | ---------------------------------------------------------------------- |
 | `:MdrOpen`       | Show and follow the current buffer, raising `mdr`'s window.            |
-| `:MdrClose`      | Stop following the current buffer; `mdr` shows the file on disk again. |
+| `:MdrClose`      | Delete this buffer in `mdr` (`:bd`): stop following it and close its tab(s). |
+| `:MdrQuit`       | Quit `mdr` (`:qa`), including a daemon; never starts `mdr`.            |
 | `:MdrToggleSync` | Pause or resume buffer streaming.                                      |
 
 See [Live Reload and Neovim](docs/wiki/Live-Reload-and-Neovim.md) for setup details and options.

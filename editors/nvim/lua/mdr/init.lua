@@ -9,7 +9,8 @@
 -- file). Without `auto`, only buffers given to `:MdrOpen` are followed.
 --
 -- Commands: `:MdrOpen` (show and follow this buffer, raise mdr's window), `:MdrClose` (stop
--- following it: mdr shows the file again), `:MdrToggleSync` (pause or resume all streaming).
+-- following it and delete it in mdr like `:bd`), `:MdrQuit` (quit mdr like `:qa`, never starting
+-- it), `:MdrToggleSync` (pause or resume all streaming).
 --
 -- Transport: one `vim.uv` pipe to `$XDG_RUNTIME_DIR/mdr.sock` (else `/tmp/mdr-$UID.sock`). If no
 -- mdr listens, `mdr --daemon` is started once and the connection retried for up to 2 s. Frames
@@ -32,9 +33,9 @@ local config = {
   write_queue_bytes_max = 8 * 1024 * 1024,
 }
 
-local TYPE = { hello = 0x01, open = 0x02, buffer = 0x03, cursor = 0x04, close = 0x05, focus = 0x06, error = 0x7F }
+local TYPE = { hello = 0x01, open = 0x02, buffer = 0x03, cursor = 0x04, close = 0x05, focus = 0x06, bdelete = 0x07, quit = 0x08, error = 0x7F }
 local CLIENT_NVIM = 1
-local PROTOCOL_VERSION = 1
+local PROTOCOL_VERSION = 2
 
 local state = {
   pipe = nil, -- connected pipe, or nil
@@ -344,7 +345,7 @@ on_connected = function()
   end
 end
 
-local function detach(buf)
+local function detach(buf, delete_buffer)
   local entry = state.attached[buf]
   if not entry then
     return
@@ -355,9 +356,45 @@ local function detach(buf)
     end
   end
   state.attached[buf] = nil
-  if state.pipe then
-    state.pipe:write(frame(TYPE.close, entry.path))
+  if state.pipe and not state.pipe:is_closing() then
+    state.pipe:write(frame(delete_buffer and TYPE.bdelete or TYPE.close, entry.path))
   end
+end
+
+-- `:MdrQuit`: stop all streaming and ask mdr to run `:qa`. Never starts mdr: with no pipe, connect
+-- once without spawning and send HELLO + QUIT; if no socket answers, tell the user.
+local function quit_mdr()
+  for buf, entry in pairs(state.attached) do
+    for _, key in ipairs({ "buffer_timer", "cursor_timer" }) do
+      if entry[key] and not entry[key]:is_closing() then
+        entry[key]:close()
+      end
+    end
+    state.attached[buf] = nil
+  end
+  if state.busy_timer and not state.busy_timer:is_closing() then
+    state.busy_timer:close()
+  end
+  state.busy_timer = nil
+  if state.pipe and not state.pipe:is_closing() then
+    state.pipe:write(frame(TYPE.quit, ""))
+    return
+  end
+  local path = socket_path()
+  local pipe = uv.new_pipe(false)
+  pipe:connect(path, function(err)
+    if err then
+      pipe:close()
+      vim.schedule(function()
+        vim.notify("mdr: nothing to quit (no instance answers on " .. path .. ")", vim.log.levels.INFO)
+      end)
+      return
+    end
+    state.pipe = pipe
+    state.connection = state.connection + 1
+    pipe:write(hello() .. frame(TYPE.quit, ""))
+    pipe:read_start(on_read)
+  end)
 end
 
 -- Setup -----------------------------------------------------------------------------------------
@@ -411,7 +448,7 @@ function M.setup(options)
   vim.api.nvim_create_autocmd({ "BufUnload", "BufDelete" }, {
     group = group,
     callback = function(args)
-      detach(args.buf)
+      detach(args.buf, false)
     end,
   })
   vim.api.nvim_create_autocmd("VimLeavePre", {
@@ -430,8 +467,11 @@ function M.setup(options)
     show(buf, true)
   end, { desc = "Show this buffer in mdr and follow it" })
   vim.api.nvim_create_user_command("MdrClose", function()
-    detach(vim.api.nvim_get_current_buf())
-  end, { desc = "Stop following this buffer (mdr shows the file again)" })
+    detach(vim.api.nvim_get_current_buf(), true)
+  end, { desc = "Stop following this buffer and delete it in mdr like :bd" })
+  vim.api.nvim_create_user_command("MdrQuit", function()
+    quit_mdr()
+  end, { bang = true, desc = "Quit mdr like :qa (does not start mdr)" })
   vim.api.nvim_create_user_command("MdrToggleSync", function()
     state.sync = not state.sync
     if state.sync then
