@@ -41,12 +41,13 @@ let
       }) grammarLangs
   );
 
-  # Libraries SDL3 dlopen()s at runtime (Vulkan loader, Wayland client, xkbcommon, libdecor).
+  # Libraries SDL3 dlopen()s at runtime (Vulkan loader, Wayland client, xkbcommon, libdecor, dbus).
   runtimeLibs = with pkgs; [
     vulkan-loader
     wayland
     libxkbcommon
     libdecor
+    dbus
   ];
 
   # Zig package dependencies, unpacked into the project-local package directory
@@ -176,6 +177,7 @@ let
           pkgs.wayland
           pkgs.libxkbcommon
           libdecorMinimal
+          pkgs.dbus
         ]}
       install -Dm644 ${desktopItem}/share/applications/mdr.desktop \
         $out/share/applications/mdr.desktop
