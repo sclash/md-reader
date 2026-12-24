@@ -197,6 +197,8 @@ pub const FrameState = struct {
     /// drains its queues, then clears this. Draining may set `dirty`; the wake alone doesn't.
     woken: bool = false,
 
+    pub const BDelete = union(enum) { current, number: u32, name };
+
     pub const ViewRequest = union(enum) {
         /// `:e {path}`: the argument is the path.
         edit,
@@ -204,6 +206,8 @@ pub const FrameState = struct {
         number: u32,
         /// `:b {name}`: the argument is the name.
         name,
+        /// `:bd [n|name]`: delete the current buffer or one named by number/name.
+        bdelete: BDelete,
         /// `:bn` (+), `:bp` (−): steps in buffer-number order. Two in one batch of events add up.
         step: i32,
         /// `:ls`.
@@ -676,6 +680,10 @@ pub const FrameState = struct {
                         .number => |number| state.requestView(.{ .number = number }, ""),
                         .name => |name| state.requestView(.name, name),
                     },
+                    .bdelete => |maybe| if (maybe) |which| switch (which) {
+                        .number => |number| state.requestView(.{ .bdelete = .{ .number = number } }, ""),
+                        .name => |name| state.requestView(.{ .bdelete = .name }, name),
+                    } else state.requestView(.{ .bdelete = .current }, ""),
                     .buffer_next => state.requestView(.{ .step = 1 }, ""),
                     .buffer_previous => state.requestView(.{ .step = -1 }, ""),
                     .list_buffers => state.requestView(.list, ""),
@@ -1460,6 +1468,23 @@ test "windows: :win [path] and :qa ask the app" {
     press(&state, sdl.keycode.enter, false);
     try testing.expectEqual(@as(?FrameState.ViewRequest, .quit_all), state.view_request);
     try testing.expect(state.command_error == null);
+}
+
+test ":bd asks the app to delete the current, numbered or named buffer" {
+    var state = stateTest();
+    typeLine(&state, ":bd");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .bdelete = .current }), state.view_request);
+    try testing.expectEqualStrings("", state.requestArgument());
+    state.view_request = null;
+    typeLine(&state, ":bd 3");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .bdelete = .{ .number = 3 } }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, ":bdelete read");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .bdelete = .name }), state.view_request);
+    try testing.expectEqualStrings("read", state.requestArgument());
 }
 
 test "tabs: gt, gT, {n}gt, q and :tabnew ask the app; a key repeat adds up" {
