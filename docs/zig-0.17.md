@@ -23,6 +23,8 @@ notes · **[unverified]** inferred, so check it before relying on it.
 ## I/O and the file system (everything takes `io`)
 - **[src]** `std.Io.Dir.openFile(dir, io, sub_path, options) File.OpenError!File`;
   `std.Io.Dir.openFileAbsolute(io, path, options)`; `std.Io.Dir.cwd()`.
+- **[compiled]** `std.Io.Dir.access(dir, io, sub_path, .{}) AccessError!void` (Io/Dir.zig:441): `error.FileNotFound`
+  when the path is absent (`tools/nvim_plugin_test.zig` checks the spawn marker).
 - **[src]** `std.Io.File`: `close(file, io) void`, `stat(file, io)`, `length(file, io) !u64`,
   `readStreaming(file, io, buffer: []const []u8) !usize` (vectored!),
   `readPositional(file, io, buffer: []const []u8, offset: u64) !usize` (vectored!).
