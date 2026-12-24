@@ -37,7 +37,7 @@ The repository flake also exposes `nixosModules.default` and `homeManagerModules
 
 ### Install from a GitHub release
 
-The release source (`v0.1.2`, public) can be consumed by a system flake without this checkout. `lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation:
+The release source (`v0.1.2`, public) can be consumed by a system flake without this checkout, with the pinned hash:
 
 ```nix
 let
@@ -45,7 +45,7 @@ let
     owner = "sclash";
     repo = "md-reader";
     rev = "v0.1.2";
-    hash = lib.fakeHash;
+    hash = "sha256-ybGUiJJk29nJVEMLA3ddIT3a4MyLJF5KbKcvUbJeDRk=";
   };
   mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
 in mdr
