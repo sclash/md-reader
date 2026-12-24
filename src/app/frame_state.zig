@@ -84,6 +84,15 @@ pub const Marks = struct {
         for (marks.entries) |entry| used += @intFromBool(entry != null);
         return used;
     }
+
+    /// Clears every mark set in `doc` (a deleted buffer's marks must not follow its reused slot).
+    pub fn forget(marks: *Marks, doc: docs.DocId) void {
+        for (&marks.entries) |*entry| {
+            if (entry.*) |mark| {
+                if (mark.doc == doc) entry.* = null;
+            }
+        }
+    }
 };
 
 /// A jumplist entry: a document and a place in it, as scroll anchoring keeps one (a block and the
@@ -1397,6 +1406,16 @@ test "hint mode queues its commands in order for the app; a full queue drops and
     for (0..4) |_| typeChar(&state, 'a');
     try testing.expectEqual(@as(?CommandError, error.HintKeysDropped), state.command_error);
     try testing.expectEqual(@as(u8, FrameState.hint_events_max), state.hint_events_len);
+}
+
+test "Marks.forget clears only the deleted document's marks" {
+    var marks: Marks = .{};
+    const anchor: scroll_anchor.Anchor = .{ .key = 1, .laid = 0, .src_start = 0, .offset_64 = 0, .at_top = true };
+    marks.set('a', .{ .doc = 1, .anchor = anchor });
+    marks.set('b', .{ .doc = 2, .anchor = anchor });
+    marks.forget(1);
+    try testing.expectEqual(@as(?Mark, null), marks.get('a'));
+    try testing.expect(marks.get('b') != null);
 }
 
 test "gO queues its keys; marks queue sets and jumps; za queues a details toggle" {

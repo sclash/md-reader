@@ -83,6 +83,18 @@ pub fn Tabs(comptime View: type, comptime capacity: u32) type {
             return closed;
         }
 
+        /// Removes tab `index` (not the last tab) and returns its view; removing the active tab
+        /// behaves like `close` (loading the next active view into `current`).
+        pub fn remove(tabs: *Self, current: *View, index: u32) View {
+            assert(tabs.len >= 2 and index < tabs.len and tabs.active < tabs.len);
+            if (index == tabs.active) return tabs.close(current);
+            const removed = tabs.views[index];
+            std.mem.copyForwards(View, tabs.views[index .. tabs.len - 1], tabs.views[index + 1 .. tabs.len]);
+            tabs.len -= 1;
+            if (index < tabs.active) tabs.active -= 1;
+            return removed;
+        }
+
         /// The parked views (every tab's but the active one's), in tab order: before and after it.
         pub fn parked(tabs: *Self) [2][]View {
             assert(tabs.active < tabs.len);
@@ -152,6 +164,33 @@ test "Tabs: open inserts after the active tab, goto and close keep each tab's vi
     try testing.expectEqual(@as(u32, 20), tabs.close(&current)); // [10*]: the new last.
     try testing.expectEqual(@as(u32, 10), current);
     try testing.expectEqual(@as(u32, 1), tabs.len);
+}
+
+test "Tabs: remove drops a parked tab before or after the active one" {
+    var tabs: Tabs(u32, 4) = .{};
+    var current: u32 = 10;
+    try tabs.open(&current, 20); // [10, 20*]
+    try tabs.open(&current, 30); // [10, 20, 30*]
+    tabs.goto(&current, 1); // [10, 20*, 30]
+    try testing.expectEqual(@as(u32, 10), tabs.remove(&current, 0)); // Parked before active.
+    try testing.expectEqual(@as(u32, 20), current);
+    try testing.expectEqual(@as(u32, 0), tabs.active);
+    try testing.expectEqual(@as(u32, 2), tabs.len);
+    try testing.expectEqual(@as(u32, 30), tabs.viewAt(&current, 1).*);
+    // Removing the active tab behaves like close (here the last one).
+    try testing.expectEqual(@as(u32, 20), tabs.remove(&current, 0));
+    try testing.expectEqual(@as(u32, 30), current);
+    try testing.expectEqual(@as(u32, 1), tabs.len);
+
+    var other: Tabs(u32, 4) = .{};
+    var other_current: u32 = 10;
+    try other.open(&other_current, 20); // [10, 20*]
+    try other.open(&other_current, 30); // [10, 20, 30*]
+    other.goto(&other_current, 0); // [10*, 20, 30]
+    try testing.expectEqual(@as(u32, 30), other.remove(&other_current, 2)); // Parked after active.
+    try testing.expectEqual(@as(u32, 0), other.active);
+    try testing.expectEqual(@as(u32, 10), other_current);
+    try testing.expectEqual(@as(u32, 2), other.len);
 }
 
 test "Tabs: a full window refuses another tab and changes nothing" {

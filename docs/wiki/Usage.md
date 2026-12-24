@@ -30,7 +30,7 @@ Documents are read-only. Changes on disk are picked up automatically through ino
 - `:e {path}` opens a path relative to the current document's directory; without a path it reloads.
 - `:tabnew {path}` opens a new tab; `gt`/`gT`/`{n}gt` switch tabs.
 - `:win {path}` opens a new OS window; `:win` without a path shows the current document there.
-- `:b {n|name}`, `:bn`, `:bp`, `:ls` manage Vim-style buffers.
+- `:b {n|name}`, `:bn`, `:bp`, `:bd [n|name]`, `:ls` manage Vim-style buffers. `:bd` deletes the current buffer (or the numbered/named one); tabs showing it close while at least one tab remains, and a sole tab switches to another buffer or the empty page.
 - `:q` closes the current view; `:qa` exits the process (including a daemon).
 - Closing the last window of a `--daemon` hides it and keeps documents loaded; an instance started with `mdr file.md` exits.
 - Up to 64 documents are tracked; opening a 65th unloads the least recently shown hidden buffer. Shown documents are never unloaded.

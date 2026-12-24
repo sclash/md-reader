@@ -36,9 +36,16 @@ pub const Buffers = struct {
     paths: [limits.docs_max][limits.ipc_path_bytes_max]u8 = undefined,
     number_last: u32 = 0,
     tick: u64 = 0,
+    /// Bumped whenever a buffer is claimed or released; the `:ls` overlay closes when it changes.
+    version: u32 = 0,
 
     comptime {
         assert(limits.ipc_path_bytes_max <= std.math.maxInt(u16));
+    }
+
+    fn bumpVersion(buffers: *Buffers) void {
+        buffers.version +%= 1;
+        if (buffers.version == 0) buffers.version = 1;
     }
 
     pub fn isUsed(buffers: *const Buffers, id: DocId) bool {
@@ -110,6 +117,7 @@ pub const Buffers = struct {
         @memcpy(buffers.paths[result.id][0..new_path.len], new_path);
         buffers.path_lens[result.id] = @intCast(new_path.len);
         buffers.noteShown(result.id);
+        buffers.bumpVersion();
         return result;
     }
 
@@ -126,6 +134,20 @@ pub const Buffers = struct {
         buffers.numbers[id] = 0;
         buffers.path_lens[id] = 0;
         buffers.shown_ticks[id] = 0;
+        buffers.bumpVersion();
+    }
+
+    /// The buffer a window should show after `deleted` leaves: its alternate when that is another
+    /// live buffer, else the lowest-numbered live buffer; null when none is left.
+    pub fn fallback(buffers: *const Buffers, deleted: DocId, alternate: ?DocId) ?DocId {
+        if (alternate) |alt| if (alt != deleted and buffers.isUsed(alt)) return alt;
+        var lowest: ?DocId = null;
+        for (buffers.numbers, 0..) |n, id| {
+            const doc_id: DocId = @intCast(id);
+            if (n == 0 or doc_id == deleted) continue;
+            if (lowest == null or n < buffers.numbers[lowest.?]) lowest = doc_id;
+        }
+        return lowest;
     }
 
     /// `id` is shown now (or was just opened): it's the last the table would evict.
@@ -276,6 +298,9 @@ pub const Doc = struct {
     /// The scheduler already reserved this follow-up epoch while the previous result was being
     /// shown; it waits for the retired generation's image jobs before clearing it.
     deferred_epoch: ?u32 = null,
+    /// `:bd` deleted this buffer while a parse or image job was still running: the slot stays
+    /// allocated (no number, not listed) until `Session.finishDeleteIfIdle` resets it.
+    deleting: bool = false,
 
     /// Reserves the document's generations, in place; nothing is loaded.
     pub fn init(doc: *Doc) document_view.DocumentView.InitError!void {
@@ -448,6 +473,34 @@ test "step goes by number order and wraps, both ways (:bn :bp)" {
     defer testing.allocator.destroy(lone);
     const only = lone.claim("/x", .empty).?.id;
     try testing.expectEqual(only, lone.step(only, 1));
+}
+
+test "release bumps the buffer-table version; fallback prefers alternate then lowest other" {
+    const buffers = try testBuffers();
+    defer testing.allocator.destroy(buffers);
+    const a = buffers.claim("/a", .empty).?.id;
+    const b = buffers.claim("/b", .empty).?.id;
+    const c = buffers.claim("/c", .empty).?.id;
+    try testing.expectEqual(@as(u32, 3), buffers.version);
+    try testing.expectEqual(a, buffers.fallback(b, a).?);
+    try testing.expectEqual(c, buffers.fallback(b, c).?);
+    try testing.expectEqual(a, buffers.fallback(b, null).?); // Lowest other.
+    try testing.expectEqual(a, buffers.fallback(b, b).?); // The deleted one isn't a fallback.
+    buffers.release(b);
+    try testing.expectEqual(@as(u32, 4), buffers.version);
+    buffers.release(a);
+    buffers.release(c);
+    try testing.expectEqual(@as(u32, 6), buffers.version);
+    try testing.expectEqual(null, buffers.fallback(c, null)); // No other buffer left.
+}
+
+test "reset clears the deleting mark" {
+    var doc: Doc = undefined;
+    try doc.init();
+    defer doc.deinit();
+    doc.deleting = true;
+    doc.reset();
+    try testing.expect(!doc.deleting);
 }
 
 test "details: a toggle sets its ordinal and bumps the serial (the layout's memo key)" {

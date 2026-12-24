@@ -315,6 +315,12 @@ const Table = struct {
     docs: [limits.docs_max]Doc,
 };
 
+/// Whether a deleted buffer's slot may be released: no parse/reload job in flight and no decode
+/// job left reading either generation (`DocumentView.reset` asserts the latter).
+fn deleteReady(deleting: bool, in_flight: bool, image_jobs: u32) bool {
+    return deleting and !in_flight and image_jobs == 0;
+}
+
 /// Document `id` left the table: no jumplist of the window's tabs goes there any more.
 fn forgetJumps(win: *Window, id: DocId) void {
     const ofDoc = struct {
@@ -816,9 +822,14 @@ const Session = struct {
 
     /// The daemon, after laying out the warm-up document: shows the empty one instead.
     fn showEmpty(session: *Session) Error!void {
+        try session.loadEmptyDoc(0);
+    }
+
+    /// Loads and lays out the bufferless empty page in slot `id` (freed or freshly reset).
+    fn loadEmptyDoc(session: *Session, id: DocId) Error!void {
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();
-        const empty = session.content(0);
+        const empty = session.content(id);
         empty.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
         _ = session.images.plan(empty.back(), null, "", session.image_scheme == .dark);
         _ = empty.showNext(&session.text, 0) catch return error.DocumentLayout;
@@ -840,6 +851,7 @@ const Session = struct {
     fn planImagesAt(session: *Session, scheme: theme.Scheme) void {
         session.image_scheme = scheme;
         for (&session.table.docs, 0..) |*doc, index| {
+            if (doc.deleting) continue;
             const target = doc.content.shown();
             if (!target.filled) continue;
             _ = session.images.plan(target, target, session.docPath(@intCast(index)), scheme == .dark);
@@ -1369,6 +1381,18 @@ const Session = struct {
                 .none => win.setBufferNote(.withText(.no_match, 0, argument)),
                 .many => win.setBufferNote(.withText(.many_matches, 0, argument)),
             },
+            .bdelete => |which| switch (which) {
+                .current => {
+                    const id = win.state.view.doc;
+                    if (!buffers.isUsed(id)) win.setBufferNote(.withText(.no_buffers, 0, "")) else session.deleteBuffer(id);
+                },
+                .number => |number| if (buffers.byNumber(number)) |id| session.deleteBuffer(id) else win.setBufferNote(.withText(.no_buffer, number, "")),
+                .name => switch (buffers.match(argument)) {
+                    .one => |id| session.deleteBuffer(id),
+                    .none => win.setBufferNote(.withText(.no_match, 0, argument)),
+                    .many => win.setBufferNote(.withText(.many_matches, 0, argument)),
+                },
+            },
             .step => |steps| {
                 const from = win.state.view.doc;
                 // The daemon's empty document has no number: `:bn` goes to the first buffer.
@@ -1549,6 +1573,95 @@ const Session = struct {
         };
         assert(resolved.len <= limits.ipc_path_bytes_max);
         return resolved;
+    }
+
+    /// Removes tabs showing `id` in `win` while at least one tab remains; a sole remaining view
+    /// showing it switches to the fallback buffer when there is one (else it becomes the empty page
+    /// when the slot is released).
+    fn closeTabsShowing(session: *Session, win: *Window, id: DocId) void {
+        const tabs = &win.state.tabs;
+        while (tabs.len > 1) {
+            var found: ?u32 = null;
+            var index: u32 = 0;
+            while (index < tabs.len) : (index += 1) {
+                if (tabs.viewAt(&win.state.view, index).doc == id) {
+                    found = index;
+                    break;
+                }
+            }
+            const at = found orelse break;
+            if (at == tabs.active) {
+                _ = session.closeTab(win);
+            } else {
+                _ = tabs.remove(&win.state.view, at);
+                win.state.dirty = true;
+                win.state.status_dirty = true;
+            }
+        }
+        if (win.state.view.doc != id) return;
+        if (session.table.buffers.fallback(id, win.alternate)) |other| session.showWhenLoaded(win, other);
+    }
+
+    /// `:bd`: deletes buffer `id` (caller checked it is used). Tabs showing it close while at
+    /// least one remains; a sole-tab view switches to the alternate/lowest other buffer, or waits
+    /// for the empty page when none is left. The slot is released once no parse/image job runs.
+    fn deleteBuffer(session: *Session, id: DocId) void {
+        const buffers = &session.table.buffers;
+        assert(buffers.isUsed(id));
+        const target = session.slot(id);
+        assert(!target.deleting);
+        log.info("deleting buffer {d} ({s})", .{ buffers.number(id), buffers.path(id) });
+        var open = session.slots.iterator();
+        while (open.next()) |lane| session.closeTabsShowing(&session.windows[lane], id);
+        open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            if (win.pending_show == id) win.pending_show = null;
+            if (win.pending_jump) |pending| {
+                if (pending.doc == id) win.pending_jump = null;
+            }
+            if (win.alternate == id) win.alternate = null;
+            forgetJumps(win, id);
+            win.state.view.marks.forget(id);
+            for (win.state.tabs.parked()) |parked| for (parked) |*tab| tab.marks.forget(id);
+        }
+        session.scheduler.cancelPending(id);
+        if (session.watcher_running) session.watcher.unwatch(id);
+        target.buffer = null;
+        target.buffer_dirty = false;
+        target.job_buffer = null;
+        target.cursor_line = null;
+        target.pending_stamp = null;
+        target.deferred_epoch = null;
+        target.reload_blocked = false;
+        buffers.release(id);
+        target.deleting = true;
+        session.finishDeleteIfIdle(id);
+    }
+
+    /// Releases a deleted buffer's slot once its parse/reload and image jobs have finished. A
+    /// window still showing it (the last buffer) is reset to the bufferless empty page.
+    fn finishDeleteIfIdle(session: *Session, id: DocId) void {
+        const target = session.slot(id);
+        if (!target.deleting) return;
+        const image_jobs = target.content.shownConst().image_jobs + target.content.back().image_jobs;
+        if (!deleteReady(target.deleting, session.scheduler.inFlight(id), image_jobs)) return;
+        assert(!session.table.buffers.isUsed(id));
+        target.reset();
+        var show_empty = false;
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            if (win.state.view.doc != id) continue;
+            show_empty = true;
+            win.leaveView();
+            win.state.view = .{ .doc = id };
+            win.alternate = null;
+            session.enteredView(win);
+        }
+        if (show_empty) session.loadEmptyDoc(id) catch |err| {
+            log.err("cannot load the empty page after deleting buffer {d}: {t}", .{ id, err });
+        };
     }
 
     /// Shows the file at `resolved` (`resolveEdit`) in `win`: an open one now (or when loaded),
@@ -2527,6 +2640,7 @@ const Session = struct {
         var id: u32 = 0;
         while (id < limits.docs_max) : (id += 1) {
             const doc_id: DocId = @intCast(id);
+            if (session.slot(doc_id).deleting) continue;
             const target = session.content(doc_id).shown();
             if (!target.filled) continue;
             if (!session.images.setRemoteEnabled(target, on)) continue;
@@ -2552,6 +2666,7 @@ const Session = struct {
             var id: u32 = 0;
             while (id < limits.docs_max) : (id += 1) {
                 const doc_id: DocId = @intCast(id);
+                if (session.slot(doc_id).deleting) continue;
                 const generation = session.content(doc_id).shown();
                 if (!generation.filled) continue;
                 const job = session.images.nextJob(generation) orelse continue;
@@ -2577,6 +2692,11 @@ const Session = struct {
             if (result.outcome == .out_of_memory) log.warn("out of memory decoding an image of {s}: the placeholder stays", .{session.docPath(result.doc)});
             const changed = session.images.apply(result);
             const id = result.doc;
+            const target = session.slot(id);
+            if (target.deleting) {
+                session.finishDeleteIfIdle(id);
+                continue;
+            }
             if (!session.table.buffers.isUsed(id)) continue; // The daemon's unnamed empty slot.
             if (changed) {
                 var open = session.slots.iterator();
@@ -2585,7 +2705,6 @@ const Session = struct {
                     if (win.state.view.doc == id) win.wake.redraw = true;
                 }
             }
-            const target = session.slot(id);
             if (target.content.back().image_jobs == 0) {
                 if (target.deferred_epoch) |epoch| {
                     target.deferred_epoch = null;
@@ -2683,8 +2802,15 @@ const Session = struct {
             var result = popped;
             result.stamp.popped_ns = core.trace.nowNs(session.io);
             const id = result.doc;
-            assert(session.table.buffers.isUsed(id)); // Never released with a job in flight.
             const target = session.slot(id);
+            if (target.deleting) {
+                // `:bd` removed it while this job ran: drop the result and release once idle.
+                const completion = session.scheduler.complete(id, result.epoch, .failed);
+                assert(completion.launch == null); // Its pending request was cancelled at delete.
+                session.finishDeleteIfIdle(id);
+                continue;
+            }
+            assert(session.table.buffers.isUsed(id)); // Never released with a job in flight.
             const view = &target.content;
             // A document's first version replaces nothing and starts at its top.
             const first = !target.loaded();
@@ -3713,6 +3839,13 @@ fn editPath(buffer: []u8, argument: []const u8, base: []const u8, home: ?[]const
     };
     const dir = std.fs.path.dirname(base) orelse return if (argument.len <= buffer.len) argument else null;
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ dir, argument }) catch null;
+}
+
+test "a deleting buffer waits until no job is in flight and no image job remains" {
+    try std.testing.expect(deleteReady(true, false, 0));
+    try std.testing.expect(!deleteReady(true, true, 0));
+    try std.testing.expect(!deleteReady(true, false, 1));
+    try std.testing.expect(!deleteReady(false, false, 0));
 }
 
 test editPath {

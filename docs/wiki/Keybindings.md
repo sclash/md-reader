@@ -125,6 +125,7 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. P
 | `:tabnew {path}` | New tab (with path or current document) |
 | `:win {path}` | New OS window (with path or current document) |
 | `:b {n\|name}` | Switch buffer |
+| `:bd [n\|name]` / `:bdelete` | Delete the current buffer, or buffer `n` / matching `name`; tabs showing it close while at least one tab remains |
 | `:bn` / `:bp` | Next / previous buffer |
 | `:ls` | List buffers |
 | `:marks` | List marks |
