@@ -86,7 +86,7 @@ The development shell includes Zig 0.17.1, the system libraries, `glslang`, pinn
 
 ### Install from a release (system flake / home-manager)
 
-Release `v0.1.3` can be consumed from a system flake without this checkout. Fetch the public release source tarball (`lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation):
+Release `v0.1.3` can be consumed from a system flake without this checkout. Fetch the public release source tarball (pinned hash for `v0.1.3`):
 
 ```nix
 let
@@ -94,7 +94,7 @@ let
     owner = "sclash";
     repo = "md-reader";
     rev = "v0.1.3";
-    hash = lib.fakeHash;
+    hash = "sha256-L2exJgyRX4qSJekGvf6t7imn5znr2DDxkHwknJuZeQQ=";
   };
   mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
 in mdr
