@@ -6,14 +6,15 @@
 
 The config path is:
 
-1. `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is set to an absolute path
-2. otherwise `$HOME/.config/mdr/config.toml`
+1. `$MDR_CONFIG` when set to a non-empty absolute path
+2. `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is set to an absolute path
+3. otherwise `$HOME/.config/mdr/config.toml`
 
-The file is loaded once at windowed startup (`mdr file.md`) and by `--daemon`. There is no live reload and no `--config` flag: edit the file and restart `mdr`.
+The file is loaded once at windowed startup (`mdr file.md`) and by `--daemon`. There is no live reload and no `--config` flag: edit the file and restart `mdr` (use `MDR_CONFIG` to select another path).
 
 - Headless `--render-png` and `--first-frame-and-exit` runs **skip the config entirely** (they neither read nor create it), so renders and golden images stay reproducible from the built-in defaults.
 - The old `mdr/config` file (ADR-089 Vim `:set` and `map` syntax) is **never read**. If it exists while `config.toml` is missing, startup logs one deprecation warning and generates `config.toml`; delete or migrate the old file.
-- A missing `config.toml` is auto-created on windowed startup with the full active snapshot (directories created with mode `0700`, written atomically, never overwriting an existing file). If writing fails, startup logs a warning and continues with built-in defaults.
+- A missing `config.toml` is auto-created on windowed startup with the full active snapshot (directories created with mode `0700`, written atomically, never overwriting an existing file). If writing fails, startup logs a warning and continues with built-in defaults. An explicit `MDR_CONFIG` path is **never auto-generated**: if it is missing, startup logs the read warning and continues with built-in defaults.
 - An unreadable config, or a file larger than 64 KiB, is logged and ignored wholesale (startup continues with built-in defaults).
 
 ## Generating a default config
@@ -23,7 +24,9 @@ mdr --write-config          # write the full default config; fails if the file a
 mdr --write-config --force  # atomically replace an existing config
 ```
 
-`--write-config` does not start SDL, the GPU, IPC, or a window, and never hands off to a running instance. It exits 0 on success, 1 when the file already exists (existing contents are preserved) or the write fails, and 2 on usage errors (for example `--write-config --version`, or combining `--write-config` with a file or another flag other than `--force`). If the config path cannot be determined it exits 1.
+`--write-config` writes to the effective config path (`MDR_CONFIG` when set, otherwise the XDG/HOME path), does not start SDL, the GPU, IPC, or a window, and never hands off to a running instance. It exits 0 on success, 1 when the file already exists (existing contents are preserved), when the effective path is read-only, or when the write fails, and 2 on usage errors (for example `--write-config --version`, or combining `--write-config` with a file or another flag other than `--force`). If the config path cannot be determined it exits 1.
+
+The Nix package's `mdr.override { settings }` and the home-manager module generate a *minimal* `config.toml` from typed Nix options (ADR-096), containing only the keys you set; `--write-config` still writes the full snapshot above.
 
 The generated file is a **full active snapshot**: the root options, `[layout]`, all four default font family stacks, a commented `[keymap]` example, and both `[themes.default.light]` and `[themes.default.dark]` with every palette token (116 per scheme, split across the root, `.syntax`, and `.diagram` tables). `theme = "default"` selects that built-in-equivalent custom theme (it follows the desktop like the built-in default).
 
@@ -161,6 +164,9 @@ A token key used in the wrong table (for example `keyword` directly in the root 
 
 ## Precedence and runtime overrides
 
+The config path follows `MDR_CONFIG` > `$XDG_CONFIG_HOME/mdr/config.toml` >
+`$HOME/.config/mdr/config.toml`; an explicit `MDR_CONFIG` path is never auto-created.
+
 1. Command-line `--theme` wins for the startup theme mode (it does not change a custom theme's palette or the config's other options).
 2. Config file values apply at windowed startup (`--daemon` included); headless runs ignore the file.
 3. Built-in defaults fill every omitted or invalid value.
@@ -211,6 +217,7 @@ The real generated file is ≈ 7.5 KiB and includes every token value for both v
 
 | Variable | Purpose |
 |---|---|
+| `MDR_CONFIG` | Explicit config.toml path (non-empty absolute); wins over XDG/HOME and skips auto-generation. |
 | `XDG_CONFIG_HOME` / `HOME` | Locate `mdr/config.toml`: `$XDG_CONFIG_HOME/mdr/config.toml` when absolute, else `$HOME/.config/mdr/config.toml`. |
 | `MDR_GRAMMAR_PATH` | Colon-separated grammar roots, searched first. |
 | `MDR_GRAMMAR_DIR` | Grammar root injected by the Nix package/dev shell (searched last). |

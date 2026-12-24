@@ -494,6 +494,7 @@ fn createModules(
         .strip = strip,
         .imports = &.{ .{ .name = "style", .module = style }, .{ .name = "limits", .module = limits } },
     });
+    vim.addAnonymousImport("nix-config.toml", .{ .root_source_file = b.path("tests/fixtures/nix-config.toml") });
     const render = b.createModule(.{
         .root_source_file = b.path("src/render/render.zig"),
         .target = target,

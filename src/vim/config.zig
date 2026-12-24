@@ -1506,3 +1506,24 @@ test "config: arbitrary bytes never crash" {
         _ = config.themePalettes();
     }
 }
+
+test "config: parses the Nix package's generated fixture" {
+    var config: Config = .{};
+    const diags = parse(@embedFile("nix-config.toml"), &config);
+    try testing.expectEqual(@as(u32, 0), diags.total);
+    try testing.expectEqualDeep(ThemeChoice{ .custom = 0 }, config.theme_choice);
+    try testing.expectEqual(@as(f32, 1.25), config.zoom);
+    try testing.expect(!config.remote_images and config.wrap);
+    try testing.expectEqual(@as(u32, 980), config.layout.max_width_px);
+    try testing.expectEqual(@as(u32, 200), config.layout.min_width_px);
+    try testing.expectEqual(@as(u32, 45), config.layout.padding_px);
+    try testing.expectEqual(@as(u32, 15), config.layout.padding_narrow_px);
+    try testing.expectEqual(@as(u32, 767), config.layout.narrow_max_width_px);
+    try testing.expectEqual(@as(u8, 2), config.fonts.body.len);
+    try testing.expectEqualStrings("Noto Sans", config.fonts.body.slice(0));
+    try testing.expectEqualStrings("Arial", config.fonts.body.slice(1));
+    try testing.expectEqual(@as(u32, 2), config.keymap.len);
+    try testing.expectEqual(@as(u32, 1), config.themes_len);
+    try testing.expectEqualStrings("solar", config.themes[0].nameSlice());
+    try testing.expect(config.themes[0].has_light and config.themes[0].has_dark);
+}

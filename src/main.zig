@@ -47,7 +47,10 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("MDR_TRACE")) |flag| options.trace = std.mem.eql(u8, flag, "1");
     options.home = init.environ_map.get("HOME");
     options.cache_dir = cacheDir(arena, init.environ_map);
-    options.config_path = configPath(arena, init.environ_map);
+    if (configPath(arena, init.environ_map)) |resolved| {
+        options.config_path = resolved.path;
+        options.config_explicit = resolved.explicit;
+    }
     if (options.write_config) {
         // `--write-config` touches only the config file: no IPC, window or GPU.
         const path = options.config_path orelse {
@@ -110,18 +113,30 @@ fn cacheDir(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?
     return std.fmt.allocPrint(arena, "{s}/.cache/mdr/img", .{home}) catch null;
 }
 
+/// The resolved startup config path and whether it came from `MDR_CONFIG` (explicit paths
+/// skip auto-generation; DESIGN §9, ADR-096).
+const ConfigPath = struct { path: []const u8, explicit: bool };
+
+/// `$MDR_CONFIG` when non-empty and absolute (explicit), else
 /// `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is absolute and non-empty, else
-/// `$HOME/.config/mdr/config.toml` when `HOME` is absolute; null when neither is usable.
+/// `$HOME/.config/mdr/config.toml` when `HOME` is absolute; null when none is usable.
 /// Allocated once in the process arena.
-fn configPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?[]const u8 {
+fn configPath(arena: std.mem.Allocator, environ: *const std.process.Environ.Map) ?ConfigPath {
+    if (environ.get("MDR_CONFIG")) |explicit| {
+        if (explicit.len > 0 and std.fs.path.isAbsolute(explicit)) {
+            return .{ .path = explicit, .explicit = true };
+        }
+    }
     if (environ.get("XDG_CONFIG_HOME")) |base| {
         if (base.len > 0 and std.fs.path.isAbsolute(base)) {
-            return std.fmt.allocPrint(arena, "{s}/mdr/config.toml", .{base}) catch null;
+            const path = std.fmt.allocPrint(arena, "{s}/mdr/config.toml", .{base}) catch return null;
+            return .{ .path = path, .explicit = false };
         }
     }
     const home = environ.get("HOME") orelse return null;
     if (home.len == 0 or !std.fs.path.isAbsolute(home)) return null;
-    return std.fmt.allocPrint(arena, "{s}/.config/mdr/config.toml", .{home}) catch null;
+    const path = std.fmt.allocPrint(arena, "{s}/.config/mdr/config.toml", .{home}) catch return null;
+    return .{ .path = path, .explicit = false };
 }
 
 /// `$XDG_DATA_HOME/mdr/grammars`, else `$HOME/.local/share/mdr/grammars`; null when neither is an
@@ -374,13 +389,37 @@ test configPath {
     const arena = arena_state.allocator();
     const Env = std.process.Environ.Map;
 
-    // An absolute XDG_CONFIG_HOME wins.
+    // An absolute XDG_CONFIG_HOME wins over HOME.
     {
         var environ = Env.init(std.testing.allocator);
         defer environ.deinit();
         try environ.put("XDG_CONFIG_HOME", "/tmp/xdg");
         try environ.put("HOME", "/home/user");
-        try std.testing.expectEqualStrings("/tmp/xdg/mdr/config.toml", configPath(arena, &environ).?);
+        const resolved = configPath(arena, &environ).?;
+        try std.testing.expectEqualStrings("/tmp/xdg/mdr/config.toml", resolved.path);
+        try std.testing.expect(!resolved.explicit);
+    }
+    // MDR_CONFIG (absolute, non-empty) wins over XDG_CONFIG_HOME and HOME.
+    {
+        var environ = Env.init(std.testing.allocator);
+        defer environ.deinit();
+        try environ.put("MDR_CONFIG", "/tmp/override.toml");
+        try environ.put("XDG_CONFIG_HOME", "/tmp/xdg");
+        try environ.put("HOME", "/home/user");
+        const resolved = configPath(arena, &environ).?;
+        try std.testing.expectEqualStrings("/tmp/override.toml", resolved.path);
+        try std.testing.expect(resolved.explicit);
+    }
+    // Unset, empty or relative MDR_CONFIG falls back to XDG/HOME with explicit=false.
+    for ([_]?[]const u8{ null, "", "relative/config.toml" }) |override_path| {
+        var environ = Env.init(std.testing.allocator);
+        defer environ.deinit();
+        if (override_path) |path| try environ.put("MDR_CONFIG", path);
+        try environ.put("XDG_CONFIG_HOME", "/tmp/xdg");
+        try environ.put("HOME", "/home/user");
+        const resolved = configPath(arena, &environ).?;
+        try std.testing.expectEqualStrings("/tmp/xdg/mdr/config.toml", resolved.path);
+        try std.testing.expect(!resolved.explicit);
     }
     // Unset, relative or empty XDG_CONFIG_HOME falls back to HOME (ADR-095).
     for ([_]?[]const u8{ null, "relative/xdg", "" }) |base| {
@@ -388,7 +427,9 @@ test configPath {
         defer environ.deinit();
         if (base) |xdg| try environ.put("XDG_CONFIG_HOME", xdg);
         try environ.put("HOME", "/home/user");
-        try std.testing.expectEqualStrings("/home/user/.config/mdr/config.toml", configPath(arena, &environ).?);
+        const resolved = configPath(arena, &environ).?;
+        try std.testing.expectEqualStrings("/home/user/.config/mdr/config.toml", resolved.path);
+        try std.testing.expect(!resolved.explicit);
     }
     // Missing, empty or relative HOME leaves no usable path when XDG_CONFIG_HOME is unusable.
     for ([_]?[]const u8{ null, "", "relative/home" }) |home| {

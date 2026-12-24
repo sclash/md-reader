@@ -23,6 +23,9 @@ nix develop --command zig build run -- README.md
 # Packaged ReleaseSmall build with grammar wrapper and desktop entry
 nix build .#mdr
 ./result/bin/mdr README.md
+
+# Or consume a tagged release from a system flake / home-manager
+# (fetchFromGitHub + nix/package.nix, modules, typed config; see Installation)
 ```
 
 Without Nix, install the dependencies listed in [Installation](Installation) and run `zig build`.
@@ -53,3 +56,5 @@ The full design and decision records live in [`docs/DESIGN.md`](../DESIGN.md), t
 M0–M9 are complete (v0.1.0). The implementation includes the six post-M9 §18 gap fixes recorded in ADR-092: `:set wrap` code-block soft wrapping, root-relative image paths, image alt text in `y`, remote `ETag`/`Last-Modified` revalidation, nested footnote-list inline blocks, and Mermaid fallback status notes.
 
 Feature 5 (ADR-095) is complete: `~/.config/mdr/config.toml` replaces the old Vim-line config with a bounded TOML schema, auto-generation and `mdr --write-config [--force]`, named custom light/dark themes, custom font family stacks, page layout overrides, and normal-mode keymaps. Headless renders skip the config.
+
+Feature 4 (ADR-096) is complete: a release-ready Nix package expression (`nix/package.nix`) callable from a GitHub release source tarball, `mdr.override { settings }` and home-manager/NixOS modules that validate the full `config.toml` schema at evaluation time and generate `$XDG_CONFIG_HOME/mdr/config.toml`, plus the `MDR_CONFIG` env override (absolute paths win over XDG/HOME; explicit paths skip auto-generation). Nix flake checks cover the generated config, token drift and module evaluation.

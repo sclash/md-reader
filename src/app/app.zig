@@ -106,10 +106,12 @@ pub const Options = struct {
     svg_font: ?[]const u8 = null,
     /// DESIGN §11's grammar roots, read from the environment in `main` before any thread.
     grammars: GrammarPaths = .{},
-    /// `$XDG_CONFIG_HOME/mdr/config.toml` (or `$HOME/.config/mdr/config.toml`), from `main`:
-    /// startup options and keymaps (DESIGN §9, ADR-095). Read in `run` only when
-    /// `loadsConfig` is true (windowed runs and `--daemon`), never for headless renders.
+    /// `$MDR_CONFIG` or `$XDG_CONFIG_HOME/mdr/config.toml` (or `$HOME/.config/mdr/config.toml`),
+    /// from `main`: startup options and keymaps (DESIGN §9, ADR-095, ADR-096). Read in `run`
+    /// only when `loadsConfig` is true (windowed runs and `--daemon`), never for headless renders.
     config_path: ?[]const u8 = null,
+    /// The path came from `MDR_CONFIG`: skip auto-generation when it is missing (ADR-096).
+    config_explicit: bool = false,
     /// `--theme` was passed: it wins over the config file's theme choice.
     theme_given: bool = false,
     /// `--version`: print the version and exit (`main` handles it; `run` never sees it).
@@ -201,7 +203,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
     // holds. `--theme` wins over the file's theme choice for the startup mode.
     var config: vim.config.Config = .{};
     if (loadsConfig(options)) {
-        if (options.config_path) |path| loadConfig(io, path, &config);
+        if (options.config_path) |path| loadConfig(io, path, !options.config_explicit, &config);
     }
     if (!options.theme_given) options.theme_mode = startupThemeMode(options, &config);
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
@@ -3338,15 +3340,21 @@ const Worker = struct {
 
 /// Reads the config file (DESIGN §9, ADR-095) into `config`. A missing `config.toml` is
 /// auto-generated from `default_config.writeFile` (after noting an existing legacy
-/// `mdr/config`) and then read; a write or read failure warns and leaves the internal
-/// defaults. Oversized or unreadable files are ignored with a warning; bad lines are logged
-/// with their line numbers and skipped. Windowed startup only; the bytes live in a stack
-/// buffer (`limits.config_bytes_max` + 1), so reading the config allocates nothing.
-fn loadConfig(io: std.Io, path: []const u8, config: *vim.config.Config) void {
+/// `mdr/config`) and then read when `allow_generate` is true; an explicit `MDR_CONFIG` path
+/// (ADR-096) skips generation and returns built-in defaults with a warning. A write or read
+/// failure warns and leaves the internal defaults. Oversized or unreadable files are ignored
+/// with a warning; bad lines are logged with their line numbers and skipped. Windowed startup
+/// only; the bytes live in a stack buffer (`limits.config_bytes_max` + 1), so reading the
+/// config allocates nothing.
+fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.config.Config) void {
     var buffer: [limits.config_bytes_max + 1]u8 = undefined;
     var read = readConfigPath(io, path, &buffer);
     switch (read) {
         .missing => {
+            if (!allow_generate) {
+                log.warn("cannot read config {s}: file not found", .{path});
+                return;
+            }
             noteLegacyConfig(io, path);
             default_config.writeFile(io, path, false) catch |err| {
                 switch (err) {
@@ -3431,7 +3439,7 @@ test "loadConfig reads options and keymaps from TOML" {
         .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\n[keymap]\n\"J\" = \"5j\"\n",
     });
     var config: vim.config.Config = .{};
-    loadConfig(io, path, &config);
+    loadConfig(io, path, true, &config);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.dark, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
     try std.testing.expectEqual(false, config.remote_images);
@@ -3446,7 +3454,7 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/mdr/config.toml", .{tmp.sub_path});
     var config: vim.config.Config = .{};
-    loadConfig(io, path, &config);
+    loadConfig(io, path, true, &config);
     // The generated snapshot selects `theme = "default"` — custom theme 0, not `.system`.
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
@@ -3459,7 +3467,7 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     // A second load reads the edited file instead of regenerating over it.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 2.0\n" });
     var reloaded: vim.config.Config = .{};
-    loadConfig(io, path, &reloaded);
+    loadConfig(io, path, true, &reloaded);
     try std.testing.expectEqual(@as(f32, 2), reloaded.zoom);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, reloaded.theme_choice);
 }
@@ -3478,7 +3486,7 @@ test "loadConfig ignores the legacy mdr/config and generates config.toml" {
     try tmp.dir.createDirPath(io, "mdr");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = legacy, .data = "set bg=dark\n" });
     var config: vim.config.Config = .{};
-    loadConfig(io, path, &config);
+    loadConfig(io, path, true, &config);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     var read_buffer: [limits.config_bytes_max]u8 = undefined;
     const generated = try std.Io.Dir.cwd().readFile(io, path, &read_buffer);
@@ -3486,6 +3494,24 @@ test "loadConfig ignores the legacy mdr/config and generates config.toml" {
     var old_buffer: [32]u8 = undefined;
     const old = try std.Io.Dir.cwd().readFile(io, legacy, &old_buffer);
     try std.testing.expectEqualStrings("set bg=dark\n", old);
+}
+
+test "loadConfig with allow_generate=false does not create a missing config" {
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/explicit/config.toml", .{tmp.sub_path});
+    var config: vim.config.Config = .{};
+    loadConfig(io, path, false, &config);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
+    try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, config.theme_choice);
+    try std.testing.expectEqual(@as(f32, 1), config.zoom);
+    try std.testing.expect(config.remote_images);
+    try std.testing.expectEqual(@as(u32, 0), config.keymap.len);
 }
 
 test "startupThemeMode maps config choices and keeps the CLI theme" {

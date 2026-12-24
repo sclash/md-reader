@@ -33,6 +33,54 @@ nix build .#mdr
 
 The packaged wrapper sets `MDR_GRAMMAR_DIR` to the bundled 13-language grammar set (`zig`, `c`, `rust`, `python`, `javascript`, `typescript`, `bash`, `json`, `yaml`, `toml`, `lua`, `go`, `diff`). The binary is installed at `result/libexec/mdr`, wrapped at `result/bin/mdr`, with `share/applications/mdr.desktop` and `share/icons/hicolor/scalable/apps/mdr.svg`.
 
+The repository flake also exposes `nixosModules.default` and `homeManagerModules.default`, and the flake checks include `mdr-config`, `mdr-config-eval`, `mdr-config-tokens` and `mdr-modules-eval` (`nix flake check`).
+
+### Install from a GitHub release
+
+The release source (`v0.1.0`, created and pushed by the maintainer) can be consumed by a system flake without this checkout. `lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation:
+
+```nix
+let
+  mdrSrc = pkgs.fetchFromGitHub {
+    owner = "sclash";
+    repo = "md-reader";
+    rev = "v0.1.0";
+    hash = lib.fakeHash;
+  };
+  mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
+in mdr
+```
+
+The package expression is `{ lib, pkgs, source ? ../., settings ? null }` (`callPackage` supplies `lib`/`pkgs`; `source` defaults to the release tree root). Nixpkgs must provide `zig_0_17` (nixos-unstable at time of writing).
+
+System-wide install (NixOS module, no system-wide config):
+
+```nix
+imports = [ (import (mdrSrc + "/nix/nixos-module.nix")) ];
+programs.mdr.enable = true;
+```
+
+Per-user install and generated config (home-manager module):
+
+```nix
+imports = [ (import (mdrSrc + "/nix/home-manager-module.nix")) ];
+programs.mdr = {
+  enable = true;
+  settings = {
+    theme = "solar";
+    zoom = 1.25;
+    remote_images = false;
+    wrap = true;
+    layout.max_width_px = 980;
+    fonts.body = [ "Noto Sans" "Arial" ];
+    keymap."<C-d>" = "<C-f>";
+    themes.solar.light.bg_default = "#fdf6e3";
+  };
+};
+```
+
+`settings` accepts the full `config.toml` schema (root options, `[layout]`, `[fonts]`, `[keymap]`, named `[themes]` with the 116 tokens) under snake_case names, validated at evaluation time, and writes `$XDG_CONFIG_HOME/mdr/config.toml`. To use a hand-edited file instead, set `programs.mdr.configFile = "${config.home.homeDirectory}/dotfiles/mdr/config.toml"`: it is linked with `mkOutOfStoreSymLink`, must be absolute, and is mutually exclusive with `settings`. `programs.mdr.package` overrides the package. A standalone configured package is `mdr.override { settings = { ... }; }`; it installs `share/mdr/config.toml` and wraps the binary with `MDR_CONFIG`.
+
 Useful targets:
 
 ```sh
@@ -105,7 +153,7 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
 - A running `mdr` shows `<file.md>` in place of its current document; the second process exits.
 - `--daemon` starts a hidden single instance without a window until the first file arrives.
 - `--version` prints `mdr <version>` and exits.
-- `--write-config` writes the full default TOML config to `$XDG_CONFIG_HOME/mdr/config.toml` (or `$HOME/.config/mdr/config.toml`) and exits; it refuses to overwrite an existing file (exit 1) unless `--force` is passed. It takes no file and starts no window/IPC.
+- `--write-config` writes the full default TOML config to the effective config path (`$MDR_CONFIG` when set, otherwise `$XDG_CONFIG_HOME/mdr/config.toml` or `$HOME/.config/mdr/config.toml`) and exits; it refuses to overwrite an existing file (exit 1) unless `--force` is passed, and fails if the path is read-only. It takes no file and starts no window/IPC.
 - `--first-frame-and-exit` draws one frame (for cold-start measurements) and exits.
 - `--render-png` renders headlessly to a PNG; `--width` is in CSS px and `--scale` is the device scale (0.25–4). PNG renders use light theme when `--theme` is omitted, so they stay reproducible.
 - `--render-png` and `--first-frame-and-exit` skip the config file entirely (they never read or create it).
@@ -115,4 +163,4 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
 
 ## Configuration
 
-Windowed runs read `~/.config/mdr/config.toml` (or `$XDG_CONFIG_HOME/mdr/config.toml`), auto-generating it with the active defaults when missing. The TOML file can select or define named light/dark themes, custom font family stacks, page width/padding, and normal-mode keymaps, plus startup theme/zoom/remote-images/wrap options. See [Configuration](Configuration) for the schema and `--write-config` behavior.
+Windowed runs read `$MDR_CONFIG` (when a non-empty absolute path) or `$XDG_CONFIG_HOME/mdr/config.toml` (else `$HOME/.config/mdr/config.toml`), auto-generating it with the active defaults when missing on the XDG/HOME path; an explicit `MDR_CONFIG` path is never auto-generated (a missing file warns and uses built-in defaults). The TOML file can select or define named light/dark themes, custom font family stacks, page width/padding, and normal-mode keymaps, plus startup theme/zoom/remote-images/wrap options. See [Configuration](Configuration) for the schema and `--write-config` behavior.

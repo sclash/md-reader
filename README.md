@@ -84,6 +84,57 @@ nix develop --command zig build run -- README.md
 
 The development shell includes Zig 0.17.1, the system libraries, `glslang`, pinned fonts for tests, the grammar set, and a software Vulkan driver for headless tests. `nix build` without `.#mdr` builds the same default package.
 
+### Install from a release (system flake / home-manager)
+
+Release `v0.1.0` can be consumed from a system flake without this checkout. Fetch the release source tarball (`hash = lib.fakeHash` is a placeholder; replace it with the hash Nix prints after the first evaluation):
+
+```nix
+let
+  mdrSrc = pkgs.fetchFromGitHub {
+    owner = "sclash";
+    repo = "md-reader";
+    rev = "v0.1.0";
+    hash = lib.fakeHash;
+  };
+  mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
+in mdr
+```
+
+```nix
+# NixOS: system-wide install (no system-wide config)
+imports = [ (import (mdrSrc + "/nix/nixos-module.nix")) ];
+programs.mdr.enable = true;
+```
+
+```nix
+# home-manager: install and write ~/.config/mdr/config.toml from typed options
+imports = [ (import (mdrSrc + "/nix/home-manager-module.nix")) ];
+programs.mdr = {
+  enable = true;
+  settings = {
+    theme = "solar";
+    zoom = 1.25;
+    remote_images = false;
+    wrap = true;
+    layout.max_width_px = 980;
+    fonts.body = [ "Noto Sans" "Arial" ];
+    keymap."<C-d>" = "<C-f>";
+    themes.solar.light.bg_default = "#fdf6e3";
+  };
+};
+```
+
+To keep a hand-edited config in `~/dotfiles/mdr/config.toml` instead, set
+`programs.mdr.configFile = "${config.home.homeDirectory}/dotfiles/mdr/config.toml"`; the module
+links it to `~/.config/mdr/config.toml` with `mkOutOfStoreSymLink` and it is mutually exclusive
+with `settings`. The package can also be configured standalone with
+`(mdr.override { settings = { ... }; })`, which installs `share/mdr/config.toml` and sets
+`MDR_CONFIG` in the wrapper. Option keys match the `config.toml` schema in
+[docs/wiki/Configuration.md](docs/wiki/Configuration.md) and are validated at evaluation time.
+The repository flake also exposes `nixosModules.default` and `homeManagerModules.default` for
+flake-input consumption. Building the package from source needs a nixpkgs with `zig_0_17`
+(nixos-unstable at time of writing).
+
 ### From source
 
 Install the build dependencies listed under [Requirements](#requirements), make sure they are visible to `pkg-config`, and run:
@@ -317,12 +368,13 @@ Search matches wrap around with a status-line message. Command and search lines 
 
 At windowed startup, `mdr` reads one optional TOML config file:
 
-- `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise
-- `$HOME/.config/mdr/config.toml`.
+1. `$MDR_CONFIG` when set to a non-empty absolute path, otherwise
+2. `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise
+3. `$HOME/.config/mdr/config.toml`.
 
-The old `mdr/config` Vim-line file is never parsed; if it exists while `config.toml` is missing, startup logs one deprecation notice. `--render-png` and `--first-frame-and-exit` skip the config entirely (they neither read nor generate it) so renders stay reproducible. A missing file is auto-created on windowed startup with the full active defaults (parents `0700`, atomic, never overwriting; a write failure warns and startup continues with built-in defaults). The config is read once — edit and restart; there is no live reload and no `--config` flag.
+The old `mdr/config` Vim-line file is never parsed; if it exists while `config.toml` is missing, startup logs one deprecation notice. `--render-png` and `--first-frame-and-exit` skip the config entirely (they neither read nor generate it) so renders stay reproducible. When no explicit `MDR_CONFIG` is set, a missing file is auto-created on windowed startup with the full active defaults (parents `0700`, atomic, never overwriting; a write failure warns and startup continues with built-in defaults). An explicit `MDR_CONFIG` path is never auto-generated: if it is missing, startup logs the read warning and uses built-in defaults. The config is read once — edit and restart; there is no live reload and no `--config` flag.
 
-`mdr --write-config` writes the generated full active snapshot (root options, `[layout]`, default `[fonts]`, a commented `[keymap]` example, and all 116 palette tokens for both schemes under `[themes.default.light]`/`.dark`) and exits without starting SDL, GPU, or IPC. It fails with status 1 if the file already exists (preserving it) unless `--force` is passed; `--force` replaces it atomically. Combine it with no other argument except `--force` (otherwise status 2).
+`mdr --write-config` writes the generated full active snapshot (root options, `[layout]`, default `[fonts]`, a commented `[keymap]` example, and all 116 palette tokens for both schemes under `[themes.default.light]`/`.dark`) to the effective config path (`MDR_CONFIG` when set, otherwise the XDG/HOME path) and exits without starting SDL, GPU, or IPC. It fails with status 1 if the file already exists (preserving it) unless `--force` is passed; `--force` replaces it atomically. Combine it with no other argument except `--force` (otherwise status 2).
 
 The file is parsed as a bounded TOML subset: `#` comments, `[table.path]` headers, bare or quoted keys, single-line basic/literal strings, booleans, signed integers/finite floats, and single-line arrays of quoted strings. Limits are 64 KiB per file and 1 KiB per line. Invalid syntax, unknown tables/keys, wrong types, invalid colours/keys and out-of-range values are logged with their line number and skipped while valid entries still apply; duplicates warn and the later value wins. Unreadable or oversized files are logged and ignored wholesale.
 
@@ -365,12 +417,13 @@ node_fill = "#eee8d5"
 - **`[keymap]`:** quoted normal-mode left-hand side → quoted right-hand side, using Vim key notation (`<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Tab>`, `<Space>`, `<leader>`, `<lt>`, `<C-x>`, printable text). LHS is 1–4 keys and cannot start with a count digit; RHS is 0–32 keys, with `""` or `<Nop>` doing nothing. At most 64 mappings, prefix-free across the table; duplicate LHS warns and last wins. Generated keys are not re-mapped (`noremap` semantics), a typed count carries into the RHS, and a dead-end LHS replays built-ins. Mappings apply in normal mode only.
 - **Named themes:** `[themes.<name>.light]` and/or `[themes.<name>.dark]` with optional `.syntax` and `.diagram` nested tables. Names are `[A-Za-z0-9_-]{1,32}`, at most 8 per file; `system`, `light`, and `dark` are reserved. Values are strict `#rrggbb` or `#rrggbbaa` (straight sRGB, alpha last); other values/keys warn and skip. Root tables override the 24 UI/control tokens, `.syntax` the 30 HTML/code syntax tokens, and `.diagram` the 62 Mermaid tokens with the `diagram_` prefix dropped. Omitted tokens inherit the built-in light/dark scheme; a missing variant applies the other variant's overrides to its own built-in scheme. A custom theme follows the desktop at startup; `:set bg=` and `<leader>t` still switch the light/dark/system axis (picking the configured variant), `--theme` overrides only the startup mode, and there is no runtime palette switch.
 
-The generated file is a full active snapshot with all 116 tokens per scheme (about 7.5 KiB). See [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the complete token lists, all limits, precedence, and diagnostics details.
+The generated file is a full active snapshot with all 116 tokens per scheme (about 7.5 KiB). The Nix package/home-manager module can instead generate a minimal `config.toml` from typed `settings` (ADR-096); the home-manager module's `configFile` can link an external file via `mkOutOfStoreSymLink`. The full snapshot is what `mdr --write-config` writes; see [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the complete token lists, all limits, precedence, and diagnostics details.
 
 ## Environment variables
 
 | Variable                   | Purpose                                                                                |
 | -------------------------- | -------------------------------------------------------------------------------------- |
+| `MDR_CONFIG`               | Explicit config.toml path (non-empty absolute); wins over XDG/HOME and skips auto-generation. |
 | `MDR_GRAMMAR_PATH`         | Colon-separated grammar roots, searched first.                                         |
 | `MDR_GRAMMAR_DIR`          | Grammar root injected by the Nix package wrapper and development shell, searched last. |
 | `MDR_SVG_FONT`             | Font file used for SVG text; defaults to the body face.                                |
