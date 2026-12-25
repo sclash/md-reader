@@ -21,6 +21,16 @@ Supported:
 - Mermaid fences (see [Mermaid](Mermaid))
 - Images (see [Images](Images))
 
+## YAML frontmatter
+
+A document starting with a valid YAML frontmatter block (`---` on the first line, or after a UTF-8 BOM, and a closing `---`) renders it as a compact two-column metadata card at the top instead of GitHub's `hr` + setext heading.
+
+- **Detection:** YAML only; CRLF and LF line endings are accepted. The opener and closer must be at the start of the document; leading blank lines or indentation make it ordinary Markdown. The block must have at least one `key: value` line; malformed, unclosed, empty or over-limit blocks fall back to normal Markdown. Limits: `frontmatter_bytes_max` (64 KiB), `frontmatter_lines_max` (512), `frontmatter_entries_max` (128).
+- **Parsed values:** top-level `key: value` entries are kept in document order. Indented continuation lines, inline lists (`[a, b]`) and block list items become readable text in the value cell; comments and blank lines are dropped; duplicate keys stay in order. YAML is never executed: anchors, aliases, tags and type coercion are not interpreted.
+- **Card look:** `bg_muted` fill, 1 px `border_default` border, 6 px radius, 16×12 px padding, 16 px column gap, 8 px row gap. The key column is measured from the widest key and capped at 40% of the inner width; values wrap. Keys are semibold `fg_muted`, values regular `fg_default`, rows top-aligned. No extra "Front matter" heading.
+- **Search, selection and copy:** the card is normal visible content. `y` copies `key<TAB>value` rows (one per line); `Y` copies the original frontmatter source lines including both `---` delimiters. The outline ignores the card, and `title:` affects only the card (not tab/window titles).
+- **Cursor sync:** a line inside the frontmatter maps to the card block; edits after it splice incrementally, while edits touching it force a full parse.
+
 ## Code blocks and syntax highlighting
 
 Fenced and indented code blocks render in GitHub's monospace style with clipping and horizontal scrolling. `:set wrap` soft-wraps code blocks at the content width.

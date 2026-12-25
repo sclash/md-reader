@@ -46,6 +46,9 @@ pub const BlockKind = enum(u8) {
     /// as one ordered loose `list` whose items are the `footnote_def`s. Last of the document's
     /// children; one top-level block, so its key covers every definition.
     footnotes,
+    /// Leading YAML frontmatter metadata card: `attr` is the number of entry rows; its children
+    /// are `.row` blocks holding two `.cell` blocks (key then value) with plain text runs.
+    front_matter,
 };
 
 pub const RunKind = enum(u8) {

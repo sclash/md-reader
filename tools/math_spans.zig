@@ -29,8 +29,8 @@ pub fn main(init: std.process.Init) !void {
     defer strings.deinit();
 
     md.cmark.registerExtensions();
-    const tree = try md.cmark.parse(io, &parse_arena, source);
-    var doc = try md.bridge.build(&ir_arena, &strings, source, tree);
+    const parsed = try md.parse.parse(io, &parse_arena, source);
+    var doc = try md.bridge.buildWithFrontMatter(&ir_arena, &strings, source, parsed.tree, parsed.front_matter);
     defer doc.deinit();
 
     var buffer: [4096]u8 = undefined;

@@ -124,6 +124,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 096 | **Feature 4: Nix release package, typed config options, modules and `MDR_CONFIG`** (FEATURES.md #4; user-approved decisions, 2026-12-24) | The repo flake package (ADR-091) only built the local tree and had no declarative config surface; ADR-095's TOML schema needs typed Nix options and a release consumption path. | (1) **Config path**: `MDR_CONFIG` (non-empty absolute) wins over `$XDG_CONFIG_HOME/mdr/config.toml` and `$HOME/.config/mdr/config.toml`; no `--config` flag; headless runs still skip config. An explicit `MDR_CONFIG` path is never auto-generated: when missing, startup logs the read warning and uses built-in defaults. `--write-config` targets the effective path (failing if it is read-only). (2) **Package**: the ADR-091 package moves to callable `nix/package.nix` (`{ lib, pkgs, source ? ../., settings ? null }`; `source` avoids `callPackage`'s nixpkgs `src` collision). `mdr.override { settings }` validates/renders `nix/config.nix`, installs `share/mdr/config.toml`, and wraps with `MDR_CONFIG`. (3) **Settings**: `nix/config.nix` exposes `settingsType`/`validate`/`render` for the full ADR-095 schema with snake_case keys and null defaults; eval-time checks cover ranges, `min_width_px <= max_width_px`, fonts (16 families × 128 B), keymap (64, non-empty, no leading digit), ≤ 8 theme names (`[A-Za-z0-9_-]{1,32}`, reserved built-ins), strict colours, the 116 token names in `nix/tokens.nix`, and custom-theme references. Renderer emits deterministic minimal bounded-subset TOML (non-null only, floats always with a decimal point, escaped strings, sorted keys). No `extraConfig`. (4) **Surfaces**: `packages.x86_64-linux.default`/`mdr` plus `override`, `nixosModules.default` (`programs.mdr.{enable,package}`, install-only), `homeManagerModules.default` (`programs.mdr.{enable,package,settings,configFile}`; writes `$XDG_CONFIG_HOME/mdr/config.toml`; absolute `configFile` uses `mkOutOfStoreSymlink`; `settings` and `configFile` mutually exclusive); x86_64-linux only. (5) **Release and checks**: `v0.1.0` tag/release is created/pushed by the user; docs consume the release source via `fetchFromGitHub` (`lib.fakeHash` placeholder) and `pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; }`. Flake checks `mdr-config` (fixture diff, wrapper `MDR_CONFIG`, version), `mdr-config-eval`, `mdr-config-tokens` (116 names vs `--write-config`), `mdr-modules-eval`; Zig `ConfigPath`/`loadConfig(..., allow_generate, ...)` tests cover precedence, explicit-missing no file, and fixture parsing. | `flake.nix`, `nix/{package,config,tokens,nixos-module,home-manager-module,test-config}.nix`, `nix/tests/{config,modules}.nix`, `tests/fixtures/nix-config.toml`, `src/main.zig`, `src/app/app.zig`, `src/vim/config.zig`, `build.zig`, `docs/` |
 
 | 097 | **Buffer delete (`:bd`), plugin `:MdrClose`/`:MdrQuit` over IPC v2, and navigable `:ls`** (user request, 2026-12-24; approved defaults) | `:bd` did not exist, `:MdrClose` only detached a buffer (mdr reverted to disk) with no process-quit command, and `:ls` was a static overlay dismissed by any key. | (1) **`:bd`**: `:bd[!]`/`:bdelete[!]` deletes the current buffer, `:bd {n|name}` resolves like `:b`; `!` is equivalent. Every window closes tabs showing it while ≥1 tab remains; a sole-tab view switches to `win.alternate` when it is another live buffer, else the lowest-numbered live buffer, else stays and becomes the bufferless empty page once the slot releases. Release is deferred until no parse/reload job is in flight and both generations have zero image jobs; buffer numbers are never reused (ADR-058); alternate/pending-show/pending-jump/jumplist/marks references clear, streamed-buffer state drops, scheduler pending is cancelled. `:q`/`:qa` unchanged. (2) **IPC v2**: `protocol_version = 2` strict (HELLO must be 2; mismatch gets the existing ERROR); new frames `BDELETE` (0x07, path; server releases the incoming streamed slot) and `QUIT` (0x08, empty payload) forward as `.bdelete`/`.quit`; `CLOSE` still reverts to disk. (3) **Neovim plugin**: `:MdrClose` detaches locally and sends `BDELETE`; implicit `BufUnload`/`BufDelete`/`VimLeavePre`/disconnect still send `CLOSE`; new `:MdrQuit` clears attachments/timers and sends `QUIT` on the pipe or connects once without spawning (never starts mdr); auto-follow remains for later BufEnter/`:MdrOpen`. Mirror synced locally, not pushed. (4) **`:ls`**: pure fixed-size `app/buffers_list.zig` + `Mode.listing` reusing the outline key grammar (`j`/`k`, `C-n`/`C-j`/`C-p`/`C-k`, type-to-filter or `/` over buffer number + displayed path, Backspace, Esc step-out/close, Enter switches like `:b`); first row selected, Visual-grey row, status `-- BUFFERS -- {filter}`; snapshot closes when `Buffers.version` changes; `:marks` stays static. §17 `ls_look` updated. | `src/vim/{cmdline,machine}.zig`, `src/app/{docs,scheduler,tabs,frame_state,app,ipc_frame,ipc,status,hints}.zig`, new `src/app/buffers_list.zig`, `editors/nvim/lua/mdr/init.lua`, plugin tests, README/wiki; old plugin and old mdr must be updated together (strict v2); `:bd` never closes a window; no golden changes. |
+| 098 | **Leading YAML frontmatter metadata card: bounded scanner, masked cmark input, `front_matter` IR container and two-column card** (user request, 2026-12-25; Option B approved) | GitHub renders a leading `---…---` block as an `hr` plus setext `h2`; mdr's reader treats it as metadata instead of malformed document content. | (1) **Scanner** (`src/md/frontmatter.zig`): YAML only; `---` opener at byte 0 (optional UTF-8 BOM), closing `---` required, spaces/tabs allowed after both delimiters, LF/CRLF; malformed, unclosed, empty or over-limit blocks return `null` and parse as ordinary Markdown. Limits: `frontmatter_bytes_max` 64 KiB, `frontmatter_lines_max` 512, `frontmatter_entries_max` 128. A small non-executing top-level `key: value` subset preserves order and normalizes continuation/inline/block-list lines into readable values (comments/blank lines dropped, duplicate keys kept in order); no YAML execution, anchors, aliases, tags or type coercion. (2) **Parse** (`src/md/parse.zig`): the single Markdown entry point scans frontmatter, feeds cmark a same-length masked copy (non-newline bytes replaced by spaces, so offsets/line numbers stay exact), and the bridge prepends a `.front_matter` container with `.row` and two `.cell` children per entry; cells carry one plain text run or none. Original source is retained for offsets and `Y`. (3) **Layout** (`src/layout/document.zig`, `src/style/metrics.zig`): top-of-document card with `bg_muted` fill, 1 px `border_default`, 6 px radius, 16×12 px padding, 16 px column gap and 8 px row gap; key column measured from the widest key and capped at 40% of the inner width, value column takes the rest and wraps; keys semibold `fg_muted`, values regular `fg_default`, rows top-aligned. Viewport-first layout estimates the card and refinement converges to the full layout. (4) **Interaction**: card text is searchable/selectable and copied by `y` as `key<TAB>value` rows; `Y` copies the original frontmatter source lines; the outline ignores it (`title:` does not change window/tab titles); cursor lines inside it map to the card block. (5) **Incremental**: edits after the frontmatter splice; edits touching its source span or a window at byte 0 starting with a delimiter force a full parse (`.frontmatter` fallback). (6) **Evidence (2026-12-25)**: `zig build` Debug and ReleaseSmall ok; `zig build test` 99/99 steps; `zig build golden` 156/156 (6 new frontmatter goldens); `zig build nvim-test` 13 requests as expected with no plugin changes; `zig build bench` within every budget (cold start 58.3 ms, open 2.8 ms, edit-to-photon p50 3.04 / p99 4.27 ms, inline math p50 3.02 / p99 5.34 ms, 4K frame CPU p99 ≤ 2.15 ms, 0 frame allocations); ReleaseSmall stripped 3 059 888 B (2.92 MiB, 101 % of the 3 000 000 B budget reported by `size`, +59 888 B over the soft target). | `src/md/frontmatter.zig`, `src/md/parse.zig`, `src/md/{ir,bridge,dump,debug_html,incremental}.zig`, `src/layout/{document,dump}.zig`, `src/style/metrics.zig`, `src/limits.zig`, `src/app/{document_view,outline,cursor_sync}.zig`, `tests/fixtures/frontmatter.md`, `tests/golden/frontmatter.*.png`, `tools/{ir_dump,math_spans}.zig`, `docs/`, `AGENTS.md` |
 
 ---
 
@@ -168,6 +169,7 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `parse_arena_bytes` | 2 GiB | one cmark parse arena (ADR-023); exhaustion is a clean "too complex" error. The README expands 17.6×, the worst bench probe 328× |
 | `ir_arena_bytes` / `ir_strings_bytes` | 1 GiB / 64 MiB | the IR's MultiArrayLists, and the text copies (run text, links, code info, labels) |
 | `ir_blocks_max` / `ir_runs_max` / `ir_links_max` / `ir_headings_max` | 8 M / 16 M / 2 M / 512 k | explicit IR count caps: hitting one is `error.DocumentTooComplex` |
+| `frontmatter_bytes_max` / `frontmatter_lines_max` / `frontmatter_entries_max` | 64 KiB / 512 / 128 | leading YAML frontmatter scanner caps; over-limit falls back to ordinary Markdown (ADR-098) |
 | `marks_max` / `outline_entries_max` / `outline_rows_max` / `outline_text_bytes_max` | 26 / 128 / 128 / 96 | a view's lowercase marks; `gO`'s collected and composed heading rows and one row's text (ADR-065) |
 | `config_bytes_max` / `config_line_bytes_max` / `config_table_segments_max` | 64 KiB / 1 KiB / 8 | the TOML config (`config.toml`, DESIGN §9, ADR-095) and one line; table-header segments (`themes.<name>.light.syntax`) |
 | `config_themes_max` / `config_theme_overrides_max` / `config_theme_name_bytes_max` | 8 / 256 / 32 | named custom themes, token overrides per theme variant, and one theme name (`[A-Za-z0-9_-]`) |
@@ -246,6 +248,14 @@ only affects HTML output). `src/md/cmark.zig` wraps the tree (memory model: ADR-
 extension written in Zig with `export fn` callbacks, §12). We never use cmark's HTML renderer,
 so `tagfilter` and `unsafe` don't matter. Raw HTML nodes go to our HTML-subset tokenizer (§14).
 Only block-level sourcepos is relied on (cmark-gfm's inline positions are unreliable).
+**Frontmatter (ADR-098):** `src/md/parse.zig` is the single Markdown parse entry point. When the
+source begins (after an optional UTF-8 BOM) with a valid bounded YAML `---…---` block,
+`frontmatter.parse` returns normalized top-level entries and a same-length masked copy with every
+non-newline frontmatter byte replaced by a space; cmark parses that copy, so block offsets and
+line numbers stay those of the original source. The bridge prepends the frontmatter IR before
+cmark's blocks while `Doc.source` keeps the original bytes. Missing, malformed, unclosed, empty or
+over-limit frontmatter falls back to the original source as ordinary Markdown under GitHub's
+rendering.
 
 ### 4.3 Passes (on our IR)
 Placement (ADR-024): checkboxes and emoji are emitted by the bridge; the rest is `src/md/passes.zig`,
@@ -275,7 +285,7 @@ Doc
   source: []const u8                       // the doc's current source buffer; text slices point into it
   blocks: MultiArrayList(Block)            // pre-order; children are contiguous after their parent
     kind: BlockKind (u8)                   // paragraph heading list item quote alert code math diagram table row
-                                           // cell hr html details summary footnote_def image_block
+                                           // cell hr html details summary footnote_def image_block front_matter
     parent, first_child, next_sibling: u32 // NONE = maxInt(u32)
     src_start, src_end: u32                // byte range in source (block sourcepos)
     run_start, run_len: u32                // into runs (leaf text blocks only)
@@ -310,6 +320,10 @@ Flattening inline nesting into style bits plus a link index makes shaping one li
   contiguous [i, end) subtree range (first block whose parent is outside).
 - **cmark helpers allocate.** `cmark_node_get_url/_title` and footnote labels lazily `calloc` a copy
   through the arena, so the whole walk runs under the same `enter`/`leave` + jump scope as `parse`.
+- **Frontmatter (ADR-098).** A leading valid YAML block is a `.front_matter` container before cmark's
+  blocks; `Block.attr` is its entry count, and each `.row` has two `.cell` children carrying one plain
+  text run (key, value) or none when empty. Its top-level memo key hashes the full original
+  `---…---` source span; the rows/cells are part of that subtree.
 - **Printer.** `md.dump` writes the deterministic text dump (snapshot-tested); `md.debug_html` writes
   structural HTML (first table row = `<th>`, raw HTML blocks verbatim, inline HTML escaped as text until
   M5). `zig build ir-dump -- file.md [--html]` runs both.
@@ -328,6 +342,9 @@ arena per version cost ≈ 890 page faults (1.6 ms) on 200 KB. **The IR
 itself is incremental too (M3 task 6b-1, ADR-044):** only the edited top-level blocks are parsed again (after a prelude of
 the document's link reference definitions) and spliced between the unchanged ones, whose keys stand. Asset results (highlight,
 math, diagrams, images) are cached by content hash, so moving a block never recomputes them.
+**Frontmatter (ADR-098):** a valid leading YAML block is one top-level `.front_matter` block whose memo
+key hashes the full original `---…---` source span; its rows and cells are copied with that subtree,
+while any edit touching that span forces a full parse instead of splicing.
 
 ---
 
@@ -518,6 +535,9 @@ tests). Summary (all verified against Chromium computed styles of GitHub's HTML)
   an alignment (UA `th` default; GitHub doesn't override it)
 - **links underlined** (offset .2rem); **hr 1 px** filled with the border colour, margin 24 px; VS16 emoji
   (`g-emoji`) 1.25em; footnotes 12 px muted with a 1 px top rule; images: max-width 100 %
+- frontmatter metadata card (ADR-098, §17 `frontmatter_look`, not from the pinned CSS): `bg_muted` fill,
+  1 px `border_default` border, 6 px radius, 16×12 px padding, 16 px column gap, 8 px row gap; key and
+  value columns (`key` semibold `fg_muted`, `value` regular `fg_default`), rows top-aligned
 
 **Page wrapper parameters (ADR-095).** `layout.Page.Params` carries the wrapper geometry
 (`width_px_max` 980, `padding_px` 45, `padding_narrow_px` 15, `narrow_width_px_max` 767,
@@ -621,6 +641,15 @@ items and paragraphs; otherwise the available width), 1rem down and in, no margi
 (`edgeMargin` stops there); when it ends the footnote, the back-links follow on that line, after an atomic span the
 list's width (`Style.leading_box`). Measured: `m2-tables.md` matches Chromium's boxes at 1.25× and 2×, `m2-footnotes.md`
 (with the list) at 1×, 1.25×, 2×; page pixel diff at 1× 1.58 % (tables) and 1.31 % (footnotes).
+
+**Frontmatter card (ADR-098, §17).** `Context.layoutFrontMatter` lays the leading YAML entries out as a
+compact two-column card at the top of the content: a `bg_muted` rect with a 1 px `border_default` border
+and 6 px radius (all from `metrics.front_matter`) sits behind rows of `.cell` children. The key column is
+measured from the widest key and capped at 40% of the inner width; the value column takes the remainder
+and wraps; keys use the body face semibold in `fg_muted`, values regular in `fg_default`; cells are
+top-aligned within each row and rows are separated by 8 px. The card is a normal top-level block with a
+memo key over its full source span; `estimateFrontMatter` gives viewport-first layout a bounded height
+estimate that converges to the same geometry.
 
 **`layoutBlock(ir, block, content_width_px, scale, style, caches) → LayoutBlock`** is pure, deterministic and
 thread-safe. Output: `height_px`, lines, fragments (glyph runs, rects, images, paths, math boxes), and a hit index.
@@ -1318,8 +1347,14 @@ centred block (very common in READMEs).
   example of the pinned cmark-gfm's `spec.txt`, `extensions.txt` and `regression.txt` (672 + 30 + 26, counts pinned)
   and the bench README through both; `canonicalize` flattens inline nesting on both sides; all must be equal.
 - **Goldens:** `tests/fixtures/` holds commonmark, gfm, tables, alerts, footnotes, code, math, mermaid-*,
-  images, html, a set of real-world READMEs (license-compatible), and a generated 1 MB `huge.md` for benches.
-  Fonts are pinned by the Nix shell (`FONTCONFIG_FILE`) so renders are reproducible.
+  images, html, frontmatter, a set of real-world READMEs (license-compatible), and a generated 1 MB
+  `huge.md` for benches. Fonts are pinned by the Nix shell (`FONTCONFIG_FILE`) so renders are reproducible.
+- **Frontmatter (ADR-098):** `tests/fixtures/frontmatter.md` and its six goldens cover the card in light/dark
+  at 1×/1.25×/2×. Unit and interaction tests cover the bounded scanner (BOM, CRLF, comments, continuation
+  and list lines, duplicates, malformed/unclosed/empty/over-limit fallback, fixed-seed fuzz preserving
+  bounds/newlines), parse masking and offsets, bridge IR, layout geometry, memo reuse, `y`/`Y`/search,
+  outline exclusion, cursor sync mapping, incremental differential fuzzing (edits after splice; edits
+  touching frontmatter force `.frontmatter`), and viewport-first convergence on a >1 MiB frontmatter doc.
 - **Corpus (M5 exit, ADR-072):** `tests/corpus/` holds 33 permissively licensed real READMEs with their local
   images, pinned by commit (`MANIFEST.tsv`, `SHA256SUMS`, `SOURCES.md`); `tools/fetch_corpus.sh --check` verifies it
   offline and `--refresh` rebuilds it (dev-only). `zig build corpus` runs every README through the production
@@ -1465,6 +1500,16 @@ image_hint:      a standalone image's f/yf target its source; inside a link, the
 remote_image_schemes: `http:` images are fetched like `https:` under the one `:set remoteimages=on|off` switch;
                  there is no `insecureimages` option. The user chose this (one switch, GitHub's proxy fetches
                  both) over gating plain http. (2026-12-10, M5 task 3; ADR-068; confirmed)
+frontmatter_look: leading YAML frontmatter is a compact metadata card, not hidden and not GitHub's `hr` +
+                 setext heading (2026-12-25, ADR-098; user's Option B): two columns (`key`, `value`) in
+                 document order; `bg_muted` fill, 1 px `border_default` border, 6 px radius, 16×12 px
+                 padding, 16 px column gap, 8 px row gap; key column measured from the widest key and
+                 capped at 40% of the inner width; keys semibold `fg_muted`, values regular `fg_default`;
+                 rows top-aligned; `title:` does not change window/tab titles. YAML only (`---` opener and
+                 closer at byte 0, optional UTF-8 BOM, CRLF supported); malformed, unclosed, empty or
+                 over-limit falls back to ordinary Markdown. Card text is searchable/selectable and copied
+                 by `y` as `key<TAB>value` rows; `Y` copies the original frontmatter source; outline
+                 ignores it; cursor lines inside it map to the card.
 ```
 
 ---
@@ -1480,6 +1525,12 @@ references, bidi, animated GIF, WebP/AVIF, Mermaid types outside the core set, G
 are in §0. Items marked *fixed* are kept where they ground a measurement quoted here.
 
 Content and bridge (M2 bridge; filled in through M7):
+- Leading YAML frontmatter (ADR-098, §17 `frontmatter_look`): GitHub's API renders a leading `---…---`
+  block as an `hr` plus a setext heading; mdr renders it as a metadata card. Detection is YAML only
+  (`---` opener and closer at byte 0 after an optional BOM; CRLF allowed); malformed, unclosed, empty
+  or over-limit blocks (64 KiB / 512 lines / 128 entries) fall back to GitHub's `hr` + heading rendering.
+  Card text is visible and searchable; `title:` appears only in the card and does not affect window/tab
+  titles; the outline ignores it.
 - Raw HTML (M5 task 4, ADR-069): the GitHub allowlist is supported. Used attributes: `align`
   (`left`/`center`/`right`/`justify`), `href`/`title` on links, `alt`/`src`/`srcset`/`title`/
   `width`/`height` on images, `<picture><source>` `media`/`srcset`/`src`, `<details open>` and

@@ -71,6 +71,7 @@ fn sideSummary(doc: *const ir.Doc, b: ir.Block, out: *std.Io.Writer) !void {
             try out.print(" label=\"{s}\" ordinal={d} refs={d}", .{ doc.str(f.label_start, f.label_len), f.ordinal, f.ref_count });
         },
         .alert => try out.print(" kind={t}", .{@as(ir.AlertKind, @enumFromInt(b.attr))}),
+        .front_matter => try out.print(" entries={d}", .{b.attr}),
         else => {},
     }
 }

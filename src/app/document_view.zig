@@ -381,8 +381,8 @@ pub const Generation = struct {
                 },
             }
         };
-        const tree = try md.cmark.parse(io, parse_arena, generation.source);
-        generation.doc = try md.bridge.build(&generation.ir_arena, &generation.strings, generation.source, tree);
+        const parsed = try md.parse.parse(io, parse_arena, generation.source);
+        generation.doc = try md.bridge.buildWithFrontMatter(&generation.ir_arena, &generation.strings, generation.source, parsed.tree, parsed.front_matter);
         errdefer generation.doc.deinit();
         if (highlighter) |h| h.fill(&generation.doc);
         try generation.makeDocument();

@@ -252,8 +252,7 @@ test "open copies a document's headings with their text and source lines" {
     try testing.expectEqual(outline.entries[2].block, outline.chosen().?);
 }
 
-test "filter, step and choose over copied entries" {
-    var outline: Outline = .{};
+test "filter, step and choose over copied entries" {    var outline: Outline = .{};
     outline.layout_serial = 1;
     const texts = [_][]const u8{ "Install", "Install on Linux", "Usage", "License" };
     for (texts, 0..) |text, index| {
@@ -286,4 +285,15 @@ test "filter, step and choose over copied entries" {
     try testing.expectEqual(@as(u32, 0), outline.match_count);
     try testing.expectEqual(@as(?u32, null), outline.chosen());
     try testing.expectEqual(@as(?u32, null), outline.selectedRow());
+}
+
+test "outline ignores frontmatter title and lists only real headings" {
+    const DocumentView = @import("document_view.zig").DocumentView;
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "---\ntitle: Fake Heading\n---\n\n# Real Heading\n");
+    defer view.deinit();
+    const generation = view.shownConst();
+    var outline: Outline = .{};
+    try testing.expectEqual(@as(u32, 1), outline.open(0, &generation.doc, 1));
+    try testing.expectEqualStrings("Real Heading", outline.entries[0].textOf());
 }

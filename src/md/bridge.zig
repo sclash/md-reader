@@ -17,6 +17,7 @@ const emoji = @import("emoji.zig");
 const vs16 = @import("vs16.zig");
 const html = @import("html.zig");
 const passes = @import("passes.zig");
+const frontmatter = @import("frontmatter.zig");
 
 const BoundedArena = core.BoundedArena;
 const assert = std.debug.assert;
@@ -41,7 +42,30 @@ pub fn buildRaw(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const
 }
 
 pub fn buildWith(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree, options: Options) Error!ir.Doc {
-    var doc = try buildPart(ir_arena, strings, source, tree, options);
+    return buildWithOptions(ir_arena, strings, source, tree, options, null);
+}
+
+/// Builds the IR with leading YAML frontmatter (if `front_matter` is present) from a tree parsed
+/// over the masked copy; `source` stays the original bytes for offsets and `Y`.
+pub fn buildWithFrontMatter(
+    ir_arena: *BoundedArena,
+    strings: *BoundedArena,
+    source: []const u8,
+    tree: cmark.Tree,
+    front_matter: ?frontmatter.Parsed,
+) Error!ir.Doc {
+    return buildWithOptions(ir_arena, strings, source, tree, .{}, front_matter);
+}
+
+fn buildWithOptions(
+    ir_arena: *BoundedArena,
+    strings: *BoundedArena,
+    source: []const u8,
+    tree: cmark.Tree,
+    options: Options,
+    front_matter: ?frontmatter.Parsed,
+) Error!ir.Doc {
+    var doc = try buildPartWith(ir_arena, strings, source, tree, options, front_matter);
     errdefer doc.deinit();
     const gpa = ir_arena.allocator();
     try doc.definitions.ensureTotalCapacityPrecise(gpa, tree.definitions.list.len);
@@ -59,13 +83,25 @@ pub fn buildWith(ir_arena: *BoundedArena, strings: *BoundedArena, source: []cons
 /// The walk alone: blocks, runs and side tables, without memo keys or passes. Incremental
 /// reparse builds a window's IR with it, splices it in, then `finish`es the whole document.
 pub fn buildPart(ir_arena: *BoundedArena, strings: *BoundedArena, source: []const u8, tree: cmark.Tree, options: Options) Error!ir.Doc {
+    return buildPartWith(ir_arena, strings, source, tree, options, null);
+}
+
+fn buildPartWith(
+    ir_arena: *BoundedArena,
+    strings: *BoundedArena,
+    source: []const u8,
+    tree: cmark.Tree,
+    options: Options,
+    front_matter: ?frontmatter.Parsed,
+) Error!ir.Doc {
     var doc: ir.Doc = .{ .source = source, .ir_arena = ir_arena, .strings = strings };
     errdefer doc.deinit();
     const gpa = ir_arena.allocator();
     try buildLineStarts(&doc, gpa, source);
 
-    var builder: Builder = .{ .doc = &doc, .gpa = gpa, .html_enabled = options.html };
-    try builder.findReplacements(source);
+    const scan_source = if (front_matter) |fm| fm.masked else source;
+    var builder: Builder = .{ .doc = &doc, .gpa = gpa, .html_enabled = options.html, .front_matter = front_matter };
+    try builder.findReplacements(scan_source);
     // cmark's getters lazily allocate through the tree's arena, so the walk runs under the
     // same enter/leave + jump scope as a parse (exhaustion → clean error.ArenaCapacity).
     cmark.enter(tree.arena);
@@ -214,6 +250,9 @@ const Builder = struct {
     /// The `footnotes` section, once the first definition opened it (cmark moves every
     /// definition to the end of the document, in reference order), or none.
     footnotes: u32 = none,
+    /// Leading YAML frontmatter parsed before cmark; emitted once as the first document child.
+    front_matter: ?frontmatter.Parsed = null,
+    front_matter_emitted: bool = false,
 
     // --- the HTML subset (M5 task 4) ---
     /// Raw-HTML elements open across blocks (a `<details>` opened in one HTML block, Markdown
@@ -243,7 +282,10 @@ const Builder = struct {
         while (iter.next()) |step| {
             const kind = step.node.kind();
             switch (step.event) {
-                .enter => try self.enter(kind, step.node),
+                .enter => {
+                    try self.enter(kind, step.node);
+                    if (kind == .document) try self.emitFrontMatter();
+                },
                 .exit => try self.exit(kind, step.node),
             }
         }
@@ -251,6 +293,52 @@ const Builder = struct {
         self.closeHtmlBlocks(0);
         assert(self.block_stack.items.len == 0);
         assert(self.inline_stack.items.len == 0);
+    }
+
+    /// Emits the metadata card as the document's first top-level block, before cmark's masked
+    /// tree children. One `.front_matter` block, one `.row` per entry, two `.cell` children per
+    /// row; every cell carries one plain text run (or none when the value is empty).
+    fn emitFrontMatter(self: *Builder) !void {
+        const fm = self.front_matter orelse return;
+        if (self.front_matter_emitted) return;
+        self.front_matter_emitted = true;
+        assert(self.block_stack.items.len == 1 and self.block_stack.items[0].index == 0);
+        if (self.doc.blocks.len + 1 + 3 * fm.entries.len > @as(usize, limits.ir_blocks_max)) return error.DocumentTooComplex;
+        if (self.doc.runs.len + 2 * fm.entries.len > @as(usize, limits.ir_runs_max)) return error.DocumentTooComplex;
+        const fm_index: u32 = @intCast(self.doc.blocks.len);
+        try self.doc.tops.append(self.gpa, self.doc.mark(fm_index));
+        try self.appendBlock(.front_matter, 0, fm.src_start, fm.src_end);
+        self.setField(fm_index, .attr, @as(u32, @intCast(fm.entries.len)));
+        try self.pushFrame(fm_index, false);
+        for (fm.entries) |entry| {
+            const row_index: u32 = @intCast(self.doc.blocks.len);
+            try self.appendBlock(.row, fm_index, fm.src_start, fm.src_end);
+            try self.pushFrame(row_index, false);
+            try self.appendFrontMatterCell(row_index, fm.src_start, fm.src_end, entry.key);
+            try self.appendFrontMatterCell(row_index, fm.src_start, fm.src_end, entry.value);
+            _ = self.block_stack.pop();
+        }
+        _ = self.block_stack.pop();
+    }
+
+    fn appendFrontMatterCell(self: *Builder, row: u32, src_start: u32, src_end: u32, text: []const u8) !void {
+        const index: u32 = @intCast(self.doc.blocks.len);
+        try self.appendBlock(.cell, row, src_start, src_end);
+        self.setField(index, .run_start, @as(u32, @intCast(self.doc.runs.len)));
+        if (text.len == 0) {
+            self.setField(index, .run_len, 0);
+            return;
+        }
+        if (self.doc.runs.len >= limits.ir_runs_max) return error.DocumentTooComplex;
+        const ref = try self.copyStrings(text);
+        try self.doc.runs.append(self.gpa, .{
+            .kind = .text,
+            .text_start = ref.start,
+            .text_len = ref.len,
+            .style = .{},
+            .link = none,
+        });
+        self.setField(index, .run_len, 1);
     }
 
     fn enter(self: *Builder, kind: cmark.Kind, node: cmark.Node) !void {

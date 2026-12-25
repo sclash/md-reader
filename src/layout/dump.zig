@@ -90,9 +90,14 @@ fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {
         .item, .footnote_def => "li",
         .code => "pre",
         .table => "table",
-        .row => "tr",
+        .front_matter => "div",
+        .row => if (block.parent != ir.none and doc.blocks.items(.kind)[block.parent] == .front_matter) "div" else "tr",
         // A header row (`thead`, or a GFM table's first row).
-        .cell => if (doc.blocks.items(.attr)[block.parent] != ir.none) "th" else "td",
+        .cell => if (block.parent != ir.none and doc.blocks.items(.kind)[block.parent] == .row and
+            doc.blocks.items(.parent)[block.parent] != ir.none and
+            doc.blocks.items(.kind)[doc.blocks.items(.parent)[block.parent]] == .front_matter)
+            "span"
+        else if (doc.blocks.items(.attr)[block.parent] != ir.none) "th" else "td",
         .alert, .html, .math, .diagram, .image_block => "div",
         .html_div => "div",
         .footnotes => "section",

@@ -166,3 +166,27 @@ test "keepVisible: inside a block taller than the view, the cursor line's band i
     try std.testing.expectEqual(at_50, try scrollFor(&system, source, 45, at_50, 200));
     try std.testing.expect(try scrollFor(&system, source, 20, at_50, 200) < at_50);
 }
+
+test "keepVisible: cursor lines inside frontmatter map to the metadata card" {
+    var system: document_view.TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    const source =
+        "---\n" ++
+        "title: Doc\n" ++
+        "tags: [a, b]\n" ++
+        "---\n\n" ++
+        "# Heading\n\n" ++
+        "Paragraph one.\n\n" ++
+        "Paragraph two.\n";
+    var view: document_view.DocumentView = undefined;
+    try view.initFromSource(std.testing.io, source);
+    defer view.deinit();
+    _ = try view.ensureLayout(&system, 900, 1);
+    const shown = view.shownConst();
+    try std.testing.expectEqual(@as(u32, 4), shown.document.laid_count); // card, heading, two paragraphs
+    // Line 2 is inside the YAML block: its block is the card (laid 0).
+    try std.testing.expectEqual(@as(u32, 0), scroll_anchor.lastStartingBy(&shown.document, &shown.doc, lineStart(shown.source, 2)));
+    // A later paragraph maps to its own block, not the card.
+    try std.testing.expectEqual(@as(u32, 3), scroll_anchor.lastStartingBy(&shown.document, &shown.doc, lineStart(shown.source, 10)));
+}

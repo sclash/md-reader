@@ -14,6 +14,7 @@
 
 ## Markdown and HTML
 
+- Leading YAML frontmatter renders as a metadata card (ADR-098, [`Markdown Features`](Markdown-Features#yaml-frontmatter)): GitHub's API renders the same `---…---` block as an `hr` plus a setext heading. Detection is YAML only; malformed, unclosed, empty or over-limit blocks fall back to GitHub's rendering.
 - GitHub repository-context autolinks (`@user`, `#123`, commit SHAs) are not created.
 - Emoji newer than Unicode 14 (gemoji v4.1.0) stay literal text.
 - GitHub's custom image emoji (`:octocat:`, `:shipit:`, …) stay literal text.

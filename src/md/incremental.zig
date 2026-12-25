@@ -33,6 +33,7 @@ const limits = @import("limits");
 const cmark = @import("cmark.zig");
 const ir = @import("ir.zig");
 const bridge = @import("bridge.zig");
+const frontmatter = @import("frontmatter.zig");
 const passes = @import("passes.zig");
 
 const BoundedArena = core.BoundedArena;
@@ -60,6 +61,8 @@ pub const Fallback = enum {
     cut,
     /// The window is over half the document: the full parse costs about the same.
     large,
+    /// The edit touches or could change leading YAML frontmatter; a full parse rebuilds it.
+    frontmatter,
 };
 
 pub const Outcome = union(enum) {
@@ -83,6 +86,10 @@ pub fn reparse(io: std.Io, parse_arena: *BoundedArena, ir_arena: *BoundedArena, 
     const prefix = commonPrefix(old.source, source);
     const suffix = commonSuffix(old.source[prefix..], source[prefix..]);
     var window: Window = .init(old, source, prefix, old.source.len - suffix);
+    const first_top: u32 = if (old.tops.items.len > 0) old.tops.items[0].block else ir.none;
+    if (first_top != ir.none and old.blocks.items(.kind)[first_top] == .front_matter and
+        window.start < old.blocks.items(.src_end)[first_top]) return .{ .full = .frontmatter };
+    if (window.start == 0 and frontmatter.startsWithDelimiter(source)) return .{ .full = .frontmatter };
     if (hasHtmlTag(source[window.start..window.newEnd()])) return .{ .full = .html };
     if (!old.definitions_complete) return .{ .full = .definitions };
     const prelude = try writePrelude(old, parse_arena) orelse return .{ .full = .definitions };

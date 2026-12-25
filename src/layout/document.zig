@@ -1262,6 +1262,7 @@ const Context = struct {
         const doc = ctx.doc;
         const block = doc.blocks.get(index);
         if (block.kind == .table) return ctx.estimateTable(index, width_64, inherited, depth);
+        if (block.kind == .front_matter) return ctx.estimateFrontMatter(index, width_64, inherited, depth);
         const s = ctx.boxStyle(index, inherited);
         const content_width_64 = @max(width_64 - s.border_left_64 - s.padding_left_64 - s.padding_right_64, 64);
         var content: i64 = 0;
@@ -1403,6 +1404,47 @@ const Context = struct {
         return @max(total, padding);
     }
 
+    fn estimateFrontMatter(ctx: *Context, index: u32, width_64: i32, inherited: Inherited, depth: u16) i64 {
+        _ = depth;
+        const doc = ctx.doc;
+        const u = ctx.units;
+        const border_64 = u.border(metrics.front_matter.border_px);
+        const pad_x_64 = u.length(metrics.front_matter.padding_x_px);
+        const pad_y_64 = u.length(metrics.front_matter.padding_y_px);
+        const gap_x_64 = u.length(metrics.front_matter.column_gap_px);
+        const gap_y_64 = u.length(metrics.front_matter.row_gap_px);
+        const inner_width_64 = @max(width_64 - 2 * (border_64 + pad_x_64), 64);
+        const key_limit_64 = @min(
+            @as(i32, @intFromFloat(@as(f64, @floatFromInt(inner_width_64)) * metrics.front_matter.key_max_fraction)),
+            @max(inner_width_64 - gap_x_64 - 64, 64),
+        );
+        const key_width_64 = @min(key_limit_64, @max(@divTrunc(inner_width_64 * 2, 5), 64));
+        const value_width_64 = @max(inner_width_64 - gap_x_64 - key_width_64, 64);
+        var total: i64 = 2 * (border_64 + pad_y_64);
+        var first_row = true;
+        var row = doc.blocks.items(.first_child)[index];
+        while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            if (doc.blocks.items(.kind)[row] != .row) continue;
+            if (!first_row) total += gap_y_64;
+            first_row = false;
+            var row_height: i64 = 0;
+            var cell = doc.blocks.items(.first_child)[row];
+            var column: u32 = 0;
+            while (cell != ir.none and column < 2) : ({
+                cell = doc.blocks.items(.next_sibling)[cell];
+                column += 1;
+            }) {
+                if (doc.blocks.items(.kind)[cell] != .cell) continue;
+                const cell_style = frontMatterCellStyle(inherited, column == 0);
+                const cell_width_64 = if (column == 0) key_width_64 else value_width_64;
+                row_height = @max(row_height, ctx.estimateText(cell, doc.blocks.get(cell), cell_width_64, cell_style));
+            }
+            total += row_height;
+            if (total > ctx.height_max_64) return ctx.height_max_64;
+        }
+        return std.math.clamp(total, 0, ctx.height_max_64);
+    }
+
     fn estimateDiagram(ctx: *Context, block: ir.Block, width_64: i32) i64 {
         _ = width_64;
         const doc = ctx.doc;
@@ -1425,6 +1467,7 @@ const Context = struct {
         const doc = ctx.doc;
         const block = doc.blocks.get(index);
         if (block.kind == .table) return ctx.layoutTable(index, x_64, y_64, width_64, inherited, depth);
+        if (block.kind == .front_matter) return ctx.layoutFrontMatter(index, x_64, y_64, width_64, inherited, depth);
         var s = ctx.boxStyle(index, inherited);
         if (trailing_boxes.len > 0) {
             if (s.content) |content| {
@@ -3304,6 +3347,126 @@ const Context = struct {
     /// and truncated). Paint: each row's background (odd body rows `bg_muted`), then the cells'
     /// inline rects, then the grid lines in `border_default` (cell borders win the collapse over the
     /// rows' `border_muted`). Everything is clipped to the box. Returns the box's height.
+    /// Lays out the leading YAML frontmatter as a compact two-column card: the key column is
+    /// measured from the widest key (capped at 40% of the inner width), the value column takes
+    /// the rest and wraps, and rows are top-aligned with an 8 px gap. No clip.
+    fn layoutFrontMatter(
+        ctx: *Context,
+        index: u32,
+        x_64: i32,
+        y_64: i64,
+        width_64: i32,
+        inherited: Inherited,
+        depth: u16,
+    ) Document.LayoutError!i32 {
+        const doc = ctx.doc;
+        const document = ctx.document;
+        const u = ctx.units;
+        assert(doc.blocks.items(.kind)[index] == .front_matter);
+        const border_64 = u.border(metrics.front_matter.border_px);
+        const pad_x_64 = u.length(metrics.front_matter.padding_x_px);
+        const pad_y_64 = u.length(metrics.front_matter.padding_y_px);
+        const gap_x_64 = u.length(metrics.front_matter.column_gap_px);
+        const gap_y_64 = u.length(metrics.front_matter.row_gap_px);
+        const inner_width_64 = @max(width_64 - 2 * (border_64 + pad_x_64), 64);
+        const inner_x_64 = x_64 + border_64 + pad_x_64;
+        const key_style = frontMatterCellStyle(inherited, true);
+        const value_style = frontMatterCellStyle(inherited, false);
+
+        var max_key_64: i32 = 0;
+        var row = doc.blocks.items(.first_child)[index];
+        while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            if (doc.blocks.items(.kind)[row] != .row) continue;
+            const key = doc.blocks.items(.first_child)[row];
+            if (key == ir.none or doc.blocks.items(.kind)[key] != .cell) continue;
+            const measured = try ctx.measureInline(key, doc.blocks.get(key), key_style);
+            max_key_64 = @max(max_key_64, measured.max_64);
+        }
+        const key_limit_64 = @min(
+            @as(i32, @intFromFloat(@as(f64, @floatFromInt(inner_width_64)) * metrics.front_matter.key_max_fraction)),
+            @max(inner_width_64 - gap_x_64 - 64, 64),
+        );
+        const key_width_64 = @min(max_key_64, key_limit_64);
+        const value_width_64 = @max(inner_width_64 - gap_x_64 - key_width_64, 64);
+
+        const counts = &document.counts;
+        const card_slot = counts.boxes;
+        counts.boxes += 1;
+        const card_rect = ctx.pushRect(.{
+            .x_64 = x_64,
+            .y_64 = @intCast(y_64),
+            .width_64 = width_64,
+            .height_64 = 0,
+            .fill = .bg_muted,
+            .radius_64 = u.length(metrics.front_matter.radius_px),
+            .border_64 = border_64,
+            .border_paint = .border_default,
+        });
+        var cursor_64: i64 = y_64 + border_64 + pad_y_64;
+        var row_ordinal: u32 = 0;
+        row = doc.blocks.items(.first_child)[index];
+        while (row != ir.none) : (row = doc.blocks.items(.next_sibling)[row]) {
+            if (doc.blocks.items(.kind)[row] != .row) continue;
+            if (row_ordinal > 0) cursor_64 += gap_y_64;
+            if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
+            const row_y: i32 = @intCast(cursor_64);
+            const row_slot = counts.boxes;
+            counts.boxes += 1;
+            var row_height_64: i32 = 0;
+            var cell = doc.blocks.items(.first_child)[row];
+            var column: u32 = 0;
+            while (cell != ir.none and column < 2) : ({
+                cell = doc.blocks.items(.next_sibling)[cell];
+                column += 1;
+            }) {
+                if (doc.blocks.items(.kind)[cell] != .cell) continue;
+                const cell_x_64 = if (column == 0) inner_x_64 else inner_x_64 + key_width_64 + gap_x_64;
+                const cell_width_64 = if (column == 0) key_width_64 else value_width_64;
+                const cell_style = if (column == 0) key_style else value_style;
+                const cell_slot = counts.boxes;
+                counts.boxes += 1;
+                const text_before = counts.texts;
+                const cell_height_64 = try ctx.layoutInline(cell, doc.blocks.get(cell), cell_x_64, row_y, cell_width_64, cell_style, 0);
+                row_height_64 = @max(row_height_64, cell_height_64);
+                document.boxes[cell_slot] = .{
+                    .block = cell,
+                    .depth = depth + 2,
+                    .x_64 = cell_x_64,
+                    .y_64 = row_y,
+                    .width_64 = cell_width_64,
+                    .height_64 = 0,
+                    .text = if (counts.texts > text_before) text_before else ir.none,
+                };
+            }
+            for (document.boxes[row_slot + 1 .. counts.boxes]) |*box| box.height_64 = row_height_64;
+            document.boxes[row_slot] = .{
+                .block = row,
+                .depth = depth + 1,
+                .x_64 = inner_x_64,
+                .y_64 = row_y,
+                .width_64 = inner_width_64,
+                .height_64 = row_height_64,
+            };
+            cursor_64 += row_height_64;
+            if (cursor_64 > ctx.height_max_64) return error.DocumentTooTall;
+            row_ordinal += 1;
+        }
+        const height_64: i64 = (cursor_64 - y_64) + border_64 + pad_y_64;
+        if (y_64 + height_64 > ctx.height_max_64) return error.DocumentTooTall;
+        const height32: i32 = @intCast(height_64);
+        document.rects[card_rect].height_64 = height32;
+        document.boxes[card_slot] = .{
+            .block = index,
+            .depth = depth,
+            .x_64 = x_64,
+            .y_64 = @intCast(y_64),
+            .width_64 = width_64,
+            .height_64 = height32,
+            .text = ir.none,
+        };
+        return height32;
+    }
+
     fn layoutTable(ctx: *Context, index: u32, x_64: i32, y_64: i64, width_64: i32, inherited: Inherited, depth: u16) Document.LayoutError!i32 {
         const document = ctx.document;
         const doc = ctx.doc;
@@ -3983,6 +4146,10 @@ const Context = struct {
                 .inherited = inherited,
                 .fixed_height_64 = u.length(metrics.hr.height_px),
             },
+            .front_matter => .{
+                .margin_bottom_64 = paragraph_margin_64,
+                .inherited = inherited,
+            },
             .quote => .{
                 .margin_bottom_64 = paragraph_margin_64,
                 .padding_left_64 = u.em(metrics.blockquote.padding_x_em, font),
@@ -4098,6 +4265,17 @@ const Context = struct {
 
 /// `li + li { margin-top: .25em }`, or `.task-list-item + .task-list-item`'s 4 px (a px value:
 /// they differ where the font isn't 16 px, in footnotes).
+/// Frontmatter card cell text: keys are semibold `fg_muted`, values regular `fg_default`.
+fn frontMatterCellStyle(inherited: Inherited, key: bool) inline_.Style {
+    return .{
+        .font_css_px = inherited.font_css_px,
+        .line_height = inherited.line_height,
+        .family = .body,
+        .bold = key,
+        .paint = if (key) .fg_muted else .fg_default,
+    };
+}
+
 /// A table cell's text: a header cell (`th`) is semibold and centred, unless its column has a GFM
 /// alignment (`aligns`: 0, 'l', 'c', 'r' per column), which every cell of the column takes.
 fn cellStyle(inherited: Inherited, header: bool, aligns: []const u8, column: u32, override: ?ir.HtmlAttr.Align) inline_.Style {

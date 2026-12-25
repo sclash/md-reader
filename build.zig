@@ -65,7 +65,7 @@ const Modules = struct {
 };
 
 /// Every fixture in tests/fixtures (the md module's differential test edits each one).
-const md_fixtures = [_][]const u8{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "m8-flowchart.md", "m8-sequence.md", "m8-pie.md", "math.md" };
+const md_fixtures = [_][]const u8{ "empty.md", "frontmatter.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md", "m5-html.md", "m6-code.md", "m8-flowchart.md", "m8-sequence.md", "m8-pie.md", "math.md" };
 
 /// The math engine's box-tree snapshots (`tests/math/<case>.tex` → `.box.txt`).
 const math_cases = [_][]const u8{ "basic", "fraction", "scripts", "radical", "delimiters", "accents", "alphabet", "text", "environments", "env-cases", "env-aligned", "env-array", "extras", "macros" };
@@ -473,6 +473,7 @@ fn createModules(
     // of it all, imported as "<name>.md", "<name>@<scale>x.boxes" and "<name>.yank.txt"
     // (src/layout/layout_test.zig; `tools/chrome-boxes.sh`, `tools/chrome-yank.sh`).
     layout.addAnonymousImport("m5-html.md", .{ .root_source_file = b.path("tests/fixtures/m5-html.md") });
+    layout.addAnonymousImport("frontmatter.md", .{ .root_source_file = b.path("tests/fixtures/frontmatter.md") });
     for ([_][]const u8{ "1", "1.25", "2" }) |scale| {
         const boxes_name = b.fmt("m5-html@{s}x.boxes", .{scale});
         layout.addAnonymousImport(boxes_name, .{ .root_source_file = b.path(b.fmt("tests/reference/{s}", .{boxes_name})) });
