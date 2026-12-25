@@ -176,6 +176,17 @@ notes · **[unverified]** inferred, so check it before relying on it.
   .UID = true }, &stx)` (`linux.Statx{ .uid, .mode: u16, … }`, `linux.S.ISREG(mode)`). No `umask` wrapper:
   `linux.syscall1(.umask, mode)` returns the old mask. `linux.getuid() uid_t`, `unlink(path: [*:0]const u8)`,
   `inotify_rm_watch(fd, wd)`.
+- **[compiled]** Lock-file state and stale replacement (platform/ipc_socket.zig + app/ipc.zig): `linux.ftruncate(fd: fd_t,
+  length: off_t) usize` (os/linux.zig:1909), `linux.lseek(fd: fd_t, offset: off_t, whence: u32) u64` (:2114, returns the raw
+  u64 — check `linux.errno(r)`), `linux.SEEK.SET` = 0 (:4982). `linux.read(fd, buf: [*]u8, count: usize) usize` (:1716),
+  `linux.write(fd, buf: [*]const u8, count: usize) usize` (:1787). `linux.kill(pid: pid_t, sig: SIG) usize` (:2198),
+  `linux.SIG.TERM` = 15. `statx`'s mask is a packed struct of bools — `.SIZE = true` fills `Statx.size: u64`
+  (`.TYPE` fills `mode`, `.UID` fills `uid`). `std.Io.Dir.cwd().statFile(io, "/proc/self/exe", .{}) !Stat` →
+  `Stat.inode: std.posix.ino_t` (u64 on x86_64), `Stat.size: u64`, `Stat.mtime: Io.Timestamp` (`.nanoseconds: i96`).
+  `std.math.clamp(val, lower, upper)` is `@TypeOf(val, lower, upper)`, so widen the bounds to the value's type first.
+  A child process in a test: `std.process.spawn(io, .{ .argv = argv }) SpawnError!Child` (`argv: []const []const u8`;
+  `execvpe` does PATH lookup), `child.id: ?Id` (the pid on POSIX), `child.wait(io) WaitError!Term`; `Term == .signal`
+  when the child died of a signal.
 - **[compiled]** `std.Io.Dir.cwd().realPathFile(io, sub_path, out: []u8) !usize` (Io/Dir.zig:930): resolves symlinks,
   returns the length written. `std.process.currentPath(io, buffer) !usize` is the cwd.
 - **[compiled]** `std.DynLib` (std/dynamic_library.zig): `open(path: []const u8) Error!DynLib` (on Linux with

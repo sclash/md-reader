@@ -108,6 +108,14 @@ pub const ipc_requests_ring_capacity: u32 = 64;
 pub const ipc_client_retain_bytes: u64 = 256 * KiB;
 /// How long the CLI waits for a starting instance to listen, or for a reply after its frames.
 pub const ipc_hand_off_timeout_ms: u32 = 2000;
+/// The instance's identity record in the lock file (DESIGN §8): magic, format, version,
+/// executable identity and config fingerprint. Fixed size, so `readContents` can require the
+/// whole record and refuse a longer one. 115 B fits with room for a longer version later.
+pub const ipc_state_bytes_max: u32 = 256;
+/// How long a new instance waits for a stale one to hand over after asking it to quit.
+pub const ipc_replace_timeout_ms: u32 = 2000;
+/// How long it waits after sending SIGTERM for the stale process to drop the lock.
+pub const ipc_replace_term_ms: u32 = 500;
 /// The CLI's buffer for the instance's reply to a hand-off (`ERROR` texts are short).
 pub const ipc_hand_off_reply_bytes: u32 = 4096;
 /// An `ERROR` frame's text from the server; a longer message is cut.

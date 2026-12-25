@@ -33,7 +33,8 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = doc2_path, .data = "# Two\n\nsecond\n" });
 
     const paths = try ipc.Paths.init(dir_path);
-    var claimed = try ipc.claim(io, paths, null);
+    const identity = ipc.Identity.init(io, "nvim-test", "", .{});
+    var claimed = try ipc.claim(io, paths, null, &identity);
     if (claimed != .instance) fail("another process holds {s}", .{paths.lockPath()});
     defer claimed.instance.release();
     const server = try arena.create(ipc.Server);

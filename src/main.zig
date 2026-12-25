@@ -75,6 +75,18 @@ pub fn main(init: std.process.Init) !void {
         .data = dataGrammars(arena, init.environ_map),
         .injected = init.environ_map.get("MDR_GRAMMAR_DIR"),
     };
+    // The config file (DESIGN §9, ADR-095): loaded before the claim so the identity can hash it,
+    // and before `run` so the startup theme mode is the one this process serves with.
+    var config: app.Config = .{};
+    var config_fp: app.ipc.ConfigFingerprint = .{};
+    if (app.loadsConfig(options)) {
+        if (options.config_path) |path| config_fp = app.loadConfig(init.io, path, !options.config_explicit, &config);
+    }
+    if (!options.theme_given) options.theme_mode = app.startupThemeMode(options, &config);
+    // The instance identity (DESIGN §8): version, executable and config, so a stale instance — an
+    // older binary, or one serving a different config — is replaced rather than handed to.
+    var identity = app.ipc.Identity.init(init.io, build_options.version, options.config_path orelse "", config_fp);
+    options.identity = &identity;
     // The bench and headless renders are measurements: they never talk to a running instance.
     const single_instance = options.render_png == null and !options.first_frame_and_exit;
     var absolute: [std.fs.max_path_bytes]u8 = undefined;
@@ -83,7 +95,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (serving) instance.release();
     if (single_instance) {
         if (options.path) |path| options.path = absolutePath(init.io, path, &absolute) catch std.process.exit(1);
-        switch (claimInstance(init.io, init.environ_map, options)) {
+        switch (claimInstance(init.io, init.environ_map, options, &identity)) {
             .handed_off => return,
             .standalone => {},
             .instance => |claimed| {
@@ -93,7 +105,7 @@ pub fn main(init: std.process.Init) !void {
             },
         }
     }
-    app.run(init.io, arena, benchStart(init.environ_map, options, start), options) catch |err| {
+    app.run(init.io, arena, benchStart(init.environ_map, options, start), options, &config, config_fp) catch |err| {
         // The failing call and its message were logged where it happened.
         std.debug.print("mdr: {s}\n", .{@errorName(err)});
         if (serving) instance.release();
@@ -172,7 +184,7 @@ const Claimed = union(enum) { instance: ipc.Instance, handed_off, standalone };
 /// Becomes the instance, or hands the file to the running one. If the socket can't be used at
 /// all, a window still opens on its own (logged); a daemon without a socket is pointless, so
 /// it exits instead.
-fn claimInstance(io: std.Io, environ: *const std.process.Environ.Map, options: app.Options) Claimed {
+fn claimInstance(io: std.Io, environ: *const std.process.Environ.Map, options: app.Options, identity: *const ipc.Identity) Claimed {
     const daemon = options.path == null;
     const paths = ipc.Paths.init(environ.get("XDG_RUNTIME_DIR")) catch {
         log.warn("the IPC socket path is too long: running without single instance", .{});
@@ -180,7 +192,7 @@ fn claimInstance(io: std.Io, environ: *const std.process.Environ.Map, options: a
         return .standalone;
     };
     const open: ?ipc.Open = if (options.path) |path| .{ .path = path, .flags = .{ .focus = true } } else null;
-    const claim = ipc.claim(io, paths, open) catch |err| switch (err) {
+    const claim = ipc.claim(io, paths, open, identity) catch |err| switch (err) {
         error.InstanceRefused => std.process.exit(1), // The instance's message was printed.
         else => {
             log.warn("cannot reach or become the running mdr at {s} ({t}): running on its own", .{ paths.socketPath(), err });

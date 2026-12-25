@@ -57,6 +57,24 @@ pub const Lock = struct {
         _ = linux.close(lock.fd);
         lock.* = undefined;
     }
+
+    /// Replaces the lock file's contents with `bytes` (the encoded identity): truncate to zero,
+    /// seek back to the start, then write every byte with an EINTR retry. `error.Lock` on any
+    /// failed syscall (the file still holds the previous contents then, which is a warning case).
+    pub fn replaceContents(lock: *const Lock, bytes: []const u8) Error!void {
+        if (linux.errno(linux.ftruncate(lock.fd, 0)) != .SUCCESS) return error.Lock;
+        const seeked = linux.lseek(lock.fd, 0, linux.SEEK.SET);
+        if (linux.errno(seeked) != .SUCCESS) return error.Lock;
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const result = linux.write(lock.fd, bytes[written..].ptr, bytes.len - written);
+            switch (linux.errno(result)) {
+                .SUCCESS => written += result,
+                .INTR => continue,
+                else => return error.Lock,
+            }
+        }
+    }
 };
 
 fn address(path: []const u8) Error!linux.sockaddr.un {
@@ -158,6 +176,58 @@ pub fn peerUid(fd: i32) Error!u32 {
     const got = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&credentials), &len);
     if (linux.errno(got) != .SUCCESS or len != @sizeOf(Ucred)) return error.PeerCredentials;
     return credentials.uid;
+}
+
+/// The process id of the peer, from the same `SO_PEERCRED` record as `peerUid` (the credentials
+/// captured when the peer connected or listened).
+pub fn peerPid(fd: i32) Error!i32 {
+    var credentials: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const got = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&credentials), &len);
+    if (linux.errno(got) != .SUCCESS or len != @sizeOf(Ucred)) return error.PeerCredentials;
+    return credentials.pid;
+}
+
+/// Reads the fixed-size state record at `path` into `buffer`. Null when the file is absent, not a
+/// regular file owned by this user, larger than `buffer`, or unreadable: the state is fixed-size,
+/// so a record that does not fit is not a valid one. Returns the bytes read (≤ `buffer.len`).
+pub fn readContents(path: [:0]const u8, buffer: []u8) ?[]const u8 {
+    const opened = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: i32 = @intCast(opened);
+    defer _ = linux.close(fd);
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .UID = true, .SIZE = true }, &stat)) != .SUCCESS) return null;
+    if (stat.uid != userId() or !linux.S.ISREG(stat.mode)) return null;
+    if (stat.size > buffer.len) return null;
+    var filled: usize = 0;
+    while (filled < buffer.len) {
+        const result = linux.read(fd, buffer[filled..].ptr, buffer.len - filled);
+        switch (linux.errno(result)) {
+            .SUCCESS => {
+                if (result == 0) return buffer[0..filled]; // End of file: the whole record fit.
+                filled += result;
+            },
+            .INTR => continue,
+            else => return null,
+        }
+    }
+    // The buffer filled: one more byte (not end-of-file) means the file is larger than the record
+    // — a newer, longer format, or it grew mid-read — so it is not a valid state record.
+    var probe: [1]u8 = undefined;
+    while (true) {
+        const extra = linux.read(fd, &probe, 1);
+        switch (linux.errno(extra)) {
+            .SUCCESS => return if (extra == 0) buffer else null,
+            .INTR => continue,
+            else => return null,
+        }
+    }
+}
+
+/// Sends SIGTERM to `pid` (best effort: the process may already be gone, which is fine).
+pub fn signalTerm(pid: i32) void {
+    _ = linux.kill(pid, linux.SIG.TERM);
 }
 
 pub const ConnectError = error{
@@ -323,4 +393,14 @@ test "connect: a socket file nobody listens on is refused (a dead instance's)" {
     // The next instance binds over it.
     var next: Listener = try .bind(path);
     next.deinit(path);
+}
+
+test "signalTerm ends a child process" {
+    const io = testing.io;
+    const argv = [_][]const u8{ "sleep", "30" };
+    var child = try std.process.spawn(io, .{ .argv = &argv });
+    const pid = child.id orelse return error.TestUnexpectedResult;
+    signalTerm(@intCast(pid));
+    const term = try child.wait(io);
+    try testing.expect(term == .signal);
 }

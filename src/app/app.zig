@@ -10,6 +10,8 @@ const platform = @import("platform");
 const style = @import("style");
 const fonts = @import("fonts");
 const vim = @import("vim");
+/// The parsed config file (DESIGN §9, ADR-095), public so `main` can load it before the claim.
+pub const Config = vim.config.Config;
 const render = @import("render");
 const image = @import("image");
 /// Public for `zig build bench` (frame CPU), which drives a view without a window.
@@ -96,6 +98,9 @@ pub const Options = struct {
     /// This process is the single instance: serve IPC on its socket (window mode only). Null:
     /// standalone (headless, the cold-start bench, or no socket could be set up).
     instance: ?*const ipc.Instance = null,
+    /// This process's identity (version, executable, config), built in `main` before the claim so
+    /// a stale instance can be replaced. Kept so `run` can record it in the `Session`.
+    identity: ?*ipc.Identity = null,
     /// `$HOME`: the status line shows a path inside it from `~`.
     home: ?[]const u8 = null,
     /// `$XDG_CACHE_HOME/mdr/img` (or `$HOME/.cache/mdr/img`): the remote images' disk cache
@@ -191,22 +196,16 @@ pub fn startupThemeMode(options: Options, config: *const vim.config.Config) them
 }
 
 /// Runs until the user quits, or renders one PNG. `start` is when the process began work.
-/// `gpa` is used only for startup allocations (document bytes, draw list, PNG scratch).
-pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_in: Options) Error!void {
-    var options = options_in;
+/// `gpa` is used only for startup allocations (document bytes, draw list, PNG scratch). `config`
+/// and `config_fp` come from `main` (loaded before the claim, so the identity hashes the same
+/// bytes this instance serves with).
+pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_in: Options, config: *Config, config_fp: ipc.ConfigFingerprint) Error!void {
+    const options = options_in;
     var phases: Phases = .{ .io = io, .start = start };
     // Argument checks first: a bad argument costs microseconds, not an SDL and GPU startup.
     if (options.path) |path| try checkDocument(io, path);
     assert(options.path != null or (options.render_png == null and !options.first_frame_and_exit));
     if (options.render_png) |render_png| try checkRenderSize(render_png);
-    // The config file (DESIGN §9, ADR-095): windowed runs and --daemon only, so headless
-    // renders and the golden corpus stay reproducible whatever `~/.config/mdr/config.toml`
-    // holds. `--theme` wins over the file's theme choice for the startup mode.
-    var config: vim.config.Config = .{};
-    if (loadsConfig(options)) {
-        if (options.config_path) |path| loadConfig(io, path, !options.config_explicit, &config);
-    }
-    if (!options.theme_given) options.theme_mode = startupThemeMode(options, &config);
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
     var narrowing = platform.vulkan_drivers.narrowToBootGpu(io);
     phases.mark("gpu select");
@@ -219,7 +218,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
         const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
         // Headless has no budget: the startup job runs on this thread.
-        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null, .config = &config };
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null, .config = config };
         startup.run();
         defer startup.deinit();
         try startup.result;
@@ -247,7 +246,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
             .grammars = options.grammars,
             .session = &session,
             .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
-            .config = &config,
+            .config = config,
         };
         var worker: Worker = .{ .thread = std.Thread.spawn(.{}, Startup.run, .{&startup}) catch |err| blk: {
             log.warn("no startup thread ({t}): setting up text on the main thread", .{err});
@@ -275,6 +274,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
         try startup.result;
         session.gpu = gpu;
         startup.notePhases(&phases);
+        // The identity and config the process serves with (DESIGN §8/§9): a later config reload
+        // re-writes the lock state from these, so a successor can tell this instance is stale.
+        session.config_path = options.config_path;
+        session.config_fp = config_fp;
+        session.theme_given = options.theme_given;
+        session.identity = options.identity;
+        session.instance = options.instance;
         // After the first frame's work: the workers serve reloads, the watcher saves, IPC opens.
         try session.startLive(io, options.instance);
         window_handed = true;
@@ -639,13 +645,28 @@ const Session = struct {
     /// A `:win` for the loop to open (it holds the GPU), and a `:qa`.
     window_request: ?WindowRequest = null,
     quit_requested: bool = false,
+    /// The config file's parsed contents (DESIGN §9), owned by `run`'s stack for the process.
+    config: *Config,
+    /// The config path this process loaded (DESIGN §9); null when none was usable.
+    config_path: ?[]const u8 = null,
+    /// The fingerprint of the config bytes (DESIGN §8): what the lock state records.
+    config_fp: ipc.ConfigFingerprint = .{},
+    /// `--theme` was passed: the startup mode wins over the config file's choice.
+    theme_given: bool = false,
+    /// This process's identity (DESIGN §8), from `main`; a later config reload re-writes the lock
+    /// state from it.
+    identity: ?*ipc.Identity = null,
+    /// The single-instance record (DESIGN §8), null in headless and standalone runs.
+    instance: ?*const ipc.Instance = null,
+    /// `$MDR_SVG_FONT` (ADR-013): the face lunasvg renders SVG text with.
+    svg_font: ?[]const u8 = null,
 
     /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
     /// images' disk cache (null disables it). `svg_font`: `$MDR_SVG_FONT`, read in `main` before
     /// any thread existed. `grammars`: DESIGN §11's search roots, likewise read in `main`.
     /// `config`: the config file (DESIGN §9, ADR-095), parsed before the worker: its keymap,
     /// zoom, wrap and remote-images switch are the startup defaults.
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths, config: *const vim.config.Config) Error!void {
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths, config: *Config) Error!void {
         session.* = .{
             .counting = counting,
             .io = io,
@@ -653,6 +674,8 @@ const Session = struct {
             .table = undefined,
             .list = undefined,
             .windows = undefined,
+            .config = config,
+            .svg_font = svg_font,
             .keymap = config.keymap,
             .startup_zoom = config.zoom,
             .startup_wrap = config.wrap,
@@ -3504,7 +3527,7 @@ const Startup = struct {
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
     /// The parsed config file (DESIGN §9, ADR-095); lives on `run`'s stack until the worker is joined.
-    config: *const vim.config.Config,
+    config: *Config,
     result: Error!void = {},
     /// `session` was set up and must be torn down.
     ready: bool = false,
@@ -3560,22 +3583,22 @@ const Worker = struct {
     }
 };
 
-/// Reads the config file (DESIGN §9, ADR-095) into `config`. A missing `config.toml` is
-/// auto-generated from `default_config.writeFile` (after noting an existing legacy
-/// `mdr/config`) and then read when `allow_generate` is true; an explicit `MDR_CONFIG` path
-/// (ADR-096) skips generation and returns built-in defaults with a warning. A write or read
-/// failure warns and leaves the internal defaults. Oversized or unreadable files are ignored
-/// with a warning; bad lines are logged with their line numbers and skipped. Windowed startup
-/// only; the bytes live in a stack buffer (`limits.config_bytes_max` + 1), so reading the
-/// config allocates nothing.
-fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.config.Config) void {
+/// Reads the config file (DESIGN §9, ADR-095) into `config` and returns its fingerprint (the
+/// bytes' hash, or `.missing`/`.unreadable`). A missing `config.toml` is auto-generated from
+/// `default_config.writeFile` (after noting an existing legacy `mdr/config`) and then read when
+/// `allow_generate` is true; an explicit `MDR_CONFIG` path (ADR-096) skips generation and returns
+/// built-in defaults with a warning. A write or read failure warns and leaves the internal
+/// defaults. Oversized or unreadable files are ignored with a warning; bad lines are logged with
+/// their line numbers and skipped. Windowed startup only; the bytes live in a stack buffer
+/// (`limits.config_bytes_max` + 1), so reading the config allocates nothing.
+pub fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *Config) ipc.ConfigFingerprint {
     var buffer: [limits.config_bytes_max + 1]u8 = undefined;
     var read = readConfigPath(io, path, &buffer);
     switch (read) {
         .missing => {
             if (!allow_generate) {
                 log.warn("cannot read config {s}: file not found", .{path});
-                return;
+                return .{ .kind = .missing };
             }
             noteLegacyConfig(io, path);
             default_config.writeFile(io, path, false) catch |err| {
@@ -3583,7 +3606,7 @@ fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.c
                     error.PathAlreadyExists, error.ConfigTooLong => log.warn("cannot generate config {s}: {t}", .{ path, err }),
                     else => {}, // `writeFile` already logged the failing syscall.
                 }
-                return;
+                return .{ .kind = .missing };
             };
             read = readConfigPath(io, path, &buffer);
         },
@@ -3593,19 +3616,20 @@ fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.c
         .text => |bytes| bytes,
         .missing => {
             log.warn("cannot read config {s}: file not found", .{path});
-            return;
+            return .{ .kind = .missing };
         },
-        .failed => return,
+        .failed => return .{ .kind = .unreadable },
     };
     if (text.len > limits.config_bytes_max) {
         log.warn("config {s} is larger than {d} bytes: ignored", .{ path, limits.config_bytes_max });
-        return;
+        return .{ .kind = .unreadable };
     }
     const diagnostics = vim.config.parse(text, config);
     for (diagnostics.slice()) |diagnostic| {
         log.warn("{s}:{d}: {s}", .{ path, diagnostic.line, diagnostic.problem.message() });
     }
     if (diagnostics.dropped() > 0) log.warn("{s}: and {d} more config problem(s)", .{ path, diagnostics.dropped() });
+    return ipc.ConfigFingerprint.ofText(text);
 }
 
 const ConfigRead = union(enum) {
@@ -3660,8 +3684,9 @@ test "loadConfig reads options and keymaps from TOML" {
         .sub_path = path,
         .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\n[keymap]\n\"J\" = \"5j\"\n",
     });
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, true, &config);
+    var config: Config = .{};
+    const fp = loadConfig(io, path, true, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, fp.kind);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.dark, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
     try std.testing.expectEqual(false, config.remote_images);
@@ -3675,8 +3700,9 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/mdr/config.toml", .{tmp.sub_path});
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, true, &config);
+    var config: Config = .{};
+    const fp = loadConfig(io, path, true, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, fp.kind);
     // The generated snapshot selects `theme = "default"` — custom theme 0, not `.system`.
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
@@ -3688,8 +3714,8 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     try std.testing.expect(std.mem.indexOf(u8, written, "theme = \"default\"") != null);
     // A second load reads the edited file instead of regenerating over it.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 2.0\n" });
-    var reloaded: vim.config.Config = .{};
-    loadConfig(io, path, true, &reloaded);
+    var reloaded: Config = .{};
+    _ = loadConfig(io, path, true, &reloaded);
     try std.testing.expectEqual(@as(f32, 2), reloaded.zoom);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, reloaded.theme_choice);
 }
@@ -3707,8 +3733,8 @@ test "loadConfig ignores the legacy mdr/config and generates config.toml" {
     const legacy = try std.fmt.bufPrint(&legacy_buffer, ".zig-cache/tmp/{s}/mdr/config", .{tmp.sub_path});
     try tmp.dir.createDirPath(io, "mdr");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = legacy, .data = "set bg=dark\n" });
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, true, &config);
+    var config: Config = .{};
+    _ = loadConfig(io, path, true, &config);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     var read_buffer: [limits.config_bytes_max]u8 = undefined;
     const generated = try std.Io.Dir.cwd().readFile(io, path, &read_buffer);
@@ -3727,8 +3753,9 @@ test "loadConfig with allow_generate=false does not create a missing config" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/explicit/config.toml", .{tmp.sub_path});
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, false, &config);
+    var config: Config = .{};
+    const fp = loadConfig(io, path, false, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, fp.kind);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
@@ -3880,6 +3907,7 @@ fn runWindow(
         first.state.scale,                         first.state.scheme,
     });
     while (true) {
+        if (session.quit_requested) return;
         var open = session.slots.iterator();
         while (open.next()) |lane| {
             if (try session.drawWindow(display, &session.windows[lane], phases, options)) return; // `--first-frame-and-exit`
@@ -3914,10 +3942,10 @@ fn runWindow(
         assert(session.counting.count == allocations);
         session.shareSearchAndMode();
         session.refreshImageScheme();
-        if (session.quit_requested) return;
         session.openRequestedWindow(display); // `:win`
         if (!session.closeRequested(display, options.path == null)) return; // The last window closed.
         if (woken) session.onWake();
+        if (session.quit_requested) return;
         session.openRequestedWindow(display); // An OPEN asking for a new window.
         open = session.slots.iterator();
         while (open.next()) |lane| session.afterEvents(&session.windows[lane], woken);

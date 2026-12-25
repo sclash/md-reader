@@ -77,6 +77,128 @@ pub const Paths = struct {
     }
 };
 
+/// The lock file's fixed record layout (DESIGN §8): magic `"MDRS"` (4) · format `1` (1) ·
+/// version length (1) · version (64) · exe inode (8) · exe mtime ns (8) · exe size (8) ·
+/// config path hash (8) · config kind (1) · config length (4) · config hash (8). A version past
+/// 64 bytes is an invariant violation (build versions are short).
+const state_magic = "MDRS";
+const state_format: u8 = 1;
+const state_version_bytes = 64;
+const state_bytes = 4 + 1 + 1 + state_version_bytes + 8 + 8 + 8 + 8 + 1 + 4 + 8; // 115.
+comptime {
+    std.debug.assert(state_bytes <= limits.ipc_state_bytes_max);
+}
+
+/// What we know about the config file an instance started from, hashed so two processes agree
+/// without sharing the bytes. `missing`: no usable path or file; `unreadable`: present but not
+/// read (oversize, a read error); `read`: the bytes were read, with their length and hash.
+pub const ConfigFingerprint = struct {
+    kind: Kind = .missing,
+    len: u32 = 0,
+    hash: u64 = 0,
+
+    pub const Kind = enum(u8) { missing, unreadable, read };
+
+    pub fn ofText(text: []const u8) ConfigFingerprint {
+        return .{ .kind = .read, .len = @intCast(text.len), .hash = std.hash.Wyhash.hash(0, text) };
+    }
+
+    pub fn eql(a: ConfigFingerprint, b: ConfigFingerprint) bool {
+        return a.kind == b.kind and a.len == b.len and a.hash == b.hash;
+    }
+};
+
+/// Who an instance is: the binary's version and executable, and the config it started from. Two
+/// instances with equal identities serve identically, so one of them must go.
+pub const Identity = struct {
+    version: []const u8,
+    exe_inode: u64,
+    exe_mtime_ns: i64,
+    exe_size: u64,
+    config_path: []const u8,
+    config: ConfigFingerprint,
+
+    /// Stats `/proc/self/exe`; on failure the executable fields stay zero (still a valid identity:
+    /// two processes that both failed to stat still compare equal on them).
+    pub fn init(io: std.Io, version: []const u8, config_path: []const u8, config: ConfigFingerprint) Identity {
+        var identity: Identity = .{
+            .version = version,
+            .exe_inode = 0,
+            .exe_mtime_ns = 0,
+            .exe_size = 0,
+            .config_path = config_path,
+            .config = config,
+        };
+        const stat = std.Io.Dir.cwd().statFile(io, "/proc/self/exe", .{}) catch return identity;
+        identity.exe_inode = @intCast(stat.inode);
+        identity.exe_mtime_ns = @intCast(std.math.clamp(stat.mtime.nanoseconds, @as(i96, std.math.minInt(i64)), @as(i96, std.math.maxInt(i64))));
+        identity.exe_size = stat.size;
+        return identity;
+    }
+
+    pub fn eql(a: Identity, b: Identity) bool {
+        return std.mem.eql(u8, a.version, b.version) and
+            a.exe_inode == b.exe_inode and a.exe_mtime_ns == b.exe_mtime_ns and a.exe_size == b.exe_size and
+            std.mem.eql(u8, a.config_path, b.config_path) and ConfigFingerprint.eql(a.config, b.config);
+    }
+};
+
+/// Why a stored state does not match `identity`. `no_state`: no usable record (an old mdr that
+/// never wrote one, or an empty/truncated/unreadable file).
+pub const StaleReason = enum { no_state, version, executable, config_path, config };
+
+/// Encodes `identity` into `buffer` (the fixed `state_bytes` record) and returns the bytes.
+fn encodeState(buffer: *[limits.ipc_state_bytes_max]u8, identity: *const Identity) []const u8 {
+    assert(identity.version.len <= state_version_bytes);
+    var at: usize = 0;
+    @memcpy(buffer[at..][0..4], state_magic);
+    at += 4;
+    buffer[at] = state_format;
+    at += 1;
+    const version_len: u8 = @intCast(identity.version.len);
+    buffer[at] = version_len;
+    at += 1;
+    @memset(buffer[at..][0..state_version_bytes], 0);
+    @memcpy(buffer[at..][0..version_len], identity.version);
+    at += state_version_bytes;
+    std.mem.writeInt(u64, buffer[at..][0..8], identity.exe_inode, .little);
+    at += 8;
+    std.mem.writeInt(i64, buffer[at..][0..8], identity.exe_mtime_ns, .little);
+    at += 8;
+    std.mem.writeInt(u64, buffer[at..][0..8], identity.exe_size, .little);
+    at += 8;
+    std.mem.writeInt(u64, buffer[at..][0..8], std.hash.Wyhash.hash(0, identity.config_path), .little);
+    at += 8;
+    buffer[at] = @intFromEnum(identity.config.kind);
+    at += 1;
+    std.mem.writeInt(u32, buffer[at..][0..4], identity.config.len, .little);
+    at += 4;
+    std.mem.writeInt(u64, buffer[at..][0..8], identity.config.hash, .little);
+    at += 8;
+    assert(at == state_bytes);
+    return buffer[0..at];
+}
+
+/// Why the stored record differs from `identity`, or null when it matches (the instance is the
+/// same and may serve). `stored` is what `platform.ipc_socket.readContents` returned.
+pub fn staleReason(stored: ?[]const u8, identity: *const Identity) ?StaleReason {
+    const bytes = stored orelse return .no_state;
+    if (bytes.len < state_bytes) return .no_state;
+    if (!std.mem.eql(u8, bytes[0..4], state_magic) or bytes[4] != state_format) return .no_state;
+    const version_len: usize = bytes[5];
+    if (version_len > state_version_bytes) return .no_state;
+    if (!std.mem.eql(u8, bytes[6 .. 6 + version_len], identity.version)) return .version;
+    if (std.mem.readInt(u64, bytes[70..78], .little) != identity.exe_inode or
+        std.mem.readInt(i64, bytes[78..86], .little) != identity.exe_mtime_ns or
+        std.mem.readInt(u64, bytes[86..94], .little) != identity.exe_size) return .executable;
+    if (std.mem.readInt(u64, bytes[94..102], .little) != std.hash.Wyhash.hash(0, identity.config_path)) return .config_path;
+    const kind = std.enums.fromInt(ConfigFingerprint.Kind, bytes[102]) orelse return .config;
+    const len = std.mem.readInt(u32, bytes[103..107], .little);
+    const hash = std.mem.readInt(u64, bytes[107..115], .little);
+    if (kind != identity.config.kind or len != identity.config.len or hash != identity.config.hash) return .config;
+    return null;
+}
+
 /// This process serves: it holds the lock and a bound, listening socket. `release` unlinks the
 /// socket, then drops the lock (in that order, so a successor never finds our file).
 pub const Instance = struct {
@@ -88,6 +210,15 @@ pub const Instance = struct {
         instance.listener.deinit(instance.paths.socketPath());
         instance.lock.release();
         instance.* = undefined;
+    }
+
+    /// Rewrites the lock file's record with `identity` (a later config change re-runs this so a
+    /// successor can see what this instance is serving now). A failure is a warning, not an error:
+    /// the lock still decides who serves, only the stale-detection hint is missing.
+    pub fn writeState(instance: *const Instance, identity: *const Identity) void {
+        var buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+        instance.lock.replaceContents(encodeState(&buffer, identity)) catch |err|
+            log.warn("cannot write the instance state: {t}", .{err});
     }
 };
 
@@ -110,42 +241,125 @@ pub const ClaimError = socket.Error || error{
     InstanceRefused,
 };
 
-/// Main thread, while the process has one thread (`Listener.bind` sets a temporary umask).
-pub fn claim(io: std.Io, paths: Paths, open: ?Open) ClaimError!Claim {
-    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(limits.ipc_hand_off_timeout_ms));
+/// The time budgets for a claim: `hand_off_ms` for reaching and handing to a live instance,
+/// `replace_ms` for a stale one to quit after being asked, `term_ms` after a SIGTERM, and
+/// `signal` whether a stuck stale instance is SIGTERMed before falling back to a hand-off.
+pub const ClaimTimeouts = struct {
+    hand_off_ms: u32,
+    replace_ms: u32,
+    term_ms: u32,
+    signal: bool,
+};
+
+/// Main thread, while the process has one thread (`Listener.bind` sets a temporary umask). Uses
+/// the limits' default timeouts and SIGTERMs a stale instance that won't quit.
+pub fn claim(io: std.Io, paths: Paths, open: ?Open, identity: *const Identity) ClaimError!Claim {
+    return claimWithTimeouts(io, paths, open, identity, .{
+        .hand_off_ms = limits.ipc_hand_off_timeout_ms,
+        .replace_ms = limits.ipc_replace_timeout_ms,
+        .term_ms = limits.ipc_replace_term_ms,
+        .signal = true,
+    });
+}
+
+/// Becomes the instance, or hands `open` to the running one — unless the holder's identity is
+/// stale, in which case it is asked to quit (HELLO + QUIT), SIGTERMed if it ignores that past
+/// `replace_ms`, and only then handed to as a last resort.
+pub fn claimWithTimeouts(io: std.Io, paths: Paths, open: ?Open, identity: *const Identity, timeouts: ClaimTimeouts) ClaimError!Claim {
+    const deadline = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(timeouts.hand_off_ms));
     while (true) {
         if (try socket.Lock.acquire(paths.lockPath())) |lock_taken| {
-            var lock = lock_taken;
-            errdefer lock.release();
-            const listener = try socket.Listener.bind(paths.socketPath());
-            return .{ .instance = .{ .paths = paths, .lock = lock, .listener = listener } };
+            return becomeInstance(paths, lock_taken, identity);
         }
-        if (socket.connect(paths.socketPath())) |fd| {
-            defer socket.close(fd);
-            if (try socket.peerUid(fd) != socket.userId()) return error.InstanceForeign;
-            try handOff(fd, open);
-            return .handed_off;
-        } else |err| switch (err) {
+        // Lock held: connect to the holder and either hand off or replace it.
+        const fd = socket.connect(paths.socketPath()) catch |err| switch (err) {
             // The holder is between its lock and its bind (or exiting): look again shortly.
-            error.NoSocket, error.Refused => {},
+            error.NoSocket, error.Refused => {
+                if (std.Io.Timestamp.now(io, .awake).nanoseconds > deadline.nanoseconds) return error.InstanceUnreachable;
+                io.sleep(.fromMilliseconds(5), .awake) catch return error.InstanceUnreachable;
+                continue;
+            },
             else => |other| return other,
+        };
+        if (try socket.peerUid(fd) != socket.userId()) {
+            socket.close(fd);
+            return error.InstanceForeign;
         }
-        if (std.Io.Timestamp.now(io, .awake).nanoseconds > deadline.nanoseconds) return error.InstanceUnreachable;
-        io.sleep(.fromMilliseconds(5), .awake) catch return error.InstanceUnreachable;
+        const peer_pid = socket.peerPid(fd) catch 0;
+        var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+        const stored = socket.readContents(paths.lockPath(), &stored_buffer);
+        if (staleReason(stored, identity)) |reason| {
+            log.info("replacing stale instance ({t})", .{reason});
+            sendFrames(fd, null, true) catch |err| log.debug("cannot QUIT the stale instance: {t}", .{err});
+            socket.close(fd);
+            if (try replaceOrTakeLock(io, paths, identity, peer_pid, timeouts)) |claimed| return claimed;
+            // The stale instance is still serving: hand the request over as a last resort.
+            log.warn("the stale instance ignored QUIT; handing the request over", .{});
+            const again = socket.connect(paths.socketPath()) catch return error.InstanceUnreachable;
+            defer socket.close(again);
+            if (try socket.peerUid(again) != socket.userId()) return error.InstanceForeign;
+            try handOff(again, open);
+            return .handed_off;
+        }
+        defer socket.close(fd);
+        try handOff(fd, open);
+        return .handed_off;
     }
+}
+
+/// Takes the acquired lock, writes the identity record, and binds the listener. The caller owns
+/// `lock` from here on.
+fn becomeInstance(paths: Paths, lock: socket.Lock, identity: *const Identity) ClaimError!Claim {
+    var held = lock;
+    errdefer held.release();
+    var buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    held.replaceContents(encodeState(&buffer, identity)) catch |err| log.warn("cannot write the instance state: {t}", .{err});
+    const listener = try socket.Listener.bind(paths.socketPath());
+    return .{ .instance = .{ .paths = paths, .lock = held, .listener = listener } };
+}
+
+/// Polls the lock for `replace_ms` after the stale holder was QUIT, then SIGTERMs it and polls
+/// for `term_ms` when `signal` allows. Returns the new instance if the lock was taken, else null.
+fn replaceOrTakeLock(io: std.Io, paths: Paths, identity: *const Identity, peer_pid: i32, timeouts: ClaimTimeouts) ClaimError!?Claim {
+    if (try pollLock(io, paths, identity, timeouts.replace_ms)) |claimed| return claimed;
+    if (timeouts.signal and timeouts.term_ms > 0 and peer_pid > 0) {
+        socket.signalTerm(peer_pid);
+        if (try pollLock(io, paths, identity, timeouts.term_ms)) |claimed| return claimed;
+    }
+    return null;
+}
+
+/// Acquires the lock within `ms`, or returns null when it stays held.
+fn pollLock(io: std.Io, paths: Paths, identity: *const Identity, ms: u32) ClaimError!?Claim {
+    const until = std.Io.Timestamp.now(io, .awake).addDuration(.fromMilliseconds(ms));
+    while (true) {
+        if (try socket.Lock.acquire(paths.lockPath())) |lock_taken| {
+            return try becomeInstance(paths, lock_taken, identity);
+        }
+        if (std.Io.Timestamp.now(io, .awake).nanoseconds > until.nanoseconds) return null;
+        io.sleep(.fromMilliseconds(5), .awake) catch return null;
+    }
+}
+
+/// Sends HELLO, then OPEN (`open`) or QUIT (`quit`), then closes this side's writing.
+fn sendFrames(fd: i32, open: ?Open, quit: bool) ClaimError!void {
+    var out: [ipc_frame.header_bytes + 2 + limits.ipc_path_bytes_max + 8]u8 = undefined;
+    const hello = ipc_frame.encode(&out, .{ .hello = .{ .version = protocol_version, .client = .cli } }) catch unreachable; // 8 bytes.
+    try socket.send(fd, hello);
+    if (quit) {
+        const frame = ipc_frame.encode(&out, .{ .quit = {} }) catch unreachable;
+        try socket.send(fd, frame);
+    } else if (open) |request| {
+        const frame = ipc_frame.encode(&out, .{ .open = .{ .flags = request.flags, .path = request.path } }) catch unreachable; // Sized for the longest path.
+        try socket.send(fd, frame);
+    }
+    socket.shutdownWrite(fd);
 }
 
 /// Sends HELLO (+ OPEN), closes the sending side, and reads until the instance closes the
 /// connection: any `ERROR` it sent on the way is printed and fails the hand-off.
 fn handOff(fd: i32, open: ?Open) ClaimError!void {
-    var out: [ipc_frame.header_bytes + 2 + limits.ipc_path_bytes_max + 8]u8 = undefined;
-    const hello = ipc_frame.encode(&out, .{ .hello = .{ .version = protocol_version, .client = .cli } }) catch unreachable; // 8 bytes.
-    try socket.send(fd, hello);
-    if (open) |request| {
-        const frame = ipc_frame.encode(&out, .{ .open = .{ .flags = request.flags, .path = request.path } }) catch unreachable; // Sized for the longest path.
-        try socket.send(fd, frame);
-    }
-    socket.shutdownWrite(fd);
+    try sendFrames(fd, open, false);
     var received: [limits.ipc_hand_off_reply_bytes]u8 = undefined;
     var filled: usize = 0;
     var refused = false;
@@ -486,8 +700,9 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const runtime = try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path });
     const paths = try Paths.init(runtime);
+    const identity = testIdentity(io, 0);
 
-    var first = try claim(io, paths, null);
+    var first = try claim(io, paths, null, &identity);
     try testing.expect(first == .instance);
     defer first.instance.release();
     const server = try testing.allocator.create(Server);
@@ -496,7 +711,7 @@ test "claim + Server: the first process serves, a second hands its OPEN over and
     defer server.stop();
 
     // A second `mdr /x/doc.md`: its OPEN arrives at the UI with a wake.
-    try testing.expectEqual(.handed_off, try claim(io, paths, .{ .path = "/x/doc.md", .flags = .{ .focus = true } }));
+    try testing.expectEqual(.handed_off, try claim(io, paths, .{ .path = "/x/doc.md", .flags = .{ .focus = true } }, &identity));
     while (try platform.sdl.waitEvent() != .wake) {}
     const request = server.popRequest().?;
     try testing.expectEqual(.open, request.kind);
@@ -564,7 +779,8 @@ test "Server: BDELETE releases the streamed slot and QUIT forwards an empty-path
     const dir_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &dir_buffer);
     var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const paths = try Paths.init(try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path }));
-    var first = try claim(io, paths, null);
+    const identity = testIdentity(io, 0);
+    var first = try claim(io, paths, null, &identity);
     try testing.expect(first == .instance);
     defer first.instance.release();
     const server = try testing.allocator.create(Server);
@@ -603,7 +819,8 @@ test "Server: frames split across receives, garbage after HELLO, an oversized BU
     const dir_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &dir_buffer);
     var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const paths = try Paths.init(try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path }));
-    var first = try claim(io, paths, null);
+    const identity = testIdentity(io, 0);
+    var first = try claim(io, paths, null, &identity);
     try testing.expect(first == .instance);
     defer first.instance.release();
     const server = try testing.allocator.create(Server);
@@ -657,4 +874,214 @@ test "Server: frames split across receives, garbage after HELLO, an oversized BU
     var popped: u32 = 0;
     while (server.popRequest()) |_| popped += 1;
     try testing.expectEqual(limits.ipc_requests_ring_capacity, popped);
+}
+
+/// The identity the instance tests below use; the version is short and the fingerprint distinct,
+/// so a change in any field is a distinct stale reason.
+fn testIdentity(io: std.Io, hash: u64) Identity {
+    return Identity.init(io, "1.0", "/tmp/mdr-test/config.toml", .{ .kind = .read, .len = 10, .hash = hash });
+}
+
+/// Builds the Paths for a fresh `.zig-cache/tmp/<name>` directory (the socket and lock live in it).
+fn testPaths(io: std.Io, tmp: anytype) !Paths {
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &dir_buffer);
+    var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    return Paths.init(try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path }));
+}
+
+/// Runs `claim` on a thread and reports the outcome through out-params (an error union cannot be
+/// the direct result, since the test must keep it alive past the thread).
+fn claimOnThread(io: std.Io, paths: Paths, identity: *const Identity, out: *?Claim, err: *?ClaimError) std.Thread {
+    return std.Thread.spawn(.{}, struct {
+        fn run(io_value: std.Io, paths_value: Paths, identity_value: *const Identity, out_value: *?Claim, err_value: *?ClaimError) void {
+            out_value.* = claim(io_value, paths_value, null, identity_value) catch |e| {
+                err_value.* = e;
+                return;
+            };
+        }
+    }.run, .{ io, paths, identity, out, err }) catch unreachable;
+}
+
+test "Identity: encode/decode round-trips and staleReason names each difference" {
+    const io = testing.io;
+    const identity = testIdentity(io, 42);
+    var buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const encoded = encodeState(&buffer, &identity);
+    // The record decodes back to no stale reason, and every field names its own difference.
+    try testing.expectEqual(@as(?StaleReason, null), staleReason(encoded, &identity));
+    var changed = identity;
+    changed.version = "2.0";
+    try testing.expectEqual(StaleReason.version, staleReason(encoded, &changed));
+    changed = identity;
+    changed.exe_inode +%= 1;
+    try testing.expectEqual(StaleReason.executable, staleReason(encoded, &changed));
+    changed = identity;
+    changed.config_path = "/tmp/mdr-test/other.toml";
+    try testing.expectEqual(StaleReason.config_path, staleReason(encoded, &changed));
+    changed = identity;
+    changed.config.hash +%= 1;
+    try testing.expectEqual(StaleReason.config, staleReason(encoded, &changed));
+    // A missing, empty or truncated record is `no_state`.
+    try testing.expectEqual(StaleReason.no_state, staleReason(null, &identity));
+    try testing.expectEqual(StaleReason.no_state, staleReason(&[_]u8{}, &identity));
+    try testing.expectEqual(StaleReason.no_state, staleReason(encoded[0..5], &identity));
+}
+
+test "ConfigFingerprint: missing, unreadable and read compare by kind, length and hash" {
+    const a = ConfigFingerprint.ofText("a");
+    const b = ConfigFingerprint.ofText("b");
+    try testing.expect(!ConfigFingerprint.eql(a, b));
+    try testing.expect(ConfigFingerprint.eql(a, ConfigFingerprint.ofText("a")));
+    try testing.expectEqual(ConfigFingerprint.Kind.read, a.kind);
+    try testing.expectEqual(@as(u32, 1), a.len);
+    try testing.expect(!ConfigFingerprint.eql(.{}, a)); // `.missing` != `.read`.
+}
+
+test "claim: same identity hands off, stale identity replaces the instance" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(io, tmp);
+    const identity = testIdentity(io, 42);
+
+    var first = try claim(io, paths, null, &identity);
+    try testing.expect(first == .instance);
+    var instance_live = true;
+    defer if (instance_live) first.instance.release();
+    const server = try testing.allocator.create(Server);
+    defer testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    var server_live = true;
+    defer if (server_live) server.stop();
+
+    // The same identity is a hand-off, and the OPEN arrives at the UI.
+    try testing.expectEqual(Claim.handed_off, try claim(io, paths, .{ .path = "/x/doc.md", .flags = .{ .focus = true } }, &identity));
+    while (try platform.sdl.waitEvent() != .wake) {}
+    try testing.expectEqual(.open, server.popRequest().?.kind);
+
+    // A changed config fingerprint is stale: the claim QUITs the instance and replaces it. The
+    // claim runs on a thread while this test waits for the QUIT request, then drops the old
+    // instance, which releases the lock for the claimant.
+    const stale = testIdentity(io, 43);
+    var claimed: ?Claim = null;
+    var claim_err: ?ClaimError = null;
+    const thread = claimOnThread(io, paths, &stale, &claimed, &claim_err);
+    var saw_quit = false;
+    var guard: u32 = 0;
+    while (!saw_quit) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| {
+            if (request.kind == .quit) saw_quit = true;
+        }
+        try testing.expect(guard < 1000);
+    }
+    server.stop();
+    server_live = false;
+    first.instance.release();
+    instance_live = false;
+    thread.join();
+    try testing.expect(claim_err == null);
+    const replaced = claimed.?;
+    try testing.expect(replaced == .instance);
+    var new_instance = replaced.instance;
+    defer new_instance.release();
+    // The new lock file holds the new identity.
+    var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored = socket.readContents(paths.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(?StaleReason, null), staleReason(stored, &stale));
+}
+
+test "claim: legacy empty lock state is replaced" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(io, tmp);
+    const identity = testIdentity(io, 42);
+
+    var first = try claim(io, paths, null, &identity);
+    try testing.expect(first == .instance);
+    var instance_live = true;
+    defer if (instance_live) first.instance.release();
+    // Simulate a pre-state instance: truncate the lock file to nothing.
+    first.instance.lock.replaceContents(&[_]u8{}) catch return error.TestUnexpectedResult;
+    const server = try testing.allocator.create(Server);
+    defer testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    var server_live = true;
+    defer if (server_live) server.stop();
+
+    // An empty lock record is `no_state`, so a claim of any identity replaces it.
+    const stale = testIdentity(io, 7);
+    var claimed: ?Claim = null;
+    var claim_err: ?ClaimError = null;
+    const thread = claimOnThread(io, paths, &stale, &claimed, &claim_err);
+    var saw_quit = false;
+    var guard: u32 = 0;
+    while (!saw_quit) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| {
+            if (request.kind == .quit) saw_quit = true;
+        }
+        try testing.expect(guard < 1000);
+    }
+    server.stop();
+    server_live = false;
+    first.instance.release();
+    instance_live = false;
+    thread.join();
+    try testing.expect(claim_err == null);
+    const replaced = claimed.?;
+    try testing.expect(replaced == .instance);
+    var legacy_replaced = replaced.instance;
+    legacy_replaced.release();
+}
+
+test "claim: stale instance ignoring QUIT falls back to handoff after the timeout" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(io, tmp);
+    const identity = testIdentity(io, 42);
+
+    var first = try claim(io, paths, null, &identity);
+    try testing.expect(first == .instance);
+    defer first.instance.release();
+    const server = try testing.allocator.create(Server);
+    defer testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    defer server.stop();
+
+    // The stale instance ignores QUIT (this test never releases the lock): after the replace
+    // timeout (50 ms) with no SIGTERM, the claim falls back to a hand-off.
+    const stale = testIdentity(io, 99);
+    const result = try claimWithTimeouts(io, paths, .{ .path = "/y.md", .flags = .{ .focus = true } }, &stale, .{
+        .hand_off_ms = 2000,
+        .replace_ms = 50,
+        .term_ms = 0,
+        .signal = false,
+    });
+    try testing.expectEqual(Claim.handed_off, result);
+    // The server received the QUIT (which it ignored) and then the fallback OPEN.
+    var saw_quit = false;
+    var saw_open = false;
+    var guard: u32 = 0;
+    while (!saw_quit or !saw_open) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| switch (request.kind) {
+            .quit => saw_quit = true,
+            .open => {
+                saw_open = true;
+                try testing.expectEqualStrings("/y.md", request.path());
+            },
+            else => {},
+        };
+        try testing.expect(guard < 1000);
+    }
 }
