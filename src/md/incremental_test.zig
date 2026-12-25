@@ -143,7 +143,7 @@ fn fuzz(seed: u64, start: []const u8, focus: [2]usize, edits: u32, tally: *Tally
 
 test "incremental reparse gives the full parse's IR: fixtures and the README" {
     var tally: Tally = .{};
-    const fixtures = .{ "empty.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md" };
+    const fixtures = .{ "empty.md", "frontmatter.md", "m1-mixed-scripts.md", "m2-alerts.md", "m2-blocks.md", "m2-code.md", "m2-decorations.md", "m2-fallback.md", "m2-footnotes.md", "m2-inline.md", "m2-lists.md", "m2-tables.md" };
     inline for (fixtures, 0..) |name, i| {
         const text = @embedFile("fixture:" ++ name);
         try fuzz(0x6b00 + i, text, .{ 0, text.len }, 150, &tally);

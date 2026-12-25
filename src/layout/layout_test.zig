@@ -1054,7 +1054,7 @@ test "a layout reusing the previous one's unchanged blocks equals a fresh layout
     try f.init();
     defer f.deinit();
     const gpa = testing.allocator;
-    const names = .{ "m2-blocks", "m2-inline", "m2-decorations", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables", "m1-mixed-scripts", "m2-fallback" };
+    const names = .{ "m2-blocks", "m2-inline", "m2-decorations", "m2-lists", "m2-code", "m2-alerts", "m2-footnotes", "m2-tables", "m1-mixed-scripts", "m2-fallback", "frontmatter" };
     inline for (names) |name| {
         const source: []const u8 = @embedFile(name ++ ".md");
         const first_gap = (std.mem.indexOf(u8, source, "\n\n") orelse source.len - 2) + 2;
@@ -1633,4 +1633,97 @@ test "frontmatter card: background/border, two columns, key paint and a wrapped 
     try testing.expectEqual(@as(usize, 3), document.paragraph(texts.desc).runs.len);
     try testing.expect(document.paragraph(texts.desc).lines.len > 1);
     try testing.expect(desc_box.y_64 >= card.?.y_64);
+}
+
+test "frontmatter card: y copies rows with tabs, Y copies full frontmatter source, search finds metadata" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source = "---\ntitle: Test\ntags: [a, b]\n---\n\n# Heading\n";
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, source, 900, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    var out: [256]u8 = undefined;
+    const last: u32 = document.counts.texts - 1;
+    const all: layout.selection.Range = .{
+        .start = .{ .text = 0, .byte = 0 },
+        .end = .{ .text = last, .byte = @intCast(document.textBytes(last).len) },
+    };
+    try testing.expectEqualStrings("title\tTest\ntags\t[a, b]\nHeading", try layout.yank.renderedText(&parsed.doc, &document, all, &out));
+    const card_range: layout.selection.Range = .{
+        .start = .{ .text = 0, .byte = 0 },
+        .end = .{ .text = 3, .byte = @intCast(document.textBytes(3).len) },
+    };
+    try testing.expectEqualStrings("---\ntitle: Test\ntags: [a, b]\n---", layout.yank.sourceSpan(&parsed.doc, &document, card_range));
+    var pattern = layout.search.Pattern.init("Test");
+    var matches: [8]layout.search.Match = undefined;
+    const found = layout.search.findAll(&document, &pattern, &matches);
+    try testing.expectEqual(@as(u32, 1), found.count);
+    try testing.expectEqualStrings("Test", document.textBytes(matches[0].text)[matches[0].start..matches[0].end]);
+    try testing.expectEqual(@as(usize, 1), parsed.doc.headings.len); // frontmatter title is not a heading
+}
+
+test "viewport-first layout: frontmatter estimates and refinement converge to the full layout" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(testing.allocator);
+    try source.appendSlice(testing.allocator,
+        "---\n" ++
+        "title: Large Document\n" ++
+        "description: A metadata card at the top of a viewport-first layout\n" ++
+        "author: Alice\n" ++
+        "tags: [mdr, yaml, frontmatter, viewport]\n" ++
+        "created: 2026-12-25\n" ++
+        "---\n\n");
+    var count: u32 = 0;
+    while (source.items.len < limits.layout_viewport_first_bytes_min + 8 * 1024) : (count += 1) {
+        var line: [512]u8 = undefined;
+        const paragraph = try std.fmt.bufPrint(&line, "Paragraph {d}. The quick brown fox jumps over the lazy dog while a markdown reader lays out the visible viewport first and estimates the heights of the blocks far above and below, refining them in the background as the reader scrolls through a large document. {d}\n\n", .{ count, count });
+        try source.appendSlice(testing.allocator, paragraph);
+    }
+    try testing.expect(source.items.len >= limits.layout_viewport_first_bytes_min);
+    var parsed: Parsed = undefined;
+    try parsed.init(source.items);
+    defer parsed.deinit();
+    const width_64 = layout.Page.init(900, 1).content_width_64;
+
+    var full: layout.Document = try .init(&parsed.doc);
+    defer full.deinit();
+    try full.layout(&parsed.doc, f.pipeline(), width_64, 1);
+    try testing.expect(full.laid_count > 100);
+
+    var document: layout.Document = try .init(&parsed.doc);
+    defer document.deinit();
+    try document.layoutViewport(&parsed.doc, f.pipeline(), width_64, 1, .{ .top_64 = 0, .height_64 = 800 * 64 });
+    try testing.expect(document.viewport_first);
+    try testing.expectEqual(full.laid_count, document.laid_count);
+    try testing.expect(document.estimated_count > 0);
+    try testing.expectEqual(md.ir.BlockKind.front_matter, parsed.doc.blocks.items(.kind)[document.laid[0].block]);
+    try testing.expect(!document.laid[0].estimated);
+    try testing.expectEqual(full.laid[0].height_64, document.laid[0].height_64);
+
+    // Jump into the middle (an estimated region), then finish the background refinement.
+    const middle = document.laid_count / 2;
+    const focus: layout.Document.Focus = .{ .top_64 = document.laid[middle].top_64, .height_64 = 400 * 64 };
+    const jumped = try document.refine(&parsed.doc, f.pipeline(), width_64, 1, focus, 8);
+    try testing.expect(jumped.refined > 0 and jumped.remaining > 0);
+    try testing.expect(!document.laid[middle].estimated);
+    try testing.expectEqual(full.laid[middle].height_64, document.laid[middle].height_64);
+    var rounds: u32 = 0;
+    while (document.estimated_count > 0) : (rounds += 1) {
+        try testing.expect(rounds < 10_000);
+        _ = try document.refine(&parsed.doc, f.pipeline(), width_64, 1, focus, 128);
+    }
+    try testing.expectEqual(@as(u32, 0), document.estimated_count);
+    try testing.expectEqual(full.height_64, document.height_64);
+    var full_dump: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer full_dump.deinit();
+    try layout.dump.write(&full, &parsed.doc, .init(900, 1), &full_dump.writer);
+    var refined_dump: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer refined_dump.deinit();
+    try layout.dump.write(&document, &parsed.doc, .init(900, 1), &refined_dump.writer);
+    try testing.expectEqualStrings(full_dump.written(), refined_dump.written());
 }
