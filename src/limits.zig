@@ -130,9 +130,11 @@ pub const workers_max: u32 = 4;
 /// Local image files watched per document (M5 task 5): the first N local images of its shown
 /// plan; the rest are not watched live (the app logs it once per plan).
 pub const image_watches_per_doc_max: u32 = 32;
+/// Config files watched live: `config.toml` and, when it is a symlink, its resolved target.
+pub const config_watches_max: u32 = 2;
 /// (directory watch, name) → document or image entries: one per open document plus its watched
-/// local images.
-pub const watches_max: u32 = docs_max * (1 + image_watches_per_doc_max);
+/// local images, plus the config file (and its resolved target).
+pub const watches_max: u32 = docs_max * (1 + image_watches_per_doc_max) + config_watches_max;
 /// Watcher → UI raw events between two UI wakes. A save is 2–3 events; past it the watcher
 /// sheds events and the UI reloads every document (ADR-039).
 pub const watch_events_ring_capacity: u32 = 1024;

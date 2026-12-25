@@ -844,7 +844,7 @@ pub const FrameState = struct {
 
     /// Zooms around the viewport's top: the scroll keeps its fraction of the document (the next
     /// layout's `setScrollMax` clamps it). A frame only when the zoom changes.
-    fn setZoom(state: *FrameState, zoom: f32) void {
+    pub fn setZoom(state: *FrameState, zoom: f32) void {
         assert(zoom >= limits.zoom_min and zoom <= limits.zoom_max);
         if (zoom == state.zoom) return;
         const ratio = zoom / state.zoom;

@@ -61,10 +61,11 @@ fn containsKey(keys: []const u64, key: u64) bool {
     return false;
 }
 
-/// What an entry watches: a document's own file, or a local image its plan uses (M5 task 5).
-pub const Kind = enum(u8) { document, image };
+/// What an entry watches: a document's own file, a local image its plan uses (M5 task 5), or the
+/// config file (Task 2's live reload).
+pub const Kind = enum(u8) { document, image, config };
 
-/// Which (directory watch, name) belongs to which document or image. UI thread only.
+/// Which (directory watch, name) belongs to which document, image or config file. UI thread only.
 pub const WatchTable = struct {
     entries: [limits.watches_max]Entry = undefined,
     count: u32 = 0,
@@ -72,9 +73,10 @@ pub const WatchTable = struct {
     pub const Entry = struct {
         wd: i32,
         name_hash: u64,
-        doc: DocId,
+        /// The document (0 for a `.config` entry).
+        doc: DocId = 0,
         kind: Kind = .document,
-        /// For `.image`: the source cache key the event refreshes (0 for a document).
+        /// For `.image`: the source cache key the event refreshes (0 for a document or config).
         key: u64 = 0,
     };
 
@@ -171,11 +173,32 @@ pub const Watcher = struct {
         watcher.prune(doc, .{ .images = wanted });
     }
 
+    /// UI thread: watch the config file at `path` (its parent directory, name-matched), for a
+    /// config reload (`Session.onConfigAction`). `refreshConfigWatch` unwatches first, so each
+    /// call adds at most the config path and, when it is a symlink, its resolved target
+    /// (`limits.config_watches_max`).
+    pub fn watchConfig(watcher: *Watcher, path: []const u8) (inotify.Error || error{ TooManyWatches, NameTooLong })!void {
+        if (watcher.table.count == limits.watches_max) return error.TooManyWatches;
+        const name = std.fs.path.basename(path);
+        if (name.len == 0) return error.NameTooLong;
+        var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = std.fmt.bufPrintSentinel(&dir_buffer, "{s}", .{std.fs.path.dirname(path) orelse "."}, 0) catch return error.NameTooLong;
+        const wd = try watcher.inotify.watchDir(dir);
+        try watcher.table.add(.{ .wd = wd, .name_hash = nameHash(name), .doc = 0, .kind = .config });
+    }
+
+    /// UI thread: drop every `.config` entry (a directory watch shared with a document's stays).
+    pub fn unwatchConfig(watcher: *Watcher) void {
+        watcher.prune(0, .config);
+    }
+
     const Prune = union(enum) {
         /// The document closed or its slot now holds another file.
         all,
         /// Keep the document entry and the image entries whose key is in the list.
         images: []const u64,
+        /// Drop only the config entries (their `doc` is 0, so `all`/`images` never touch them).
+        config,
     };
 
     /// UI thread: remove matching entries; a directory watch is dropped only when no entry uses
@@ -186,8 +209,9 @@ pub const Watcher = struct {
         var kept: u32 = 0;
         for (watcher.table.entries[0..watcher.table.count]) |entry| {
             const drop = switch (mode) {
-                .all => entry.doc == doc,
-                .images => |wanted| entry.doc == doc and entry.kind == .image and !containsKey(wanted, entry.key),
+                .all => entry.kind != .config and entry.doc == doc,
+                .images => |wanted| entry.kind != .config and entry.doc == doc and entry.kind == .image and !containsKey(wanted, entry.key),
+                .config => entry.kind == .config,
             };
             if (drop) {
                 assert(removed_count < removed_wds.len);
@@ -237,6 +261,7 @@ pub const Watcher = struct {
         switch (entry.kind) {
             .document => context.onAction(entry.doc, action),
             .image => context.onImageAction(entry.doc, entry.key, action),
+            .config => context.onConfigAction(action),
         }
     }
 
@@ -307,6 +332,9 @@ test "Watcher: a save in the watched directory reaches the UI as a reload, a del
         fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
             _ = .{ seen, doc, key, action }; // No image watches in this test.
         }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            _ = .{ seen, action }; // No config watches in this test.
+        }
     };
     var seen: Seen = .{};
     while (seen.count < 2) {
@@ -348,6 +376,9 @@ test "Watcher: unwatch, then watch another file (an OPEN replacing the document)
         }
         fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
             _ = .{ seen, doc, key, action };
+        }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            _ = .{ seen, action };
         }
     };
     var seen: Seen = .{};
@@ -394,6 +425,9 @@ test "Watcher: a watched image save reaches the UI as a refresh, a delete as gon
             std.debug.assert(doc == 7 and event_key == seen.expected_key);
             seen.actions[seen.count] = action;
             seen.count += 1;
+        }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            _ = .{ seen, action };
         }
     };
     var seen: Seen = .{ .expected_key = key };
@@ -443,10 +477,96 @@ test "Watcher: retainImages drops stale keys but keeps the document and wanted i
             std.debug.assert(doc == 7 and key == 2 and action == .reload);
             seen.events += 1;
         }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            _ = .{ seen, action };
+        }
     };
     var seen: Seen = .{};
     while (seen.events < 1) {
         if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
     }
     try testing.expectEqual(1, seen.events);
+}
+
+test "Watcher: a config file save reaches the UI as onConfigAction(.reload)" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "theme = \"light\"\n" });
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watchConfig(path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "theme = \"dark\"\n" });
+    const Seen = struct {
+        actions: [8]Action = undefined,
+        count: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            _ = .{ seen, doc, action };
+            std.debug.assert(false); // No document entries.
+        }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            _ = .{ seen, doc, key, action };
+            std.debug.assert(false);
+        }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            seen.actions[seen.count] = action;
+            seen.count += 1;
+        }
+    };
+    var seen: Seen = .{};
+    while (seen.count < 1) {
+        if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{.reload}, seen.actions[0..seen.count]);
+}
+
+test "Watcher: a symlinked config target save reaches the UI" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "target");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/config.toml", .data = "theme = \"light\"\n" });
+    try tmp.dir.symLink(io, "target/config.toml", "config.toml", .{});
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    const target = try std.fmt.bufPrint(&target_buffer, ".zig-cache/tmp/{s}/target/config.toml", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watchConfig(link);
+    try watcher.watchConfig(target);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "target/config.toml", .data = "theme = \"dark\"\n" });
+    const Seen = struct {
+        reloads: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            _ = .{ seen, doc, action };
+            std.debug.assert(false);
+        }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            _ = .{ seen, doc, key, action };
+            std.debug.assert(false);
+        }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            if (action == .reload) seen.reloads += 1;
+        }
+    };
+    var seen: Seen = .{};
+    while (seen.reloads < 1) {
+        if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqual(1, seen.reloads);
 }

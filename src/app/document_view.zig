@@ -500,6 +500,11 @@ pub const DocumentView = struct {
     failed_width_px: u32 = 0,
     failed_scale: f32 = 0,
     failed_wrap_code: bool = false,
+    /// The page geometry (`[layout]`) of the shown layout and of the last failed one. A page-params
+    /// change is a stale layout, like a width or scale change: the wrapper's padding and content
+    /// width change even at the same window width.
+    laid_page_params: layout.Page.Params = .{},
+    failed_page_params: layout.Page.Params = .{},
     /// A new one for every layout shown (a new version, width or scale; `TextSystem.nextLayoutSerial`,
     /// unique across documents and lanes): what was made on the one before (prefetch, hints, the
     /// caret) may not fit this one. 0: never laid out.
@@ -528,6 +533,8 @@ pub const DocumentView = struct {
         failed_width_px: u32 = 0,
         failed_scale: f32 = 0,
         failed_wrap_code: bool = false,
+        laid_page_params: layout.Page.Params = .{},
+        failed_page_params: layout.Page.Params = .{},
         layout_serial: u32 = 0,
     };
 
@@ -678,6 +685,8 @@ pub const DocumentView = struct {
             .failed_width_px = view.failed_width_px,
             .failed_scale = view.failed_scale,
             .failed_wrap_code = view.failed_wrap_code,
+            .laid_page_params = view.laid_page_params,
+            .failed_page_params = view.failed_page_params,
             .layout_serial = view.layout_serial,
         };
     }
@@ -692,6 +701,8 @@ pub const DocumentView = struct {
         view.failed_width_px = state.failed_width_px;
         view.failed_scale = state.failed_scale;
         view.failed_wrap_code = state.failed_wrap_code;
+        view.laid_page_params = state.laid_page_params;
+        view.failed_page_params = state.failed_page_params;
         view.layout_serial = state.layout_serial;
         view.lane = lane;
     }
@@ -843,8 +854,10 @@ pub const DocumentView = struct {
         assert(view.shownConst().lane == view.lane);
         // A lane with a layout has its arrays carved for the shown version (`showNextAll`).
         assert(view.laid_width_px == 0 or view.shownConst().sized.isSet(view.lane));
-        const same = width_px == view.laid_width_px and scale == view.laid_scale and wrap_code == view.laid_wrap_code;
-        const failed = width_px == view.failed_width_px and scale == view.failed_scale and wrap_code == view.failed_wrap_code;
+        const same = width_px == view.laid_width_px and scale == view.laid_scale and wrap_code == view.laid_wrap_code and
+            std.meta.eql(page_params, view.laid_page_params);
+        const failed = width_px == view.failed_width_px and scale == view.failed_scale and wrap_code == view.failed_wrap_code and
+            std.meta.eql(page_params, view.failed_page_params);
         // A decode finished after the last layout (its texture or size arrived): lay out again at
         // the same width, scale and wrap. `layoutUpTo` sees the new image generation and stops reusing
         // blocks whose image boxes may have changed.
@@ -862,6 +875,7 @@ pub const DocumentView = struct {
                 view.failed_width_px = width_px;
                 view.failed_scale = scale;
                 view.failed_wrap_code = wrap_code;
+                view.failed_page_params = page_params;
             }
         }
         return view.pageHeightPx();
@@ -893,6 +907,7 @@ pub const DocumentView = struct {
         view.laid_width_px = width_px;
         view.laid_scale = scale;
         view.laid_wrap_code = wrap_code;
+        view.laid_page_params = page_params;
         view.layout_serial = system.nextLayoutSerial();
     }
 
@@ -1151,6 +1166,25 @@ test "custom page params: ensureLayoutAt uses the configured wrapper geometry" {
     _ = try defaults.ensureLayout(&system, 900, 1);
     try std.testing.expectEqual(@as(i32, 810 * 64), defaults.page.content_width_64);
     try std.testing.expectEqual(@as(i32, 45 * 64), defaults.page.padding_64);
+}
+
+test "DocumentView: a page-params change lays out again at the same width and scale" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "one\n\ntwo\n");
+    defer view.deinit();
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, .{});
+    const serial_before = view.layout_serial;
+    const height_before = view.pageHeightPx();
+    const params: layout.Page.Params = .{ .width_px_max = 560, .padding_px = 20 };
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, params);
+    try std.testing.expect(view.layout_serial != serial_before);
+    try std.testing.expect(view.pageHeightPx() != height_before);
+    const serial_custom = view.layout_serial;
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, params);
+    try std.testing.expectEqual(serial_custom, view.layout_serial);
 }
 
 /// `count` one-line paragraphs "Paragraph i." from `first`, leaving out `skip`, with `insert`

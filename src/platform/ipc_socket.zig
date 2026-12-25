@@ -58,22 +58,23 @@ pub const Lock = struct {
         lock.* = undefined;
     }
 
-    /// Replaces the lock file's contents with `bytes` (the encoded identity): truncate to zero,
-    /// seek back to the start, then write every byte with an EINTR retry. `error.Lock` on any
-    /// failed syscall (the file still holds the previous contents then, which is a warning case).
+    /// Replaces the lock file's contents with `bytes` (the encoded identity). The state is
+    /// fixed-size, so it is written in place with `pwrite` at offset 0 and only then truncated to
+    /// the new length: a concurrent reader (a claim checking for a stale instance) sees either the
+    /// old record or the new one complete, never a truncated-to-zero or half-written record.
+    /// `error.Lock` on any failed syscall (the file still holds the previous contents then, which
+    /// is a warning case).
     pub fn replaceContents(lock: *const Lock, bytes: []const u8) Error!void {
-        if (linux.errno(linux.ftruncate(lock.fd, 0)) != .SUCCESS) return error.Lock;
-        const seeked = linux.lseek(lock.fd, 0, linux.SEEK.SET);
-        if (linux.errno(seeked) != .SUCCESS) return error.Lock;
         var written: usize = 0;
         while (written < bytes.len) {
-            const result = linux.write(lock.fd, bytes[written..].ptr, bytes.len - written);
+            const result = linux.pwrite(lock.fd, bytes[written..].ptr, bytes.len - written, @intCast(written));
             switch (linux.errno(result)) {
                 .SUCCESS => written += result,
                 .INTR => continue,
                 else => return error.Lock,
             }
         }
+        if (linux.errno(linux.ftruncate(lock.fd, @intCast(bytes.len))) != .SUCCESS) return error.Lock;
     }
 };
 
@@ -341,6 +342,36 @@ test "Lock: a symlink in place of the lock file is refused" {
     try tmp.dir.symLink(io, "target", "mdr.lock", .{});
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     try testing.expectError(error.Lock, Lock.acquire(try tmpPath(&buffer, tmp, "mdr.lock")));
+}
+
+test "replaceContents: a reader sees the complete new record, no stale tail" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&buffer, tmp, "mdr.lock");
+    var lock = (try Lock.acquire(path)).?;
+    defer lock.release();
+
+    // The state is fixed-size, so it is rewritten in place (pwrite at offset 0), never truncated
+    // to zero first: a reader that opens the file mid-update sees the old record or the new one
+    // complete, not a partial or empty record. Two same-length records read back whole and exact.
+    var record: [115]u8 = @splat('A');
+    try lock.replaceContents(&record);
+    var read_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    var got = (readContents(path, &read_buffer)).?;
+    try testing.expectEqual(@as(usize, 115), got.len);
+    try testing.expect(std.mem.eql(u8, got, &record));
+
+    const next: [115]u8 = @splat('B');
+    try lock.replaceContents(&next);
+    got = (readContents(path, &read_buffer)).?;
+    try testing.expectEqual(@as(usize, 115), got.len);
+    try testing.expect(std.mem.eql(u8, got, &next));
+
+    // A shorter record is truncated to its length: nothing of the previous one survives.
+    try lock.replaceContents("MDRS-short");
+    got = (readContents(path, &read_buffer)).?;
+    try testing.expectEqualStrings("MDRS-short", got);
 }
 
 test "Listener: connect, peer uid, bytes both ways, end of file, stop" {

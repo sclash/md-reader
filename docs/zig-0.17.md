@@ -179,7 +179,10 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[compiled]** Lock-file state and stale replacement (platform/ipc_socket.zig + app/ipc.zig): `linux.ftruncate(fd: fd_t,
   length: off_t) usize` (os/linux.zig:1909), `linux.lseek(fd: fd_t, offset: off_t, whence: u32) u64` (:2114, returns the raw
   u64 — check `linux.errno(r)`), `linux.SEEK.SET` = 0 (:4982). `linux.read(fd, buf: [*]u8, count: usize) usize` (:1716),
-  `linux.write(fd, buf: [*]const u8, count: usize) usize` (:1787). `linux.kill(pid: pid_t, sig: SIG) usize` (:2198),
+  `linux.write(fd, buf: [*]const u8, count: usize) usize` (:1787), and `linux.pwrite(fd: fd_t, buf: [*]const u8,
+  count: usize, offset: off_t) usize` (:1791) — `pwrite` writes at an explicit `offset` without touching the shared file
+  offset, so `replaceContents` writes the fixed-size record at 0 and then `ftruncate`s to the new length (a concurrent
+  reader sees the old or the new record complete, never a truncated-to-zero one). `linux.kill(pid: pid_t, sig: SIG) usize` (:2198),
   `linux.SIG.TERM` = 15. `statx`'s mask is a packed struct of bools — `.SIZE = true` fills `Statx.size: u64`
   (`.TYPE` fills `mode`, `.UID` fills `uid`). `std.Io.Dir.cwd().statFile(io, "/proc/self/exe", .{}) !Stat` →
   `Stat.inode: std.posix.ino_t` (u64 on x86_64), `Stat.size: u64`, `Stat.mtime: Io.Timestamp` (`.nanoseconds: i96`).
