@@ -211,6 +211,18 @@ pub const g_emoji = struct {
     pub const baseline_shift_em = -0.075;
 };
 
+/// Frontmatter metadata card (mdr's own §17 look, not from the pinned CSS): a compact
+/// `bg_muted` card with a 1 px `border_default` border and 6 px radius around two columns.
+pub const front_matter = struct {
+    pub const padding_x_px: f32 = 16;
+    pub const padding_y_px: f32 = 12;
+    pub const row_gap_px: f32 = 8;
+    pub const column_gap_px: f32 = 16;
+    pub const border_px: f32 = 1;
+    pub const radius_px: f32 = 6;
+    pub const key_max_fraction: f32 = 0.4;
+};
+
 /// The declaration each value above comes from: `.{ selector, declaration }`. The selector is one
 /// of the rule's comma-separated selectors. Where several rules set the property, this is the one
 /// that wins the cascade (the later rule of equal specificity).

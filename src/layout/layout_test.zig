@@ -1568,3 +1568,69 @@ test "a recalled diagram block copies its record and primitive tags with its shi
     const hits = try expectMemoEdit(&f, before, after, 900, 1);
     try testing.expect(hits >= 1); // The diagram block was copied, not laid out again.
 }
+
+test "frontmatter card: background/border, two columns, key paint and a wrapped value" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source =
+        "---\n" ++
+        "title: Test\n" ++
+        "tags: [a, b]\n" ++
+        "description: " ++
+        "long metadata value that must wrap across more than one line inside the value column " ++
+        "long metadata value that must wrap across more than one line inside the value column " ++
+        "long metadata value that must wrap across more than one line inside the value column\n" ++
+        "---\n\n" ++
+        "# Heading\n\n" ++
+        "Body.\n";
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, source, 900, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    var fm_block: u32 = md.ir.none;
+    for (parsed.doc.blocks.items(.kind), 0..) |kind, i| {
+        if (kind == .front_matter) {
+            fm_block = @intCast(i);
+            break;
+        }
+    }
+    try testing.expect(fm_block != md.ir.none);
+    var card: ?@TypeOf(document.boxes[0]) = null;
+    for (document.boxes[0..document.counts.boxes]) |box| {
+        if (box.block == fm_block) {
+            card = box;
+            break;
+        }
+    }
+    try testing.expect(card != null);
+    try testing.expectEqual(@as(i32, 810 * 64), card.?.width_64);
+    var found_rect = false;
+    for (document.rects[0..document.counts.rects]) |rect| {
+        if (rect.fill == .bg_muted and rect.border_64 == 64 and rect.radius_64 == 6 * 64 and rect.border_paint == .border_default) {
+            found_rect = true;
+            break;
+        }
+    }
+    try testing.expect(found_rect);
+    const Texts = struct { title: u32 = md.ir.none, test_value: u32 = md.ir.none, desc: u32 = md.ir.none };
+    var texts: Texts = .{};
+    for (0..document.counts.texts) |i| {
+        const bytes = document.textBytes(@intCast(i));
+        if (std.mem.eql(u8, bytes, "title")) texts.title = @intCast(i);
+        if (std.mem.eql(u8, bytes, "Test")) texts.test_value = @intCast(i);
+        if (std.mem.startsWith(u8, bytes, "long metadata value")) texts.desc = @intCast(i);
+    }
+    try testing.expect(texts.title != md.ir.none and texts.test_value != md.ir.none and texts.desc != md.ir.none);
+    const key_box = document.boxes[document.texts[texts.title].box];
+    const value_box = document.boxes[document.texts[texts.test_value].box];
+    const desc_box = document.boxes[document.texts[texts.desc].box];
+    try testing.expect(value_box.x_64 > key_box.x_64 and value_box.width_64 > key_box.width_64);
+    const inner_width_64: i32 = 810 * 64 - 2 * (64 + 16 * 64);
+    try testing.expect(key_box.width_64 * 5 <= inner_width_64 * 2);
+    try testing.expectEqual(@as(u32, @backingInt(layout.document.Paint.fg_muted)), document.paragraph(texts.title).runs[0].tag);
+    try testing.expectEqual(@as(u32, @backingInt(layout.document.Paint.fg_default)), document.paragraph(texts.test_value).runs[0].tag);
+    try testing.expectEqual(@as(usize, 3), document.paragraph(texts.desc).runs.len);
+    try testing.expect(document.paragraph(texts.desc).lines.len > 1);
+    try testing.expect(desc_box.y_64 >= card.?.y_64);
+}
