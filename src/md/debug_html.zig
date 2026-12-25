@@ -37,7 +37,7 @@ pub fn write(doc: *const ir.Doc, out: *std.Io.Writer, gpa: std.mem.Allocator) !v
 const Frame = struct {
     end: u32,
     block: u32,
-    close: enum { none, quote, alert, ul, ol, item, table, row, footnotes, footnote_def },
+    close: enum { none, quote, alert, ul, ol, item, table, row, footnotes, footnote_def, front_matter, front_matter_row },
 };
 
 const Printer = struct {
@@ -100,6 +100,13 @@ const Printer = struct {
     fn parentKind(p: *const Printer, b: ir.Block) ?ir.BlockKind {
         if (b.parent == none) return null;
         return p.doc.blocks.items(.kind)[b.parent];
+    }
+
+    fn inFrontMatterCell(doc: *const ir.Doc, b: ir.Block) bool {
+        if (b.kind != .cell or b.parent == none) return false;
+        const row = doc.blocks.get(b.parent);
+        if (row.kind != .row or row.parent == none) return false;
+        return doc.blocks.items(.kind)[row.parent] == .front_matter;
     }
 
     /// Prints a block's opening (or all of a leaf) and returns the frame to close it, if any.
@@ -184,7 +191,17 @@ const Printer = struct {
                 p.tbody_open = false;
                 return .{ .end = end, .block = index, .close = .table };
             },
+            .front_matter => {
+                try p.cr();
+                try p.put("<div class=\"front-matter\">\n");
+                return .{ .end = end, .block = index, .close = .front_matter };
+            },
             .row => {
+                if (p.parentKind(b) == .front_matter) {
+                    try p.cr();
+                    try p.put("<div class=\"front-matter-row\">\n");
+                    return .{ .end = end, .block = index, .close = .front_matter_row };
+                }
                 try p.cr();
                 if (isHeaderRow(doc, index)) {
                     try p.put("<thead>");
@@ -198,7 +215,14 @@ const Printer = struct {
                 p.column = 0;
                 return .{ .end = end, .block = index, .close = .row };
             },
-            .cell => try p.cell(b),
+            .cell => {
+                if (inFrontMatterCell(doc, b)) {
+                    try p.cr();
+                    try p.put("<span>");
+                    try p.runs(b, 0);
+                    try p.put("</span>\n");
+                } else try p.cell(b);
+            },
             .footnotes => {
                 try p.put("<section class=\"footnotes\" data-footnotes>\n<ol>\n");
                 return .{ .end = end, .block = index, .close = .footnotes };
@@ -261,6 +285,10 @@ const Printer = struct {
                     try p.put("\n");
                 }
                 try p.put("</li>\n");
+            },
+            .front_matter, .front_matter_row => {
+                try p.cr();
+                try p.put("</div>\n");
             },
         }
     }

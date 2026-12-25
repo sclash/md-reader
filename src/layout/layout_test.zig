@@ -58,7 +58,8 @@ const Parsed = struct {
         p.ir_arena = try .init(64 * 1024 * 1024);
         p.strings = try .init(16 * 1024 * 1024);
         md.cmark.registerExtensions();
-        p.doc = try md.bridge.build(&p.ir_arena, &p.strings, source, try md.cmark.parse(std.testing.io, &p.parse_arena, source));
+        const parsed = try md.parse.parse(std.testing.io, &p.parse_arena, source);
+        p.doc = try md.bridge.buildWithFrontMatter(&p.ir_arena, &p.strings, source, parsed.tree, parsed.front_matter);
     }
 
     fn deinit(p: *Parsed) void {
