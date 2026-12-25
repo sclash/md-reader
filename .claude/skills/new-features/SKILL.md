@@ -50,6 +50,42 @@ Run these steps in order. Do not skip a step.
       `AGENTS.md`: build Debug and ReleaseSmall, run `zig build test`, `zig build golden` (inspect
       updated PNGs), run `zig build bench` when touching hot paths, and update
       ROADMAP/DESIGN/zig-0.17/wiki with the code.
+   4. **Check the Neovim integration.** If the feature touches IPC frames/protocol, CLI flags,
+      `mdr --daemon` behavior, buffer/cursor/close/open semantics, or Neovim commands/options
+      (`MdrOpen`, `MdrClose`, `MdrQuit`, `MdrToggleSync`, `setup()`):
+      - Update `editors/nvim/lua/mdr/init.lua` in the same change and run `zig build nvim-test`.
+      - If the plugin-facing contract is breaking (IPC protocol/version, frame types or
+        payloads, command names), bump `PROTOCOL_VERSION` on both sides, keep the server's error
+        path clear for old clients, and document the required upgrade in `editors/nvim/` and the
+        plugin README.
+      - Mirror the changed plugin files to `sclash/md-reader.nvim` (manual sync), commit and
+        push that repo, and note its new commit for the dotfiles step.
+      - If nothing plugin-facing changed, explicitly report "no Neovim integration impact".
+   5. **Merge and publish a release.** Once the implementation is complete, verified, and accepted:
+      - Merge the feature branch into `main` and push it.
+      - Bump `.version` in `build.zig.zon` and update the version/release references in
+        `AGENTS.md`, `README.md`, `docs/ROADMAP.md`, and `docs/wiki/Installation.md`. Commit as
+        `chore: release vX.Y.Z`, create an annotated tag (`git tag -a vX.Y.Z -m "mdr vX.Y.Z"`),
+        and push the commit and tag (`git push origin main vX.Y.Z`).
+      - Publish the GitHub release with
+        `gh release create vX.Y.Z --title "mdr vX.Y.Z" --notes "<summary; Bumps mdr to X.Y.Z.>"`.
+      - Compute the release source SRI hash for the dotfiles pin:
+        `nix-prefetch-url --unpack https://github.com/sclash/md-reader/archive/refs/tags/vX.Y.Z.tar.gz | xargs nix hash convert --hash-algo sha256 --to sri`.
+   6. **Update the system configuration in `~/dotfiles`.** Follow `~/dotfiles/AGENTS.md`
+      (worktree, checks, and user approval before committing/pushing):
+      - Always update `~/dotfiles/nixos/programs/mdr.nix`: set `mdrSrc.rev = "vX.Y.Z"` and
+        `mdrSrc.hash` to the SRI hash from the previous step; commit
+        `chore: bump mdr to vX.Y.Z`.
+      - If the feature made structural changes to the configuration (new, changed, or removed
+        options/keys, schema, defaults, or NixOS/home-manager options), also update
+        `~/dotfiles/mdr/config.toml` (regenerate it from the new release with
+        `MDR_CONFIG="$HOME/dotfiles/mdr/config.toml" mdr --write-config --force`, or edit it to
+        match) and the corresponding `~/dotfiles/nixos` configuration; commit those updates.
+      - If the Neovim plugin changed, update `~/dotfiles/neovimrc/lazy-lock.json` to the new
+        `md-reader.nvim` commit in the same dotfiles update.
+   7. **Prompt the user to rebuild.** Tell the user the dotfiles are updated and ask them to
+      rebuild the system themselves; never run the rebuild. Give them the `update` command
+      (alias for `sudo env SUDO_USER="$USER" DOTFILES_HOME="$HOME" nixos-rebuild switch --flake ~/dotfiles/nixos#default --impure`).
 
 ## Multiple Feature Workflow
 
@@ -60,17 +96,21 @@ not the implementer.
 2. Before spawning any agent, ask the user for:
    - explicit authorization to spawn one agent per feature;
    - the model and provider each agent must use;
+   - whether they prefer `herdr` or `tmux` for a new session with each agent in its own window;
    - confirmation after giving a cost estimate (number of agents, expected scope).
 
    Do not spawn until the user answers. Follow their model/provider instructions exactly.
-3. Use the `herdr` skill to create one `herdr` window/pane per feature, with one agent per feature.
-   Give each agent one feature and instruct it to follow the Single Feature Workflow in this
-   skill. Do not implement features yourself.
-4. Monitor the agents with `herdr`. Relay their feasibility findings, questions, decisions, and
-   plan approvals to the user; never answer user-decision steps for them. Stop any agent that
-   tries to proceed without the required approval.
+3. Use the skill for the chosen multiplexer (`herdr` or `tmux`) to create a new session with
+   one window per feature, running one agent per window. Give each agent one feature and
+   instruct it to follow the Single Feature Workflow in this skill. Do not implement features
+   yourself.
+4. Monitor the session with the chosen tool (`herdr` or `tmux`). Relay their feasibility
+   findings, questions, decisions, and plan approvals to the user; never answer user-decision
+   steps for them. Stop any agent that tries to proceed without the required approval.
 5. Each agent runs Steps 1–5 for its own feature. Report each feature's state (blocked, awaiting
-   decision, planning, approved, done) to the user as it changes.
+   decision, planning, approved, done) to the user as it changes. Serialize merges, releases, and
+   `~/dotfiles` updates one feature at a time (by the orchestrator or an agent it designates)
+   so parallel agents never race on `main`, the version bump, or the release pin.
 
 ## Red Flags
 
@@ -79,5 +119,8 @@ not the implementer.
 | "The request is clear; I'll start coding" | Steps 1–3 are mandatory. Clarify gaps before any plan or code. |
 | "I'll write the plan while waiting for approval" | Planning happens only after APPROVE, using `writing-plans`. |
 | "The user said plan it, so I can implement" | Implementation starts only after the plan is approved, in a worktree. |
-| "I can spawn all features in parallel" | Ask for authorization, model/provider, and cost first; use `herdr` and one worktree per implementation. |
+| "I can spawn all features in parallel" | Ask for authorization, model/provider, cost, and `herdr` vs `tmux` first; use one worktree per implementation. |
 | "FEATURES.md is the approved spec" | A feature list is input; each feature still needs its own decision. |
+| "The feature works; I'll stop here" | Merge, release, push, update `~/dotfiles`, then prompt the user to rebuild. |
+| "The plugin is a separate repo, it'll still work" | Check Neovim impact, run `zig build nvim-test`, sync `sclash/md-reader.nvim`, and update `~/dotfiles/neovimrc/lazy-lock.json`. |
+| "I'll run the rebuild for them" | The user rebuilds the system; prompt them with the `update` command. |
