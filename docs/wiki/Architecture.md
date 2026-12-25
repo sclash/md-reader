@@ -6,7 +6,7 @@
 
 ```text
 Markdown source
-  → cmark-gfm parse (vendored GitHub parser, bounded arena)
+  → frontmatter scan/mask (bounded YAML card) → cmark-gfm parse (vendored GitHub parser, bounded arena)
   → bridge into flat IR (SoA tables, indices instead of pointers)
   → passes (alerts, footnote resolution, slugs, HTML tokenizer, math extension)
   → optional incremental reparse / memoized block layout
@@ -33,7 +33,7 @@ Queues are fixed-capacity MPSC/SPSC rings. Each document has at most one in-flig
 | `src/main.zig` | CLI parsing, single-instance handoff, environment/config paths |
 | `src/limits.zig` | Every capacity limit as comptime constants |
 | `src/core/` | Bounded arenas, rings, pools, LRU, hashing, assertions, tracing |
-| `src/md/` | cmark-gfm bridge, IR, alerts/footnotes/slugs, HTML tokenizer, incremental reparse |
+| `src/md/` | Frontmatter scanner/mask, cmark-gfm bridge, IR, alerts/footnotes/slugs, HTML tokenizer, incremental reparse |
 | `src/text/` | Font fallback, HarfBuzz shaping + caches, line breaking, glyph atlas |
 | `src/style/` | GitHub light/dark tokens, typography metrics, prettylights palette |
 | `src/layout/` | Block layout, tables, lists, images, math placement, hit testing, selection, yank |
@@ -52,6 +52,7 @@ Queues are fixed-capacity MPSC/SPSC rings. Each document has at most one in-flig
 - Blocks carry memo keys. On reparse/re-layout, unchanged top-level blocks are copied rather than laid out again; incremental reparse splices unchanged windows.
 - Layout stores boxes, rects, text fragments, glyphs, runs, lines, fragments, clips, and diagram records. A `Text` is a laid-out paragraph with glyph clusters indexing rendered bytes; `TextPos { text, byte }` maps caret/selection/search/hints.
 - Viewport-first layout for documents ≥ 1 MiB estimates off-screen block heights and refines blocks around the viewport in the background (`layout_refine_blocks_max` = 64 per slice), preserving document text order.
+- Leading YAML frontmatter becomes a `.front_matter` IR container (rows/cells) and a memoized two-column metadata card; the source bytes are masked with spaces for cmark so offsets stay exact, and edits touching the frontmatter force a full parse.
 - Layout positions are physical 1/64 px at the display scale and use Chrome's rounding rules. Fonts are pinned by the dev shell for reproducible goldens.
 
 ## Rendering

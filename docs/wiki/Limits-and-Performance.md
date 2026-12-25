@@ -4,15 +4,15 @@ All capacities are compile-time constants in `src/limits.zig`. Hitting a limit p
 
 ## Performance budgets
 
-| Metric | Budget | Current status (2026-12-23) |
+| Metric | Budget | Current status (2026-12-25) |
 |---|---|---|
-| Cold start → first frame, 50 KB README | ≤ 100 ms | 55.0 ms |
-| Open in running instance (IPC) → first frame | ≤ 30 ms | 3.8 ms |
-| Edit-to-photon, 200 KB doc, one paragraph changed | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.76 ms, p99 4.27 ms |
-| Inline-math edit-to-photon, 200 KB doc | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.52 ms, p99 3.91 ms |
-| Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | p99 ≤ 2.39 ms worst row (README rows 0.46–0.94 ms), 0 allocations |
+| Cold start → first frame, 50 KB README | ≤ 100 ms | 58.3 ms |
+| Open in running instance (IPC) → first frame | ≤ 30 ms | 2.8 ms |
+| Edit-to-photon, 200 KB doc, one paragraph changed | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.04 ms, p99 4.27 ms |
+| Inline-math edit-to-photon, 200 KB doc | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.02 ms, p99 5.34 ms |
+| Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | p99 ≤ 2.15 ms worst row, 0 allocations |
 | Idle CPU | 0% | no timers unless animating |
-| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 047 312 B (2.91 MiB, 101% — 47 312 B over the soft 3 MB target) |
+| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 059 888 B (2.92 MiB, 101% as reported by `size`; 59 888 B over the 3 000 000 B budget) |
 | RSS, 50 KB README open | ≤ 60 MB (excl. GPU driver) | ≈ 44–53 MiB measured; tracked as a budget |
 
 These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check (for Feature 5 the user noted the 3 MB binary target is soft; `zig build size` still reports the overage).
@@ -27,6 +27,7 @@ These are enforced by `zig build bench` and `zig build size`; a regression past 
 | `parse_arena_bytes` | 2 GiB | cmark parse arena; exhaustion is a clean "too complex" error |
 | `ir_arena_bytes` / `ir_strings_bytes` | 1 GiB / 64 MiB | IR tables / string copies |
 | `ir_blocks_max` / `ir_runs_max` / `ir_links_max` / `ir_headings_max` | 8 M / 16 M / 2 M / 512 k | Explicit IR count caps |
+| `frontmatter_bytes_max` / `frontmatter_lines_max` / `frontmatter_entries_max` | 64 KiB / 512 / 128 | Leading YAML frontmatter scanner caps; over-limit falls back to ordinary Markdown |
 | `layout_viewport_first_bytes_min` / `layout_refine_blocks_max` | 1 MiB / 64 | Viewport-first layout threshold / blocks refined per background slice |
 | `layout_height_px_max` | 2²⁴ px | Document/paragraph position limit (i32 in 1/64 px) |
 | `layout_nesting_max` | 64 | Deeper containers lay out flat |
