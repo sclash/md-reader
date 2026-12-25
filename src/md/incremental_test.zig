@@ -9,6 +9,7 @@ const limits = @import("limits");
 const cmark = @import("cmark.zig");
 const ir = @import("ir.zig");
 const bridge = @import("bridge.zig");
+const md_parse = @import("parse.zig");
 const incremental = @import("incremental.zig");
 const spec_test = @import("spec_test.zig");
 const dump = @import("dump.zig");
@@ -52,8 +53,8 @@ const Version = struct {
 
     fn parseFull(version: *Version, parse_arena: *BoundedArena) !void {
         defer parse_arena.reset(0);
-        const tree = try cmark.parse(testing.io, parse_arena, version.source.items);
-        version.doc = try bridge.build(&version.ir_arena, &version.strings, version.source.items, tree);
+        const parsed = try md_parse.parse(testing.io, parse_arena, version.source.items);
+        version.doc = try bridge.buildWithFrontMatter(&version.ir_arena, &version.strings, version.source.items, parsed.tree, parsed.front_matter);
         version.filled = true;
     }
 
@@ -189,6 +190,46 @@ test "incremental: the HTML fixture always matches the full parse" {
     const text = @embedFile("fixture:m5-html.md");
     try fuzz(0x6b99, text, .{ 0, text.len }, 40, &tally);
     try testing.expect(tally.full[1] > 0);
+}
+
+test "incremental: edits after frontmatter splice; edits touching frontmatter force a full parse" {
+    const doc_start =
+        "---\n" ++
+        "title: Doc\n" ++
+        "tags: [a, b]\n" ++
+        "---\n\n" ++
+        "Paragraph one.\n\n" ++
+        "Paragraph two.\n\n" ++
+        "Paragraph three.\n";
+    const edited_body =
+        "---\n" ++
+        "title: Doc\n" ++
+        "tags: [a, b]\n" ++
+        "---\n\n" ++
+        "Paragraph one.\n\n" ++
+        "Paragraph two changed.\n\n" ++
+        "Paragraph three.\n";
+    try testing.expectEqual(@as(?incremental.Fallback, null), try expectSplice(doc_start, edited_body));
+    const edited_fm =
+        "---\n" ++
+        "title: Changed\n" ++
+        "tags: [a, b]\n" ++
+        "---\n\n" ++
+        "Paragraph one.\n\n" ++
+        "Paragraph two.\n\n" ++
+        "Paragraph three.\n";
+    try testing.expectEqual(@as(?incremental.Fallback, .frontmatter), try expectSplice(doc_start, edited_fm));
+    const deleted_fm =
+        "Paragraph one.\n\n" ++
+        "Paragraph two.\n\n" ++
+        "Paragraph three.\n";
+    try testing.expectEqual(@as(?incremental.Fallback, .frontmatter), try expectSplice(doc_start, deleted_fm));
+}
+
+test "incremental: inserting frontmatter at the start forces a full parse" {
+    const before = "# Title\n\nBody.\n";
+    const after = "---\ntitle: T\n---\n\n# Title\n\nBody.\n";
+    try testing.expectEqual(@as(?incremental.Fallback, .frontmatter), try expectSplice(before, after));
 }
 /// Splices `after` from a full parse of `before` and compares it with a full parse of `after`.
 fn expectSplice(before: []const u8, after: []const u8) !?incremental.Fallback {
