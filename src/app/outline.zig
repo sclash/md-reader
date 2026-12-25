@@ -226,9 +226,9 @@ const testing = std.testing;
 
 test "fuzzy matching is a case-insensitive subsequence" {
     try testing.expect(matches("", "anything"));
-    try testing.expect(matches("gh", "Getting Started"));
+    try testing.expect(matches("gs", "Getting Started"));
     try testing.expect(matches("GS", "getting started"));
-    try testing.expect(!matches("hg", "Getting Started")); // Order matters.
+    try testing.expect(!matches("sg", "Getting Started")); // Order matters.
     try testing.expect(!matches("getting started!", "getting started"));
 }
 
@@ -271,6 +271,7 @@ test "filter, step and choose over copied entries" {
     _ = outline.feedChar('i');
     _ = outline.feedChar('n');
     _ = outline.feedChar('s');
+    _ = outline.feedChar('t');
     try testing.expectEqual(@as(u32, 2), outline.match_count);
     outline.step(1);
     try testing.expectEqual(@as(?u32, 2), outline.chosen()); // "Install on Linux" is block 2.
@@ -279,6 +280,9 @@ test "filter, step and choose over copied entries" {
     outline.backspace();
     outline.backspace();
     outline.backspace();
+    outline.backspace();
+    try testing.expectEqual(@as(u32, 4), outline.match_count); // Empty filter: every heading.
+    _ = outline.feedChar('z');
     try testing.expectEqual(@as(u32, 0), outline.match_count);
     try testing.expectEqual(@as(?u32, null), outline.chosen());
     try testing.expectEqual(@as(?u32, null), outline.selectedRow());

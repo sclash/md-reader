@@ -1,4 +1,4 @@
-//! Wire protocol v1 (DESIGN §8): one frame is `u32 LE length | u8 type | payload`, where the
+//! Wire protocol v2 (DESIGN §8): one frame is `u32 LE length | u8 type | payload`, where the
 //! length counts the type byte and the payload. Pure: `parse` reads frames out of received bytes,
 //! `encode` writes them. Both directions use it (the server parses what clients send, the CLI
 //! parses the server's `ERROR`).
@@ -10,7 +10,7 @@
 //! same bytes.
 //!
 //! Validation rules (Claude's, ADR-041; each has a test below so it can be overruled):
-//! - A frame has a type byte (length ≥ 1). An unknown type is refused, so v1 can grow new types
+//! - A frame has a type byte (length ≥ 1). An unknown type is refused, so v2 can grow new types
 //!   only with a HELLO version bump.
 //! - Fixed-size payloads must be exactly their size (HELLO 3, CURSOR's tail 8): trailing bytes
 //!   are an error, not ignored, so a v2 field is never silently dropped by a v1 reader.
@@ -34,6 +34,8 @@ pub const Type = enum(u8) {
     cursor = 0x04,
     close = 0x05,
     focus = 0x06,
+    bdelete = 0x07,
+    quit = 0x08,
     @"error" = 0x7F,
 };
 
@@ -53,6 +55,8 @@ pub const Frame = union(Type) {
     cursor: struct { path: []const u8, line: u32, column: u32 },
     close: []const u8,
     focus: []const u8,
+    bdelete: []const u8,
+    quit: void,
     @"error": []const u8,
 };
 
@@ -115,6 +119,11 @@ fn parseBody(type_byte: u8, payload: []const u8) ParseError!Frame {
         },
         .close => return .{ .close = try checkPath(payload) },
         .focus => return .{ .focus = try checkPath(payload) },
+        .bdelete => return .{ .bdelete = try checkPath(payload) },
+        .quit => {
+            if (payload.len != 0) return error.BadPayload;
+            return .{ .quit = {} };
+        },
         .@"error" => {
             if (!std.unicode.utf8ValidateSlice(payload)) return error.BadPayload;
             return .{ .@"error" = payload };
@@ -145,7 +154,8 @@ pub fn encodedBytes(frame: Frame) usize {
         .open => |open| 1 + open.path.len,
         .buffer => |buffer| buffer.path.len + 1 + 4 + buffer.text.len,
         .cursor => |cursor| cursor.path.len + 1 + 8,
-        .close, .focus, .@"error" => |bytes| bytes.len,
+        .close, .focus, .bdelete, .@"error" => |bytes| bytes.len,
+        .quit => 0,
     };
     return header_bytes + 1 + payload_bytes;
 }
@@ -185,7 +195,8 @@ pub fn encode(out: []u8, frame: Frame) error{NoSpaceLeft}![]u8 {
             std.mem.writeInt(u32, out[at + 5 ..][0..4], cursor.column, .little);
             at += 9;
         },
-        .close, .focus, .@"error" => |bytes| at += put(out[at..], bytes),
+        .close, .focus, .bdelete, .@"error" => |bytes| at += put(out[at..], bytes),
+        .quit => {},
     }
     assert(at == size_bytes);
     return out[0..size_bytes];
@@ -224,6 +235,8 @@ fn expectEqualFrames(expected: Frame, actual: Frame) !void {
         },
         .close => |path| try testing.expectEqualStrings(path, actual.close),
         .focus => |path| try testing.expectEqualStrings(path, actual.focus),
+        .bdelete => |path| try testing.expectEqualStrings(path, actual.bdelete),
+        .quit => {},
         .@"error" => |message| try testing.expectEqualStrings(message, actual.@"error"),
     }
 }
@@ -235,6 +248,8 @@ test "parse: every type, byte for byte" {
     try expectFrame(.{ .cursor = .{ .path = "/a", .line = 3, .column = 0 } }, "\x0C\x00\x00\x00\x04/a\x00\x03\x00\x00\x00\x00\x00\x00\x00");
     try expectFrame(.{ .close = "/a" }, "\x03\x00\x00\x00\x05/a");
     try expectFrame(.{ .focus = "/a" }, "\x03\x00\x00\x00\x06/a");
+    try expectFrame(.{ .bdelete = "/a" }, "\x03\x00\x00\x00\x07/a");
+    try expectFrame(.{ .quit = {} }, "\x01\x00\x00\x00\x08");
     try expectFrame(.{ .@"error" = "no" }, "\x03\x00\x00\x00\x7Fno");
     // An empty BUFFER (the user deleted everything) and an empty ERROR are frames.
     try expectFrame(.{ .buffer = .{ .path = "/a", .changedtick = 0, .text = "" } }, "\x08\x00\x00\x00\x03/a\x00\x00\x00\x00\x00");
@@ -264,7 +279,7 @@ test "parse: the length is checked from the header alone" {
 
 test "parse: each validation rule" {
     const cases = [_]struct { []const u8, ParseError }{
-        .{ "\x01\x00\x00\x00\x08", error.UnknownType },
+        .{ "\x01\x00\x00\x00\x09", error.UnknownType },
         .{ "\x01\x00\x00\x00\x00", error.UnknownType },
         // HELLO: exact size, known client kind.
         .{ "\x03\x00\x00\x00\x01\x01\x00", error.BadPayload },
@@ -285,9 +300,13 @@ test "parse: each validation rule" {
         .{ "\x0B\x00\x00\x00\x04/a\x00\x01\x00\x00\x00\x00\x00\x00", error.BadPayload },
         .{ "\x0D\x00\x00\x00\x04/a\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00", error.BadPayload },
         .{ "\x0C\x00\x00\x00\x04/a\x00\x00\x00\x00\x00\x00\x00\x00\x00", error.BadPayload },
-        // CLOSE, FOCUS: the whole payload is the path.
+        // CLOSE, FOCUS, BDELETE: the whole payload is the path.
         .{ "\x01\x00\x00\x00\x05", error.BadPath },
         .{ "\x02\x00\x00\x00\x06a", error.BadPath },
+        .{ "\x01\x00\x00\x00\x07", error.BadPath },
+        .{ "\x02\x00\x00\x00\x07a", error.BadPath },
+        // QUIT: an empty payload.
+        .{ "\x02\x00\x00\x00\x08\x00", error.BadPayload },
         // ERROR: valid UTF-8.
         .{ "\x02\x00\x00\x00\x7F\xC3", error.BadPayload },
     };
@@ -314,7 +333,9 @@ test "encode: round-trips through parse" {
         .{ .cursor = .{ .path = "/x.md", .line = 1, .column = 99 } },
         .{ .close = "/x.md" },
         .{ .focus = "/x.md" },
-        .{ .@"error" = "protocol version 2 is not supported" },
+        .{ .bdelete = "/x.md" },
+        .{ .quit = {} },
+        .{ .@"error" = "protocol version 1 is not supported" },
     };
     var out: [256]u8 = undefined;
     for (frames) |frame| {
@@ -353,6 +374,9 @@ test "fuzz: parse never crashes, and what it accepts encodes back to the same by
         "\x04\x00\x00\x00\x01\x01\x00\x01\x07\x00\x00\x00\x02\x02/a.md",
         "\x0F\x00\x00\x00\x03/a.md\x00\x07\x00\x00\x00# x\n",
         "\x0C\x00\x00\x00\x04/a\x00\x03\x00\x00\x00\x00\x00\x00\x00",
+        "\x03\x00\x00\x00\x05/a",
+        "\x03\x00\x00\x00\x07/a",
+        "\x01\x00\x00\x00\x08",
         "\x03\x00\x00\x00\x7Fno",
     } });
 }
@@ -368,7 +392,7 @@ test "random streams: parse never crashes (runs in every `zig build test`)" {
         random.bytes(buffer[0..len]);
         if (len >= 5 and random.boolean()) {
             std.mem.writeInt(u32, buffer[0..4], random.uintAtMost(u32, @intCast(len - 4)), .little);
-            const types = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x7F };
+            const types = [_]u8{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x7F };
             buffer[4] = types[random.uintLessThan(usize, types.len)];
             if (len >= 6 and random.boolean()) buffer[5] = '/';
         }

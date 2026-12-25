@@ -39,6 +39,10 @@ pub const Mode = enum {
     /// keys narrow the filter and Esc returns to navigation keeping it; `C-n`/`C-j` and
     /// `C-p`/`C-k` move in both states, Enter jumps, Esc in navigation closes (ADR-093).
     outline,
+    /// `:ls`: a fuzzy filter over the buffer table (ADR-097), with the same keys as `gO`: `j`/`k`
+    /// move, other printable keys or `/` start filter typing, `C-n`/`C-j`/`C-p`/`C-k` step,
+    /// Enter chooses, Esc steps back then closes.
+    listing,
 };
 
 pub const Motion = enum {
@@ -96,6 +100,12 @@ pub const Command = union(enum) {
     outline_step: i32,
     outline_choose,
     outline_close,
+    /// `:ls`: the buffer-list overlay (ADR-097), the same keys as `gO`.
+    listing_key: u21,
+    listing_backspace,
+    listing_step: i32,
+    listing_choose,
+    listing_close,
     jump_back: u32,
     jump_forward: u32,
     mark_set: u8,
@@ -158,10 +168,11 @@ const injected_capacity: usize = @max(limits.keymap_rhs_keys_max, limits.keymap_
 
 pub const Machine = struct {
     mode: Mode = .normal,
-    /// `gO`'s filter-typing state (ADR-093): false = navigation (`j`/`k` move; other printable
-    /// keys and `/` start the filter), true = printable keys narrow the filter (`Esc` returns to
-    /// navigation keeping the filter). Reset when the outline opens or the mode is left.
-    outline_typing: bool = false,
+    /// Overlay filter-typing state (`gO` and `:ls`, ADR-093/ADR-097): false = navigation (`j`/`k`
+    /// move; other printable keys and `/` start the filter), true = printable keys narrow the
+    /// filter (`Esc` returns to navigation keeping the filter). Reset when an overlay opens or
+    /// the mode is left.
+    overlay_typing: bool = false,
     /// The count typed so far; 0 = none.
     count: u32 = 0,
     pending: Pending = .none,
@@ -214,6 +225,7 @@ pub const Machine = struct {
             .hscroll => machine.feedHscroll(key),
             .command_line, .search => machine.feedLine(key),
             .outline => machine.feedOutline(key),
+            .listing => machine.feedListing(key),
         };
         assert(machine.count <= limits.vim_count_max);
         assert(machine.pending == .none or machine.mode == .normal or machine.isCaretLike());
@@ -242,12 +254,13 @@ pub const Machine = struct {
         assert(switch (mode) {
             .normal => true,
             .pan, .hscroll => machine.mode == .hint,
+            .listing => machine.mode == .normal,
             .caret, .visual_char, .visual_line, .hint, .command_line, .search, .outline => false,
         });
         machine.mode = mode;
         machine.count = 0;
         machine.pending = .none;
-        machine.outline_typing = false;
+        machine.overlay_typing = false;
         // An app-driven mode change drops an unfinished mapping match and any generated keys
         // (the app drains `pump` before it handles commands, so normally both are empty).
         machine.map_buf_len = 0;
@@ -517,43 +530,38 @@ pub const Machine = struct {
         return .{ .hint_key = key.char };
     }
 
-    /// `gO`'s overlay (DESIGN §9, ADR-065, ADR-093). In navigation, `j`/`k` step, any other
-    /// printable key starts filter typing with it, and `/` starts filter typing without adding a
-    /// character (so a filter may begin with `j`/`k`). While typing, every printable key narrows
-    /// the filter and Esc returns to navigation with the filter kept. `C-n`/`C-j` and `C-p`/`C-k`
-    /// always step; Enter jumps; Esc in navigation closes.
+    /// `gO`'s overlay (DESIGN §9, ADR-065, ADR-093), the shared overlay grammar (`OverlayInput`):
+    /// in navigation, `j`/`k` step, any other printable key starts filter typing with it, and `/`
+    /// starts filter typing without adding a character (so a filter may begin with `j`/`k`). While
+    /// typing, every printable key narrows the filter and Esc returns to navigation with the
+    /// filter kept. `C-n`/`C-j` and `C-p`/`C-k` always step; Enter jumps; Esc in navigation closes.
     fn feedOutline(machine: *Machine, key: Key) ?Command {
-        switch (key.named) {
-            .escape => {
-                if (machine.outline_typing) {
-                    machine.outline_typing = false;
-                    return null;
-                }
-                return machine.switchTo(.normal, .outline_close);
-            },
-            .backspace => return .outline_backspace,
-            .enter => return machine.switchTo(.normal, .outline_choose),
-            else => {},
-        }
-        if (key.ctrl) return switch (key.char) {
-            'n', 'j' => .{ .outline_step = 1 },
-            'p', 'k' => .{ .outline_step = -1 },
-            else => null,
-        };
-        if (key.named != .none) return null;
-        if (machine.outline_typing) return .{ .outline_key = key.char };
-        switch (key.char) {
-            'j' => return .{ .outline_step = 1 },
-            'k' => return .{ .outline_step = -1 },
-            '/' => {
-                machine.outline_typing = true;
-                return null;
-            },
-            else => {
-                machine.outline_typing = true;
-                return .{ .outline_key = key.char };
-            },
-        }
+        return OverlayInput.feed(machine, key, struct {
+            const close: Command = .outline_close;
+            const backspace: Command = .outline_backspace;
+            const choose: Command = .outline_choose;
+            fn typed(char: u21) Command {
+                return .{ .outline_key = char };
+            }
+            fn step(steps: i32) Command {
+                return .{ .outline_step = steps };
+            }
+        });
+    }
+
+    /// `:ls`'s overlay (ADR-097): the same keys as `gO`'s, over the buffer table.
+    fn feedListing(machine: *Machine, key: Key) ?Command {
+        return OverlayInput.feed(machine, key, struct {
+            const close: Command = .listing_close;
+            const backspace: Command = .listing_backspace;
+            const choose: Command = .listing_choose;
+            fn typed(char: u21) Command {
+                return .{ .listing_key = char };
+            }
+            fn step(steps: i32) Command {
+                return .{ .listing_step = steps };
+            }
+        });
     }
 
     fn feedPan(machine: *Machine, key: Key) ?Command {
@@ -638,9 +646,50 @@ pub const Machine = struct {
         machine.mode = mode;
         machine.count = 0;
         machine.pending = .none;
-        machine.outline_typing = false;
+        machine.overlay_typing = false;
         machine.map_buf_len = 0;
         return command;
+    }
+};
+
+/// The overlay list grammar shared by `gO` and `:ls` (ADR-093/ADR-097): `j`/`k` step in
+/// navigation; typing (any other printable key, or `/` with no key) filters; while typing every
+/// printable key narrows the filter and Esc returns to navigation; `C-n`/`C-j`/`C-p`/`C-k` step in
+/// both states; Enter chooses; Esc in navigation closes. `ops` is a comptime struct type with
+/// `close`, `backspace`, `choose` commands and `typed(u21)`/`step(i32)` constructors.
+const OverlayInput = struct {
+    fn feed(machine: *Machine, key: Key, comptime ops: anytype) ?Command {
+        switch (key.named) {
+            .escape => {
+                if (machine.overlay_typing) {
+                    machine.overlay_typing = false;
+                    return null;
+                }
+                return machine.switchTo(.normal, ops.close);
+            },
+            .backspace => return ops.backspace,
+            .enter => return machine.switchTo(.normal, ops.choose),
+            else => {},
+        }
+        if (key.ctrl) return switch (key.char) {
+            'n', 'j' => ops.step(1),
+            'p', 'k' => ops.step(-1),
+            else => null,
+        };
+        if (key.named != .none) return null;
+        if (machine.overlay_typing) return ops.typed(key.char);
+        switch (key.char) {
+            'j' => return ops.step(1),
+            'k' => return ops.step(-1),
+            '/' => {
+                machine.overlay_typing = true;
+                return null;
+            },
+            else => {
+                machine.overlay_typing = true;
+                return ops.typed(key.char);
+            },
+        }
     }
 };
 
@@ -820,6 +869,37 @@ test "gO: enter(normal) after a layout change resets the outline to navigation" 
     _ = machine.feed(.{ .char = 'O' });
     const command = machine.feed(.{ .char = 'j' }) orelse return error.TestExpectedCommand;
     try testing.expectEqualDeep(Command{ .outline_step = 1 }, command);
+}
+
+test ":ls: j/k move, typing filters, / starts typing, Esc steps back, Enter chooses" {
+    const rows = [_]Row{
+        .{ .keys = "jk", .from = .listing, .expected = &.{ .{ .listing_step = 1 }, .{ .listing_step = -1 } } },
+        .{ .keys = "abc", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .{ .listing_key = 'b' }, .{ .listing_key = 'c' } } },
+        .{ .keys = "ajk", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .{ .listing_key = 'j' }, .{ .listing_key = 'k' } } },
+        .{ .keys = "/jk", .from = .listing, .expected = &.{ .{ .listing_key = 'j' }, .{ .listing_key = 'k' } } },
+        .{ .keys = "a<Esc>j", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .{ .listing_step = 1 } } },
+        .{ .keys = "/<Esc>k", .from = .listing, .expected = &.{.{ .listing_step = -1 }} },
+        .{ .keys = "a<BS>j", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .listing_backspace, .{ .listing_key = 'j' } } },
+        .{ .keys = "a<C-n><C-j><C-p><C-k>", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .{ .listing_step = 1 }, .{ .listing_step = 1 }, .{ .listing_step = -1 }, .{ .listing_step = -1 } } },
+        .{ .keys = "a<CR>", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .listing_choose }, .to = .normal },
+        .{ .keys = "a<Esc><Esc>", .from = .listing, .expected = &.{ .{ .listing_key = 'a' }, .listing_close }, .to = .normal },
+        .{ .keys = "<BS>", .from = .listing, .expected = &.{.listing_backspace} },
+        .{ .keys = "<C-n><C-j><C-p><C-k>", .from = .listing, .expected = &.{ .{ .listing_step = 1 }, .{ .listing_step = 1 }, .{ .listing_step = -1 }, .{ .listing_step = -1 } } },
+        .{ .keys = "<CR>", .from = .listing, .expected = &.{.listing_choose}, .to = .normal },
+        .{ .keys = "<Esc>", .from = .listing, .expected = &.{.listing_close}, .to = .normal },
+        .{ .keys = "<Tab>", .from = .listing, .expected = &.{} },
+    };
+    for (rows) |row| try runRow(row);
+}
+
+test ":ls: enter(listing) from normal is accepted and resets overlay typing" {
+    var machine: Machine = .{};
+    machine.overlay_typing = true;
+    machine.enter(.listing);
+    try testing.expectEqual(Mode.listing, machine.mode);
+    try testing.expect(!machine.overlay_typing);
+    const command = machine.feed(.{ .char = 'j' }) orelse return error.TestExpectedCommand;
+    try testing.expectEqualDeep(Command{ .listing_step = 1 }, command);
 }
 
 test "a pending prefix or a count is cancelled, never half-run" {

@@ -26,6 +26,8 @@ pub const Command = union(enum) {
     window_new: ?[]const u8,
     /// `:b {n}` (1-based, as `:ls` lists them) or `:b {name}` (a unique substring of a path).
     buffer: Buffer,
+    /// `:bd`, `:bd!`, `:bdelete`: delete the current buffer (`null`) or `{n}`/`{name}`.
+    bdelete: ?Buffer,
     buffer_next,
     buffer_previous,
     /// `:ls`, `:buffers`, `:files`.
@@ -77,6 +79,7 @@ pub fn parse(line: []const u8) ParseError!Command {
         .tab_new => .{ .tab_new = optional },
         .window_new => .{ .window_new = optional },
         .buffer => .{ .buffer = try bufferOf(optional orelse return error.ArgumentRequired) },
+        .bdelete => .{ .bdelete = if (optional) |arg| try bufferOf(arg) else null },
         .set => .{ .set = try optionOf(optional orelse return error.UnknownOption) },
         .buffer_next, .buffer_previous, .list_buffers, .list_marks, .quit, .quit_all => if (optional != null)
             error.TrailingCharacters
@@ -92,7 +95,7 @@ pub fn parse(line: []const u8) ParseError!Command {
     };
 }
 
-const Verb = enum { edit, reload, tab_new, window_new, buffer, buffer_next, buffer_previous, list_buffers, list_marks, quit, quit_all, set };
+const Verb = enum { edit, reload, tab_new, window_new, buffer, bdelete, buffer_next, buffer_previous, list_buffers, list_marks, quit, quit_all, set };
 
 /// Every spelling, Vim's abbreviations included. A trailing `!` is accepted where Vim accepts it
 /// and means nothing more here (mdr never has unsaved changes to force past).
@@ -100,6 +103,7 @@ const spellings = [_]struct { []const u8, Verb }{
     .{ "e", .edit },          .{ "edit", .edit },          .{ "reload", .reload },
     .{ "tabnew", .tab_new },  .{ "tabe", .tab_new },       .{ "tabedit", .tab_new },
     .{ "win", .window_new },  .{ "b", .buffer },           .{ "buffer", .buffer },
+    .{ "bd", .bdelete },      .{ "bdelete", .bdelete },
     .{ "bn", .buffer_next },  .{ "bnext", .buffer_next },  .{ "bp", .buffer_previous },
     .{ "bN", .buffer_previous }, .{ "bprevious", .buffer_previous }, .{ "bNext", .buffer_previous },
     .{ "ls", .list_buffers }, .{ "buffers", .list_buffers }, .{ "files", .list_buffers },
@@ -117,7 +121,7 @@ fn verbOf(name: []const u8) ?Verb {
         const verb = spelling[1];
         // Vim takes `!` on these only; `:set!` or `:ls!` mean something else there.
         const bang_ok = switch (verb) {
-            .edit, .tab_new, .buffer, .buffer_next, .buffer_previous, .quit, .quit_all => true,
+            .edit, .tab_new, .buffer, .bdelete, .buffer_next, .buffer_previous, .quit, .quit_all => true,
             .reload, .window_new, .list_buffers, .list_marks, .set => false,
         };
         return if (banged and !bang_ok) null else verb;
@@ -226,6 +230,14 @@ test "tabs, windows and buffers" {
     try testing.expectError(error.TrailingCharacters, parse("marks a"));
     for ([_][]const u8{ "q", "quit", "q!", "close" }) |line| try expectParse(.quit, line);
     for ([_][]const u8{ "qa", "qall", "quitall", "qa!" }) |line| try expectParse(.quit_all, line);
+}
+
+test "bd deletes the current buffer or one named by number or name" {
+    for ([_][]const u8{ "bd", "bd!", "bdelete", "bdelete!" }) |line| try expectParse(.{ .bdelete = null }, line);
+    try expectParse(.{ .bdelete = .{ .number = 3 } }, "bd 3");
+    try expectParse(.{ .bdelete = .{ .name = "read" } }, "bdelete read");
+    try testing.expectError(error.InvalidValue, parse("bd 0"));
+    try testing.expectError(error.InvalidValue, parse("bdelete 99999999999"));
 }
 
 test "an empty line does nothing" {

@@ -50,6 +50,7 @@ pub const status_mod = @import("status.zig");
 const LayoutDocument = @import("layout").Document;
 const hints_mod = @import("hints.zig");
 const outline_mod = @import("outline.zig");
+const buffers_list_mod = @import("buffers_list.zig");
 const hscroll_mod = @import("hscroll.zig");
 const caret_mod = @import("caret.zig");
 const layout_hints = @import("layout").hints;
@@ -315,6 +316,12 @@ const Table = struct {
     docs: [limits.docs_max]Doc,
 };
 
+/// Whether a deleted buffer's slot may be released: no parse/reload job in flight and no decode
+/// job left reading either generation (`DocumentView.reset` asserts the latter).
+fn deleteReady(deleting: bool, in_flight: bool, image_jobs: u32) bool {
+    return deleting and !in_flight and image_jobs == 0;
+}
+
 /// Document `id` left the table: no jumplist of the window's tabs goes there any more.
 fn forgetJumps(win: *Window, id: DocId) void {
     const ofDoc = struct {
@@ -379,6 +386,10 @@ const Window = struct {
     outline: outline_mod.Outline = .{},
     /// The outline's rows must be composed into `listing` again (the filter changed).
     outline_rows_dirty: bool = false,
+    /// `:ls`'s interactive buffer list (ADR-097): the snapshot, filter and selection.
+    buffer_list: buffers_list_mod.BuffersList = .{},
+    /// The buffer list's rows must be composed into `listing` again (the filter changed).
+    buffer_list_rows_dirty: bool = false,
     /// `FrameState.keys_run` when `hint_note` was set: the next key clears it (Vim's messages).
     hint_note_keys: u32 = 0,
     /// The visual selection this window last put on the primary selection (`publishPrimary`).
@@ -418,12 +429,15 @@ const Window = struct {
     wake: Session.Wake = .{},
 
     /// The window's view is about to show something else (another document, another tab): hints,
-    /// caret, visual, h-scroll and pan/zoom mode end (they belong to the layout left), an animation lands.
+    /// caret, visual, h-scroll, pan/zoom and overlay modes end (they belong to the layout left),
+    /// an animation lands.
     fn leaveView(win: *Window) void {
         win.hints.close();
         win.outline.close();
+        win.buffer_list.close();
+        win.buffer_list_rows_dirty = false;
         switch (win.state.vim.mode) {
-            .hint, .caret, .visual_char, .visual_line, .hscroll, .pan => win.state.vim.enter(.normal),
+            .hint, .caret, .visual_char, .visual_line, .hscroll, .pan, .listing => win.state.vim.enter(.normal),
             else => {},
         }
         const view = &win.state.view;
@@ -816,9 +830,14 @@ const Session = struct {
 
     /// The daemon, after laying out the warm-up document: shows the empty one instead.
     fn showEmpty(session: *Session) Error!void {
+        try session.loadEmptyDoc(0);
+    }
+
+    /// Loads and lays out the bufferless empty page in slot `id` (freed or freshly reset).
+    fn loadEmptyDoc(session: *Session, id: DocId) Error!void {
         var parse_arena = core.BoundedArena.init(limits.parse_arena_bytes) catch return error.OutOfMemory;
         defer parse_arena.deinit();
-        const empty = session.content(0);
+        const empty = session.content(id);
         empty.back().loadBytes(session.io, "", &parse_arena) catch return error.OutOfMemory;
         _ = session.images.plan(empty.back(), null, "", session.image_scheme == .dark);
         _ = empty.showNext(&session.text, 0) catch return error.DocumentLayout;
@@ -840,6 +859,7 @@ const Session = struct {
     fn planImagesAt(session: *Session, scheme: theme.Scheme) void {
         session.image_scheme = scheme;
         for (&session.table.docs, 0..) |*doc, index| {
+            if (doc.deleting) continue;
             const target = doc.content.shown();
             if (!target.filled) continue;
             _ = session.images.plan(target, target, session.docPath(@intCast(index)), scheme == .dark);
@@ -1059,12 +1079,17 @@ const Session = struct {
         return win;
     }
 
-    /// One request from another process (policy, ADR-041, ADR-042 and ADR-058). An OPEN shows its
-    /// file in the routed window's view (opening it first if it isn't in the table) and reloads
-    /// it unless nvim streams it. FOCUS shows its document and raises that window. BUFFER, CURSOR
-    /// and CLOSE apply to their document, shown or hidden; a request for a file that isn't open
-    /// is ignored.
+    /// One request from another process (policy, ADR-041, ADR-042, ADR-058 and ADR-097). An OPEN
+    /// shows its file in the routed window's view (opening it first if it isn't in the table) and
+    /// reloads it unless nvim streams it. FOCUS shows its document and raises that window. BUFFER,
+    /// CURSOR, CLOSE and BDELETE apply to their document, shown or hidden; a request for a file
+    /// that isn't open is ignored. QUIT ends the process like `:qa`.
     fn onRequest(session: *Session, request: *const ipc.Request) void {
+        if (request.kind == .quit) {
+            log.info(":qa from IPC: ending the process", .{});
+            session.quit_requested = true;
+            return;
+        }
         const path = request.path();
         const found = session.table.buffers.find(path);
         if (request.kind != .open) {
@@ -1094,7 +1119,11 @@ const Session = struct {
                     target.buffer_dirty = false;
                     session.requestReload(id);
                 },
-                .open => unreachable, // Handled below.
+                .bdelete => {
+                    log.info("{s}: nvim deleted its buffer, deleting it", .{path});
+                    session.deleteBuffer(id);
+                },
+                .open, .quit => unreachable, // Handled above.
             }
             return;
         }
@@ -1369,6 +1398,18 @@ const Session = struct {
                 .none => win.setBufferNote(.withText(.no_match, 0, argument)),
                 .many => win.setBufferNote(.withText(.many_matches, 0, argument)),
             },
+            .bdelete => |which| switch (which) {
+                .current => {
+                    const id = win.state.view.doc;
+                    if (!buffers.isUsed(id)) win.setBufferNote(.withText(.no_buffers, 0, "")) else session.deleteBuffer(id);
+                },
+                .number => |number| if (buffers.byNumber(number)) |id| session.deleteBuffer(id) else win.setBufferNote(.withText(.no_buffer, number, "")),
+                .name => switch (buffers.match(argument)) {
+                    .one => |id| session.deleteBuffer(id),
+                    .none => win.setBufferNote(.withText(.no_match, 0, argument)),
+                    .many => win.setBufferNote(.withText(.many_matches, 0, argument)),
+                },
+            },
             .step => |steps| {
                 const from = win.state.view.doc;
                 // The daemon's empty document has no number: `:bn` goes to the first buffer.
@@ -1415,11 +1456,11 @@ const Session = struct {
         session.window_request = request;
     }
 
-    /// `:ls`: a row per buffer in number order (`status_mod.composeListing`), over the page until
-    /// the next key.
+    /// `:ls`: a snapshot of the buffer table in number order (ADR-097), opened as an interactive
+    /// overlay with the same keys as `gO`; Enter switches buffers. With no buffers, E85.
     fn openListing(session: *Session, win: *Window, home: ?[]const u8) void {
         const buffers = &session.table.buffers;
-        var entries: [limits.docs_max]status_mod.ListingEntry = undefined;
+        var entries: [limits.docs_max]buffers_list_mod.Entry = undefined;
         var count: usize = 0;
         for (0..limits.docs_max) |index| {
             const id: DocId = @intCast(index);
@@ -1429,19 +1470,32 @@ const Session = struct {
             const shown = session.showing(win, id);
             const place = &session.slot(id).place;
             const line = if (shown) |at| session.topLine(id, at.lane, at.view.scroll_64) else session.topLine(id, place.lane, place.scroll_64);
-            entries[count] = .{ .number = buffers.number(id), .current = id == win.state.view.doc, .visible = shown != null, .alternate = win.alternate == id, .path = buffers.path(id), .line = line };
+            var entry: buffers_list_mod.Entry = .{
+                .doc = id,
+                .number = buffers.number(id),
+                .current = id == win.state.view.doc,
+                .visible = shown != null,
+                .alternate = win.alternate == id,
+                .line = line,
+            };
+            const name = status_mod.displayName(buffers.path(id), home, &entry.name);
+            entry.name_len = @intCast(name.len);
+            entries[count] = entry;
             count += 1;
         }
         if (count == 0) return win.setBufferNote(.withText(.no_buffers, 0, ""));
-        std.mem.sortUnstable(status_mod.ListingEntry, entries[0..count], {}, struct {
-            fn lessThan(_: void, a: status_mod.ListingEntry, b: status_mod.ListingEntry) bool {
+        std.mem.sortUnstable(buffers_list_mod.Entry, entries[0..count], {}, struct {
+            fn lessThan(_: void, a: buffers_list_mod.Entry, b: buffers_list_mod.Entry) bool {
                 return a.number < b.number;
             }
         }.lessThan);
-        win.listing.set(entries[0..count], home);
-        win.listing_open = true;
-        win.listing_keys = win.state.keys_run;
+        win.listing_open = false; // One overlay at a time; the outline is modal while open.
+        win.buffer_list.openOn(entries[0..count], buffers.version);
+        win.buffer_list_rows_dirty = true;
+        win.state.vim.enter(.listing);
+        win.state.dirty = true;
         win.state.status_dirty = true;
+        log.debug(":ls: {d} buffers", .{count});
     }
 
     /// `:marks` (M4 task 7, the user's choice of look): the view's marks as Vim's rows, over the
@@ -1488,7 +1542,7 @@ const Session = struct {
     }
 
     /// The overlay rows for the next frame (null: none, or not shaped): `gO`'s outline while it is
-    /// open, else `:ls`'s or `:marks`' rows while one is shown.
+    /// open, else `:ls`'s interactive buffer list, else static `:marks` rows while shown.
     fn listingRows(session: *Session, win: *Window) ?*const layout_status.Listing {
         if (win.outline.isOpen()) {
             if (win.outline_rows_dirty) {
@@ -1496,6 +1550,15 @@ const Session = struct {
                 win.outline.compose(&out) catch unreachable; // ≤ `outline_entries_max` rows.
                 win.listing.setComposed(out.buffered().len);
                 win.outline_rows_dirty = false;
+            }
+            return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
+        }
+        if (win.buffer_list.isOpen()) {
+            if (win.buffer_list_rows_dirty) {
+                var out: std.Io.Writer = .fixed(&win.listing.text_buffer);
+                win.buffer_list.compose(&out) catch unreachable; // Sized for `docs_max` rows.
+                win.listing.setComposed(out.buffered().len);
+                win.buffer_list_rows_dirty = false;
             }
             return win.listing.update(session.text.pipeline(), win.state.size.width_px, win.state.scale);
         }
@@ -1551,6 +1614,95 @@ const Session = struct {
         return resolved;
     }
 
+    /// Removes tabs showing `id` in `win` while at least one tab remains; a sole remaining view
+    /// showing it switches to the fallback buffer when there is one (else it becomes the empty page
+    /// when the slot is released).
+    fn closeTabsShowing(session: *Session, win: *Window, id: DocId) void {
+        const tabs = &win.state.tabs;
+        while (tabs.len > 1) {
+            var found: ?u32 = null;
+            var index: u32 = 0;
+            while (index < tabs.len) : (index += 1) {
+                if (tabs.viewAt(&win.state.view, index).doc == id) {
+                    found = index;
+                    break;
+                }
+            }
+            const at = found orelse break;
+            if (at == tabs.active) {
+                _ = session.closeTab(win);
+            } else {
+                _ = tabs.remove(&win.state.view, at);
+                win.state.dirty = true;
+                win.state.status_dirty = true;
+            }
+        }
+        if (win.state.view.doc != id) return;
+        if (session.table.buffers.fallback(id, win.alternate)) |other| session.showWhenLoaded(win, other);
+    }
+
+    /// `:bd`: deletes buffer `id` (caller checked it is used). Tabs showing it close while at
+    /// least one remains; a sole-tab view switches to the alternate/lowest other buffer, or waits
+    /// for the empty page when none is left. The slot is released once no parse/image job runs.
+    fn deleteBuffer(session: *Session, id: DocId) void {
+        const buffers = &session.table.buffers;
+        assert(buffers.isUsed(id));
+        const target = session.slot(id);
+        assert(!target.deleting);
+        log.info("deleting buffer {d} ({s})", .{ buffers.number(id), buffers.path(id) });
+        var open = session.slots.iterator();
+        while (open.next()) |lane| session.closeTabsShowing(&session.windows[lane], id);
+        open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            if (win.pending_show == id) win.pending_show = null;
+            if (win.pending_jump) |pending| {
+                if (pending.doc == id) win.pending_jump = null;
+            }
+            if (win.alternate == id) win.alternate = null;
+            forgetJumps(win, id);
+            win.state.view.marks.forget(id);
+            for (win.state.tabs.parked()) |parked| for (parked) |*tab| tab.marks.forget(id);
+        }
+        session.scheduler.cancelPending(id);
+        if (session.watcher_running) session.watcher.unwatch(id);
+        target.buffer = null;
+        target.buffer_dirty = false;
+        target.job_buffer = null;
+        target.cursor_line = null;
+        target.pending_stamp = null;
+        target.deferred_epoch = null;
+        target.reload_blocked = false;
+        buffers.release(id);
+        target.deleting = true;
+        session.finishDeleteIfIdle(id);
+    }
+
+    /// Releases a deleted buffer's slot once its parse/reload and image jobs have finished. A
+    /// window still showing it (the last buffer) is reset to the bufferless empty page.
+    fn finishDeleteIfIdle(session: *Session, id: DocId) void {
+        const target = session.slot(id);
+        if (!target.deleting) return;
+        const image_jobs = target.content.shownConst().image_jobs + target.content.back().image_jobs;
+        if (!deleteReady(target.deleting, session.scheduler.inFlight(id), image_jobs)) return;
+        assert(!session.table.buffers.isUsed(id));
+        target.reset();
+        var show_empty = false;
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            if (win.state.view.doc != id) continue;
+            show_empty = true;
+            win.leaveView();
+            win.state.view = .{ .doc = id };
+            win.alternate = null;
+            session.enteredView(win);
+        }
+        if (show_empty) session.loadEmptyDoc(id) catch |err| {
+            log.err("cannot load the empty page after deleting buffer {d}: {t}", .{ id, err });
+        };
+    }
+
     /// Shows the file at `resolved` (`resolveEdit`) in `win`: an open one now (or when loaded),
     /// another opened first. False: the document table is full (the status line says so).
     fn showPath(session: *Session, win: *Window, resolved: []const u8) ?DocId {
@@ -1592,6 +1744,7 @@ const Session = struct {
             .math_error = session.mathErrorNote(win),
             .diagram_note = session.diagramNote(win),
             .listing = win.listing_open,
+            .buffers_filter = if (win.buffer_list.isOpen()) win.buffer_list.filterText() else null,
             .outline_filter = if (win.outline.isOpen()) win.outline.filterText() else null,
             .pan_zoom = if (win.state.vim.mode == .pan) win.state.view.pan.zoom else null,
             .path = session.docPath(id),
@@ -2268,6 +2421,58 @@ const Session = struct {
         state.outline_events_len = 0;
     }
 
+    /// `:ls`'s interactive events (ADR-097): the list closes when the buffer table changes; typed
+    /// keys filter it, `C-n`/`C-j`/`C-p`/`C-k` or `j`/`k` step, Enter switches to the chosen
+    /// buffer like `:b`, Esc closes.
+    fn resolveListing(session: *Session, win: *Window) void {
+        const state = &win.state;
+        if (win.buffer_list.isOpen() and win.buffer_list.tableChanged(session.table.buffers.version)) {
+            win.buffer_list.close();
+            win.buffer_list_rows_dirty = false;
+            if (state.vim.mode == .listing) state.vim.enter(.normal);
+            state.dirty = true;
+            state.status_dirty = true;
+        }
+        for (state.listingEvents()) |event| {
+            if (!win.buffer_list.isOpen()) continue;
+            switch (event) {
+                .key => |char| {
+                    if (!win.buffer_list.feedChar(char)) win.setHintNote(.{ .kind = .buffers_filter_full });
+                    win.buffer_list_rows_dirty = true;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+                .backspace => {
+                    win.buffer_list.backspace();
+                    win.buffer_list_rows_dirty = true;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+                .step => |steps| {
+                    win.buffer_list.step(steps);
+                    win.buffer_list_rows_dirty = true;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+                .choose => {
+                    const target = win.buffer_list.chosen();
+                    win.buffer_list.close();
+                    win.buffer_list_rows_dirty = false;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                    if (target) |id| if (id != state.view.doc) session.switchTo(win, id);
+                },
+                .close => {
+                    win.buffer_list.close();
+                    win.buffer_list_rows_dirty = false;
+                    state.dirty = true;
+                    state.status_dirty = true;
+                },
+            }
+        }
+        state.listing_events_len = 0;
+    }
+
     /// `gO`'s first event: copies the shown document's headings and opens the overlay. None means
     /// the key did nothing and the mode goes back to normal (there is nothing to show).
     fn openOutline(session: *Session, win: *Window) void {
@@ -2282,7 +2487,9 @@ const Session = struct {
             state.vim.enter(.normal);
             return win.setHintNote(.{ .kind = .no_headings });
         }
-        win.listing_open = false; // One overlay at a time; the outline has its own rows.
+        win.buffer_list.close(); // One overlay at a time; the outline has its own rows.
+        win.buffer_list_rows_dirty = false;
+        win.listing_open = false;
         win.outline_rows_dirty = true;
         state.dirty = true;
         state.status_dirty = true;
@@ -2527,6 +2734,7 @@ const Session = struct {
         var id: u32 = 0;
         while (id < limits.docs_max) : (id += 1) {
             const doc_id: DocId = @intCast(id);
+            if (session.slot(doc_id).deleting) continue;
             const target = session.content(doc_id).shown();
             if (!target.filled) continue;
             if (!session.images.setRemoteEnabled(target, on)) continue;
@@ -2552,6 +2760,7 @@ const Session = struct {
             var id: u32 = 0;
             while (id < limits.docs_max) : (id += 1) {
                 const doc_id: DocId = @intCast(id);
+                if (session.slot(doc_id).deleting) continue;
                 const generation = session.content(doc_id).shown();
                 if (!generation.filled) continue;
                 const job = session.images.nextJob(generation) orelse continue;
@@ -2577,6 +2786,11 @@ const Session = struct {
             if (result.outcome == .out_of_memory) log.warn("out of memory decoding an image of {s}: the placeholder stays", .{session.docPath(result.doc)});
             const changed = session.images.apply(result);
             const id = result.doc;
+            const target = session.slot(id);
+            if (target.deleting) {
+                session.finishDeleteIfIdle(id);
+                continue;
+            }
             if (!session.table.buffers.isUsed(id)) continue; // The daemon's unnamed empty slot.
             if (changed) {
                 var open = session.slots.iterator();
@@ -2585,7 +2799,6 @@ const Session = struct {
                     if (win.state.view.doc == id) win.wake.redraw = true;
                 }
             }
-            const target = session.slot(id);
             if (target.content.back().image_jobs == 0) {
                 if (target.deferred_epoch) |epoch| {
                     target.deferred_epoch = null;
@@ -2683,8 +2896,15 @@ const Session = struct {
             var result = popped;
             result.stamp.popped_ns = core.trace.nowNs(session.io);
             const id = result.doc;
-            assert(session.table.buffers.isUsed(id)); // Never released with a job in flight.
             const target = session.slot(id);
+            if (target.deleting) {
+                // `:bd` removed it while this job ran: drop the result and release once idle.
+                const completion = session.scheduler.complete(id, result.epoch, .failed);
+                assert(completion.launch == null); // Its pending request was cancelled at delete.
+                session.finishDeleteIfIdle(id);
+                continue;
+            }
+            assert(session.table.buffers.isUsed(id)); // Never released with a job in flight.
             const view = &target.content;
             // A document's first version replaces nothing and starts at its top.
             const first = !target.loaded();
@@ -3086,6 +3306,7 @@ const Session = struct {
         const state = &win.state;
         session.resolveMarks(win);
         session.resolveOutline(win);
+        session.resolveListing(win);
         session.resolveJumps(win);
         if (state.navigate_request) |request| {
             if (session.navigateTarget(win, request)) |scroll_64| {
@@ -3191,6 +3412,7 @@ const Session = struct {
         session.syncCaret(win);
         state.setScrollMax(@as(i32, @intCast(height_px)) - @as(i32, @intCast(state.viewSize().height_px)));
         session.landPendingJump(win);
+        const overlay_selected = if (win.outline.isOpen()) win.outline.selectedRow() else win.buffer_list.selectedRow();
         const viewport: document_view.Viewport = .{
             .size = state.viewSize(),
             .top_px = state.tabBarHeightPx(),
@@ -3206,8 +3428,8 @@ const Session = struct {
             .highlights = session.highlights(win),
             .hints = session.hintOverlay(win),
             .listing = session.listingRows(win),
-            .listing_highlight = win.outline.selectedRow(),
-            .listing_anchor = win.outline.selectedRow(),
+            .listing_highlight = overlay_selected,
+            .listing_anchor = overlay_selected,
             .listing_fill = drawColor(if (state.scheme == .dark) theme.visual_dark else theme.visual_light),
             .scrolls = .{ .entries = state.view.hscroll.entries(), .thumb = drawColor(if (state.scheme == .dark) style.scrollbar.thumb_dark else style.scrollbar.thumb_light) },
             .pan = panTransform(&state.view.pan),
@@ -3715,6 +3937,13 @@ fn editPath(buffer: []u8, argument: []const u8, base: []const u8, home: ?[]const
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ dir, argument }) catch null;
 }
 
+test "a deleting buffer waits until no job is in flight and no image job remains" {
+    try std.testing.expect(deleteReady(true, false, 0));
+    try std.testing.expect(!deleteReady(true, true, 0));
+    try std.testing.expect(!deleteReady(true, false, 1));
+    try std.testing.expect(!deleteReady(false, false, 0));
+}
+
 test editPath {
     var buffer: [64]u8 = undefined;
     try std.testing.expectEqualStrings("/p/docs/b.md", editPath(&buffer, "docs/b.md", "/p/README.md", "/home/u").?);
@@ -3984,6 +4213,7 @@ test {
     _ = @import("incoming.zig");
     _ = @import("cursor_sync.zig");
     _ = @import("status.zig");
+    _ = @import("buffers_list.zig");
     _ = @import("tabs.zig");
     _ = @import("jumplist.zig");
     _ = @import("links.zig");

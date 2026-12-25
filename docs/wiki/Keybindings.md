@@ -109,6 +109,19 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. P
 - `Enter` jumps to the selected heading
 - The status line shows `-- OUTLINE -- {filter}`
 
+## Buffer list (`:ls`)
+
+`:ls` opens a navigable buffer list in the message rows, with the same keys as `gO`:
+
+- Opens in navigation with the first matching row selected: `j` / `k` move down / up; `C-n` / `C-j` move down and `C-p` / `C-k` move up in both states
+- Typing any printable character other than `j` / `k` starts the fuzzy filter (case-insensitive subsequence over the buffer number and displayed name) with that character
+- `/` starts filter typing without adding a character, so a filter can begin with `j` or `k`
+- While filter typing, all printable characters including `j` / `k` narrow the filter; `Backspace` edits it
+- `Esc` returns to navigation with the filter kept; `Esc` in navigation closes
+- `Enter` switches to the selected buffer (like `:b`)
+- The status line shows `-- BUFFERS -- {filter}`
+- A buffer-table change (`:bd`, an open, an unload) closes the list; `:marks` stays a static overlay dismissed by any key
+
 ## Marks and jumplist
 
 - Marks are per view and anchored like jumps.
@@ -125,8 +138,9 @@ The status line shows `-- PAN -- NN% hjkl pan, + - zoom, 0 reset, Esc leaves`. P
 | `:tabnew {path}` | New tab (with path or current document) |
 | `:win {path}` | New OS window (with path or current document) |
 | `:b {n\|name}` | Switch buffer |
+| `:bd [n\|name]` / `:bdelete` | Delete the current buffer, or buffer `n` / matching `name`; tabs showing it close while at least one tab remains |
 | `:bn` / `:bp` | Next / previous buffer |
-| `:ls` | List buffers |
+| `:ls` | Open the navigable buffer list (same keys as `gO`; `Enter` switches, `Esc` closes) |
 | `:marks` | List marks |
 | `:q` / `:qa` | Close view / quit process |
 | `:reload` | Reload from disk |

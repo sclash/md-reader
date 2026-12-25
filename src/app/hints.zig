@@ -220,7 +220,7 @@ pub const Note = struct {
     text_buffer: [text_bytes_max]u8 = @splat(0),
     text_len: u8 = 0,
 
-    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, pan_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full, image_missing, image_undecodable };
+    pub const Kind = enum { none, open, empty, copied_code, copied, no_anchor, not_laid_out, refused_scheme, refused_runnable, refused_not_file, missing_file, open_failed, no_handler, too_large, clipboard_failed, changed, hscroll_closed, pan_closed, no_caret, caret_lost, yanked_source, selection_too_large, mark_not_set, no_marks, no_headings, outline_changed, outline_filter_full, buffers_filter_full, image_missing, image_undecodable };
     pub const text_bytes_max = 96;
     /// The longest `write`.
     pub const bytes_max = text_bytes_max + 80;
@@ -284,6 +284,7 @@ pub const Note = struct {
             .no_headings => try out.writeAll("no headings to outline"),
             .outline_changed => try out.writeAll("outline closed: the layout changed"),
             .outline_filter_full => try out.writeAll("outline filter is full: that key was dropped"),
+            .buffers_filter_full => try out.writeAll("buffer filter is full: that key was dropped"),
             .image_missing => try out.writeAll("image not shown: missing"),
             .image_undecodable => try out.writeAll("image not shown: undecodable"),
         }

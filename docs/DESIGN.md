@@ -123,6 +123,8 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 | 095 | **Feature 5: TOML config with custom themes, keymaps, fonts and page layout** (replaces ADR-089's Vim-line config; the user asked for `~/.config/mdr/config.toml` with custom themes, keybindings, fonts, and window content layout, generated from defaults) | (1) **Path and compat**: `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is absolute, else `$HOME/.config/mdr/config.toml`. The legacy `mdr/config` is never parsed; one deprecation warning is logged when it exists and `config.toml` is missing. Loaded once at windowed startup and `--daemon`; headless `--render-png` and `--first-frame-and-exit` skip it entirely so renders and goldens stay hermetic. (2) **Generation and CLI**: a missing `config.toml` is auto-created on windowed startup (`default_config.writeFile`: missing directories `0700`, temp file + atomic link, never overwrites; failure warns and startup continues with built-in defaults); `mdr --write-config` writes the full active snapshot (root options, `[layout]`, `[fonts]`, commented `[keymap]` examples, every token under `[themes.default.light]`/`.dark` plus `.syntax`/`.diagram`) with no IPC/SDL/GPU, exits 1 without overwriting an existing file, `--write-config --force` replaces atomically and exits 0; any other flag or file with `--write-config` is usage (exit 2). (3) **Bounded TOML subset** (`src/vim/toml.zig`, pure, fixed buffers, no allocator): `#` comments, `[a.b]` table headers (≤ `config_table_segments_max` = 8), bare (`[A-Za-z0-9_-]`) or quoted keys, single-line basic (`"…"` with standard escapes incl. `\uXXXX`) and literal (`'…'`) strings, booleans, signed integers and finite decimal floats, single-line arrays of quoted strings (trailing comma allowed). No multi-line strings/arrays, non-string arrays, `nan`/`inf` or `_` digit separators. (4) **Error policy**: a pure parser returns a `Config` plus bounded diagnostics (first 8 with 1-based line numbers, then one `and N more` count); valid entries always apply while malformed/unknown/wrong-typed/out-of-range entries warn and are skipped; duplicate keys warn and the later value wins (including `[keymap]` lhs redefinitions); an unreadable or > `config_bytes_max` file is logged and ignored wholesale; a > `config_line_bytes_max` line is diagnosed and skipped; startup never crashes or aborts because of the file. (5) **New limits** (`src/limits.zig`): `config_bytes_max` 64 KiB, `config_line_bytes_max` 1 KiB, `config_table_segments_max` 8, `config_themes_max` 8, `config_theme_overrides_max` 256 per variant, `config_theme_name_bytes_max` 32, `font_families_max` 16 per role, `font_family_bytes_max` 128, keymap 64 entries / 4 lhs / 32 rhs unchanged, and `[layout]` bounds: `max_width_px` 200–16 384 (default 980), `min_width_px` 64–16 384 (default 200), `padding_px`/`padding_narrow_px` 0–4 096 (defaults 45/15), `narrow_max_width_px` 0–16 384 (default 767), `min_width_px > max_width_px` diagnosing the later line and resetting min to the default. (6) **Schema**: root `theme` (`system`|`light`|`dark`|custom name, default `system`), `zoom` 0.5–3.0 (default 1.0; startup zoom of new windows), `remote_images` bool (default true; startup switch), `wrap` bool (default false; startup code-block soft wrap); `[layout]` keys above (CSS px, startup-only); `[fonts]` `body`/`mono`/`emoji`/`math` ordered installed-family lists via fontconfig (no paths, no `svg` role, no sizes; empty/omitted uses the built-in stack; fontconfig substitutions log a startup warning); `[keymap]` = quoted lhs → quoted rhs in Vim key notation, with ADR-089's retained mapping semantics (1–4 lhs keys, no leading count digit, prefix-free across the table, rhs 0–32 keys with `""`/`<Nop>` as no-op, generated keys not re-mapped, count carries, dead-end lhs replays built-ins). (7) **Themes**: named `[themes.<name>.light]`/`.dark` with optional `.syntax`/`.diagram` sub-tables; names `[A-Za-z0-9_-]{1,32}` (system/light/dark reserved); 24 root keys (the 20 non-syntax `Tokens` + 4 checkbox `Controls`), 30 `.syntax` keys, 62 `.diagram` keys without the `diagram_` prefix = all 116 `Paint` slots overridable; values strict `#rrggbb`/`#rrggbbaa` (case-insensitive hex, straight sRGB, alpha last); omitted tokens inherit the built-in scheme; a missing variant applies the other variant's overrides to its own built-in scheme; top-level `theme` selects a theme whose `PalettePair` is shared by every window; `theme = "light"|"dark"` pins the startup mode while `"system"` and custom themes follow the desktop, and `--theme` wins over the file. Runtime `:set bg=` and `<leader>t` keep switching the light/dark/system axis over the configured palette pair (no runtime palette switch and no separate background key); §17-pinned search/hint/selection/scrollbar/tab-underline looks stay fixed. **Evidence (2026-12-23)**: Debug build and `zig build test` 99/99 steps, 727/727 tests passed; `zig build golden` 150/150 (0 updated); `zig build bench` within every budget (cold start 55.0 ms, open 3.8 ms, edit-to-photon p50 3.76 / p99 4.27 ms, inline math p50 3.52 / p99 3.91 ms, 4K frame CPU p99 ≤ 0.94 ms with 0 frame allocations); ReleaseSmall stripped 3 047 312 B (2.91 MiB, 101 % of the 3 MB soft target, +47 312 B); CLI smoke in a temp `XDG_CONFIG_HOME`: `--write-config` created `mdr/config.toml` (exit 0), second call exited 1 preserving the file, `--write-config --force` exited 0 rewriting identical bytes, headless `--render-png` skipped config and wrote a 42 483 B PNG, `--write-config --version` exited 2 usage. | `src/limits.zig`, `src/style/{theme,metrics}.zig`, `src/vim/{toml,config,keymap}.zig`, `src/layout/page.zig`, `src/platform/fonts.zig`, `src/app/{app,default_config,document_view}.zig`, `src/main.zig`, `docs/DESIGN.md`, `docs/wiki/` |
 | 096 | **Feature 4: Nix release package, typed config options, modules and `MDR_CONFIG`** (FEATURES.md #4; user-approved decisions, 2026-12-24) | The repo flake package (ADR-091) only built the local tree and had no declarative config surface; ADR-095's TOML schema needs typed Nix options and a release consumption path. | (1) **Config path**: `MDR_CONFIG` (non-empty absolute) wins over `$XDG_CONFIG_HOME/mdr/config.toml` and `$HOME/.config/mdr/config.toml`; no `--config` flag; headless runs still skip config. An explicit `MDR_CONFIG` path is never auto-generated: when missing, startup logs the read warning and uses built-in defaults. `--write-config` targets the effective path (failing if it is read-only). (2) **Package**: the ADR-091 package moves to callable `nix/package.nix` (`{ lib, pkgs, source ? ../., settings ? null }`; `source` avoids `callPackage`'s nixpkgs `src` collision). `mdr.override { settings }` validates/renders `nix/config.nix`, installs `share/mdr/config.toml`, and wraps with `MDR_CONFIG`. (3) **Settings**: `nix/config.nix` exposes `settingsType`/`validate`/`render` for the full ADR-095 schema with snake_case keys and null defaults; eval-time checks cover ranges, `min_width_px <= max_width_px`, fonts (16 families × 128 B), keymap (64, non-empty, no leading digit), ≤ 8 theme names (`[A-Za-z0-9_-]{1,32}`, reserved built-ins), strict colours, the 116 token names in `nix/tokens.nix`, and custom-theme references. Renderer emits deterministic minimal bounded-subset TOML (non-null only, floats always with a decimal point, escaped strings, sorted keys). No `extraConfig`. (4) **Surfaces**: `packages.x86_64-linux.default`/`mdr` plus `override`, `nixosModules.default` (`programs.mdr.{enable,package}`, install-only), `homeManagerModules.default` (`programs.mdr.{enable,package,settings,configFile}`; writes `$XDG_CONFIG_HOME/mdr/config.toml`; absolute `configFile` uses `mkOutOfStoreSymlink`; `settings` and `configFile` mutually exclusive); x86_64-linux only. (5) **Release and checks**: `v0.1.0` tag/release is created/pushed by the user; docs consume the release source via `fetchFromGitHub` (`lib.fakeHash` placeholder) and `pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; }`. Flake checks `mdr-config` (fixture diff, wrapper `MDR_CONFIG`, version), `mdr-config-eval`, `mdr-config-tokens` (116 names vs `--write-config`), `mdr-modules-eval`; Zig `ConfigPath`/`loadConfig(..., allow_generate, ...)` tests cover precedence, explicit-missing no file, and fixture parsing. | `flake.nix`, `nix/{package,config,tokens,nixos-module,home-manager-module,test-config}.nix`, `nix/tests/{config,modules}.nix`, `tests/fixtures/nix-config.toml`, `src/main.zig`, `src/app/app.zig`, `src/vim/config.zig`, `build.zig`, `docs/` |
 
+| 097 | **Buffer delete (`:bd`), plugin `:MdrClose`/`:MdrQuit` over IPC v2, and navigable `:ls`** (user request, 2026-12-24; approved defaults) | `:bd` did not exist, `:MdrClose` only detached a buffer (mdr reverted to disk) with no process-quit command, and `:ls` was a static overlay dismissed by any key. | (1) **`:bd`**: `:bd[!]`/`:bdelete[!]` deletes the current buffer, `:bd {n|name}` resolves like `:b`; `!` is equivalent. Every window closes tabs showing it while ≥1 tab remains; a sole-tab view switches to `win.alternate` when it is another live buffer, else the lowest-numbered live buffer, else stays and becomes the bufferless empty page once the slot releases. Release is deferred until no parse/reload job is in flight and both generations have zero image jobs; buffer numbers are never reused (ADR-058); alternate/pending-show/pending-jump/jumplist/marks references clear, streamed-buffer state drops, scheduler pending is cancelled. `:q`/`:qa` unchanged. (2) **IPC v2**: `protocol_version = 2` strict (HELLO must be 2; mismatch gets the existing ERROR); new frames `BDELETE` (0x07, path; server releases the incoming streamed slot) and `QUIT` (0x08, empty payload) forward as `.bdelete`/`.quit`; `CLOSE` still reverts to disk. (3) **Neovim plugin**: `:MdrClose` detaches locally and sends `BDELETE`; implicit `BufUnload`/`BufDelete`/`VimLeavePre`/disconnect still send `CLOSE`; new `:MdrQuit` clears attachments/timers and sends `QUIT` on the pipe or connects once without spawning (never starts mdr); auto-follow remains for later BufEnter/`:MdrOpen`. Mirror synced locally, not pushed. (4) **`:ls`**: pure fixed-size `app/buffers_list.zig` + `Mode.listing` reusing the outline key grammar (`j`/`k`, `C-n`/`C-j`/`C-p`/`C-k`, type-to-filter or `/` over buffer number + displayed path, Backspace, Esc step-out/close, Enter switches like `:b`); first row selected, Visual-grey row, status `-- BUFFERS -- {filter}`; snapshot closes when `Buffers.version` changes; `:marks` stays static. §17 `ls_look` updated. | `src/vim/{cmdline,machine}.zig`, `src/app/{docs,scheduler,tabs,frame_state,app,ipc_frame,ipc,status,hints}.zig`, new `src/app/buffers_list.zig`, `editors/nvim/lua/mdr/init.lua`, plugin tests, README/wiki; old plugin and old mdr must be updated together (strict v2); `:bd` never closes a window; no golden changes. |
+
 ---
 
 ## 2. System overview
@@ -790,23 +792,26 @@ window, mapped by the first `OPEN` (used by the nvim plugin). Until M4 task 5d-2
 active tab (ADR-058, ADR-059).
 The bench and headless renders never use IPC.
 
-**Wire protocol v1.** Frame = `u32 LE length (type + payload) | u8 type | payload`. Max frame =
+**Wire protocol v2 (ADR-097; adds BDELETE/QUIT, v1 is refused).** Frame = `u32 LE length (type + payload) | u8 type | payload`. Max frame =
 `doc_bytes_max + 4 KiB`. Paths are absolute UTF-8.
 | type | name | payload |
 |---|---|---|
-| 0x01 | HELLO | u16 protocol version, u8 client kind (cli=0, nvim=1) |
+| 0x01 | HELLO | u16 protocol version (must be 2), u8 client kind (cli=0, nvim=1) |
 | 0x02 | OPEN | u8 flags (bit0 new window, bit1 focus) ‖ path |
 | 0x03 | BUFFER | path ‖ 0x00 ‖ u32 changedtick ‖ full buffer text |
 | 0x04 | CURSOR | path ‖ 0x00 ‖ u32 line (1-based) ‖ u32 col |
 | 0x05 | CLOSE | path. The buffer was detached, so revert to the disk contents |
 | 0x06 | FOCUS | path |
+| 0x07 | BDELETE | path. Delete the buffer like `:bd` (v2; the server releases its incoming slot) |
+| 0x08 | QUIT | empty payload. End mdr like `:qa` (v2) |
 | 0x7F | ERROR | (server → client) UTF-8 message |
 An unknown type, an oversize or malformed frame, or a first frame other than `HELLO` → `ERROR`, then close the
-connection. The frame parser is fuzzed. Validation rules: ADR-041 (3).
+connection. The frame parser is fuzzed. Validation rules: ADR-041 (3), updated for v2 in ADR-097.
 
 **Source of truth.** While an nvim client streams `BUFFER` for a doc, its contents win. A later disk event is
 applied only if its content hash differs from the last buffer. `CLOSE` reverts to disk, and so does the client
-disconnecting without one. The text travels through a per-path incoming slot (latest wins), not the request ring
+disconnecting without one. `BDELETE` (`:MdrClose`) deletes the buffer like `:bd`, and `QUIT` (`:MdrQuit`) ends the
+process like `:qa`. The text travels through a per-path incoming slot (latest wins), not the request ring
 (ADR-042).
 
 **Scroll anchoring.** Before swapping in a new layout, record (top-visible block key, offset inside it). After,
@@ -818,10 +823,12 @@ band per source line and the line's band is kept visible instead (`app/cursor_sy
 
 **Neovim plugin** (`editors/nvim/lua/mdr/init.lua`): `require("mdr").setup{ auto = true }` (`auto`: entering a
 Markdown buffer OPENs it without focus; otherwise only `:MdrOpen`'s buffers are followed). Commands `:MdrOpen`,
-`:MdrClose`, `:MdrToggleSync`. On markdown buffers: `TextChanged`/`TextChangedI` → `BUFFER`, throttled to one
+`:MdrClose` (detach locally and send `BDELETE`, deleting the buffer like `:bd`), `:MdrQuit` (clear all attachments
+and timers, send `QUIT` like `:qa` on the pipe or connect once without spawning; never starts mdr), `:MdrToggleSync`.
+On markdown buffers: `TextChanged`/`TextChangedI` → `BUFFER`, throttled to one
 per 16 ms (leading edge at once, then one trailing-edge `vim.uv` timer). `CursorMoved`/`CursorMovedI` → `CURSOR` (throttled).
-`BufWritePost` → final `BUFFER`. `BufUnload` → `CLOSE`. Transport: `vim.uv.new_pipe()`; if the socket is missing,
-spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`. The canonical source is `editors/nvim/lua/mdr/init.lua`; the plugin is also published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094), synced manually.
+`BufWritePost` → final `BUFFER`. `BufUnload`/`BufDelete` → `CLOSE` (revert to disk). Transport: `vim.uv.new_pipe()`; if the socket is missing,
+spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`. Protocol v2 (ADR-097, strict: HELLO must be 2). The canonical source is `editors/nvim/lua/mdr/init.lua`; the plugin is also published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094), synced manually.
 
 ---
 
@@ -834,11 +841,11 @@ One doc can be shown in several views. ADR-058 (task 5b): the document table (`a
 reserved at startup, Vim's buffer numbers), hidden documents loaded and watched, a full table unloading the least
 recently shown hidden one; a document keeps the `Place` (scroll, h-scroll) a view left it at. ADR-059 (task 5c): a
 `View` per tab, the active one's in the window and the others parked (`app/tabs.zig`, Vim's rules), the tab bar
-(§17 `tab_bar_look`); a live edit moves every view of its document. ADR-060 (task 5d-1): a document keeps a layout per window that shows it (a lane: that window's width and scale), and a live edit memo-relays out each.
+(§17 `tab_bar_look`); a live edit moves every view of its document. ADR-097 adds `:bd`: deleting a buffer closes every tab showing it while at least one tab remains; a sole-tab view switches to the alternate or lowest other buffer, or becomes the bufferless empty page when none is left; the slot is released once its parse/reload and image jobs finish (buffer numbers are never reused). ADR-060 (task 5d-1): a document keeps a layout per window that shows it (a lane: that window's width and scale), and a live edit memo-relays out each.
 
 **Machine** (`src/vim/machine.zig`): pure, no allocator. Input `Key { char, named, ctrl }` (the typed
 character, ADR-050). State: mode, count, pending prefix (`g z [ ] m ' y <leader>`; caret/visual: `g z`), the
-`:`/`/` line and `outline_typing` (ADR-093). Output `?Command`; the app reports back only when a hint resolves (`Machine.enter`). The grammar is
+`:`/`/` line and the shared overlay filter-typing flag (`overlay_typing`, ADR-093/ADR-097). Output `?Command`; the app reports back only when a hint resolves (`Machine.enter`). The grammar is
 prefix-free, so no key waits on a timer. The command line (`:`) is parsed by `src/vim/cmdline.zig`. Both are covered
 by exhaustive table-driven tests and never allocate. Hint mode passes typed characters through (`hint_key`): the app
 owns the labels. Pan mode (ADR-087): `hjkl` pan, `+`/`=`/`-` zoom Chrome's levels, `0` reset; one diagram per view,
@@ -863,6 +870,13 @@ each mode one level (visual → caret → normal), after first cancelling a type
 | `r` | reload from disk · `q`: close view · `Esc`: clear highlights / leave mode |
 | `<leader>t` (`Space t`) | cycle theme: system → dark → light → system (§17) |
 
+**Overlays:** `gO` and `:ls` share one key grammar (`OverlayInput` in the machine): `j`/`k` and `C-n`/`C-j`/
+`C-p`/`C-k` step (clamped); in navigation any other printable key or `/` starts the case-insensitive ASCII
+subsequence fuzzy filter; while typing every printable key narrows the filter, Backspace edits, Esc returns to
+navigation keeping it, Esc again closes; Enter chooses. `gO` jumps to the selected heading (a layout change closes
+it); `:ls` switches to the selected buffer like `:b`, keeps the first row selected, closes when the buffer table's
+version changes, and shows `-- BUFFERS -- {filter}` on the status line (ADR-097, §17 `ls_look`).
+
 **Caret mode:** `h j k l w b e W B E 0 ^ $ gg G { }` move the caret over rendered text; the viewport follows
 (ADR-055: stops are glyph clusters, `j`/`k` go to the nearest line below/above at the wanted screen x, a wide
 container scrolls to show the caret, a live edit carries it).
@@ -880,8 +894,9 @@ Typing narrows the labels; a unique match activates; a key no label starts leave
 Labels sit at a target's first visible fragment; a code block's 8 px inside its top-right corner (GitHub's copy button).
 
 **Command line:** `:e {path}` (relative to the doc's dir, tab completion) · `:tabnew {path}` · `:win {path}`
-(new OS window) · `:b {n|name}` `:bn` `:bp` `:ls` `:marks` · `:q` `:qa` · `:reload` ·
-`:set bg=dark|light|system` · `:set remoteimages=on|off` · `:set wrap` · `:set zoom=1.25`.
+(new OS window) · `:b {n|name}` `:bd [n|name]` `:bn` `:bp` `:ls` `:marks` · `:q` `:qa` · `:reload` ·
+`:set bg=dark|light|system` · `:set remoteimages=on|off` · `:set wrap` · `:set zoom=1.25`. `:ls` opens the
+navigable buffer list (same keys as `gO`; Enter switches buffers, Esc closes; ADR-097).
 
 **Config file (ADR-095; supersedes ADR-089's `mdr/config` Vim-line syntax):**
 `$XDG_CONFIG_HOME/mdr/config.toml` (when absolute), else `$HOME/.config/mdr/config.toml`,
@@ -937,7 +952,7 @@ no allocation, no shell, no zombie, and it doesn't hold mdr's descriptors (ADR-0
 Vim's, per view (ADR-063).
 
 **Status line** (ADR-057, §17 `status_line`): one row at the window's bottom, always shown. Left, newest first: the
-open `:`/`/` line (its end in view), `:ls`'s prompt, a hint's note, a buffer command's message (ADR-058), a failed command's message (until the next key), the mode message
+open `:`/`/` line (its end in view), `:ls`'s `-- BUFFERS -- {filter}` prompt (or static `:marks`'s hit-enter prompt), a hint's note, a buffer command's message (ADR-058), a failed command's message (until the next key), the mode message
 (`-- VISUAL --`, `-- VISUAL LINE --`, `-- H-SCROLL --`, `-- PAN -- NN%`), the last search's note; errors in `fg.danger`. Right: the
 document's path (`~` for home), `[deleted]` / `[layout failed]`, and Vim's ruler position `Top`/`Bot`/`All`/`NN%`.
 
@@ -1397,8 +1412,12 @@ buffer_return:   going back to a document (`:b`, `:bn`, `:bp`, an OPEN) lands wh
                  position per buffer (2026-12-09, ADR-058)
 buffers_full:    a 65th document unloads the least recently shown hidden one, with a message; nothing shown is ever
                  unloaded (2026-12-09, ADR-058)
-ls_look:         Vim's message rows over the page, one per buffer with Vim's flags and columns, "Press any key to
-                 continue"; any key dismisses them (2026-12-09, ADR-058)
+ls_look:         `:ls` uses Vim's message rows over the page, one row per buffer with Vim's flags and columns;
+                 opens with the first row selected and is navigable like `gO` (`j`/`k` and `C-n`/`C-j` down,
+                 `C-p`/`C-k` up, typing or `/` fuzzy-filters by buffer number and displayed name, Backspace edits,
+                 Esc steps out of typing then closes, Enter switches to the selected buffer); selected row in
+                 Neovim's `Visual` grey; status line shows `-- BUFFERS -- {filter}`; `:marks` keeps any-key
+                 dismissal (2026-12-24, ADR-097, user's request).
 zoom_scope:      one zoom per window, whatever document it shows (2026-12-09, ADR-058)
 tab_bar_look:    GitHub's UnderlineNav (the repo tabs) as a row at the window's top, only with 2+ tabs: labels packed
                  left at their natural width, the active one fg.default semibold over a 2 px underline in Primer's

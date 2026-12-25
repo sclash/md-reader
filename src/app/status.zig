@@ -91,6 +91,8 @@ pub const Sources = struct {
     diagram_note: ?[]const u8 = null,
     /// `:ls`'s rows are over the page: the left part is Vim's hit-enter prompt.
     listing: bool = false,
+    /// Interactive `:ls` is open: its typed filter (null: closed). Shown as `-- BUFFERS -- {filter}`.
+    buffers_filter: ?[]const u8 = null,
     /// `gO` is open: its typed filter (null: closed). Shown in place of the mode message.
     outline_filter: ?[]const u8 = null,
     /// The diagram pan/zoom mode's zoom (M8, ADR-087), shown as a percentage in its mode message.
@@ -145,6 +147,10 @@ fn writeLeft(out: *std.Io.Writer, content: *Content, sources: Sources) std.Io.Wr
     if (machine.linePrompt()) |prompt| {
         content.left_tail = true;
         return out.print("{c}{s}", .{ prompt, machine.lineText() });
+    }
+    if (sources.buffers_filter) |filter| {
+        content.left_paint = style.status.prompt_text;
+        return out.print("-- BUFFERS -- {s}", .{filter});
     }
     if (sources.listing) {
         content.left_paint = style.status.prompt_text;
@@ -217,6 +223,7 @@ fn commandMessage(err: CommandError) []const u8 {
         error.JumpMarksDropped => "jumps came faster than frames: some left no jumplist entry",
         error.MarkKeysDropped => "marks came faster than frames: some were dropped",
         error.OutlineKeysDropped => "outline keys came faster than frames: some were dropped",
+        error.ListingKeysDropped => "buffer list keys came faster than frames: some were dropped",
         error.NoDetails => "E490: No <details> here",
         error.DetailsLimit => "too many <details> to toggle",
     };
@@ -289,34 +296,76 @@ pub const ListingEntry = struct {
 };
 
 /// A name longer than this is cut at its start, with Vim's `<`.
-const listing_name_bytes_max = 200;
-const listing_row_bytes_max = 3 + 7 + listing_name_bytes_max + 4 + 40 + "line ".len + 10;
+pub const name_bytes_max = 200;
+const listing_row_bytes_max = 3 + 7 + name_bytes_max + 4 + 40 + "line ".len + 10;
 
 comptime {
     assert(layout.status.listing_bytes_max >= ":ls".len + limits.docs_max * (1 + listing_row_bytes_max));
 }
 
-/// Vim's `:ls` (`buflist_list`), the user's choice of look (ADR-058): the command typed, then per
-/// buffer `{n:3}{u}{%#}{ah}{ro}{+} "name"` padded to column 40 and `line N`. mdr has no unlisted,
-/// read-only-flagged or modified buffers, so those columns are blank; every listed buffer is
-/// loaded, so it's `a` (in a tab) or `h` (hidden). Names are shown from `~` as the status
-/// line's path; control characters become `?` (a row is a line).
-pub fn composeListing(out: *std.Io.Writer, entries: []const ListingEntry, home: ?[]const u8) std.Io.Writer.Error!void {
-    try out.writeAll(":ls");
+/// The name a `:ls` row shows for `path`: from `~` when it's inside `home`, cut at its start
+/// with Vim's `<` (on a UTF-8 boundary) when it's over `name_bytes_max`, control characters
+/// replaced by `?` (a row is a line). Returns the slice of `out` holding it.
+pub fn displayName(path: []const u8, home: ?[]const u8, out: *[name_bytes_max]u8) []const u8 {
+    const dir = home orelse "";
+    const inside_home = dir.len > 1 and std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/';
+    const tail = if (inside_home) path[dir.len..] else path;
+    var shown = tail;
+    var prefix: []const u8 = if (inside_home) "~" else "";
+    if (prefix.len + shown.len > name_bytes_max) {
+        var from = shown.len - (name_bytes_max - 1);
+        while (from < shown.len and shown[from] & 0xC0 == 0x80) from += 1;
+        shown = shown[from..];
+        prefix = "<";
+    }
+    @memcpy(out[0..prefix.len], prefix);
+    var len: usize = prefix.len;
+    for (shown) |byte| {
+        out[len] = if (byte < 0x20 or byte == 0x7F) '?' else byte;
+        len += 1;
+    }
+    return out[0..len];
+}
+
+fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {
+    var buffer: [name_bytes_max]u8 = undefined;
+    const shown = displayName(path, home, &buffer);
+    row.writeAll(shown) catch unreachable; // `listing_row_bytes_max` holds the longest.
+}
+
+/// Vim's `:ls` rows without the `:ls` header: each entry's `path` is already its displayed name
+/// (`displayName`), one row per buffer, `{n:3}{u}{%#}{ah}{ro}{+} "name"` padded to column 40 and
+/// `line N`. mdr has no unlisted, read-only-flagged or modified buffers, so those columns are
+/// blank; every listed buffer is loaded, so it's `a` (in a tab) or `h` (hidden).
+pub fn composeListingRows(out: *std.Io.Writer, entries: []const ListingEntry) std.Io.Writer.Error!void {
     for (entries) |entry| {
+        assert(entry.path.len <= name_bytes_max);
         try out.writeByte('\n');
         var row_buffer: [listing_row_bytes_max]u8 = undefined;
         var row: std.Io.Writer = .fixed(&row_buffer);
         const flag: u8 = if (entry.current) '%' else if (entry.alternate) '#' else ' ';
         const active: u8 = if (entry.visible) 'a' else 'h';
         row.print("{d:>3} {c}{c}   \"", .{ entry.number, flag, active }) catch unreachable; // Sized for it.
-        writeName(&row, entry.path, home);
+        row.writeAll(entry.path) catch unreachable;
         row.writeByte('"') catch unreachable;
         // Vim's column 40, counted in characters, at least one space.
         const width = std.unicode.utf8CountCodepoints(row.buffered()) catch row.buffered().len;
         for (0..if (width < 40) 40 - width else 1) |_| row.writeByte(' ') catch unreachable;
         row.print("line {d}", .{entry.line}) catch unreachable;
         try out.writeAll(row.buffered());
+    }
+}
+
+/// Vim's `:ls` (`buflist_list`), the user's choice of look (ADR-058): the command typed, then per
+/// buffer `{n:3}{u}{%#}{ah}{ro}{+} "name"` padded to column 40 and `line N`. Paths are shown with
+/// `displayName` (`~`, cuts, control characters as `?`).
+pub fn composeListing(out: *std.Io.Writer, entries: []const ListingEntry, home: ?[]const u8) std.Io.Writer.Error!void {
+    try out.writeAll(":ls");
+    for (entries) |entry| {
+        var name_buffer: [name_bytes_max]u8 = undefined;
+        var shown = entry;
+        shown.path = displayName(entry.path, home, &name_buffer);
+        try composeListingRows(out, &.{shown});
     }
 }
 
@@ -350,22 +399,6 @@ pub fn composeMarks(out: *std.Io.Writer, entries: []const MarkEntry) std.Io.Writ
 }
 
 const mark_text_bytes_max = 80;
-
-fn writeName(row: *std.Io.Writer, path: []const u8, home: ?[]const u8) void {
-    const dir = home orelse "";
-    const inside_home = dir.len > 1 and std.mem.startsWith(u8, path, dir) and path.len > dir.len and path[dir.len] == '/';
-    const tail = if (inside_home) path[dir.len..] else path;
-    var shown = tail;
-    var prefix: []const u8 = if (inside_home) "~" else "";
-    if (prefix.len + shown.len > listing_name_bytes_max) {
-        var from = shown.len - (listing_name_bytes_max - 1);
-        while (from < shown.len and shown[from] & 0xC0 == 0x80) from += 1;
-        shown = shown[from..];
-        prefix = "<";
-    }
-    row.writeAll(prefix) catch unreachable; // `listing_row_bytes_max` holds the longest.
-    for (shown) |byte| row.writeByte(if (byte < 0x20 or byte == 0x7F) '?' else byte) catch unreachable;
-}
 
 /// `:ls`'s rows shaped (`layout.status.layoutListing`), kept until the text, width or scale change.
 pub const Listing = struct {
@@ -421,6 +454,47 @@ pub const Listing = struct {
         return &listing.laid.?;
     }
 };
+
+test "displayName: home shortening, UTF-8 cuts with <, control characters become ?" {
+    var buffer: [name_bytes_max]u8 = undefined;
+    try testing.expectEqualStrings("~/docs/README.md", displayName("/home/u/docs/README.md", "/home/u", &buffer));
+    try testing.expectEqualStrings("/srv/a.md", displayName("/srv/a.md", "/home/u", &buffer));
+    try testing.expectEqualStrings("/home/user2/a.md", displayName("/home/user2/a.md", "/home/u", &buffer)); // Not inside home.
+    try testing.expectEqualStrings("/p/a?b.md", displayName("/p/a\nb.md", null, &buffer));
+    // A name far too long is cut at its start with `<`, never inside a UTF-8 character.
+    var long: [260]u8 = undefined;
+    long[0] = '/';
+    @memset(long[1..], 'n');
+    long[5] = 0xC3;
+    long[6] = 0xA9;
+    const shown = displayName(&long, null, &buffer);
+    try testing.expect(shown.len <= name_bytes_max);
+    try testing.expect(std.mem.startsWith(u8, shown, "<"));
+    try testing.expect(std.unicode.utf8ValidateSlice(shown));
+    // Inside the home the `~` prefix counts toward the limit too.
+    var home_long: [260]u8 = undefined;
+    @memcpy(home_long[0.."/home/u/".len], "/home/u/");
+    @memset(home_long["/home/u/".len..], 'x');
+    const home_shown = displayName(&home_long, "/home/u", &buffer);
+    try testing.expect(home_shown.len <= name_bytes_max);
+    try testing.expect(std.mem.startsWith(u8, home_shown, "<"));
+}
+
+test "composeListingRows writes rows without the header, one per line" {
+    var buffer: [2048]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buffer);
+    try composeListingRows(&out, &.{
+        .{ .number = 1, .current = true, .visible = true, .alternate = false, .path = "~/README.md", .line = 1 },
+        .{ .number = 2, .current = false, .visible = false, .alternate = true, .path = "~/docs/DESIGN.md", .line = 737 },
+    });
+    try testing.expect(std.mem.startsWith(u8, out.buffered(), "\n  1 %a   \"~/README.md\""));
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), "\n  2 #h   \"~/docs/DESIGN.md\"") != null);
+    try testing.expect(std.mem.indexOf(u8, out.buffered(), ":ls") == null);
+    var empty: [16]u8 = undefined;
+    var empty_out: std.Io.Writer = .fixed(&empty);
+    try composeListingRows(&empty_out, &.{});
+    try testing.expectEqualStrings("", empty_out.buffered());
+}
 
 test "composeListing: Vim's columns, flags, ~ and cut names, one row per buffer" {
     var buffer: [2048]u8 = undefined;
@@ -519,6 +593,16 @@ test "compose: notes newest first, errors painted as Vim's ErrorMsg, the mode me
     machine.mode = .normal;
     content = composed(.{ .machine = &machine });
     try testing.expectEqualStrings("", content.input().left);
+}
+
+test "compose: buffers filter shows -- BUFFERS --" {
+    const machine: vim.machine.Machine = .{};
+    const content = composed(.{ .machine = &machine, .buffers_filter = "des" });
+    try testing.expectEqualStrings("-- BUFFERS -- des", content.input().left);
+    try testing.expectEqual(style.status.prompt_text, content.left_paint);
+    const empty = composed(.{ .machine = &machine, .buffers_filter = "" });
+    try testing.expectEqualStrings("-- BUFFERS -- ", empty.input().left);
+    try testing.expectEqual(style.status.prompt_text, empty.left_paint);
 }
 
 test "compose: a caret on a refused math expression shows its error" {

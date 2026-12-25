@@ -84,6 +84,15 @@ pub const Marks = struct {
         for (marks.entries) |entry| used += @intFromBool(entry != null);
         return used;
     }
+
+    /// Clears every mark set in `doc` (a deleted buffer's marks must not follow its reused slot).
+    pub fn forget(marks: *Marks, doc: docs.DocId) void {
+        for (&marks.entries) |*entry| {
+            if (entry.*) |mark| {
+                if (mark.doc == doc) entry.* = null;
+            }
+        }
+    }
 };
 
 /// A jumplist entry: a document and a place in it, as scroll anchoring keeps one (a block and the
@@ -171,6 +180,10 @@ pub const FrameState = struct {
     /// the shown layout (`app/outline.zig`), then empties this.
     outline_events: [outline_events_max]OutlineEvent = undefined,
     outline_events_len: u8 = 0,
+    /// `:ls` and its keys (ADR-097): the app builds the buffer rows and resolves each against the
+    /// buffer table (`app/buffers_list.zig`), then empties this.
+    listing_events: [listing_events_max]ListingEvent = undefined,
+    listing_events_len: u8 = 0,
     /// Key commands run so far: a note in the title (a hint's result) lasts until the next one,
     /// as Vim's messages do.
     keys_run: u32 = 0,
@@ -197,6 +210,8 @@ pub const FrameState = struct {
     /// drains its queues, then clears this. Draining may set `dirty`; the wake alone doesn't.
     woken: bool = false,
 
+    pub const BDelete = union(enum) { current, number: u32, name };
+
     pub const ViewRequest = union(enum) {
         /// `:e {path}`: the argument is the path.
         edit,
@@ -204,6 +219,8 @@ pub const FrameState = struct {
         number: u32,
         /// `:b {name}`: the argument is the name.
         name,
+        /// `:bd [n|name]`: delete the current buffer or one named by number/name.
+        bdelete: BDelete,
         /// `:bn` (+), `:bp` (−): steps in buffer-number order. Two in one batch of events add up.
         step: i32,
         /// `:ls`.
@@ -302,6 +319,28 @@ pub const FrameState = struct {
         }
         state.outline_events[state.outline_events_len] = event;
         state.outline_events_len += 1;
+    }
+
+    pub const ListingEvent = union(enum) {
+        key: u21,
+        backspace,
+        step: i32,
+        choose,
+        close,
+    };
+    pub const listing_events_max = 16;
+
+    pub fn listingEvents(state: *const FrameState) []const ListingEvent {
+        return state.listing_events[0..state.listing_events_len];
+    }
+
+    fn pushListing(state: *FrameState, event: ListingEvent) void {
+        if (state.listing_events_len == listing_events_max) {
+            state.command_error = error.ListingKeysDropped;
+            return;
+        }
+        state.listing_events[state.listing_events_len] = event;
+        state.listing_events_len += 1;
     }
 
     pub const CaretEvent = union(enum) {
@@ -644,6 +683,11 @@ pub const FrameState = struct {
             .outline_step => |steps| state.pushOutline(.{ .step = steps }),
             .outline_choose => state.pushOutline(.choose),
             .outline_close => state.pushOutline(.close),
+            .listing_key => |char| state.pushListing(.{ .key = char }),
+            .listing_backspace => state.pushListing(.backspace),
+            .listing_step => |steps| state.pushListing(.{ .step = steps }),
+            .listing_choose => state.pushListing(.choose),
+            .listing_close => state.pushListing(.close),
             .details_toggle => {
                 state.details_toggle_requested = true;
                 state.dirty = true;
@@ -676,6 +720,10 @@ pub const FrameState = struct {
                         .number => |number| state.requestView(.{ .number = number }, ""),
                         .name => |name| state.requestView(.name, name),
                     },
+                    .bdelete => |maybe| if (maybe) |which| switch (which) {
+                        .number => |number| state.requestView(.{ .bdelete = .{ .number = number } }, ""),
+                        .name => |name| state.requestView(.{ .bdelete = .name }, name),
+                    } else state.requestView(.{ .bdelete = .current }, ""),
                     .buffer_next => state.requestView(.{ .step = 1 }, ""),
                     .buffer_previous => state.requestView(.{ .step = -1 }, ""),
                     .list_buffers => state.requestView(.list, ""),
@@ -842,6 +890,8 @@ pub const CommandError = vim.cmdline.ParseError || error{
     MarkKeysDropped,
     /// More `gO` keys arrived in one batch than `FrameState.outline_events_max`.
     OutlineKeysDropped,
+    /// More `:ls` keys arrived in one batch than `FrameState.listing_events_max`.
+    ListingKeysDropped,
     /// `za` with no `<details>` under the caret or the viewport's top.
     NoDetails,
     /// `za` past `limits.details_max` in one document (the extras have no toggle state).
@@ -1391,6 +1441,29 @@ test "hint mode queues its commands in order for the app; a full queue drops and
     try testing.expectEqual(@as(u8, FrameState.hint_events_max), state.hint_events_len);
 }
 
+test "Marks.forget clears only the deleted document's marks" {
+    var marks: Marks = .{};
+    const anchor: scroll_anchor.Anchor = .{ .key = 1, .laid = 0, .src_start = 0, .offset_64 = 0, .at_top = true };
+    marks.set('a', .{ .doc = 1, .anchor = anchor });
+    marks.set('b', .{ .doc = 2, .anchor = anchor });
+    marks.forget(1);
+    try testing.expectEqual(@as(?Mark, null), marks.get('a'));
+    try testing.expect(marks.get('b') != null);
+}
+
+test ":ls mode queues listing events" {
+    var state = stateTest();
+    state.vim.enter(.listing);
+    try testing.expectEqual(vim.machine.Mode.listing, state.vim.mode);
+    typeChar(&state, 'j');
+    typeChar(&state, 'a');
+    pressCtrl(&state, 'n');
+    press(&state, sdl.keycode.enter, false);
+    const events = [_]FrameState.ListingEvent{ .{ .step = 1 }, .{ .key = 'a' }, .{ .step = 1 }, .choose };
+    try testing.expectEqualSlices(FrameState.ListingEvent, &events, state.listingEvents());
+    try testing.expectEqual(vim.machine.Mode.normal, state.vim.mode);
+}
+
 test "gO queues its keys; marks queue sets and jumps; za queues a details toggle" {
     var state = stateTest();
     typeChar(&state, 'm');
@@ -1460,6 +1533,23 @@ test "windows: :win [path] and :qa ask the app" {
     press(&state, sdl.keycode.enter, false);
     try testing.expectEqual(@as(?FrameState.ViewRequest, .quit_all), state.view_request);
     try testing.expect(state.command_error == null);
+}
+
+test ":bd asks the app to delete the current, numbered or named buffer" {
+    var state = stateTest();
+    typeLine(&state, ":bd");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .bdelete = .current }), state.view_request);
+    try testing.expectEqualStrings("", state.requestArgument());
+    state.view_request = null;
+    typeLine(&state, ":bd 3");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .bdelete = .{ .number = 3 } }), state.view_request);
+    state.view_request = null;
+    typeLine(&state, ":bdelete read");
+    press(&state, sdl.keycode.enter, false);
+    try testing.expectEqual(@as(?FrameState.ViewRequest, .{ .bdelete = .name }), state.view_request);
+    try testing.expectEqualStrings("read", state.requestArgument());
 }
 
 test "tabs: gt, gT, {n}gt, q and :tabnew ask the app; a key repeat adds up" {

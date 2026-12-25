@@ -86,15 +86,15 @@ The development shell includes Zig 0.17.1, the system libraries, `glslang`, pinn
 
 ### Install from a release (system flake / home-manager)
 
-Release `v0.1.2` can be consumed from a system flake without this checkout. Fetch the public release source tarball (pinned hash for `v0.1.2`):
+Release `v0.1.3` can be consumed from a system flake without this checkout. Fetch the public release source tarball (pinned hash for `v0.1.3`):
 
 ```nix
 let
   mdrSrc = pkgs.fetchFromGitHub {
     owner = "sclash";
     repo = "md-reader";
-    rev = "v0.1.2";
-    hash = "sha256-ybGUiJJk29nJVEMLA3ddIT3a4MyLJF5KbKcvUbJeDRk=";
+    rev = "v0.1.3";
+    hash = "sha256-L2exJgyRX4qSJekGvf6t7imn5znr2DDxkHwknJuZeQQ=";
   };
   mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
 in mdr
@@ -216,7 +216,8 @@ Press `:` in normal mode, type a command, and press `Enter`. Path arguments to `
 | `:b {name}`, `:buffer {name}`            | Switch to a buffer by name using Vim's match order: exact file name or path, basename prefix, path suffix, then path substring. Ambiguous or missing matches are refused. |
 | `:bn`, `:bnext`                          | Switch to the next buffer.                                                                                                                                                |
 | `:bp`, `:bprevious`, `:bN`, `:bNext`     | Switch to the previous buffer.                                                                                                                                            |
-| `:ls`, `:buffers`, `:files`              | List buffers in an overlay.                                                                                                                                               |
+| `:bd [n\|name]`, `:bd!`, `:bdelete`      | Delete the current buffer, or buffer `n` / a buffer matching `name`. Tabs showing it close while at least one tab remains; a sole tab switches to another buffer or the empty page. |
+| `:ls`, `:buffers`, `:files`              | List buffers in a navigable overlay (same keys as `gO`; Enter switches, Esc closes).                                                                                      |
 | `:marks`                                 | List the current view's lowercase marks in an overlay.                                                                                                                    |
 | `:q`, `:quit`, `:close`                  | Close the current view/tab. Closing the last tab closes the window; a `--daemon` window hides and keeps its buffers loaded.                                               |
 | `:qa`, `:qall`, `:quitall`               | Exit `mdr`, including a daemon.                                                                                                                                           |
@@ -225,7 +226,7 @@ Press `:` in normal mode, type a command, and press `Enter`. Path arguments to `
 | `:set remoteimages=on\|off`              | Enable or disable remote image fetching.                                                                                                                                  |
 | `:set wrap`, `:set nowrap`, `:set wrap!` | Enable, disable, or toggle code-block soft wrap for the current window. `:set invwrap` is an alias for `:set wrap!`.                                                      |
 
-A trailing `!` is accepted where Vim allows it on these commands (`:e!`, `:tabnew!`, `:b!`, `:q!`, `:qa!`, and similar) and has no additional effect here.
+A trailing `!` is accepted where Vim allows it on these commands (`:e!`, `:tabnew!`, `:b!`, `:bd!`, `:q!`, `:qa!`, and similar) and has no additional effect here.
 
 ## Default keybindings
 
@@ -470,7 +471,8 @@ Plugin commands:
 | Command          | Action                                                                 |
 | ---------------- | ---------------------------------------------------------------------- |
 | `:MdrOpen`       | Show and follow the current buffer, raising `mdr`'s window.            |
-| `:MdrClose`      | Stop following the current buffer; `mdr` shows the file on disk again. |
+| `:MdrClose`      | Delete this buffer in `mdr` (`:bd`): stop following it and close its tab(s). |
+| `:MdrQuit`       | Quit `mdr` (`:qa`), including a daemon; never starts `mdr`.            |
 | `:MdrToggleSync` | Pause or resume buffer streaming.                                      |
 
 See [Live Reload and Neovim](docs/wiki/Live-Reload-and-Neovim.md) for setup details and options.

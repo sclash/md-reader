@@ -29,6 +29,8 @@ pub fn main(init: std.process.Init) !void {
     defer std.Io.Dir.cwd().deleteTree(io, dir_path) catch {};
     const doc_path = try std.fmt.allocPrint(arena, "{s}/doc.md", .{dir_path});
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = doc_path, .data = "# Title\n\nfirst\n" });
+    const doc2_path = try std.fmt.allocPrint(arena, "{s}/doc2.md", .{dir_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = doc2_path, .data = "# Two\n\nsecond\n" });
 
     const paths = try ipc.Paths.init(dir_path);
     var claimed = try ipc.claim(io, paths, null);
@@ -41,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
     var environ = try init.environ_map.clone(arena);
     try environ.put("XDG_RUNTIME_DIR", dir_path);
     const run = try std.process.run(arena, io, .{
-        .argv = &.{ "nvim", "--headless", "--clean", "-l", "tools/nvim_plugin_test.lua", doc_path },
+        .argv = &.{ "nvim", "--headless", "--clean", "-l", "tools/nvim_plugin_test.lua", doc_path, doc2_path },
         .environ_map = &environ,
     });
     if (!run.term.success()) fail("nvim failed: {any}\n{s}", .{ run.term, run.stderr });
@@ -51,15 +53,22 @@ pub fn main(init: std.process.Init) !void {
 
     const written = try std.Io.Dir.cwd().readFileAlloc(io, doc_path, arena, .limited(1 << 20));
     const text_a = "# Title\n\nfirst\nadded A\n";
-    const Expected = struct { kind: ipc.Request.Kind, line: u32 = 0, hash: ?u64 = null };
+    const text_doc2 = "# Two\n\nsecond\nchanged\n";
+    const Expected = struct { kind: ipc.Request.Kind, path: []const u8, line: u32 = 0, hash: ?u64 = null };
     const expected = [_]Expected{
-        .{ .kind = .open },
-        .{ .kind = .cursor, .line = 1 },
-        .{ .kind = .buffer, .hash = incoming.hash(text_a) }, // the first change, sent at once
-        .{ .kind = .buffer, .hash = incoming.hash(written) }, // the second, on the trailing edge
-        .{ .kind = .cursor, .line = 4 },
-        .{ .kind = .buffer, .hash = incoming.hash(written) }, // `:w`'s, equal to the file
-        .{ .kind = .close },
+        .{ .kind = .quit, .path = "" }, // `:MdrQuit` with no pipe yet: no spawn.
+        .{ .kind = .open, .path = doc_path },
+        .{ .kind = .cursor, .path = doc_path, .line = 1 },
+        .{ .kind = .buffer, .path = doc_path, .hash = incoming.hash(text_a) }, // the first change, sent at once
+        .{ .kind = .buffer, .path = doc_path, .hash = incoming.hash(written) }, // the second, on the trailing edge
+        .{ .kind = .cursor, .path = doc_path, .line = 4 },
+        .{ .kind = .buffer, .path = doc_path, .hash = incoming.hash(written) }, // `:w`'s, equal to the file
+        .{ .kind = .bdelete, .path = doc_path }, // `:MdrClose` deletes the buffer like `:bd`.
+        .{ .kind = .open, .path = doc2_path },
+        .{ .kind = .cursor, .path = doc2_path, .line = 1 },
+        .{ .kind = .buffer, .path = doc2_path, .hash = incoming.hash(text_doc2) },
+        .{ .kind = .close, .path = doc2_path }, // implicit BufUnload still reverts to disk.
+        .{ .kind = .quit, .path = "" }, // `:MdrQuit` on the connected pipe.
     };
     var requests: [32]ipc.Request = undefined;
     var received: usize = 0;
@@ -74,10 +83,15 @@ pub fn main(init: std.process.Init) !void {
         defer count += 1;
         const want = expected[count];
         if (request.kind != want.kind) fail("request {d}: {t}, expected {t}", .{ count, request.kind, want.kind });
-        if (!std.mem.eql(u8, request.path(), doc_path)) fail("request {d}: path {s}", .{ count, request.path() });
+        if (!std.mem.eql(u8, request.path(), want.path)) fail("request {d}: path {s}, expected {s}", .{ count, request.path(), want.path });
         if (want.kind == .cursor and request.line != want.line) fail("request {d}: line {d}, expected {d}", .{ count, request.line, want.line });
         if (want.hash) |hash| if (request.ticket.hash != hash) fail("request {d}: the text differs from the expected one", .{count});
     }
+    var spawned_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const spawned_path = try std.fmt.bufPrint(&spawned_buffer, "{s}/spawned", .{dir_path});
+    if (std.Io.Dir.cwd().access(io, spawned_path, .{})) |_| {
+        fail("the plugin spawned mdr (`:MdrQuit` must not start a daemon)", .{});
+    } else |_| {}
     if (!std.mem.eql(u8, written, "# Title\n\nfirst\nadded A\nadded B\n")) fail("nvim wrote {s}", .{written});
     std.debug.print("nvim-test: {d} requests as expected; the streamed text matches the written file\n", .{count});
 }

@@ -92,6 +92,13 @@ pub const Scheduler = struct {
         return scheduler.slots[doc].in_flight;
     }
 
+    /// Drops a queued follow-up request so a completing job launches nothing else (`:bd`).
+    pub fn cancelPending(scheduler: *Scheduler, doc: DocId) void {
+        const slot = &scheduler.slots[doc];
+        assert(!slot.pending or slot.in_flight);
+        slot.pending = false;
+    }
+
 };
 
 const testing = std.testing;
@@ -140,6 +147,15 @@ test "documents are independent" {
     try testing.expectEqual(@as(?Epoch, null), scheduler.request(0));
     try testing.expectEqual(Scheduler.Completion{ .show = true, .launch = null }, scheduler.complete(limits.docs_max - 1, 1, .filled));
     try testing.expect(scheduler.inFlight(0));
+}
+
+test "cancelPending drops a folded follow-up" {
+    var scheduler: Scheduler = .{};
+    try testing.expectEqual(@as(?Epoch, 1), scheduler.request(2));
+    try testing.expectEqual(@as(?Epoch, null), scheduler.request(2)); // Folded as pending.
+    scheduler.cancelPending(2);
+    try testing.expectEqual(Scheduler.Completion{ .show = false, .launch = null }, scheduler.complete(2, 1, .failed));
+    scheduler.cancelPending(2); // Idle: no-op.
 }
 
 test "the epoch skips 0 when it wraps" {

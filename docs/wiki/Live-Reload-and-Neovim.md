@@ -60,7 +60,7 @@ require("mdr").setup{
 }
 ```
 
-With `auto = true`, entering a Markdown buffer shows it in mdr with an `OPEN` that does not steal focus from Neovim. Every buffer change sends a whole-buffer `BUFFER` frame; cursor motions send `CURSOR` frames with line/column. Both are throttled with a trailing edge so the last state always arrives. `:w` sends a final `BUFFER`, unloading the buffer with `CLOSE` (mdr goes back to the file).
+With `auto = true`, entering a Markdown buffer shows it in mdr with an `OPEN` that does not steal focus from Neovim. Every buffer change sends a whole-buffer `BUFFER` frame; cursor motions send `CURSOR` frames with line/column. Both are throttled with a trailing edge so the last state always arrives. `:w` sends a final `BUFFER`. `:MdrClose` stops following the buffer and sends `BDELETE` (mdr deletes it like `:bd`); implicit `BufUnload`, `BufDelete` and client disconnect send `CLOSE` (mdr goes back to the file).
 
 Without `auto`, only buffers explicitly attached with `:MdrOpen` are followed.
 
@@ -69,8 +69,11 @@ Without `auto`, only buffers explicitly attached with `:MdrOpen` are followed.
 | Command | Action |
 |---|---|
 | `:MdrOpen` | Show and follow the current buffer, raising mdr's window |
-| `:MdrClose` | Stop following this buffer (mdr shows the file again) |
+| `:MdrClose` | Stop following this buffer and delete it in mdr like `:bd` |
+| `:MdrQuit` | Quit mdr like `:qa` (including a daemon); clears attachments and never starts mdr |
 | `:MdrToggleSync` | Pause or resume all streaming |
+
+The IPC wire protocol is v2 (strict): update the plugin and mdr together; an old plugin against a new mdr (or the reverse) reports the protocol-version error until both are updated.
 
 A buffer without a file on disk yet has no path to open; write it first. If no mdr listens, the plugin starts `mdr --daemon` once and retries for up to 2 seconds. While disconnected, nothing queues: on reconnect the current buffer is sent whole again.
 
