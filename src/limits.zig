@@ -258,6 +258,11 @@ pub const ir_blocks_max: u32 = 8_000_000;
 pub const ir_runs_max: u32 = 16_000_000;
 pub const ir_links_max: u32 = 2_000_000;
 pub const ir_headings_max: u32 = 512_000;
+/// Leading YAML frontmatter (the metadata card): bytes, lines and entries. Absent, malformed,
+/// unclosed or over-limit frontmatter falls back to ordinary Markdown; never truncation.
+pub const frontmatter_bytes_max: u32 = 64 * 1024;
+pub const frontmatter_lines_max: u32 = 512;
+pub const frontmatter_entries_max: u32 = 128;
 /// The HTML subset (DESIGN §14): attributes kept per tag (the rest are dropped; HTML keeps the
 /// first of a duplicate too), and open elements the bridge nests before it treats the rest as
 /// siblings (well-formed READMEs are ≤ 10 deep; a pathological nest is cut, not an error).
