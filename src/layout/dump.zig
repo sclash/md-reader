@@ -98,6 +98,7 @@ fn tag(doc: *const ir.Doc, block: ir.Block) []const u8 {
         .footnotes => "section",
         .details => "details",
         .summary => "summary",
+        .front_matter => "div",
         .document => "article",
     };
 }

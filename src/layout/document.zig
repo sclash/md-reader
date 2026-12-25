@@ -3983,6 +3983,10 @@ const Context = struct {
                 .inherited = inherited,
                 .fixed_height_64 = u.length(metrics.hr.height_px),
             },
+            .front_matter => .{
+                .margin_bottom_64 = paragraph_margin_64,
+                .inherited = inherited,
+            },
             .quote => .{
                 .margin_bottom_64 = paragraph_margin_64,
                 .padding_left_64 = u.em(metrics.blockquote.padding_x_em, font),
