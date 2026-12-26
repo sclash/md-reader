@@ -88,11 +88,16 @@ pub fn main(init: std.process.Init) !void {
         if (want.kind == .cursor and request.line != want.line) fail("request {d}: line {d}, expected {d}", .{ count, request.line, want.line });
         if (want.hash) |hash| if (request.ticket.hash != hash) fail("request {d}: the text differs from the expected one", .{count});
     }
-    var spawned_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const spawned_path = try std.fmt.bufPrint(&spawned_buffer, "{s}/spawned", .{dir_path});
-    if (std.Io.Dir.cwd().access(io, spawned_path, .{})) |_| {
-        fail("the plugin spawned mdr (`:MdrQuit` must not start a daemon)", .{});
-    } else |_| {}
+    // The Lua script asserts no spawn log exists after the first `:MdrQuit` (before any
+    // connection); after the Markdown flow the daemon check must have run with `--daemon`.
+    var spawn_log_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const spawn_log_path = try std.fmt.bufPrint(&spawn_log_buffer, "{s}/spawned.log", .{dir_path});
+    const spawn_log = std.Io.Dir.cwd().readFileAlloc(io, spawn_log_path, arena, .limited(1 << 20)) catch {
+        fail("the plugin never spawned the daemon check (no spawned.log)", .{});
+    };
+    if (std.mem.indexOf(u8, spawn_log, "--daemon") == null) {
+        fail("the plugin's daemon check did not pass --daemon: {s}", .{spawn_log});
+    }
     if (!std.mem.eql(u8, written, "# Title\n\nfirst\nadded A\nadded B\n")) fail("nvim wrote {s}", .{written});
     std.debug.print("nvim-test: {d} requests as expected; the streamed text matches the written file\n", .{count});
 }

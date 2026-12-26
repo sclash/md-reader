@@ -31,6 +31,8 @@ local config = {
   -- Unsent writes past this (mdr not reading) skip BUFFER frames until they drain: the newest
   -- text is sent then (latest wins, nothing queues behind a stalled reader).
   write_queue_bytes_max = 8 * 1024 * 1024,
+  -- Every show/write at most this often runs `mdr --daemon` to replace a stale instance (0 off).
+  check_daemon_ms = 5000,
 }
 
 local TYPE = { hello = 0x01, open = 0x02, buffer = 0x03, cursor = 0x04, close = 0x05, focus = 0x06, bdelete = 0x07, quit = 0x08, error = 0x7F }
@@ -49,6 +51,8 @@ local state = {
   attached = {},
   received = "", -- partial frames from mdr (ERROR messages)
   busy_timer = nil, -- the retry after a "busy" refusal (`on_busy`), while one is pending
+  last_check_ns = 0, -- last `mdr --daemon` stale check (`maybe_check_daemon`)
+  expect_reconnect_ns = 0, -- the check's spawn time while a replacement daemon may disconnect us
 }
 
 -- Frames ----------------------------------------------------------------------------------------
@@ -111,6 +115,7 @@ end
 -- Connection ------------------------------------------------------------------------------------
 
 local on_connected -- forward
+local connect -- forward
 
 local function disconnect()
   if state.pipe then
@@ -126,7 +131,12 @@ local on_busy -- defined with the streaming functions it calls (below)
 
 local function on_read(err, data)
   if err or not data then
-    vim.schedule(disconnect)
+    vim.schedule(function()
+      disconnect()
+      if state.expect_reconnect_ns ~= 0 and uv.hrtime() - state.expect_reconnect_ns < 5e9 then
+        connect() -- the replacement daemon from `maybe_check_daemon`: resend the current buffer
+      end
+    end)
     return
   end
   state.received = state.received .. data
@@ -164,8 +174,27 @@ local function spawn_daemon()
   return true
 end
 
+-- Runs `mdr --daemon` at most once per `check_daemon_ms` while connected: an updated instance
+-- replaces a stale one (closing this connection), and `on_read` reconnects and resends the current
+-- buffer. Failures are ignored: the connect path reports real failures.
+local function maybe_check_daemon()
+  if config.check_daemon_ms <= 0 or not state.pipe then
+    return
+  end
+  if uv.hrtime() - state.last_check_ns < config.check_daemon_ms * 1e6 then
+    return
+  end
+  state.last_check_ns = uv.hrtime()
+  local handle = uv.spawn(config.cmd, { args = { "--daemon" }, detached = true, stdio = { nil, nil, nil } }, function() end)
+  if not handle then
+    return
+  end
+  handle:unref()
+  state.expect_reconnect_ns = uv.hrtime()
+end
+
 -- Connects (starting the daemon once if nobody listens), then calls `on_connected`.
-local function connect()
+connect = function()
   if state.pipe or state.connecting then
     return
   end
@@ -328,6 +357,7 @@ local function show(buf, focus)
     return -- `on_connected` shows it
   end
   entry.connection = state.connection
+  maybe_check_daemon()
   if vim.bo[buf].modified then
     send_buffer(buf)
   end
@@ -364,6 +394,7 @@ end
 -- `:MdrQuit`: stop all streaming and ask mdr to run `:qa`. Never starts mdr: with no pipe, connect
 -- once without spawning and send HELLO + QUIT; if no socket answers, tell the user.
 local function quit_mdr()
+  state.expect_reconnect_ns = 0 -- an explicit `:MdrQuit` must not trigger the reconnect path
   for buf, entry in pairs(state.attached) do
     for _, key in ipairs({ "buffer_timer", "cursor_timer" }) do
       if entry[key] and not entry[key]:is_closing() then
@@ -442,6 +473,7 @@ function M.setup(options)
           show(args.buf, false)
         end
         send_buffer(args.buf) -- the text just written: mdr skips the file event that follows
+        maybe_check_daemon()
       end
     end,
   })
