@@ -117,6 +117,12 @@ end
 local on_connected -- forward
 local connect -- forward
 
+-- A quiet replacement reconnect retries 10 ms apart for ≈ 3 s: Task 1's stale replacement may
+-- wait 2 s for QUIT plus 500 ms after SIGTERM before the new instance binds its socket.
+local RECONNECT_ATTEMPTS_MAX = 300
+local connect_generation = 0
+local connect_allows_spawn = true
+
 local function disconnect()
   if state.pipe then
     if not state.pipe:is_closing() then
@@ -133,8 +139,10 @@ local function on_read(err, data)
   if err or not data then
     vim.schedule(function()
       disconnect()
-      if state.expect_reconnect_ns ~= 0 and uv.hrtime() - state.expect_reconnect_ns < 5e9 then
-        connect() -- the replacement daemon from `maybe_check_daemon`: resend the current buffer
+      local expect_reconnect = state.expect_reconnect_ns ~= 0 and uv.hrtime() - state.expect_reconnect_ns < 5e9
+      state.expect_reconnect_ns = 0 -- one-shot: never reconnect after an explicit quit or an expired window
+      if expect_reconnect then
+        connect({ allow_spawn = false, quiet = true, attempts_max = RECONNECT_ATTEMPTS_MAX })
       end
     end)
     return
@@ -161,22 +169,30 @@ local function on_read(err, data)
   end
 end
 
-local function spawn_daemon()
-  state.spawned = true
+-- Spawns `config.cmd --daemon` detached with null stdio; `notify_failure` shows an ERROR if it
+-- cannot be started.
+local function spawn_cmd(notify_failure)
   local handle, pid_or_err = uv.spawn(config.cmd, { args = { "--daemon" }, detached = true, stdio = { nil, nil, nil } }, function() end)
   if not handle then
-    vim.schedule(function()
-      vim.notify("mdr: cannot start `" .. config.cmd .. " --daemon`: " .. tostring(pid_or_err), vim.log.levels.ERROR)
-    end)
+    if notify_failure then
+      vim.schedule(function()
+        vim.notify("mdr: cannot start `" .. config.cmd .. " --daemon`: " .. tostring(pid_or_err), vim.log.levels.ERROR)
+      end)
+    end
     return false
   end
   handle:unref()
   return true
 end
 
+local function spawn_daemon()
+  state.spawned = true
+  return spawn_cmd(true)
+end
+
 -- Runs `mdr --daemon` at most once per `check_daemon_ms` while connected: an updated instance
--- replaces a stale one (closing this connection), and `on_read` reconnects and resends the current
--- buffer. Failures are ignored: the connect path reports real failures.
+-- replaces a stale one (closing this connection), and `on_read` quietly reconnects and resends the
+-- current buffer. Failures are ignored: the connect path reports real failures.
 local function maybe_check_daemon()
   if config.check_daemon_ms <= 0 or not state.pipe then
     return
@@ -185,29 +201,54 @@ local function maybe_check_daemon()
     return
   end
   state.last_check_ns = uv.hrtime()
-  local handle = uv.spawn(config.cmd, { args = { "--daemon" }, detached = true, stdio = { nil, nil, nil } }, function() end)
-  if not handle then
+  if not spawn_cmd(false) then
     return
   end
-  handle:unref()
   state.expect_reconnect_ns = uv.hrtime()
 end
 
--- Connects (starting the daemon once if nobody listens), then calls `on_connected`.
-connect = function()
-  if state.pipe or state.connecting then
+-- Connects then calls `on_connected`. Options:
+--   allow_spawn (default true): start `mdr --daemon` if nobody answers.
+--   quiet (default false): don't notify when nobody answers.
+--   attempts_max (default 200): attempts (10 ms apart) before giving up.
+-- A normal connect takes over a quiet replacement retry so show/write can still start mdr.
+connect = function(options)
+  options = options or {}
+  if state.pipe then
     return
   end
+  if state.connecting then
+    if options.allow_spawn == false or connect_allows_spawn then
+      return -- coalesce duplicate connects; only a normal connect supersedes a quiet retry
+    end
+    state.connecting = false -- a normal connect supersedes a quiet replacement retry
+  end
   state.connecting = true
+  connect_generation = connect_generation + 1
+  local generation = connect_generation
+  local allow_spawn = options.allow_spawn ~= false
+  connect_allows_spawn = allow_spawn
+  local quiet = options.quiet == true
+  local attempts_max = options.attempts_max or 200
   local path = socket_path()
   local attempts = 0
   local function try()
+    if generation ~= connect_generation then
+      return -- superseded by a newer connect
+    end
     local pipe = uv.new_pipe(false)
     pipe:connect(path, function(err)
+      if generation ~= connect_generation then
+        if not pipe:is_closing() then
+          pipe:close()
+        end
+        return
+      end
       if not err then
         state.connecting = false
         state.pipe = pipe
         state.connection = state.connection + 1
+        state.expect_reconnect_ns = 0 -- a successful connect ends the replacement window
         pipe:write(hello())
         pipe:read_start(on_read)
         vim.schedule(on_connected)
@@ -215,17 +256,21 @@ connect = function()
       end
       pipe:close()
       attempts = attempts + 1
-      if attempts == 1 and not state.spawned then
+      if attempts == 1 and allow_spawn and not state.spawned then
         if not spawn_daemon() then
           state.connecting = false
+          state.expect_reconnect_ns = 0
           return
         end
       end
-      if attempts > 200 then
+      if attempts > attempts_max then
         state.connecting = false
-        vim.schedule(function()
-          vim.notify("mdr: no instance answers on " .. path, vim.log.levels.ERROR)
-        end)
+        state.expect_reconnect_ns = 0 -- give up; a later show/write connects normally
+        if not quiet then
+          vim.schedule(function()
+            vim.notify("mdr: no instance answers on " .. path, vim.log.levels.ERROR)
+          end)
+        end
         return
       end
       local timer = uv.new_timer()
@@ -486,6 +531,7 @@ function M.setup(options)
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = group,
     callback = function()
+      state.expect_reconnect_ns = 0 -- never reconnect (or spawn) while Neovim shuts down
       disconnect() -- mdr releases every buffer of this client: each goes back to its file
     end,
   })
