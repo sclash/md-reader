@@ -70,7 +70,7 @@ At startup a bad config never crashes or aborts; valid parts always apply. On li
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `theme` | string | `"system"` | Built-in mode `system`, `light`, `dark`, or a named custom theme defined under `[themes]`. `light`/`dark` pins the startup mode; `system` and custom themes follow the desktop. Unknown names warn and fall back to `system`. `--theme` overrides this for the startup mode and pins the mode across live reloads. |
+| `theme` | string | `"system"` | Built-in mode `system`, `light`, `dark`, or a named custom theme defined under `[themes]`. `light`/`dark` pins the startup mode; `system` and custom themes follow the desktop. At startup, unknown names warn and fall back to `system`; on live reload any diagnostic keeps the last good config. `--theme` overrides this for the startup mode and pins the mode across live reloads. |
 | `zoom` | number 0.5–3.0 | `1.0` | Initial zoom of every new window. Runtime `:set zoom=` and `C-+`/`C--` still work. |
 | `remote_images` | bool | `true` | Enables remote image fetching before the first image plan. Runtime `:set remoteimages=on|off` still works. |
 | `wrap` | bool | `false` | Initial code-block soft wrap for every new window. Runtime `:set wrap`/`nowrap`/`wrap!` still works. |
