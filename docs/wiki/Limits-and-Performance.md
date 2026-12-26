@@ -33,7 +33,9 @@ These are enforced by `zig build bench` and `zig build size`; a regression past 
 | `layout_nesting_max` | 64 | Deeper containers lay out flat |
 | `workers_max` | 4 | Parse/raster workers: min(4, cores − 1), at least 1 |
 | `ipc_clients_max` | 16 | Concurrent IPC clients |
-| `watches_max` / `image_watches_per_doc_max` | 64 × 33 / 32 | Watched paths / local images watched per doc |
+| `watches_max` / `image_watches_per_doc_max` | 64 × 33 + 2 / 32 | Watched paths / local images watched per doc |
+| `config_watches_max` | 2 | Config file watcher entries (effective path + resolved symlink target) |
+| `ipc_state_bytes_max` / `ipc_replace_timeout_ms` / `ipc_replace_term_ms` | 256 B / 2000 ms / 500 ms | Lock-file identity record cap; wait after asking a stale instance to quit; wait after SIGTERM |
 | `glyph_atlas_px` | 2048² R8 + 2048² RGBA8 | Glyph and colour-emoji atlas pages |
 | `glyph_atlas_entries` | 32 768 per page | Atlas slots |
 | `shape_cache_entries` / `shape_cache_bytes` | 65 536 / 8 MiB | Shape cache |

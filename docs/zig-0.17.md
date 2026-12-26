@@ -24,7 +24,9 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** `std.Io.Dir.openFile(dir, io, sub_path, options) File.OpenError!File`;
   `std.Io.Dir.openFileAbsolute(io, path, options)`; `std.Io.Dir.cwd()`.
 - **[compiled]** `std.Io.Dir.access(dir, io, sub_path, .{}) AccessError!void` (Io/Dir.zig:441): `error.FileNotFound`
-  when the path is absent (`tools/nvim_plugin_test.zig` checks the spawn marker).
+  when the path is absent. The Neovim plugin test's spawn marker (`spawned.log`, Task 4) is checked with the Lua
+  helper's `filereadable` and, on the Zig side, `Dir.readFileAlloc(..., .limited(1 << 20))` whose `error.FileNotFound`
+  means the plugin never spawned; `Dir.access` is no longer used there.
 - **[src]** `std.Io.File`: `close(file, io) void`, `stat(file, io)`, `length(file, io) !u64`,
   `readStreaming(file, io, buffer: []const []u8) !usize` (vectored!),
   `readPositional(file, io, buffer: []const []u8, offset: u64) !usize` (vectored!).
@@ -40,6 +42,8 @@ notes · **[unverified]** inferred, so check it before relying on it.
   Randomness: `io.random(&buf)`, `io.randomSecure(&buf)`.
 - **[src]** `std.Io.Timestamp.now(io, clock: std.Io.Clock) Timestamp`; `Timestamp` is
   `struct { nanoseconds: i96 }`; `durationTo(from, to) Duration`, `toNanoseconds() i96`.
+  `Timestamp.addDuration(d: Duration) Timestamp` makes a deadline (`ipc.claim`'s
+  `now(...).addDuration(.fromMilliseconds(ms))`, compared by `.nanoseconds`).
   `Clock` tags: `real, awake, boot, cpu_process, cpu_thread` (no `.monotonic`). On Linux
   `.awake` = `CLOCK_MONOTONIC`, `.boot` = `CLOCK_BOOTTIME` (Io/Threaded.zig `clockToPosix`).
   Raw: `std.os.linux.clock_gettime(clk_id: clockid_t, tp: *timespec) usize`.
@@ -183,7 +187,8 @@ notes · **[unverified]** inferred, so check it before relying on it.
   count: usize, offset: off_t) usize` (:1791) — `pwrite` writes at an explicit `offset` without touching the shared file
   offset, so `replaceContents` writes the fixed-size record at 0 and then `ftruncate`s to the new length (a concurrent
   reader sees the old or the new record complete, never a truncated-to-zero one). `linux.kill(pid: pid_t, sig: SIG) usize` (:2198),
-  `linux.SIG.TERM` = 15. `statx`'s mask is a packed struct of bools — `.SIZE = true` fills `Statx.size: u64`
+  `linux.SIG.TERM` = 15; `SO_PEERCRED`'s `ucred.pid` (`platform/ipc_socket.zig`'s `peerPid`) is the same socket-peer
+  credential used for the same-uid check before a stale instance is SIGTERMed. `statx`'s mask is a packed struct of bools — `.SIZE = true` fills `Statx.size: u64`
   (`.TYPE` fills `mode`, `.UID` fills `uid`). `std.Io.Dir.cwd().statFile(io, "/proc/self/exe", .{}) !Stat` →
   `Stat.inode: std.posix.ino_t` (u64 on x86_64), `Stat.size: u64`, `Stat.mtime: Io.Timestamp` (`.nanoseconds: i96`).
   `std.math.clamp(val, lower, upper)` is `@TypeOf(val, lower, upper)`, so widen the bounds to the value's type first.

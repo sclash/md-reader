@@ -16,8 +16,11 @@
 -- mdr listens, `mdr --daemon` is started once and the connection retried for up to 2 s. Frames
 -- are `u32 LE length | u8 type | payload`, built with `string.char` + `bit` (LuaJIT has no
 -- `string.pack`). While the connection is down nothing queues: on connecting, the current buffer
--- is sent whole again. Estimate (200 KiB buffer, measured): `nvim_buf_get_lines` 176 µs +
--- `table.concat` 55 µs per BUFFER; the write itself is asynchronous.
+-- is sent whole again. Stale daemons: while connected, show/`BufWritePost` runs `cmd --daemon`
+-- at most every `check_daemon_ms` (0 disables) so a rebuilt mdr replaces an old daemon; a drop
+-- in that replacement window triggers a quiet, spawn-free reconnect that resends the buffer.
+-- `:MdrQuit` and `VimLeavePre` never reconnect or spawn. Estimate (200 KiB buffer, measured):
+-- `nvim_buf_get_lines` 176 µs + `table.concat` 55 µs per BUFFER; the write is asynchronous.
 local M = {}
 
 local uv = vim.uv or vim.loop

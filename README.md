@@ -37,10 +37,10 @@
 
 - **GitHub-flavored Markdown** — GFM tables, task lists, strikethrough, autolinks, footnotes, GitHub alerts, emoji shortcodes, heading anchors, raw HTML subset, `<details>` folding, and tree-sitter syntax highlighting.
 - **Rich content** — LaTeX math through an OpenType MATH layout engine, Mermaid diagrams (flowchart, sequence, pie, class, state, ER, gantt), and local, root-relative, remote, data-URL, and SVG images.
-- **Live update** — inotify reloads saved files; the bundled Neovim plugin streams unsaved buffer edits and cursor position.
+- **Live update** — inotify reloads saved files, local images and the TOML config (theme, zoom, layout, keymap, palettes, fonts); the bundled Neovim plugin streams unsaved buffer edits and cursor position.
 - **Vim-style interaction** — scrolling, incremental smart-case search, hints, caret and visual selection, yanking rendered text or Markdown source, marks, jumplist, outline, tabs, buffers, and OS windows.
 - **Themes and zoom** — GitHub light and dark styles, following the system by default and switchable at runtime; page zoom and Mermaid pan/zoom.
-- **Single instance** — `mdr file.md` hands the file to a running instance; `--daemon` keeps a hidden instance ready for fast opens.
+- **Single instance** — `mdr file.md` hands the file to a running instance; a rebuilt binary or changed config replaces a stale instance; `--daemon` keeps a hidden instance ready for fast opens.
 - **Bounded and fast** — explicit limits for memory and input, no frame-loop allocations, and enforced performance and binary-size budgets.
 
 ## Requirements
@@ -176,8 +176,8 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
 
 | Command                                                                                              | Description                                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mdr [--theme system\|light\|dark] [--] <file.md>`                                                   | Open a Markdown document. If an instance is already running, hand the file to it and exit; otherwise open a window.                                                                                         |
-| `mdr --daemon [--theme system\|light\|dark]`                                                         | Start a hidden single instance without a window. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process.                                      |
+| `mdr [--theme system\|light\|dark] [--] <file.md>`                                                   | Open a Markdown document. If an instance is already running, hand the file to it and exit; if that instance has a stale identity (new binary, different `MDR_CONFIG`, or changed config bytes), replace it first (old windows close); otherwise open a window. |
+| `mdr --daemon [--theme system\|light\|dark]`                                                         | Start a hidden single instance without a window; a second `--daemon` exits if the identity matches and replaces a stale instance otherwise. The first file opens it; closing its last window hides it again while documents stay loaded. `:qa` exits the process. |
 | `mdr --version`                                                                                      | Print `mdr <version>` and exit. Must be the only argument.                                                                                                                                                  |
 | `mdr --write-config [--force]`                                                                       | Write the full default TOML config (`$XDG_CONFIG_HOME/mdr/config.toml` or `$HOME/.config/mdr/config.toml`) and exit without IPC, SDL, or a window. `--force` replaces an existing file atomically.            |
 | `mdr --first-frame-and-exit [--theme system\|light\|dark] [--] <file.md>`                            | Draw one frame and exit (used for cold-start measurements). Always runs standalone and skips the config file.                                                                                                |
@@ -191,6 +191,7 @@ Additional CLI notes:
 - `--theme` defaults to `system` for windows and overrides the config file's `theme` startup mode; headless `--render-png` renders default to light for reproducibility, so pass `--theme dark` for dark output.
 - `--render-png` requires `--width` between 1 and 8192 CSS px and optional `--scale` between 0.25 and 4 (default 1). The physical width (`--width × --scale`) must be at most 8192 px, and the rendered height must be at most 16384 px.
 - `--render-png` and `--first-frame-and-exit` never hand off to a running instance and never read or generate the config file. `--first-frame-and-exit`, `--render-png`, and `--daemon` are mutually exclusive.
+- A stale-instance replacement sends IPC v2 `QUIT` and waits 2 s; if ignored it sends `SIGTERM` to the same-user peer pid and waits 0.5 s, then falls back to a hand-off with a warning. The old instance closes its windows/tabs.
 
 Examples:
 
@@ -367,17 +368,19 @@ Search matches wrap around with a status-line message. Command and search lines 
 
 ## Configuration
 
-At windowed startup, `mdr` reads one optional TOML config file:
+At windowed startup, `mdr` reads one optional TOML config file and watches it for live reload:
 
 1. `$MDR_CONFIG` when set to a non-empty absolute path, otherwise
 2. `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is an absolute path, otherwise
 3. `$HOME/.config/mdr/config.toml`.
 
-The old `mdr/config` Vim-line file is never parsed; if it exists while `config.toml` is missing, startup logs one deprecation notice. `--render-png` and `--first-frame-and-exit` skip the config entirely (they neither read nor generate it) so renders stay reproducible. When no explicit `MDR_CONFIG` is set, a missing file is auto-created on windowed startup with the full active defaults (parents `0700`, atomic, never overwriting; a write failure warns and startup continues with built-in defaults). An explicit `MDR_CONFIG` path is never auto-generated: if it is missing, startup logs the read warning and uses built-in defaults. The config is read once — edit and restart; there is no live reload and no `--config` flag.
+The old `mdr/config` Vim-line file is never parsed; if it exists while `config.toml` is missing, startup logs one deprecation notice. `--render-png` and `--first-frame-and-exit` skip the config entirely (they neither read nor generate it) so renders stay reproducible. When no explicit `MDR_CONFIG` is set, a missing file is auto-created on windowed startup with the full active defaults (parents `0700`, atomic, never overwriting; a write failure warns and startup continues with built-in defaults). An explicit `MDR_CONFIG` path is never auto-generated: if it is missing, startup logs the read warning and uses built-in defaults. There is no `--config` flag; use `MDR_CONFIG` (changing it takes effect on the next launch, replacing the stale instance).
+
+A running windowed or `--daemon` instance watches the effective config path's directory and, when it is a symlink, the resolved target's directory too (`/nix/store/` paths are not watched). Saving re-reads and applies changed keys live without restart: `theme` (unless `--theme` was given), `zoom`, `remote_images`, `wrap`, `[layout]`, `[keymap]`, named palettes and `[fonts]`. Unchanged keys preserve runtime `:set` state. Any parse diagnostic (or a missing, unreadable or > 64 KiB file) keeps the last good config rather than partially applying valid entries; a successful reload updates the instance's lock-file identity record so a later launch hands off instead of replacing it. See [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the live-reload policy.
 
 `mdr --write-config` writes the generated full active snapshot (root options, `[layout]`, default `[fonts]`, a commented `[keymap]` example, and all 116 palette tokens for both schemes under `[themes.default.light]`/`.dark`) to the effective config path (`MDR_CONFIG` when set, otherwise the XDG/HOME path) and exits without starting SDL, GPU, or IPC. It fails with status 1 if the file already exists (preserving it) unless `--force` is passed; `--force` replaces it atomically. Combine it with no other argument except `--force` (otherwise status 2).
 
-The file is parsed as a bounded TOML subset: `#` comments, `[table.path]` headers, bare or quoted keys, single-line basic/literal strings, booleans, signed integers/finite floats, and single-line arrays of quoted strings. Limits are 64 KiB per file and 1 KiB per line. Invalid syntax, unknown tables/keys, wrong types, invalid colours/keys and out-of-range values are logged with their line number and skipped while valid entries still apply; duplicates warn and the later value wins. Unreadable or oversized files are logged and ignored wholesale.
+The file is parsed as a bounded TOML subset: `#` comments, `[table.path]` headers, bare or quoted keys, single-line basic/literal strings, booleans, signed integers/finite floats, and single-line arrays of quoted strings. Limits are 64 KiB per file and 1 KiB per line. At startup, invalid syntax, unknown tables/keys, wrong types, invalid colours/keys and out-of-range values are logged with their line number and skipped while valid entries still apply; duplicates warn and the later value wins. Unreadable or oversized files are logged and ignored wholesale. On live reload, any diagnostic at all (or a missing/unreadable/oversized file) keeps the last good config instead of partially applying the file.
 
 ```toml
 theme = "mine"         # "system", "light", "dark", or a named custom theme
@@ -385,7 +388,7 @@ zoom = 1.25            # 0.5..3.0, initial zoom of new windows
 remote_images = true   # fetch remote images (runtime :set remoteimages=... still works)
 wrap = false           # initial code-block soft wrap (runtime :set wrap/nowrap/wrap! still works)
 
-[layout]               # CSS px, startup-only
+[layout]               # CSS px, applied at startup and live reload
 max_width_px = 980     # 200..16384
 padding_px = 45        # 0..4096 (wide windows)
 padding_narrow_px = 15 # 0..4096 (windows <= narrow_max_width_px)
@@ -412,11 +415,11 @@ keyword = "#859900"
 node_fill = "#eee8d5"
 ```
 
-- **Root keys:** `theme` (`system`, `light`, `dark` or a defined theme name; unknown names warn and fall back to `system`), `zoom` (0.5–3.0), `remote_images` (bool), and `wrap` (bool). `--theme` overrides the config's startup theme mode only.
-- **`[layout]`:** page wrapper geometry in CSS px (`max_width_px`, `min_width_px`, `padding_px`, `padding_narrow_px`, `narrow_max_width_px`); startup-only, not a layout cache key.
-- **`[fonts]`:** `body`, `mono`, `emoji`, and `math` are ordered single-line arrays of installed fontconfig family names (at most 16 families × 128 bytes per role). Omitted/empty uses the built-in stack; fontconfig substitutions still render and log a startup warning.
+- **Root keys:** `theme` (`system`, `light`, `dark` or a defined theme name; unknown names warn and fall back to `system`), `zoom` (0.5–3.0), `remote_images` (bool), and `wrap` (bool). `--theme` overrides the config's startup theme mode and pins it across live reloads.
+- **`[layout]`:** page wrapper geometry in CSS px (`max_width_px`, `min_width_px`, `padding_px`, `padding_narrow_px`, `narrow_max_width_px`); applied at startup and live reload, not a layout cache key.
+- **`[fonts]`:** `body`, `mono`, `emoji`, and `math` are ordered single-line arrays of installed fontconfig family names (at most 16 families × 128 bytes per role). Omitted/empty uses the built-in stack; fontconfig substitutions still render and log a startup warning. A changed stack rebuilds the text system live (workers close their faces behind a barrier, then documents re-layout).
 - **`[keymap]`:** quoted normal-mode left-hand side → quoted right-hand side, using Vim key notation (`<Esc>`, `<CR>`/`<Enter>`, `<BS>`/`<Tab>`, `<Space>`, `<leader>`, `<lt>`, `<C-x>`, printable text). LHS is 1–4 keys and cannot start with a count digit; RHS is 0–32 keys, with `""` or `<Nop>` doing nothing. At most 64 mappings, prefix-free across the table; duplicate LHS warns and last wins. Generated keys are not re-mapped (`noremap` semantics), a typed count carries into the RHS, and a dead-end LHS replays built-ins. Mappings apply in normal mode only.
-- **Named themes:** `[themes.<name>.light]` and/or `[themes.<name>.dark]` with optional `.syntax` and `.diagram` nested tables. Names are `[A-Za-z0-9_-]{1,32}`, at most 8 per file; `system`, `light`, and `dark` are reserved. Values are strict `#rrggbb` or `#rrggbbaa` (straight sRGB, alpha last); other values/keys warn and skip. Root tables override the 24 UI/control tokens, `.syntax` the 30 HTML/code syntax tokens, and `.diagram` the 62 Mermaid tokens with the `diagram_` prefix dropped. Omitted tokens inherit the built-in light/dark scheme; a missing variant applies the other variant's overrides to its own built-in scheme. A custom theme follows the desktop at startup; `:set bg=` and `<leader>t` still switch the light/dark/system axis (picking the configured variant), `--theme` overrides only the startup mode, and there is no runtime palette switch.
+- **Named themes:** `[themes.<name>.light]` and/or `[themes.<name>.dark]` with optional `.syntax` and `.diagram` nested tables. Names are `[A-Za-z0-9_-]{1,32}`, at most 8 per file; `system`, `light`, and `dark` are reserved. Values are strict `#rrggbb` or `#rrggbbaa` (straight sRGB, alpha last); other values/keys warn and skip. Root tables override the 24 UI/control tokens, `.syntax` the 30 HTML/code syntax tokens, and `.diagram` the 62 Mermaid tokens with the `diagram_` prefix dropped. Omitted tokens inherit the built-in light/dark scheme; a missing variant applies the other variant's overrides to its own built-in scheme. A custom theme follows the desktop; `:set bg=` and `<leader>t` still switch the light/dark/system axis (picking the configured variant), `--theme` overrides the startup mode and pins it across live reloads, and there is no runtime palette switch (a live reload re-syncs the configured palette pair).
 
 The generated file is a full active snapshot with all 116 tokens per scheme (about 7.5 KiB). The Nix package/home-manager module can instead generate a minimal `config.toml` from typed `settings` (ADR-096); the home-manager module's `configFile` can link an external file via `mkOutOfStoreSymlink`. The full snapshot is what `mdr --write-config` writes; see [docs/wiki/Configuration.md](docs/wiki/Configuration.md) for the complete token lists, all limits, precedence, and diagnostics details.
 
@@ -424,7 +427,7 @@ The generated file is a full active snapshot with all 116 tokens per scheme (abo
 
 | Variable                   | Purpose                                                                                |
 | -------------------------- | -------------------------------------------------------------------------------------- |
-| `MDR_CONFIG`               | Explicit config.toml path (non-empty absolute); wins over XDG/HOME and skips auto-generation. |
+| `MDR_CONFIG`               | Explicit config.toml path (non-empty absolute); wins over XDG/HOME and skips auto-generation. Changing it takes effect on the next launch (replacing the stale instance). |
 | `MDR_GRAMMAR_PATH`         | Colon-separated grammar roots, searched first.                                         |
 | `MDR_GRAMMAR_DIR`          | Grammar root injected by the Nix package wrapper and development shell, searched last. |
 | `MDR_SVG_FONT`             | Font file used for SVG text; defaults to the body face.                                |
@@ -439,7 +442,8 @@ Remote images are fetched by default and can be disabled with `:set remoteimages
 ## Live reload and Neovim
 
 - File saves are detected with inotify. The changed document is re-parsed and re-laid out while unchanged blocks are reused; local image files for the first 32 images of the shown plan are watched too.
-- The Lua plugin in `editors/nvim/lua/mdr/init.lua` streams unsaved buffer text and cursor position to `mdr` over the single-instance IPC socket. It can start `mdr --daemon` automatically if no instance is listening. The plugin is published as the installable mirror [`sclash/md-reader.nvim`](https://github.com/sclash/md-reader.nvim) (canonical source `editors/nvim/lua/mdr/init.lua`, synced manually).
+- The effective config file (and its symlink target outside `/nix/store`) is watched: saving reloads changed keys live, while invalid edits keep the last good config. Changing `MDR_CONFIG` or the binary is picked up on the next launch, when the new process replaces a stale running instance over IPC v2 `QUIT` (its old windows close; `SIGTERM` follows after the timeout if it does not exit).
+- The Lua plugin in `editors/nvim/lua/mdr/init.lua` streams unsaved buffer text and cursor position to `mdr` over the single-instance IPC socket. It can start `mdr --daemon` automatically if no instance is listening, and periodically runs `mdr --daemon` (default every 5 s on show/save) so a rebuilt mdr replaces a stale daemon; after such a replacement it reconnects quietly and resends the buffer. The plugin is published as the installable mirror [`sclash/md-reader.nvim`](https://github.com/sclash/md-reader.nvim) (canonical source `editors/nvim/lua/mdr/init.lua`, synced manually).
 
 Install it with lazy.nvim:
 
@@ -463,6 +467,7 @@ Then configure it:
 require("mdr").setup({
   auto = true, -- show Markdown buffers on BufEnter
   cmd = "mdr", -- executable used to start the daemon
+  check_daemon_ms = 5000, -- how often show/save may run `cmd --daemon` to replace a stale instance (0 disables)
 })
 ```
 

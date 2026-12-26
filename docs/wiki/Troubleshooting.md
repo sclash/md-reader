@@ -82,11 +82,21 @@ Either the type is unsupported, the input has a parse error/unsupported statemen
 ## Config problems, legacy `mdr/config`, or regenerating defaults
 
 - The config file is `$XDG_CONFIG_HOME/mdr/config.toml` (or `~/.config/mdr/config.toml`). The old `mdr/config` Vim-line file is never read; if it sits beside a missing `config.toml`, startup logs a one-line deprecation notice and generates `config.toml`.
-- A missing `config.toml` is auto-created at windowed startup. `mdr --write-config` writes the full default snapshot; it refuses (exit 1) if the file exists. `mdr --write-config --force` replaces it atomically. Combine `--write-config` with no other argument except `--force` (otherwise exit 2).
-- Config warnings are logged as `path:line: problem` (first 8, then a count). Valid entries still apply; bad lines are skipped. Fix or delete the offending line. An unreadable file or one over 64 KiB is ignored wholesale.
+- A missing `config.toml` is auto-created at windowed startup. `mdr --write-config` writes the full default snapshot; it refuses (exit 1) if the file exists. `mdr --write-config --force` replaces it atomically (a running instance reloads it live if the path is watched). Combine `--write-config` with no other argument except `--force` (otherwise exit 2).
+- Config warnings are logged as `path:line: problem` (first 8, then a count). At startup valid entries still apply while bad lines are skipped; fix or delete the offending line. On **live reload** the policy is stricter: any diagnostic at all (including one unknown key or bad line) keeps the last good config and applies nothing until the file is fixed and saved again. An unreadable file or one over 64 KiB is ignored wholesale (last good config kept on reload).
 - An unknown `theme = "name"` warns and falls back to `system`. Check the theme name matches a `[themes.<name>.light|dark]` table and is not a reserved system/light/dark name.
 - Headless `--render-png` and `--first-frame-and-exit` skip the config file entirely, so config edits have no effect there; this is intentional so renders stay reproducible.
-- Edit the config and restart `mdr`; there is no live config reload.
+- A running windowed or `--daemon` instance **reloads the config live** when the file is saved (including through a symlink: the resolved target's directory is watched; `/nix/store/` paths are immutable and not watched). Invalid edits keep the last good config; `:set` runtime values stay for keys the file did not change. Changing `MDR_CONFIG` to another path or rebuilding `mdr` takes effect on the next launch (the new process replaces the stale instance, below).
+
+## Stale-instance replacement (after updating mdr or its config)
+
+A running instance identifies itself in `mdr.lock` by app version, executable identity (inode, mtime, size), the effective config path and a byte-level fingerprint of the config file. When a new `mdr file.md` or `mdr --daemon` starts with a different identity — a rebuilt or updated binary, a different `MDR_CONFIG`, or config bytes that changed (even whitespace or a comment) — it replaces the old instance instead of handing off:
+
+- The new process sends `QUIT` over the existing socket; the old instance quits like `:qa`, so **its windows and tabs close** and the file opens in the new instance.
+- If the old instance does not exit within about 2 seconds, the new process sends `SIGTERM` to the same-user peer pid it saw via `SO_PEERCRED` and waits 0.5 seconds more; if the lock is still held it logs a warning and hands the request to the old instance as a last resort. Instances from before this feature have no identity record and are treated as stale. Because the pid is snapshotted at connect time, a recycled pid of another same-user process could in principle be signalled in that window; the same-user check and fallback bound this best-effort path.
+- The Neovim plugin notices a replaced daemon, reconnects quietly without spawning a duplicate and resends the current buffer. `:MdrQuit` and exiting Neovim never reconnect or spawn.
+
+You can always end an instance explicitly with `:qa` or `:MdrQuit`.
 
 ## Custom fonts are substituted or look wrong
 

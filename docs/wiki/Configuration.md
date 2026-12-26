@@ -1,6 +1,6 @@
 # Configuration
 
-`mdr` reads one TOML configuration file at **windowed startup**. The file is optional and auto-generated with the active defaults if missing.
+`mdr` reads one TOML configuration file at **windowed startup** and watches it for **live reload** while a windowed or `--daemon` instance runs. The file is optional and auto-generated with the active defaults if missing.
 
 ## Path and compatibility
 
@@ -10,12 +10,25 @@ The config path is:
 2. `$XDG_CONFIG_HOME/mdr/config.toml` when `XDG_CONFIG_HOME` is set to an absolute path
 3. otherwise `$HOME/.config/mdr/config.toml`
 
-The file is loaded once at windowed startup (`mdr file.md`) and by `--daemon`. There is no live reload and no `--config` flag: edit the file and restart `mdr` (use `MDR_CONFIG` to select another path).
+The file is loaded at windowed startup (`mdr file.md`) and by `--daemon`, then watched for live reload (ADR-099). There is no `--config` flag; use `MDR_CONFIG` to select another path. Changing which path `MDR_CONFIG` names takes effect on the next launch (the new process replaces the old instance because its config path identity differs).
+
+- **Live reload watches** the effective config path's directory and, when the path is a symlink (or resolves elsewhere, such as Home Manager's `mkOutOfStoreSymlink`), the resolved target's directory too. Paths under `/nix/store/` are immutable and never watched. A failed watch logs a warning; restart `mdr` if edits stop applying.
 
 - Headless `--render-png` and `--first-frame-and-exit` runs **skip the config entirely** (they neither read nor create it), so renders and golden images stay reproducible from the built-in defaults.
 - The old `mdr/config` file (ADR-089 Vim `:set` and `map` syntax) is **never read**. If it exists while `config.toml` is missing, startup logs one deprecation warning and generates `config.toml`; delete or migrate the old file.
 - A missing `config.toml` is auto-created on windowed startup with the full active snapshot (directories created with mode `0700`, written atomically, never overwriting an existing file). If writing fails, startup logs a warning and continues with built-in defaults. An explicit `MDR_CONFIG` path is **never auto-generated**: if it is missing, startup logs the read warning and continues with built-in defaults.
-- An unreadable config, or a file larger than 64 KiB, is logged and ignored wholesale (startup continues with built-in defaults).
+- An unreadable config, or a file larger than 64 KiB, is logged and ignored wholesale at startup (startup continues with built-in defaults). On live reload the same missing/unreadable/oversized file keeps the last good config.
+
+## Live reload
+
+While a windowed or `--daemon` instance runs, saving the config file re-reads and applies it without restarting:
+
+- **Live-applied keys:** all of them — `theme` (the startup theme mode changes unless `--theme` was given), `zoom`, `remote_images`, `wrap`, `[layout]` page geometry (each lane re-lays out), `[keymap]`, the named palettes and `[fonts]` stacks. The palette pair and `[keymap]` are re-synced as whole tables; other keys touch runtime state only when their file value changed.
+- **Runtime `:set` preservation:** `:set bg=`, `:set zoom=`, `:set remoteimages=`, and `:set wrap`/`nowrap`/`wrap!` stay in effect across a reload as long as the config file did not change that key. Runtime changes are never written back to the file.
+- **Invalid reload policy:** any parse diagnostic at all (malformed syntax, unknown key/table, wrong type, bad colour/key, out-of-range value, duplicate) treats the file as malformed: the diagnostics are logged and the **last good config is kept**. Unlike startup, live reload does **not** partially apply the valid entries of a file with any diagnostic. A missing, unreadable, or > 64 KiB file also keeps the last good config. Fix the file and save again to apply it.
+- **Fingerprint:** reload compares the file's bytes (byte length and hash), so a whitespace- or comment-only edit is detected and re-applied. A successful reload updates this instance's identity record in `mdr.lock`, so a later launch sees an identical identity and hands off instead of replacing it.
+- **Fonts:** a changed `[fonts]` list rebuilds the text system on the UI thread after workers drain raster jobs and close their FreeType faces; documents are laid out again with the new faces. The first layout after the swap may take one refresh. SVG text's fallback face is re-registered when its path changes; the vendored SVG renderer keeps one face per distinct path for the process (append-only cache).
+- **Not reloaded live:** a different `MDR_CONFIG` path resolves only on the next launch, and a rebuilt/replaced `mdr` binary is picked up on the next launch, when its new identity replaces the running instance (see [Troubleshooting](Troubleshooting) for stale-instance replacement). Headless `--render-png`/`--first-frame-and-exit` still skip the file entirely.
 
 ## Generating a default config
 
@@ -43,7 +56,7 @@ The generated file is a **full active snapshot**: the root options, `[layout]`, 
 
 ## Diagnostics and error policy
 
-A bad config never crashes or aborts startup; valid parts always apply.
+At startup a bad config never crashes or aborts; valid parts always apply. On live reload, any diagnostic keeps the last good config instead (see Live reload above).
 
 - Malformed syntax, unknown tables or keys, wrong types, invalid colours or key notation, out-of-range values, and duplicate keys are logged with the file path and 1-based line number. The first 8 problems are logged individually, followed by one summary line for any remaining problems.
 - A duplicate key (including a redefined `[keymap]` key) warns and the later value wins.
@@ -57,16 +70,16 @@ A bad config never crashes or aborts startup; valid parts always apply.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `theme` | string | `"system"` | Built-in mode `system`, `light`, `dark`, or a named custom theme defined under `[themes]`. `light`/`dark` pins the startup mode; `system` and custom themes follow the desktop. Unknown names warn and fall back to `system`. `--theme` overrides this for the startup mode. |
+| `theme` | string | `"system"` | Built-in mode `system`, `light`, `dark`, or a named custom theme defined under `[themes]`. `light`/`dark` pins the startup mode; `system` and custom themes follow the desktop. Unknown names warn and fall back to `system`. `--theme` overrides this for the startup mode and pins the mode across live reloads. |
 | `zoom` | number 0.5–3.0 | `1.0` | Initial zoom of every new window. Runtime `:set zoom=` and `C-+`/`C--` still work. |
 | `remote_images` | bool | `true` | Enables remote image fetching before the first image plan. Runtime `:set remoteimages=on|off` still works. |
 | `wrap` | bool | `false` | Initial code-block soft wrap for every new window. Runtime `:set wrap`/`nowrap`/`wrap!` still works. |
 
-The config is read once at startup; runtime `:set` changes are not written back to the file.
+The config is watched live after startup. Runtime `:set` changes are not written back to the file; a reload overrides a runtime setting only when the file's value for that key changed, so unchanged keys keep their runtime state.
 
 ### `[layout]`
 
-Page wrapper geometry in CSS px (startup-only; the window's default size is unchanged):
+Page wrapper geometry in CSS px (applied at startup and live reload; the window's default size is unchanged):
 
 | Key | Range | Default | Meaning |
 |---|---|---|---|
@@ -158,8 +171,9 @@ A token key used in the wrong table (for example `keyword` directly in the root 
 **Mode interaction and selection:**
 
 - One `theme` name selects one `(light, dark)` palette pair shared by every window. A custom theme does not add new `:set bg=` values: `:set bg=dark|light|system` and `<leader>t` (system → dark → light → system) still switch which variant of the configured pair is drawn, following the desktop in `system` mode.
-- At startup, `theme = "light"` or `"dark"` pins the mode; `theme = "system"` and custom themes start in `system` mode (follow the desktop). `--theme system|light|dark` on the command line overrides only this startup mode choice, not the palette defined by the config.
-- There is no runtime palette/theme switch beyond the `bg` mode axis, and no separate background key.
+- At startup, `theme = "light"` or `"dark"` pins the mode; `theme = "system"` and custom themes start in `system` mode (follow the desktop). `--theme system|light|dark` on the command line overrides only this startup mode choice, not the palette defined by the config, and keeps pinning the mode across live reloads.
+- A live reload re-syncs the palette pair and updates the mode when `theme` changed (unless `--theme` was given); unchanged keys keep any runtime `:set bg=` choice.
+- There is no runtime palette/theme switch beyond the `bg` mode axis (live config reload can change the configured pair), and no separate background key.
 - Search, hint, selection, scrollbar, and tab-underline colours pinned in DESIGN §17 stay fixed and are not overridable token keys.
 
 ## Precedence and runtime overrides
@@ -167,10 +181,10 @@ A token key used in the wrong table (for example `keyword` directly in the root 
 The config path follows `MDR_CONFIG` > `$XDG_CONFIG_HOME/mdr/config.toml` >
 `$HOME/.config/mdr/config.toml`; an explicit `MDR_CONFIG` path is never auto-created.
 
-1. Command-line `--theme` wins for the startup theme mode (it does not change a custom theme's palette or the config's other options).
-2. Config file values apply at windowed startup (`--daemon` included); headless runs ignore the file.
+1. Command-line `--theme` wins for the startup theme mode and also pins the mode across live reloads (it does not change a custom theme's palette or the config's other options).
+2. Config file values apply at windowed startup (`--daemon` included) and on live reload of the watched file; headless runs ignore the file.
 3. Built-in defaults fill every omitted or invalid value.
-4. Runtime commands remain available: `:set bg=dark|light|system`, `:set zoom=1.25`, `:set remoteimages=on|off`, `:set wrap` / `nowrap` / `wrap!`. They are process/window state and are not persisted to the config file.
+4. Runtime commands remain available: `:set bg=dark|light|system`, `:set zoom=1.25`, `:set remoteimages=on|off`, `:set wrap` / `nowrap` / `wrap!`. They are process/window state and are not persisted to the config file; a live reload preserves them for keys whose config value did not change.
 
 ## Generated snapshot
 
@@ -180,7 +194,7 @@ The config path follows `MDR_CONFIG` > `$XDG_CONFIG_HOME/mdr/config.toml` >
 # mdr configuration (DESIGN §9, ADR-095), generated by `mdr --write-config`.
 # This is a full snapshot of the active defaults: every option, the built-in
 # GitHub light/dark palettes (116 tokens each) and the default font stacks.
-# Edit values and restart; `mdr --write-config --force` regenerates this file.
+# Edit values: a running windowed mdr applies them live; `mdr --write-config --force` regenerates this file.
 
 theme = "default"
 zoom = 1.0
@@ -242,7 +256,8 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
 
 - `--write-config [--force]` handles the config file and exits without starting a window/GPU/IPC.
 - `--render-png` and `--first-frame-and-exit` always run standalone and skip the config file entirely, so their output depends only on flags and built-in defaults (goldens stay hermetic).
-- `--theme` overrides the config's startup theme mode for windowed/`--daemon` runs; `--render-png` still uses its light default unless `--theme` is passed.
+- `--theme` overrides the config's startup theme mode for windowed/`--daemon` runs (and pins it across live reloads); `--render-png` still uses its light default unless `--theme` is passed.
+- Changing `MDR_CONFIG` to another path takes effect on the next launch: the new process's identity differs and replaces the running instance.
 
 ## Grammar discovery
 

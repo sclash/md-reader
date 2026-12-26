@@ -25,7 +25,7 @@ zig build                                  # debug build → zig-out/bin/mdr
 zig build run -- README.md                 # run
 zig build test                             # all unit + snapshot tests
 zig build test -Dtest-filter=Ring          # filtered tests (repeatable)
-zig build golden                           # 150 golden comparisons
+zig build golden                           # 156 golden comparisons
 zig build golden -- --update               # rewrite goldens (only after inspecting PNGs)
 zig build bench                            # micro-benchmarks + cold start vs budgets
 zig build bench -Dbench-window             # also time cold start with real windows
@@ -78,7 +78,7 @@ tools/fetch_corpus.sh --refresh     # rebuild corpus (dev-only)
 
 - Unit and snapshot tests live next to the code; text snapshots cover IR, layout boxes, math boxes, and diagram layouts.
 - Spec structure tests run cmark-gfm's CommonMark/GFM spec examples through both cmark's HTML renderer and the IR debug HTML printer to prove the bridge loses nothing.
-- Goldens: 25 fixtures × 2 themes × 3 scales (150 images), with fonts pinned by the dev shell.
+- Goldens: 26 fixtures × 2 themes × 3 scales (156 images), with fonts pinned by the dev shell.
 - Box comparisons: `layout_test.zig` compares our dumps with Chromium's at 1×, 1.25×, 2× (boxes exact, line widths within 1/8 px).
 - Pixel review: `zig build gh-compare`.
 - Fuzzing: cmark bridge, HTML tokenizer, TeX parser, Mermaid parsers, IPC frames, and corpus mutations.
