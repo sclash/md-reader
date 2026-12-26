@@ -1897,7 +1897,7 @@ const Session = struct {
         if (!session.table.buffers.isUsed(id)) return log.debug("a file event for a closed document: ignored", .{});
         const target = session.slot(id);
         switch (action) {
-            .ignore => {},
+            .ignore, .created => {},
             .reload, .reload_all => session.requestReload(id),
             .gone => if (!target.gone) {
                 target.gone = true;
@@ -1912,8 +1912,11 @@ const Session = struct {
     /// (`missing` when the file was removed), and let the next `onWake` queue the re-decode.
     pub fn onImageAction(session: *Session, id: watcher_mod.DocId, key: u64, action: watcher_mod.Action) void {
         if (!session.table.buffers.isUsed(id)) return log.debug("an image event for a closed document: ignored", .{});
+        switch (action) {
+            .ignore, .created => return,
+            .gone, .reload, .reload_all => {},
+        }
         const gone = action == .gone;
-        if (!gone and action != .reload and action != .reload_all) return;
         const generation = session.slot(id).content.shown();
         if (!generation.filled) return;
         // An event can still be in the ring after a plan dropped the watch (a theme switch, a
@@ -1940,13 +1943,25 @@ const Session = struct {
     }
 
     /// The watcher's verdict on one event for the config file (`Watcher.drain`, Task 2): a save
-    /// (`reload`), a lost event (`reload_all`) or the file going away (`gone`, still worth a reload
-    /// in case it comes back) all reload the config; `ignore` does nothing.
+    /// (`reload`), a lost event (`reload_all`), the file going away (`gone`, still worth a reload
+    /// in case it comes back) and a newly created symlink (`created`) reload the config; a regular
+    /// file create waits for its `close_write`, and `ignore` does nothing. The watch is refreshed
+    /// as usual so a newly created symlink's target directory becomes watched.
     pub fn onConfigAction(session: *Session, action: watcher_mod.Action) void {
         switch (action) {
             .ignore => {},
             .reload, .reload_all, .gone => session.reloadConfig(),
+            .created => if (session.configPathResolvesElsewhere()) session.reloadConfig() else session.refreshConfigWatch(),
         }
+    }
+
+    /// Whether the effective config path resolves through a symlink (or elsewhere): a newly
+    /// created symlink needs an immediate reload; a regular file create waits for close_write.
+    fn configPathResolvesElsewhere(session: *const Session) bool {
+        const path = session.config_path orelse return false;
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved_len = std.Io.Dir.cwd().realPathFile(session.io, path, &resolved_buffer) catch return false;
+        return !std.mem.eql(u8, resolved_buffer[0..resolved_len], path);
     }
 
     /// Re-reads the config file and applies what changed, keeping the last good config when the
@@ -1970,6 +1985,7 @@ const Session = struct {
         session.config_fp = fp;
         if (session.identity) |identity| {
             identity.config = fp;
+            identity.config_clean = true; // A successful reload is a clean read and parse.
             if (session.instance) |instance| instance.writeState(identity);
         }
         session.refreshConfigWatch();
@@ -1990,6 +2006,9 @@ const Session = struct {
             session.mode = startupThemeMode(.{ .path = null, .theme_given = false }, new);
             open = session.slots.iterator();
             while (open.next()) |lane| session.windows[lane].state.setMode(session.mode);
+            // Re-resolve `<picture>` / theme-conditional image sources for the new scheme now:
+            // this wake's later refreshImageScheme runs before onWake's config reload (ADR-099).
+            session.refreshImageScheme();
         }
         if (diff.remote_images) |on| session.setRemoteImages(on);
         if (diff.zoom) |zoom| {
@@ -3901,22 +3920,49 @@ const Worker = struct {
     }
 };
 
+/// The result of reading the config before or after the single-instance claim (DESIGN §9,
+/// ADR-099).
+pub const ConfigLoad = struct {
+    fingerprint: ipc.ConfigFingerprint = .{},
+    /// The file was read and parsed with zero diagnostics and was not implicitly missing. Only a
+    /// clean newcomer may replace a running instance on a config mismatch.
+    clean: bool = false,
+};
+
 /// Reads the config file (DESIGN §9, ADR-095) into `config` and returns its fingerprint (the
-/// bytes' hash, or `.missing`/`.unreadable`). A missing `config.toml` is auto-generated from
-/// `default_config.writeFile` (after noting an existing legacy `mdr/config`) and then read when
-/// `allow_generate` is true; an explicit `MDR_CONFIG` path (ADR-096) skips generation and returns
-/// built-in defaults with a warning. A write or read failure warns and leaves the internal
-/// defaults. Oversized or unreadable files are ignored with a warning; bad lines are logged with
-/// their line numbers and skipped. Windowed startup only; the bytes live in a stack buffer
-/// (`limits.config_bytes_max` + 1), so reading the config allocates nothing.
-pub fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *Config) ipc.ConfigFingerprint {
+/// bytes' hash, or `.missing`/`.unreadable`) and whether it is clean. A missing `config.toml` is
+/// auto-generated from `default_config.writeFile` (after noting an existing legacy `mdr/config`)
+/// and then read when `allow_generate` is true; an explicit `MDR_CONFIG` path (ADR-096) skips
+/// generation and returns built-in defaults with a warning. A write or read failure warns and
+/// leaves the internal defaults. Oversized or unreadable files are ignored with a warning; bad
+/// lines are logged with their line numbers and skipped. Windowed startup only; the bytes live in
+/// a stack buffer (`limits.config_bytes_max` + 1), so reading the config allocates nothing.
+/// `clean` is false for a missing/unreadable/oversized file, any parse diagnostic, or a file that
+/// was implicitly missing before generation.
+pub fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *Config) ConfigLoad {
+    return loadConfigInner(io, path, allow_generate, true, config);
+}
+
+/// Reads an implicit config path for the single-instance claim without generating a missing file
+/// and without warning about it: a launch that hands off to a running instance must not rewrite a
+/// deleted implicit config (ADR-099). `finishConfigForInstance` generates the default after this
+/// process actually becomes the instance.
+pub fn loadConfigDeferred(io: std.Io, path: []const u8, config: *Config) ConfigLoad {
+    return loadConfigInner(io, path, false, false, config);
+}
+
+fn loadConfigInner(io: std.Io, path: []const u8, allow_generate: bool, warn_missing: bool, config: *Config) ConfigLoad {
     var buffer: [limits.config_bytes_max + 1]u8 = undefined;
     var read = readConfigPath(io, path, &buffer);
+    var was_present = switch (read) {
+        .text, .failed => true,
+        .missing => false,
+    };
     switch (read) {
         .missing => {
             if (!allow_generate) {
-                log.warn("cannot read config {s}: file not found", .{path});
-                return .{ .kind = .missing };
+                if (warn_missing) log.warn("cannot read config {s}: file not found", .{path});
+                return .{ .fingerprint = .{ .kind = .missing }, .clean = false };
             }
             noteLegacyConfig(io, path);
             default_config.writeFile(io, path, false) catch |err| {
@@ -3924,9 +3970,10 @@ pub fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *C
                     error.PathAlreadyExists, error.ConfigTooLong => log.warn("cannot generate config {s}: {t}", .{ path, err }),
                     else => {}, // `writeFile` already logged the failing syscall.
                 }
-                return .{ .kind = .missing };
+                return .{ .fingerprint = .{ .kind = .missing }, .clean = false };
             };
             read = readConfigPath(io, path, &buffer);
+            was_present = false; // Generated: an implicitly missing config is not clean.
         },
         .text, .failed => {},
     }
@@ -3934,20 +3981,59 @@ pub fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *C
         .text => |bytes| bytes,
         .missing => {
             log.warn("cannot read config {s}: file not found", .{path});
-            return .{ .kind = .missing };
+            return .{ .fingerprint = .{ .kind = .missing }, .clean = false };
         },
-        .failed => return .{ .kind = .unreadable },
+        .failed => return .{ .fingerprint = .{ .kind = .unreadable }, .clean = false },
     };
     if (text.len > limits.config_bytes_max) {
         log.warn("config {s} is larger than {d} bytes: ignored", .{ path, limits.config_bytes_max });
-        return .{ .kind = .unreadable };
+        return .{ .fingerprint = .{ .kind = .unreadable }, .clean = false };
     }
     const diagnostics = vim.config.parse(text, config);
     for (diagnostics.slice()) |diagnostic| {
         log.warn("{s}:{d}: {s}", .{ path, diagnostic.line, diagnostic.problem.message() });
     }
     if (diagnostics.dropped() > 0) log.warn("{s}: and {d} more config problem(s)", .{ path, diagnostics.dropped() });
-    return ipc.ConfigFingerprint.ofText(text);
+    return .{
+        .fingerprint = ipc.ConfigFingerprint.ofText(text),
+        .clean = was_present and diagnostics.total == 0,
+    };
+}
+
+/// The config loaded before the single-instance claim (DESIGN §8/§9, ADR-099): the parsed config,
+/// its fingerprint and whether it is clean. A missing implicit file is not generated here; a
+/// launch that hands off must not rewrite a deleted implicit config.
+pub const ConfigState = struct {
+    config: Config = .{},
+    fingerprint: ipc.ConfigFingerprint = .{},
+    clean: bool = false,
+};
+
+/// Loads the config for the single-instance claim without generating an implicit missing file.
+pub fn loadConfigForClaim(io: std.Io, options: Options, state: *ConfigState) void {
+    if (!loadsConfig(options)) return;
+    const path = options.config_path orelse return;
+    const loaded = if (options.config_explicit)
+        loadConfig(io, path, false, &state.config) // Explicit MDR_CONFIG: never generated.
+    else
+        loadConfigDeferred(io, path, &state.config);
+    state.fingerprint = loaded.fingerprint;
+    state.clean = loaded.clean;
+}
+
+/// Runs once this process owns the instance (or runs standalone): generates an implicit missing
+/// config and reloads it, updating the fingerprint, identity, lock record and startup theme.
+pub fn finishConfigForInstance(io: std.Io, options: *Options, state: *ConfigState, identity: *ipc.Identity, instance: ?*const ipc.Instance) void {
+    if (!loadsConfig(options.*)) return;
+    const path = options.config_path orelse return;
+    if (options.config_explicit or state.fingerprint.kind != .missing) return;
+    const loaded = loadConfig(io, path, true, &state.config);
+    state.fingerprint = loaded.fingerprint;
+    state.clean = loaded.clean;
+    if (!options.theme_given) options.theme_mode = startupThemeMode(options.*, &state.config);
+    identity.config = loaded.fingerprint;
+    identity.config_clean = loaded.clean;
+    if (instance) |serving| serving.writeState(identity);
 }
 
 /// Reads the config file at `path` for a live reload: the same bounded read and parse as
@@ -4033,8 +4119,9 @@ test "loadConfig reads options and keymaps from TOML" {
         .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\n[keymap]\n\"J\" = \"5j\"\n",
     });
     var config: Config = .{};
-    const fp = loadConfig(io, path, true, &config);
-    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, fp.kind);
+    const loaded = loadConfig(io, path, true, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, loaded.fingerprint.kind);
+    try std.testing.expect(loaded.clean);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.dark, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
     try std.testing.expectEqual(false, config.remote_images);
@@ -4049,8 +4136,9 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/mdr/config.toml", .{tmp.sub_path});
     var config: Config = .{};
-    const fp = loadConfig(io, path, true, &config);
-    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, fp.kind);
+    const loaded = loadConfig(io, path, true, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, loaded.fingerprint.kind);
+    try std.testing.expect(!loaded.clean); // An implicitly missing (generated) config is not clean.
     // The generated snapshot selects `theme = "default"` — custom theme 0, not `.system`.
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
@@ -4063,7 +4151,8 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     // A second load reads the edited file instead of regenerating over it.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 2.0\n" });
     var reloaded: Config = .{};
-    _ = loadConfig(io, path, true, &reloaded);
+    const reread = loadConfig(io, path, true, &reloaded);
+    try std.testing.expect(reread.clean);
     try std.testing.expectEqual(@as(f32, 2), reloaded.zoom);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, reloaded.theme_choice);
 }
@@ -4102,13 +4191,184 @@ test "loadConfig with allow_generate=false does not create a missing config" {
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/explicit/config.toml", .{tmp.sub_path});
     var config: Config = .{};
-    const fp = loadConfig(io, path, false, &config);
-    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, fp.kind);
+    const loaded = loadConfig(io, path, false, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, loaded.fingerprint.kind);
+    try std.testing.expect(!loaded.clean);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
     try std.testing.expect(config.remote_images);
     try std.testing.expectEqual(@as(u32, 0), config.keymap.len);
+}
+
+test "claim: a new launch with a diagnosed config hands off and leaves the lock fingerprint" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = std.testing.io;
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // Expected config diagnostics and hand-off info.
+    defer std.testing.log_level = log_level;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    const root = root_buffer[0..root_len];
+    var run_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const run_dir = try std.fmt.bufPrint(&run_buffer, "{s}/{s}/run", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, run_dir);
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, "{s}/{s}/mdr/config.toml", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(config_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "this is not valid toml\n" });
+
+    // The running instance serves clean config A ("zoom = 1.25\n").
+    const valid_fp = ipc.ConfigFingerprint.ofText("zoom = 1.25\n");
+    var running_identity = ipc.Identity.init(io, "1.0", config_path, valid_fp);
+    running_identity.config_clean = true;
+    var paths = try ipc.Paths.init(run_dir);
+    var first = try ipc.claim(io, paths, null, &running_identity);
+    try std.testing.expect(first == .instance);
+    defer first.instance.release();
+    const server = try std.testing.allocator.create(ipc.Server);
+    defer std.testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    defer server.stop();
+
+    // The newcomer loads the diagnosed file: fingerprint of the invalid bytes, not clean.
+    var state: ConfigState = .{};
+    const options: Options = .{ .path = "/tmp/doc.md", .config_path = config_path };
+    loadConfigForClaim(io, options, &state);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, state.fingerprint.kind);
+    try std.testing.expect(!state.clean);
+    var newcomer = ipc.Identity.init(io, "1.0", config_path, state.fingerprint);
+    newcomer.config_clean = state.clean;
+    // A short replace timeout with no SIGTERM keeps a regression from signalling this test process.
+    const result = try ipc.claimWithTimeouts(io, paths, .{ .path = "/tmp/doc.md", .flags = .{ .focus = true } }, &newcomer, .{
+        .hand_off_ms = 500,
+        .replace_ms = 50,
+        .term_ms = 0,
+        .signal = false,
+    });
+    try std.testing.expectEqual(ipc.Claim.handed_off, result);
+    // The server received the handoff OPEN, never QUIT.
+    var saw_open = false;
+    var saw_quit = false;
+    var guard: u32 = 0;
+    while (!saw_open) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| switch (request.kind) {
+            .open => {
+                saw_open = true;
+                try std.testing.expectEqualStrings("/tmp/doc.md", request.path());
+            },
+            .quit => saw_quit = true,
+            else => {},
+        };
+        try std.testing.expect(guard < 1000);
+    }
+    try std.testing.expect(!saw_quit);
+    // The lock still holds config A.
+    var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored = platform.ipc_socket.readContents(paths.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored, &running_identity));
+    try std.testing.expectEqual(ipc.StaleReason.config, ipc.staleReason(stored, &newcomer));
+}
+
+test "claim: an implicit missing config is not generated on handoff and is generated as instance" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = std.testing.io;
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // Expected config diagnostics and hand-off info.
+    defer std.testing.log_level = log_level;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    const root = root_buffer[0..root_len];
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, "{s}/{s}/xdg/mdr/config.toml", .{ root, tmp.sub_path });
+    var run1_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const run1 = try std.fmt.bufPrint(&run1_buffer, "{s}/{s}/run1", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, run1);
+
+    // A running instance serves config A, then the implicit config file is deleted.
+    var running_identity = ipc.Identity.init(io, "1.0", config_path, ipc.ConfigFingerprint.ofText("zoom = 1.25\n"));
+    running_identity.config_clean = true;
+    var paths1 = try ipc.Paths.init(run1);
+    var first = try ipc.claim(io, paths1, null, &running_identity);
+    try std.testing.expect(first == .instance);
+    var first_live = true;
+    defer if (first_live) first.instance.release();
+    const server = try std.testing.allocator.create(ipc.Server);
+    defer std.testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    var server_live = true;
+    defer if (server_live) server.stop();
+
+    var options: Options = .{ .path = "/tmp/doc.md", .config_path = config_path };
+    var state: ConfigState = .{};
+    loadConfigForClaim(io, options, &state);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, state.fingerprint.kind);
+    try std.testing.expect(!state.clean);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, config_path, .{}));
+    var newcomer = ipc.Identity.init(io, "1.0", config_path, state.fingerprint);
+    newcomer.config_clean = state.clean;
+    const result = try ipc.claimWithTimeouts(io, paths1, .{ .path = "/tmp/doc.md", .flags = .{ .focus = true } }, &newcomer, .{
+        .hand_off_ms = 500,
+        .replace_ms = 50,
+        .term_ms = 0,
+        .signal = false,
+    });
+    try std.testing.expectEqual(ipc.Claim.handed_off, result);
+    var saw_open = false;
+    var guard: u32 = 0;
+    while (!saw_open) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| {
+            if (request.kind == .open) saw_open = true;
+        }
+        try std.testing.expect(guard < 1000);
+    }
+    // A handed-off launch never writes the missing implicit config.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, config_path, .{}));
+    var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored = platform.ipc_socket.readContents(paths1.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored, &running_identity));
+
+    server.stop();
+    server_live = false;
+    first.instance.release();
+    first_live = false;
+
+    // Once this process becomes the instance, the implicit default is generated and loaded, and
+    // the fingerprint, identity, lock record and startup theme are updated.
+    var run2_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const run2 = try std.fmt.bufPrint(&run2_buffer, "{s}/{s}/run2", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, run2);
+    var paths2 = try ipc.Paths.init(run2);
+    var state2: ConfigState = .{};
+    loadConfigForClaim(io, options, &state2);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, state2.fingerprint.kind);
+    try std.testing.expect(!state2.clean);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, config_path, .{}));
+    var second_identity = ipc.Identity.init(io, "1.0", config_path, state2.fingerprint);
+    second_identity.config_clean = state2.clean;
+    var second = try ipc.claim(io, paths2, null, &second_identity);
+    try std.testing.expect(second == .instance);
+    defer second.instance.release();
+    options.theme_mode = .light; // The pre-claim missing config left the startup mode at system.
+    finishConfigForInstance(io, &options, &state2, &second_identity, &second.instance);
+    const generated = try std.Io.Dir.cwd().statFile(io, config_path, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.file, generated.kind);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, state2.fingerprint.kind);
+    try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, state2.config.theme_choice);
+    try std.testing.expect(!state2.clean); // Generated from an implicitly missing file.
+    try std.testing.expect(ipc.ConfigFingerprint.eql(second_identity.config, state2.fingerprint));
+    try std.testing.expectEqual(theme.Mode.system, options.theme_mode); // default snapshot follows desktop
+    var stored2_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored2 = platform.ipc_socket.readContents(paths2.lockPath(), &stored2_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored2, &second_identity));
 }
 
 test "startupThemeMode maps config choices and keeps the CLI theme" {
@@ -4755,6 +5015,117 @@ test "reloadConfig applies changed keys and keeps runtime toggles" {
     try std.testing.expect(session.startup_wrap);
     try std.testing.expect(!session.images.remote.isEnabled());
     try std.testing.expectEqual(@as(u32, 700), session.page_params.width_px_max);
+}
+
+test "reloadConfig theme change refreshes the image scheme unless --theme pinned it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "theme = \"dark\"\nzoom = 1\n" });
+
+    var config: Config = .{};
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+    session.mode = .light;
+    session.image_scheme = .light;
+    session.reloadConfig();
+    try std.testing.expectEqual(theme.Mode.dark, session.mode);
+    try std.testing.expectEqual(theme.Scheme.dark, session.image_scheme);
+
+    // `--theme` pins the mode: a later theme change leaves both the mode and image scheme alone.
+    session.theme_given = true;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "theme = \"light\"\nzoom = 1\n" });
+    session.reloadConfig();
+    try std.testing.expectEqual(theme.Mode.dark, session.mode);
+    try std.testing.expectEqual(theme.Scheme.dark, session.image_scheme);
+}
+
+test "onConfigAction(.created): a symlink reloads and re-watches its target; a regular file waits for close_write" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = std.testing.io;
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    const root = root_buffer[0..root_len];
+    try tmp.dir.createDirPath(io, "target1");
+    try tmp.dir.createDirPath(io, "target2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target1/config.toml", .data = "zoom = 1.25\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "target2/config.toml", .data = "zoom = 1.5\n" });
+    try tmp.dir.symLink(io, "target1/config.toml", "config.toml", .{});
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, "{s}/{s}/config.toml", .{ root, tmp.sub_path });
+    var target2_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const target2 = try std.fmt.bufPrint(&target2_buffer, "{s}/{s}/target2/config.toml", .{ root, tmp.sub_path });
+
+    var config: Config = .{};
+    const loaded = loadConfig(io, config_path, false, &config);
+    try std.testing.expect(loaded.clean);
+    try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = config_path;
+    session.config_fp = loaded.fingerprint;
+    session.startup_zoom = config.zoom;
+    try session.watcher.start(try platform.sdl.registerWake());
+    defer session.watcher.stop();
+    session.watcher_running = true;
+    session.refreshConfigWatch();
+    try std.testing.expectEqual(@as(u32, 2), session.watcher.table.count); // link + target1
+
+    // Replace the symlink with one to target2 and deliver the create event: `.created` reloads
+    // because the path resolves elsewhere, and the refreshed watch covers target2.
+    try std.Io.Dir.cwd().deleteFile(io, config_path);
+    try tmp.dir.symLink(io, "target2/config.toml", "config.toml", .{});
+    session.onConfigAction(.created);
+    try std.testing.expectEqual(@as(f32, 1.5), session.startup_zoom);
+    try std.testing.expectEqual(@as(u32, 2), session.watcher.table.count); // link + target2
+
+    // Saving the new target reaches reload through the refreshed watch (noise wakes from
+    // re-added watches are tolerated).
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target2, .data = "zoom = 1.75\n" });
+    var guard: u32 = 0;
+    while (session.startup_zoom != 1.75 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| {
+            if (event == .wake) session.watcher.drain(session);
+        }
+    }
+    try std.testing.expectEqual(@as(f32, 1.75), session.startup_zoom);
+}
+
+test "onConfigAction(.created): a regular config file does not reload before close_write" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/{s}/config.toml", .{ root_buffer[0..root_len], tmp.sub_path });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "zoom = 2.5\n" });
+
+    var config: Config = .{};
+    _ = vim.config.parse("zoom = 1\n", &config);
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+    session.startup_zoom = 1;
+    session.onConfigAction(.created);
+    try std.testing.expectEqual(@as(f32, 1), session.startup_zoom);
+    try std.testing.expect(ipc.ConfigFingerprint.eql(session.config_fp, ipc.ConfigFingerprint.ofText("zoom = 1\n")));
+    session.onConfigAction(.reload);
+    try std.testing.expectEqual(@as(f32, 2.5), session.startup_zoom);
 }
 
 test "reloadConfig keeps the last good config on a malformed or oversized file" {

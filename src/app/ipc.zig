@@ -117,6 +117,10 @@ pub const Identity = struct {
     exe_size: u64,
     config_path: []const u8,
     config: ConfigFingerprint,
+    /// The newcomer's config was read and parsed with zero diagnostics and was not implicitly
+    /// missing (ADR-099). Not in the lock record: only the process claiming the lock uses it, so a
+    /// non-clean newcomer never replaces a healthy instance serving its last good config.
+    config_clean: bool = false,
 
     /// Stats `/proc/self/exe`; on failure the executable fields stay zero (still a valid identity:
     /// two processes that both failed to stat still compare equal on them).
@@ -289,6 +293,15 @@ pub fn claimWithTimeouts(io: std.Io, paths: Paths, open: ?Open, identity: *const
         var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
         const stored = socket.readContents(paths.lockPath(), &stored_buffer);
         if (staleReason(stored, identity)) |reason| {
+            // A newcomer whose config is missing or diagnosed cannot know it is the better
+            // instance: the running one may still be serving its last good config (ADR-099).
+            // Hand off instead of replacing it (no QUIT, lock unchanged).
+            if (!identity.config_clean) {
+                log.info("not replacing the running instance ({t}): the newcomer's config is not clean; handing off", .{reason});
+                defer socket.close(fd);
+                try handOff(fd, open);
+                return .handed_off;
+            }
             log.info("replacing stale instance ({t})", .{reason});
             sendFrames(fd, null, true) catch |err| log.debug("cannot QUIT the stale instance: {t}", .{err});
             socket.close(fd);
@@ -879,7 +892,9 @@ test "Server: frames split across receives, garbage after HELLO, an oversized BU
 /// The identity the instance tests below use; the version is short and the fingerprint distinct,
 /// so a change in any field is a distinct stale reason.
 fn testIdentity(io: std.Io, hash: u64) Identity {
-    return Identity.init(io, "1.0", "/tmp/mdr-test/config.toml", .{ .kind = .read, .len = 10, .hash = hash });
+    var identity = Identity.init(io, "1.0", "/tmp/mdr-test/config.toml", .{ .kind = .read, .len = 10, .hash = hash });
+    identity.config_clean = true;
+    return identity;
 }
 
 /// Builds the Paths for a fresh `.zig-cache/tmp/<name>` directory (the socket and lock live in it).

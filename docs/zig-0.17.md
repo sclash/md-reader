@@ -197,6 +197,11 @@ notes · **[unverified]** inferred, so check it before relying on it.
   when the child died of a signal.
 - **[compiled]** `std.Io.Dir.cwd().realPathFile(io, sub_path, out: []u8) !usize` (Io/Dir.zig:930): resolves symlinks,
   returns the length written. `std.process.currentPath(io, buffer) !usize` is the cwd.
+- **[compiled]** `std.Io.File.writeStreamingAll(file, io, bytes: []const u8) Writer.Error!void` (Io/File.zig:620)
+  and `File.close(io) void` (:212); `Dir.createFile(dir, io, sub_path, .{}) File.OpenError!File` (:641) creates
+  the file open for writing. Used by the config-create watcher tests (ADR-099 fix): `createFile` emits `IN_CREATE`
+  while the descriptor is open, and `writeStreamingAll` only sets the file's modified state (`IN_MODIFY` is not
+  watched); the first watched event is `close_write`.
 - **[compiled]** `std.DynLib` (std/dynamic_library.zig): `open(path: []const u8) Error!DynLib` (on Linux with
   libc it is `dlopen`; a missing or unloadable file is `error.FileNotFound`), `lookup(comptime T, name:
   [:0]const u8) ?T`, `close()`. A grammar exports `const TSLanguage *tree_sitter_x(void)`, so `T` is

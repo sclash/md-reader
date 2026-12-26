@@ -31,8 +31,11 @@ pub const RawEvent = struct {
 
 /// What a watched document should do about one event.
 pub const Action = enum {
-    /// Not about this document's bytes (a create: the bytes follow with a close_write).
+    /// Not about this document's bytes.
     ignore,
+    /// A file with the watched name was created (`CREATE`): a config symlink needs an immediate
+    /// reload and re-watch; document/image entries ignore it (their bytes follow with close_write).
+    created,
     /// A complete save landed: parse it again.
     reload,
     /// The file (or its directory) is gone: keep the last render and say "deleted".
@@ -47,6 +50,7 @@ pub const Action = enum {
 pub fn classify(kind: inotify.Kind) Action {
     if (kind.overflow) return .reload_all;
     if (kind.close_write or kind.moved_to) return .reload;
+    if (kind.created) return .created;
     if (kind.removed or kind.dir_gone) return .gone;
     return .ignore;
 }
@@ -240,9 +244,10 @@ pub const Watcher = struct {
         watcher.prune(doc, .all);
     }
 
-    /// UI thread: every action for every watched document or image since the last drain, in
-    /// order. `context.onAction(doc, action)` handles document entries and
-    /// `context.onImageAction(doc, key, action)` image entries, once per (event, entry) hit.
+    /// UI thread: every action for every watched document, image or config since the last drain,
+    /// in order. `context.onAction(doc, action)` handles document entries,
+    /// `context.onImageAction(doc, key, action)` image entries and `context.onConfigAction(action)`
+    /// config entries, once per (event, entry) hit.
     pub fn drain(watcher: *Watcher, context: anytype) void {
         if (watcher.overflowed.swap(false, .acquire)) {
             log.warn("the watcher's queue overflowed: reloading every document and image", .{});
@@ -274,7 +279,7 @@ pub const Watcher = struct {
             var pushed = false;
             while (batch.next()) |event| {
                 const raw: RawEvent = .{ .wd = event.wd, .kind = event.kind, .name_hash = nameHash(event.name) };
-                if (classify(raw.kind) == .ignore) continue; // Creates: nothing to wake the UI for.
+                if (classify(raw.kind) == .ignore) continue; // No action for mdr.
                 if (!watcher.events.push(raw)) watcher.overflowed.store(true, .release);
                 pushed = true;
             }
@@ -289,7 +294,7 @@ test "classify: the measured save patterns" {
     try testing.expectEqual(Action.reload, classify(.{ .close_write = true })); // nvim :w, any backupcopy
     try testing.expectEqual(Action.reload, classify(.{ .moved_to = true })); // tmp + mv
     try testing.expectEqual(Action.gone, classify(.{ .removed = true })); // rm, or vim's rename-away
-    try testing.expectEqual(Action.ignore, classify(.{ .created = true })); // bytes follow with the close
+    try testing.expectEqual(Action.created, classify(.{ .created = true })); // symlink create / bytes follow
     try testing.expectEqual(Action.gone, classify(.{ .dir_gone = true }));
     try testing.expectEqual(Action.reload_all, classify(.{ .overflow = true, .dir_gone = true }));
 }
@@ -569,4 +574,120 @@ test "Watcher: a symlinked config target save reaches the UI" {
         if (try platform.sdl.waitEvent() == .wake) watcher.drain(&seen);
     }
     try testing.expectEqual(1, seen.reloads);
+}
+
+test "Watcher: config delete is gone, symlink create is created, and a refreshed target save reloads" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "newtarget");
+    try tmp.dir.writeFile(io, .{ .sub_path = "newtarget/config.toml", .data = "zoom = 2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "zoom = 1\n" });
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    var target_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    const target = try std.fmt.bufPrint(&target_buffer, ".zig-cache/tmp/{s}/newtarget/config.toml", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watchConfig(link);
+
+    const Seen = struct {
+        actions: [8]Action = undefined,
+        count: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            _ = .{ seen, doc, action };
+            std.debug.assert(false);
+        }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            _ = .{ seen, doc, key, action };
+            std.debug.assert(false);
+        }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            seen.actions[seen.count] = action;
+            seen.count += 1;
+        }
+    };
+    var seen: Seen = .{};
+
+    // Delete: a gone action reaches the UI.
+    try tmp.dir.deleteFile(io, "config.toml");
+    var guard: u32 = 0;
+    while (seen.count < 1 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| if (event == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{.gone}, seen.actions[0..seen.count]);
+
+    // Recreate as a symlink to a new target: IN_CREATE must reach the UI as created.
+    try tmp.dir.symLink(io, "newtarget/config.toml", "config.toml", .{});
+    guard = 0;
+    while (seen.count < 2 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| if (event == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{ .gone, .created }, seen.actions[0..seen.count]);
+
+    // Refreshing the watch adds the new target; saving it reaches reload.
+    try watcher.watchConfig(target);
+    try tmp.dir.writeFile(io, .{ .sub_path = "newtarget/config.toml", .data = "zoom = 3\n" });
+    guard = 0;
+    while (seen.count < 3 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| if (event == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{ .gone, .created, .reload }, seen.actions[0..seen.count]);
+}
+
+test "Watcher: a regular config create is created, then reloads on close_write" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const link = try std.fmt.bufPrint(&link_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+
+    const watcher = try testing.allocator.create(Watcher);
+    defer testing.allocator.destroy(watcher);
+    try watcher.start(try platform.sdl.registerWake());
+    defer watcher.stop();
+    try watcher.watchConfig(link);
+
+    const Seen = struct {
+        actions: [8]Action = undefined,
+        count: u32 = 0,
+        fn onAction(seen: *@This(), doc: DocId, action: Action) void {
+            _ = .{ seen, doc, action };
+            std.debug.assert(false);
+        }
+        fn onImageAction(seen: *@This(), doc: DocId, key: u64, action: Action) void {
+            _ = .{ seen, doc, key, action };
+            std.debug.assert(false);
+        }
+        fn onConfigAction(seen: *@This(), action: Action) void {
+            seen.actions[seen.count] = action;
+            seen.count += 1;
+        }
+    };
+    var seen: Seen = .{};
+
+    // An editor's create emits CREATE while the file is still open for writing.
+    const file = try tmp.dir.createFile(io, "config.toml", .{});
+    var guard: u32 = 0;
+    while (seen.count < 1 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| if (event == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{.created}, seen.actions[0..seen.count]);
+    try file.writeStreamingAll(io, "zoom = 2\n");
+    // Writing while open emits no watched event; only closing emits close_write → reload.
+    if (platform.sdl.waitEventTimeout(50)) |event| if (event == .wake) watcher.drain(&seen);
+    try testing.expectEqualSlices(Action, &.{.created}, seen.actions[0..seen.count]);
+    file.close(io);
+    guard = 0;
+    while (seen.count < 2 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| if (event == .wake) watcher.drain(&seen);
+    }
+    try testing.expectEqualSlices(Action, &.{ .created, .reload }, seen.actions[0..seen.count]);
 }

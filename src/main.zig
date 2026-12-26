@@ -76,16 +76,16 @@ pub fn main(init: std.process.Init) !void {
         .injected = init.environ_map.get("MDR_GRAMMAR_DIR"),
     };
     // The config file (DESIGN §9, ADR-095): loaded before the claim so the identity can hash it,
-    // and before `run` so the startup theme mode is the one this process serves with.
-    var config: app.Config = .{};
-    var config_fp: app.ipc.ConfigFingerprint = .{};
-    if (app.loadsConfig(options)) {
-        if (options.config_path) |path| config_fp = app.loadConfig(init.io, path, !options.config_explicit, &config);
-    }
-    if (!options.theme_given) options.theme_mode = app.startupThemeMode(options, &config);
+    // but an implicit missing file is not generated until this process becomes the instance
+    // (ADR-099): a launch that hands off must not rewrite a deleted config.
+    var config_state: app.ConfigState = .{};
+    app.loadConfigForClaim(init.io, options, &config_state);
+    if (!options.theme_given) options.theme_mode = app.startupThemeMode(options, &config_state.config);
     // The instance identity (DESIGN §8): version, executable and config, so a stale instance — an
-    // older binary, or one serving a different config — is replaced rather than handed to.
-    var identity = app.ipc.Identity.init(init.io, build_options.version, options.config_path orelse "", config_fp);
+    // older binary, or one serving a different config — is replaced rather than handed to. Only a
+    // clean config may replace a running instance (ADR-099).
+    var identity = app.ipc.Identity.init(init.io, build_options.version, options.config_path orelse "", config_state.fingerprint);
+    identity.config_clean = config_state.clean;
     options.identity = &identity;
     // The bench and headless renders are measurements: they never talk to a running instance.
     const single_instance = options.render_png == null and !options.first_frame_and_exit;
@@ -105,7 +105,8 @@ pub fn main(init: std.process.Init) !void {
             },
         }
     }
-    app.run(init.io, arena, benchStart(init.environ_map, options, start), options, &config, config_fp) catch |err| {
+    app.finishConfigForInstance(init.io, &options, &config_state, &identity, options.instance);
+    app.run(init.io, arena, benchStart(init.environ_map, options, start), options, &config_state.config, config_state.fingerprint) catch |err| {
         // The failing call and its message were logged where it happened.
         std.debug.print("mdr: {s}\n", .{@errorName(err)});
         if (serving) instance.release();
