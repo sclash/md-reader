@@ -451,6 +451,16 @@ pub const Generation = struct {
         const arenas = [_]*core.BoundedArena{ &generation.strings, &generation.ir_arena, &generation.source_arena };
         for (arenas) |arena| arena.reset(if (retain == .used) arena.usedBytes() else 0);
     }
+
+    /// Drops every lane's layout (its arena and touched pages) while keeping the parsed IR, its
+    /// source and their arenas: a live font-stack swap re-lays the document out with the new
+    /// faces. A no-op when `made` is empty.
+    pub fn clearLayout(generation: *Generation) void {
+        var made = generation.made.iterator(.{});
+        while (made.next()) |lane| generation.laneMut(@intCast(lane)).deinit();
+        generation.made = .empty;
+        generation.sized = .empty;
+    }
 };
 
 /// The whole file, in one allocation of its exact size from `arena`. A file that grows between
@@ -621,6 +631,25 @@ pub const DocumentView = struct {
         view.lanes[lane] = .{};
         view.loadLane(lane);
         assert(view.laid_width_px == 0);
+    }
+
+    /// Drops every lane's layout of both generations and forgets every laid width/scale/wrap, so
+    /// the next `ensureLayout` re-lays the shown IR out from scratch (a live font-stack swap: the
+    /// old glyph geometry was built with the old faces). Keeps the parsed IR (`shown().filled` and
+    /// `doc.blocks` are untouched) and the lane the view's fields describe.
+    pub fn clearLayouts(view: *DocumentView) void {
+        for (&view.generations) |*generation| generation.clearLayout();
+        view.laid_width_px = 0;
+        view.laid_scale = 0;
+        view.laid_wrap_code = false;
+        view.layout_error = null;
+        view.failed_width_px = 0;
+        view.failed_scale = 0;
+        view.failed_wrap_code = false;
+        view.laid_page_params = .{};
+        view.failed_page_params = .{};
+        view.layout_serial = 0;
+        view.lanes = @splat(.{});
     }
 
     /// A scroll measured in lane `from`'s layout, in lane `to`'s (M4 task 5d-2: a place left in
@@ -1302,6 +1331,28 @@ test "each lane keeps its own layout (ADR-060): going back to a lane lays nothin
     try std.testing.expectEqual(wide_px, try view.ensureLayout(&system, 1125, 1.25));
     try std.testing.expectEqual(wide_serial, view.layout_serial);
     try std.testing.expectEqual(@as(f32, 1.25), view.shown().document.scale);
+}
+
+test "clearLayouts drops every lane layout and keeps the IR" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "one\n\ntwo\n\nthree");
+    defer view.deinit();
+    const blocks_before = view.shown().doc.blocks.len;
+    _ = try view.ensureLayout(&system, 900, 1);
+    view.selectLane(1);
+    _ = try view.ensureLayout(&system, 1125, 1.25);
+    view.selectLane(0);
+    try std.testing.expect(view.shown().filled);
+    view.clearLayouts();
+    try std.testing.expectEqual(@as(u32, 0), view.laid_width_px);
+    for (view.lanes) |state| try std.testing.expectEqual(@as(u32, 0), state.laid_width_px);
+    try std.testing.expect(view.shown().filled);
+    try std.testing.expectEqual(blocks_before, view.shown().doc.blocks.len);
+    _ = try view.ensureLayout(&system, 900, 1);
+    try std.testing.expectEqual(@as(u32, 900), view.laid_width_px);
 }
 
 /// Where paragraph `index` starts in lane `lane` of the shown layout, scrolled `into_px` into it.

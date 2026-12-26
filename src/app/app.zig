@@ -627,7 +627,7 @@ fn familySlices(list: *const vim.config.FontList, out: *[limits.font_families_ma
 
 /// Where a font-stack reload stands (DESIGN §9). Task 2 only flags the pending swap; Task 3 owns
 /// `advanceFontReload`/`swapTextSystem`, which move `.wait_idle` on to the swap and back to idle.
-const FontReloadPhase = enum { idle, wait_idle };
+const FontReloadPhase = enum { idle, wait_idle, wait_reset };
 
 /// Everything the windows and their documents need, created at startup.
 const Session = struct {
@@ -1132,6 +1132,9 @@ const Session = struct {
             wake.redraw = wake.redraw or view.scroll_64 != was.scroll_64 or view.doc != was.doc or session.tabsGone(win) != was.gone;
             wake.status = view.doc != was.doc or !std.meta.eql(was.notes, session.statusNotes(win, view.doc));
         }
+        // A font-stack reload advances after the finished raster jobs were accepted, so the
+        // pending swap sees `rastersIdle` and any new parse that started during the wake.
+        session.advanceFontReload();
     }
 
     /// Cursor sync (`cursor_sync.zig`): moves the window's view so nvim's cursor line in the
@@ -2005,6 +2008,89 @@ const Session = struct {
         if (diff.fonts) {
             session.font_reload_pending = true;
             session.font_reload_phase = .wait_idle;
+        }
+    }
+
+    /// Whether any document has a parse job in flight right now (UI thread). A parse worker calls
+    /// `Generation.sizeLane` while filling its back generation, so the font swap must wait for
+    /// this to be false (and re-check after the worker reset) or it races `clearLayouts`.
+    fn anyParseInFlight(session: *const Session) bool {
+        var doc: u32 = 0;
+        while (doc < limits.docs_max) : (doc += 1) {
+            if (session.scheduler.inFlight(@intCast(doc))) return true;
+        }
+        return false;
+    }
+
+    /// The live font-stack swap's state machine (DESIGN §9), advanced at the end of `onWake` after
+    /// the finished raster jobs were accepted. With workers running it first drains every raster
+    /// job and waits out any in-flight parse, then asks the workers to close their FreeType faces
+    /// (`.wait_idle` → `.wait_reset`), waits for every worker's ack, re-checks no parse started
+    /// meanwhile, and only then swaps. Without workers it swaps straight away.
+    fn advanceFontReload(session: *Session) void {
+        if (!session.font_reload_pending) return;
+        if (session.workers_running) {
+            switch (session.font_reload_phase) {
+                .idle => unreachable, // Pending always sets a phase.
+                .wait_idle => {
+                    // No raster job in flight and no parse running: `swapTextSystem` runs
+                    // `clearLayouts`, which a parse worker's `sizeLane` would race.
+                    if (!session.workers.rastersIdle() or session.anyParseInFlight()) return;
+                    session.workers.beginTextReset();
+                    session.font_reload_phase = .wait_reset;
+                    return;
+                },
+                .wait_reset => {
+                    if (!session.workers.textResetDone()) return;
+                    // A parse may have been submitted while the workers reset: defer to the next
+                    // wake rather than racing it.
+                    if (session.anyParseInFlight()) {
+                        session.font_reload_phase = .wait_idle;
+                        return;
+                    }
+                },
+            }
+        }
+        session.swapTextSystem();
+        session.font_reload_pending = false;
+        session.font_reload_phase = .wait_idle;
+    }
+
+    /// Tears the text system down and rebuilds it from `config.fonts`, re-registers the SVG font,
+    /// and invalidates every document's layout and every window's frame state so the next frame
+    /// re-lays the document out with the new faces. The workers have already closed their faces
+    /// (`advanceFontReload`), so no glyph job reads the old font bytes.
+    fn swapTextSystem(session: *Session) void {
+        session.text.deinit();
+        var body_families: [limits.font_families_max][:0]const u8 = undefined;
+        var mono_families: [limits.font_families_max][:0]const u8 = undefined;
+        var emoji_families: [limits.font_families_max][:0]const u8 = undefined;
+        var math_families: [limits.font_families_max][:0]const u8 = undefined;
+        const families: fonts.Families = .{
+            .body = familySlices(&session.config.fonts.body, &body_families, fonts.default_body_families[0..]),
+            .mono = familySlices(&session.config.fonts.mono, &mono_families, fonts.default_mono_families[0..]),
+            .emoji = familySlices(&session.config.fonts.emoji, &emoji_families, fonts.default_emoji_families[0..]),
+            .math = familySlices(&session.config.fonts.math, &math_families, fonts.default_math_families[0..]),
+        };
+        session.text.initWith(families) catch |err| {
+            log.err("cannot set up fonts after reload: {t}; falling back to the built-in stacks", .{err});
+            session.text.initWith(.{}) catch |fallback| {
+                log.err("cannot set up fonts at all: {t}", .{fallback});
+                session.quit_requested = true;
+                return;
+            };
+        };
+        // SVG text (ADR-013): the lunasvg global font registration is re-pointed at the new face.
+        const face_path = session.svg_font orelse session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+        if (!image.svg.registerFont(face_path)) log.warn("cannot register the SVG font {s}", .{face_path});
+        for (&session.table.docs) |*doc| doc.content.clearLayouts();
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            win.state.dirty = true;
+            win.shortfall = .{};
+            win.catching_up = false;
+            win.prefetch = .{};
         }
     }
 
@@ -3287,7 +3373,15 @@ const Session = struct {
         if (queued == 0) return;
         assert(session.workers_running); // Only a budget allowing workers queues.
         var sent: u32 = 0;
-        if (shortfall.glyphs_skipped == 0) sent = session.workers.sendMisses(glyphs, .frame) else glyphs.endQueue(0);
+        if (session.font_reload_pending) {
+            // A font swap is pending: the queued glyphs are about to be dropped anyway, and new
+            // raster jobs would race the workers' face teardown. Defer them to after the swap.
+            glyphs.endQueue(0);
+        } else if (shortfall.glyphs_skipped == 0) {
+            sent = session.workers.sendMisses(glyphs, .frame);
+        } else {
+            glyphs.endQueue(0);
+        }
         shortfall.glyphs_waiting -= queued - sent;
         shortfall.glyphs_deferred += queued - sent;
     }
@@ -3297,6 +3391,7 @@ const Session = struct {
     /// passes may reuse it. Allocates nothing, like a frame.
     fn prefetchAround(session: *Session, win: *Window, viewport: document_view.Viewport) void {
         if (!session.workers_running) return;
+        if (session.font_reload_pending) return; // Prefetch is moot and would race the swap.
         const shortfall = win.shortfall;
         const view = session.viewIn(win);
         const frame: Prefetch.Frame = .{
@@ -4691,6 +4786,47 @@ test "reloadConfig updates the instance state fingerprint" {
     var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
     const stored = platform.ipc_socket.readContents(paths.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored, &identity));
+}
+
+test "reloadConfig with changed fonts swaps the text system and re-lays out documents" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var doc_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const doc_path = try std.fmt.bufPrint(&doc_buffer, ".zig-cache/tmp/{s}/doc.md", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = doc_path, .data = "# Title\n\none paragraph\n" });
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "zoom = 1\n" });
+
+    var config: Config = .{};
+    var counting: core.CountingAllocator = .init(std.testing.allocator);
+    var session: Session = undefined;
+    try session.init(io, &counting, doc_path, null, null, .{}, &config);
+    defer session.deinit();
+    session.config_path = config_path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+
+    // Doc 0 laid out before the swap, so `clearLayouts` has something to drop.
+    _ = try session.layout(0, 0, 900, 1, null, false);
+    try std.testing.expectEqual(@as(u32, 900), session.content(0).laid_width_px);
+    // The face path lives only as long as the FontSet that returned it: copy it before the swap.
+    var before_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const before_src = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    const before = before_buffer[0..before_src.len];
+    @memcpy(before, before_src);
+
+    // Change the body stack; the reload flags a pending font swap but does not swap yet.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "[fonts]\nbody = [\"Liberation Sans\"]\n" });
+    session.reloadConfig();
+    try std.testing.expect(session.font_reload_pending);
+    try std.testing.expectEqual(@as(u32, 900), session.content(0).laid_width_px);
+
+    session.advanceFontReload();
+    try std.testing.expect(!session.font_reload_pending);
+    const after = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    try std.testing.expect(!std.mem.eql(u8, before, after));
+    try std.testing.expectEqual(@as(u32, 0), session.content(0).laid_width_px);
 }
 
 test {
