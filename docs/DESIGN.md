@@ -984,8 +984,9 @@ pair. `[keymap]` retains ADR-089's semantics: lhs 1–`keymap_lhs_keys_max` keys
 digit, prefix-free across the table, `keymap_entries_max` mappings), rhs 0–32 keys (`""` or
 `<Nop>` = nothing), generated keys run through the machine in order without re-mapping, a typed
 count carries into them, and a dead-ending lhs replays through the built-ins. `[layout]` and
-root option keys apply at startup and live reload (`min_width_px > max_width_px` diagnoses the
-later line and resets min to its default). At startup a bad entry is logged with its 1-based
+root option keys apply at startup and live reload; at startup `min_width_px > max_width_px`
+diagnoses the later line and resets min to its default, while on live reload any diagnostic keeps
+the last good config. At startup a bad entry is logged with its 1-based
 line and skipped (first 8 details, then a count); duplicates warn and the later value wins;
 unknown tables/keys, bad types, invalid colours/keys and out-of-range values warn and leave
 defaults; an unreadable or > 64 KiB file is ignored wholesale; a line > 1 KiB is skipped. A

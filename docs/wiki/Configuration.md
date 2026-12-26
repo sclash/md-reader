@@ -59,9 +59,9 @@ The generated file is a **full active snapshot**: the root options, `[layout]`, 
 At startup a bad config never crashes or aborts; valid parts always apply. On live reload, any diagnostic keeps the last good config instead (see Live reload above).
 
 - Malformed syntax, unknown tables or keys, wrong types, invalid colours or key notation, out-of-range values, and duplicate keys are logged with the file path and 1-based line number. The first 8 problems are logged individually, followed by one summary line for any remaining problems.
-- A duplicate key (including a redefined `[keymap]` key) warns and the later value wins.
+- At startup, a duplicate key (including a redefined `[keymap]` key) warns and the later value wins.
 - A line longer than 1 KiB is diagnosed and skipped. A file over 64 KiB (or unreadable) is logged and ignored wholesale.
-- An unknown `theme` name warns and falls back to `system`. If `min_width_px > max_width_px`, the later line is diagnosed and `min_width_px` resets to its default.
+- At startup, an unknown `theme` name warns and falls back to `system`. At startup, if `min_width_px > max_width_px`, the later line is diagnosed and `min_width_px` resets to its default. On live reload any diagnostic keeps the last good config instead.
 - Invalid values keep the built-in default for that option; they do not affect other entries.
 
 ## Schema

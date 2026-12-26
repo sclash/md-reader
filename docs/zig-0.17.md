@@ -24,7 +24,7 @@ notes · **[unverified]** inferred, so check it before relying on it.
 - **[src]** `std.Io.Dir.openFile(dir, io, sub_path, options) File.OpenError!File`;
   `std.Io.Dir.openFileAbsolute(io, path, options)`; `std.Io.Dir.cwd()`.
 - **[compiled]** `std.Io.Dir.access(dir, io, sub_path, .{}) AccessError!void` (Io/Dir.zig:441): `error.FileNotFound`
-  when the path is absent. The Neovim plugin test's spawn marker (`spawned.log`, Task 4) is checked with the Lua
+  when the path is absent. The Neovim plugin test's spawn marker (`spawned.log`) is checked with the Lua
   helper's `filereadable` and, on the Zig side, `Dir.readFileAlloc(..., .limited(1 << 20))` whose `error.FileNotFound`
   means the plugin never spawned; `Dir.access` is no longer used there.
 - **[src]** `std.Io.File`: `close(file, io) void`, `stat(file, io)`, `length(file, io) !u64`,
