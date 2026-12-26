@@ -6,16 +6,16 @@ All capacities are compile-time constants in `src/limits.zig`. Hitting a limit p
 
 | Metric | Budget | Current status (2026-12-26, ADR-099 run) |
 |---|---|---|
-| Cold start → first frame, 50 KB README | ≤ 100 ms | 108.0 ms (over budget; GPU device creation dominates on this host) |
+| Cold start → first frame, 50 KB README | ≤ 100 ms | 108.0 ms in the ADR-099 run (later host-load re-runs 108–149 ms; over budget, GPU device creation dominates) |
 | Open in running instance (IPC) → first frame | ≤ 30 ms | 3.1 ms |
 | Edit-to-photon, 200 KB doc, one paragraph changed | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.28 ms, p99 4.91 ms |
 | Inline-math edit-to-photon, 200 KB doc | p50 ≤ 8 ms, p99 ≤ 16 ms | p50 3.30 ms, p99 5.20 ms |
 | Frame CPU while scrolling at 4K | ≤ 4 ms, 0 allocations | p99 ≤ 2.48 ms worst enforced scrolling row, 0 allocations |
 | Idle CPU | 0% | no timers unless animating |
-| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 075 840 B (2.93 MiB, 102% as reported by `size`; 75 840 B over the 3 000 000 B budget) |
+| Binary (ReleaseSmall, stripped, excl. system libs) | ≤ 3 MB (soft target) | 3 124 848 B (2.98 MiB, 104% as reported by `size`; 124 848 B over the 3 000 000 B budget) |
 | RSS, 50 KB README open | ≤ 60 MB (excl. GPU driver) | ≈ 44–53 MiB measured; tracked as a budget |
 
-These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check (for Feature 5 the user noted the 3 MB binary target is soft; `zig build size` still reports the overage). The ADR-099 run reports cold start 108.0 ms vs the 100 ms budget and the 3 MB soft target over by 75 840 B; both are reported as over budget.
+These are enforced by `zig build bench` and `zig build size`; a regression past a budget is treated as a failing check (for Feature 5 the user noted the 3 MB binary target is soft; `zig build size` still reports the overage). The ADR-099 runs report cold start 108.0–149.4 ms vs the 100 ms budget and the 3 MB soft target over by 124 848 B; both are reported as over budget.
 
 ## Selected limits
 
