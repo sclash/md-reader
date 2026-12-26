@@ -726,6 +726,14 @@ const Session = struct {
     instance: ?*const ipc.Instance = null,
     /// `$MDR_SVG_FONT` (ADR-013): the face lunasvg renders SVG text with.
     svg_font: ?[]const u8 = null,
+    /// The last face path registered with lunasvg (fixed buffer, no allocation): a reload that
+    /// leaves the face path unchanged skips re-registering it, since lunasvg's face cache is
+    /// append-only (`image/svg.zig`).
+    svg_font_registered: [std.fs.max_path_bytes]u8 = undefined,
+    svg_font_registered_len: usize = 0,
+    /// `text` is an initialized `TextSystem`. False before `init` and after a failed live swap, so
+    /// `deinit` never tears down undefined fields.
+    text_ready: bool = false,
     /// A font-stack change was applied but the text system hasn't been swapped yet (Task 3).
     font_reload_pending: bool = false,
     font_reload_phase: FontReloadPhase = .idle,
@@ -783,11 +791,15 @@ const Session = struct {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
         };
-        errdefer session.text.deinit();
+        session.text_ready = true;
+        errdefer {
+            session.text.deinit();
+            session.text_ready = false;
+        }
         // SVG text (ADR-013): register one face before any worker can decode an SVG. The dev
         // shell pins DejaVu Sans in MDR_SVG_FONT; the text stack's body face is the fallback.
         const face_path = svg_font orelse session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
-        if (!image.svg.registerFont(face_path)) log.warn("cannot register the SVG font {s}", .{face_path});
+        _ = session.registerSvgFont(face_path);
         // Startup allocation: every slot reserved now (0.52 ms for 64, measured), none later.
         session.table = gpa.create(Table) catch return error.OutOfMemory;
         errdefer gpa.destroy(session.table);
@@ -867,7 +879,7 @@ const Session = struct {
         gpa.destroy(session.table);
         session.highlighter.deinit();
         session.images.deinit();
-        session.text.deinit();
+        if (session.text_ready) session.text.deinit();
         session.* = undefined;
     }
 
@@ -2056,12 +2068,23 @@ const Session = struct {
         session.font_reload_phase = .wait_idle;
     }
 
-    /// Tears the text system down and rebuilds it from `config.fonts`, re-registers the SVG font,
-    /// and invalidates every document's layout and every window's frame state so the next frame
-    /// re-lays the document out with the new faces. The workers have already closed their faces
-    /// (`advanceFontReload`), so no glyph job reads the old font bytes.
+    /// Tears the text system down and rebuilds it from `config.fonts`, re-registers the SVG font
+    /// when its face path changed, and invalidates every document's layout and every window's
+    /// frame state so the next frame re-lays the document out with the new faces. The workers have
+    /// already closed their faces (`advanceFontReload`), so no glyph job reads the old font bytes.
+    ///
+    /// Allocation exception (AGENTS.md "Allocate at startup"): this control-plane reload path
+    /// allocates through fontconfig/FreeType/HarfBuzz/libunibreak/lunasvg's C libraries and Arena
+    /// reservations (the new text system, and `clearLayouts`'s releases). It runs from `onWake`,
+    /// outside the `allocations`-asserted frame/input region, only on a changed config file.
     fn swapTextSystem(session: *Session) void {
+        assert(session.text_ready);
+        // Layout serials are unique across documents, lanes and live swaps (ADR-058): keep the
+        // counter monotonic across the rebuilt text system, so state made on the old layout
+        // (hints, pan/zoom, h-scroll, caret, search) never matches a serial after the swap.
+        const serial_last = session.text.layout_serial_last;
         session.text.deinit();
+        session.text_ready = false;
         var body_families: [limits.font_families_max][:0]const u8 = undefined;
         var mono_families: [limits.font_families_max][:0]const u8 = undefined;
         var emoji_families: [limits.font_families_max][:0]const u8 = undefined;
@@ -2080,9 +2103,14 @@ const Session = struct {
                 return;
             };
         };
-        // SVG text (ADR-013): the lunasvg global font registration is re-pointed at the new face.
+        // Both `initWith` paths reset the counter to 0: restore it before any new layout can ask
+        // for a serial. `text_ready` also gates `Session.deinit` on the double-failure path above.
+        session.text_ready = true;
+        session.text.layout_serial_last = serial_last;
+        // SVG text (ADR-013): re-point lunasvg's fallback face only when the path changed; an
+        // unchanged path is skipped (the vendored face cache is append-only).
         const face_path = session.svg_font orelse session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
-        if (!image.svg.registerFont(face_path)) log.warn("cannot register the SVG font {s}", .{face_path});
+        _ = session.registerSvgFont(face_path);
         for (&session.table.docs) |*doc| doc.content.clearLayouts();
         var open = session.slots.iterator();
         while (open.next()) |lane| {
@@ -2092,6 +2120,25 @@ const Session = struct {
             win.catching_up = false;
             win.prefetch = .{};
         }
+    }
+
+    /// Registers `face_path` as lunasvg's fallback face unless it is the last path registered
+    /// (startup or an earlier reload). The path is kept in a fixed buffer, so this allocates
+    /// nothing; returns whether `image.svg.registerFont` was invoked. Lunasvg's face cache is
+    /// append-only, so skipping an unchanged path keeps reload growth to one face per distinct
+    /// path (`image/svg.zig` documents the vendor limitation).
+    fn registerSvgFont(session: *Session, face_path: []const u8) bool {
+        const registered = session.svg_font_registered[0..session.svg_font_registered_len];
+        if (face_path.len > 0 and std.mem.eql(u8, registered, face_path)) return false;
+        if (!image.svg.registerFont(face_path)) {
+            log.warn("cannot register the SVG font {s}", .{face_path});
+            return false;
+        }
+        if (face_path.len <= session.svg_font_registered.len) {
+            @memcpy(session.svg_font_registered[0..face_path.len], face_path);
+            session.svg_font_registered_len = face_path.len;
+        }
+        return true;
     }
 
     /// Rebuilds the config watch from `session.config_path`: the file's own directory, and, when
@@ -4810,11 +4857,17 @@ test "reloadConfig with changed fonts swaps the text system and re-lays out docu
     // Doc 0 laid out before the swap, so `clearLayouts` has something to drop.
     _ = try session.layout(0, 0, 900, 1, null, false);
     try std.testing.expectEqual(@as(u32, 900), session.content(0).laid_width_px);
+    const serial_before = session.content(0).layout_serial;
+    try std.testing.expect(serial_before > 0);
     // The face path lives only as long as the FontSet that returned it: copy it before the swap.
     var before_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const before_src = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
     const before = before_buffer[0..before_src.len];
     @memcpy(before, before_src);
+    // Startup registered (and remembered) the initial face path; the same path is skipped.
+    try std.testing.expectEqual(before.len, session.svg_font_registered_len);
+    try std.testing.expectEqualStrings(before, session.svg_font_registered[0..session.svg_font_registered_len]);
+    try std.testing.expect(!session.registerSvgFont(before));
 
     // Change the body stack; the reload flags a pending font swap but does not swap yet.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "[fonts]\nbody = [\"Liberation Sans\"]\n" });
@@ -4824,9 +4877,37 @@ test "reloadConfig with changed fonts swaps the text system and re-lays out docu
 
     session.advanceFontReload();
     try std.testing.expect(!session.font_reload_pending);
-    const after = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    var after_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const after_src = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    const after = after_buffer[0..after_src.len];
+    @memcpy(after, after_src);
     try std.testing.expect(!std.mem.eql(u8, before, after));
     try std.testing.expectEqual(@as(u32, 0), session.content(0).laid_width_px);
+    try std.testing.expectEqual(@as(u32, 0), session.content(0).layout_serial);
+    // The changed face was registered and remembered; re-registering it is skipped.
+    try std.testing.expectEqual(after.len, session.svg_font_registered_len);
+    try std.testing.expectEqualStrings(after, session.svg_font_registered[0..session.svg_font_registered_len]);
+    try std.testing.expect(!session.registerSvgFont(after));
+
+    // Relayout after the swap: the serial is strictly past the pre-swap one (never reused).
+    _ = try session.layout(0, 0, 900, 1, null, false);
+    const serial_after = session.content(0).layout_serial;
+    try std.testing.expect(serial_after != serial_before);
+    try std.testing.expect(serial_after > serial_before);
+
+    // Another font change that resolves the same body face path: the SVG face is not re-registered
+    // (append-only vendor cache), and the layout serial advances again.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "[fonts]\nbody = [\"Liberation Sans\", \"Noto Sans\"]\n" });
+    session.reloadConfig();
+    try std.testing.expect(session.font_reload_pending);
+    session.advanceFontReload();
+    const again = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    try std.testing.expectEqualStrings(after, again);
+    try std.testing.expectEqual(after.len, session.svg_font_registered_len);
+    try std.testing.expectEqualStrings(after, session.svg_font_registered[0..session.svg_font_registered_len]);
+    try std.testing.expect(!session.registerSvgFont(after));
+    _ = try session.layout(0, 0, 900, 1, null, false);
+    try std.testing.expect(session.content(0).layout_serial > serial_after);
 }
 
 test {

@@ -14,9 +14,13 @@
 //! size directly (scaled by the matrix), so one allocation of `width × height × 4` is all the
 //! bitmap costs; lunasvg's own parse allocations are the flagged C++ exception (ADR-005).
 //!
-//! Fonts: `registerFont` adds one face as lunasvg's empty-family fallback (any family list that
-//! finds nothing reaches it). Call it once, from `Session.init` before the workers start; the
-//! cache is mutexed, so a later call is safe but unnecessary.
+//! Fonts: `registerFont` adds a face as lunasvg's empty-family fallback (any family list that
+//! finds nothing reaches it). Called once from `Session.init` before the workers start and, on a
+//! live font-stack reload, from the UI thread when the face path changes (`Session` skips an
+//! unchanged path). `font_registered` is atomic so image workers' pre-scan sees it safely.
+//! Vendor limitation: lunasvg's face cache is append-only (plutovg's font cache prepends every
+//! registered face and never frees one), so each distinct registered path keeps one loaded face
+//! for the rest of the process; a same-path reload is skipped, a changed path adds one entry.
 //!
 //! Back-of-envelope: a shields badge (≈1.5 KiB, 88×20) pre-scans in ≈10 µs, lunasvg parses it in
 //! ≈0.1–0.3 ms and renders 7 KB in ≈0.05–0.15 ms, all on an image worker (never the frame loop).
@@ -37,19 +41,22 @@ pub const Bitmap = bitmap.Bitmap;
 /// `lunasvg_version()`: 3.5.0 is `3 * 10000 + 5 * 100 + 0`.
 pub const version_expected: c_int = 30500;
 
-/// Whether a face is in lunasvg's cache. Written once by `registerFont` (at startup, before the
-/// workers exist) and read-only afterwards; it is the one process-wide fact of this module, and it
-/// guards a vendored bug: lunasvg's font cache calls `bsearch` on a null array when an SVG with
-/// `<text>` is laid out before any face is added, which aborts under a null check. Until a face
-/// is registered the pre-scan drops text elements, so shapes still render and nothing crashes.
-var font_registered: bool = false;
+/// Whether a face is in lunasvg's cache. Written once (false → true) by `registerFont`, which can
+/// run at startup or on a live font-stack reload while image workers decode; image workers read it
+/// with acquire, so the access is race-free. It guards a vendored bug: lunasvg's font cache calls
+/// `bsearch` on a null array when an SVG with `<text>` is laid out before any face is added, which
+/// aborts under a null check. Until a face is registered the pre-scan drops text elements, so
+/// shapes still render and nothing crashes.
+var font_registered: std.atomic.Value(bool) = .init(false);
 
 /// Registers `path` as lunasvg's fallback face. Returns false when the file cannot be read.
-/// Never called on the frame loop: once at startup, and in tests.
+/// Never called on the frame loop: at startup, on a live font-stack reload (UI thread) and in
+/// tests. Callers that may repeat a path (`Session.registerSvgFont`) skip an unchanged one because
+/// lunasvg's face cache is append-only.
 pub fn registerFont(path: []const u8) bool {
     if (path.len == 0) return false;
     const registered = c.mdr_svg_add_font_face(path.ptr, path.len);
-    if (registered) font_registered = true;
+    if (registered) font_registered.store(true, .release);
     return registered;
 }
 
@@ -479,7 +486,7 @@ fn parseAttrs(input: []const u8, after_name: usize, tag_end: usize) Error!Attrs 
 /// here and must not read local files on a remote document's behalf.
 fn shouldDrop(name: []const u8, attrs: Attrs) bool {
     // See `font_registered`: a `<text>` without a face would abort inside lunasvg's font cache.
-    if (!font_registered and (std.mem.eql(u8, name, "text") or std.mem.eql(u8, name, "tspan"))) return true;
+    if ((std.mem.eql(u8, name, "text") or std.mem.eql(u8, name, "tspan")) and !font_registered.load(.acquire)) return true;
     if (attrs.filter) |value| {
         if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t\r\n"), "none")) return true;
     }
@@ -721,6 +728,11 @@ const corpus = [_]Corpus{
     .{ .name = "tests-42pct-green.svg", .width = 72, .height = 20 },
     .{ .name = "unicode.svg", .width = 54, .height = 20 },
 };
+
+test "svg: registerFont refuses an empty path and an unreadable file" {
+    try testing.expect(!registerFont(""));
+    try testing.expect(!registerFont("/no/such/svg-fallback-face.ttf"));
+}
 
 test "the badge corpus decodes at its exact size and draws its text" {
     // The dev shell pins MDR_SVG_FONT. Outside it the sizes still hold; only the text check needs

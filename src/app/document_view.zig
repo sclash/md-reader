@@ -636,7 +636,10 @@ pub const DocumentView = struct {
     /// Drops every lane's layout of both generations and forgets every laid width/scale/wrap, so
     /// the next `ensureLayout` re-lays the shown IR out from scratch (a live font-stack swap: the
     /// old glyph geometry was built with the old faces). Keeps the parsed IR (`shown().filled` and
-    /// `doc.blocks` are untouched) and the lane the view's fields describe.
+    /// `doc.blocks` are untouched) and the lane the view's fields describe. `layout_serial` goes
+    /// back to 0 ("no layout"): `TextSystem.nextLayoutSerial` never returns 0 and preserves its
+    /// counter across a live swap, so the next layout's serial differs from every pre-swap serial
+    /// and stale hint/pan/h-scroll/caret state cannot pass as current.
     pub fn clearLayouts(view: *DocumentView) void {
         for (&view.generations) |*generation| generation.clearLayout();
         view.laid_width_px = 0;
