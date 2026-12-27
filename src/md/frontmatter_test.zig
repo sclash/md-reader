@@ -39,8 +39,8 @@ test "frontmatter: BOM, comments, blanks and continuation lists normalize values
     try parses(&arena, source, &parsed);
     const fm = parsed.?;
     try std.testing.expectEqual(@as(usize, 2), fm.entries.len);
-    try std.testing.expectEqualStrings("\"Doc: One\"", fm.entries[0].value);
-    try std.testing.expectEqualStrings("- a - b", fm.entries[1].value);
+    try std.testing.expectEqualStrings("Doc: One", fm.entries[0].value);
+    try std.testing.expectEqualStrings("- a\n- b", fm.entries[1].value);
 }
 
 test "frontmatter: duplicates stay in order and lookalikes return null" {
@@ -90,6 +90,109 @@ test "frontmatter: over-limit inputs return null" {
     try std.testing.expect(try frontmatter.parse(big.items, &arena) == null);
 }
 
+test "frontmatter: nested multi-line flow metadata pretty prints and strips quotes" {
+    const source =
+        "---\n" ++
+        "name: tmux\n" ++
+        "description: \"Control tmux sessions\"\n" ++
+        "metadata:\n" ++
+        "  {\n" ++
+        "    \"openclaw\":\n" ++
+        "      {\n" ++
+        "        \"emoji\": \"🧵\",\n" ++
+        "        \"os\": [\"darwin\", \"linux\"],\n" ++
+        "        \"requires\": { \"bins\": [\"tmux\"] },\n" ++
+        "        \"install\":\n" ++
+        "          [\n" ++
+        "            {\n" ++
+        "              \"id\": \"brew\",\n" ++
+        "              \"kind\": \"brew\",\n" ++
+        "              \"formula\": \"tmux\",\n" ++
+        "              \"bins\": [\"tmux\"],\n" ++
+        "              \"label\": \"Install tmux (brew)\",\n" ++
+        "            },\n" ++
+        "          ],\n" ++
+        "      },\n" ++
+        "  }\n" ++
+        "---\n";
+    var arena = try core.BoundedArena.init(limits.parse_arena_bytes);
+    defer arena.deinit();
+    var parsed: ?frontmatter.Parsed = null;
+    try parses(&arena, source, &parsed);
+    const fm = parsed.?;
+    try std.testing.expectEqualStrings("tmux", fm.entries[0].value);
+    try std.testing.expectEqualStrings("Control tmux sessions", fm.entries[1].value);
+    try std.testing.expectEqualStrings(
+        "openclaw:\n" ++
+            "  emoji: 🧵\n" ++
+            "  os: [darwin, linux]\n" ++
+            "  requires:\n" ++
+            "    bins: [tmux]\n" ++
+            "  install:\n" ++
+            "    - id: brew\n" ++
+            "      kind: brew\n" ++
+            "      formula: tmux\n" ++
+            "      bins: [tmux]\n" ++
+            "      label: Install tmux (brew)",
+        fm.entries[2].value,
+    );
+}
+
+test "frontmatter: block mappings and sequences pretty print" {
+    const source =
+        "---\n" ++
+        "tags:\n" ++
+        "  - a\n" ++
+        "  - b\n" ++
+        "metadata:\n" ++
+        "  openclaw:\n" ++
+        "    emoji: 🧵\n" ++
+        "    os:\n" ++
+        "      - darwin\n" ++
+        "      - linux\n" ++
+        "    requires:\n" ++
+        "      bins: [tmux]\n" ++
+        "---\n";
+    var arena = try core.BoundedArena.init(limits.parse_arena_bytes);
+    defer arena.deinit();
+    var parsed: ?frontmatter.Parsed = null;
+    try parses(&arena, source, &parsed);
+    try std.testing.expectEqualStrings("- a\n- b", parsed.?.entries[0].value);
+    try std.testing.expectEqualStrings(
+        "openclaw:\n" ++
+            "  emoji: 🧵\n" ++
+            "  os:\n" ++
+            "    - darwin\n" ++
+            "    - linux\n" ++
+            "  requires:\n" ++
+            "    bins: [tmux]",
+        parsed.?.entries[1].value,
+    );
+}
+
+test "frontmatter: over-limit nesting depth and node count return null" {
+    var arena = try core.BoundedArena.init(limits.parse_arena_bytes);
+    defer arena.deinit();
+    var deep = std.ArrayList(u8).empty;
+    defer deep.deinit(std.testing.allocator);
+    try deep.appendSlice(std.testing.allocator, "---\nmetadata:\n  ");
+    for (0..limits.frontmatter_depth_max + 1) |_| try deep.appendSlice(std.testing.allocator, "{a: ");
+    try deep.appendSlice(std.testing.allocator, "1");
+    for (0..limits.frontmatter_depth_max + 1) |_| try deep.appendSlice(std.testing.allocator, "}");
+    try deep.appendSlice(std.testing.allocator, "\n---\n");
+    try std.testing.expect(try frontmatter.parse(deep.items, &arena) == null);
+
+    var many = std.ArrayList(u8).empty;
+    defer many.deinit(std.testing.allocator);
+    try many.appendSlice(std.testing.allocator, "---\nmetadata:\n  [");
+    for (0..limits.frontmatter_nodes_max + 1) |i| {
+        if (i > 0) try many.appendSlice(std.testing.allocator, ", ");
+        try many.appendSlice(std.testing.allocator, "a");
+    }
+    try many.appendSlice(std.testing.allocator, "]\n---\n");
+    try std.testing.expect(try frontmatter.parse(many.items, &arena) == null);
+}
+
 test "frontmatter: startsWithDelimiter accepts BOM/CRLF and rejects indentation/leading blanks" {
     try std.testing.expect(frontmatter.startsWithDelimiter("---\n"));
     try std.testing.expect(frontmatter.startsWithDelimiter("\xEF\xBB\xBF---\r\n"));
@@ -106,7 +209,7 @@ test "frontmatter: fixed-seed fuzz preserves bounds and newlines" {
     var arena = try core.BoundedArena.init(limits.parse_arena_bytes);
     defer arena.deinit();
     var source: [1024]u8 = undefined;
-    const alphabet = "-:\n\r #abc[]\"\x00\xff";
+    const alphabet = "-:\n\r #abc[]\",'{}`\x00\xff";
     for (0..500) |_| {
         arena.reset(0);
         const len = random.uintAtMost(usize, source.len);

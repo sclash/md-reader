@@ -276,6 +276,11 @@ pub const ir_headings_max: u32 = 512_000;
 pub const frontmatter_bytes_max: u32 = 64 * 1024;
 pub const frontmatter_lines_max: u32 = 512;
 pub const frontmatter_entries_max: u32 = 128;
+/// Nested YAML collections and total nodes (including the pretty-printed output buffer) in the
+/// frontmatter scanner; over-limit blocks fall back to ordinary Markdown.
+pub const frontmatter_depth_max: u32 = 16;
+pub const frontmatter_nodes_max: u32 = 1024;
+pub const frontmatter_output_bytes_max: u32 = 256 * 1024;
 /// The HTML subset (DESIGN §14): attributes kept per tag (the rest are dropped; HTML keeps the
 /// first of a duplicate too), and open elements the bridge nests before it treats the rest as
 /// siblings (well-formed READMEs are ≤ 10 deep; a pathological nest is cut, not an error).
