@@ -134,6 +134,7 @@ local function disconnect()
   end
   state.pipe = nil
   state.received = ""
+  state.spawned = false -- a lost daemon (`:qa`, crash) may be started again on the next show
 end
 
 local on_busy -- defined with the streaming functions it calls (below)
