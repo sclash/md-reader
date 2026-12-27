@@ -45,7 +45,7 @@ let
     owner = "sclash";
     repo = "md-reader";
     rev = "v0.5.0";
-    hash = "sha256-EROGmlbOlMs9xRpqGQVYZqR2BjzJcjx8zfBPsOSpjiA=";
+    hash = "sha256-ginpHiuW/X1YNK3vSATtRnB+rzJwxeRR93hqGwGdLwk=";
   };
   mdr = pkgs.callPackage (import (mdrSrc + "/nix/package.nix")) { inherit pkgs; };
 in mdr
