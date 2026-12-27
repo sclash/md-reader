@@ -8,13 +8,13 @@ mdr --daemon                 # hidden single instance; waits for a file
 mdr --write-config [--force] # write/replace the default config.toml and exit
 ```
 
-`mdr` is single-instance by default: if an instance is already running, `mdr file.md` hands the file to it (usually showing it in the last focused window) and exits. `--render-png` and `--first-frame-and-exit` always run standalone.
+`mdr` is single-instance by default: if an instance is already running, `mdr file.md` hands the file to it (usually showing it in the last focused window) and exits. If the running instance has a stale identity (a rebuilt binary, a different `MDR_CONFIG`, or changed config bytes), the new process replaces it first (its old windows close). `--render-png` and `--first-frame-and-exit` always run standalone.
 
 Documents are read-only. Changes on disk are picked up automatically through inotify; the Neovim plugin can additionally stream unsaved buffer edits.
 
 ## Configuration
 
-`mdr` reads `~/.config/mdr/config.toml` (or `$XDG_CONFIG_HOME/mdr/config.toml` when set to an absolute path) once at windowed startup. The TOML file can set startup theme mode, initial zoom, remote images, code-block wrap, page width/padding, custom font family stacks, normal-mode keymaps, and named light/dark themes. A missing file is auto-generated with the active defaults; `mdr --write-config [--force]` writes or replaces it explicitly. Headless `--render-png` and `--first-frame-and-exit` runs skip the config. See [Configuration](Configuration) for the full schema and theme token lists.
+`mdr` reads `~/.config/mdr/config.toml` (or `$XDG_CONFIG_HOME/mdr/config.toml` when set to an absolute path) at windowed startup and watches it for live reload while running. The TOML file can set theme mode, initial zoom, remote images, code-block wrap, page width/padding, custom font family stacks, normal-mode keymaps, and named light/dark themes. A missing file is auto-generated with the active defaults; `mdr --write-config [--force]` writes or replaces it explicitly. Invalid live edits keep the last good config; headless `--render-png` and `--first-frame-and-exit` runs skip the config. See [Configuration](Configuration) for the full schema, live-reload policy and theme token lists.
 
 ## The interface
 
@@ -86,12 +86,13 @@ Following links is always explicit (`f`/`F`/hint or yank):
 - Theme modes: `system` (default), `light`, `dark`.
 - `:set bg=dark|light|system` or `<leader>t` (`Space t`) cycles system → dark → light → system.
 - Theme choice is process-wide: changing it in one window updates every window.
-- The config file's `theme` key can start in a built-in mode (`system`/`light`/`dark`) or select a named custom light/dark palette (`[themes.<name>]`); `--theme` overrides the startup mode. Switching `bg` selects the configured theme's light or dark variant, and custom themes follow the desktop in `system` mode. A restart is needed to pick up config changes or a different named palette.
+- The config file's `theme` key can start in a built-in mode (`system`/`light`/`dark`) or select a named custom light/dark palette (`[themes.<name>]`); `--theme` overrides the startup mode and pins it across live reloads. Switching `bg` selects the configured theme's light or dark variant, and custom themes follow the desktop in `system` mode. A running instance picks up config changes live; changing `MDR_CONFIG` or the binary takes effect on the next launch through stale-instance replacement.
 - `C-+`, `C--`, `C-0` or `:set zoom=1.25` apply Chrome zoom levels to page content/layout; one zoom per window, leaving tab bar and status line unzoomed. The config `zoom` key sets each new window's initial zoom.
 
 ## Live reload
 
 - File saves are noticed by inotify; the changed document is re-parsed and re-laid out, reusing unchanged blocks through memo keys.
 - Local image files are watched for the first 32 images of the shown plan.
+- The config file's effective path (and, for a symlink, its resolved target outside `/nix/store`) is watched; saving reloads changed keys live while invalid edits keep the last good config.
 - `MDR_TRACE=1` prints one `trace:` line per shown version with per-stage timings.
 - See [Live Reload and Neovim](Live-Reload-and-Neovim).

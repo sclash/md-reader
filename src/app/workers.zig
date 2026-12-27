@@ -107,6 +107,12 @@ pub const Workers = struct {
     /// unchanged since before its last look at the job ring, so no wake can be lost.
     posted: std.atomic.Value(u32) align(std.atomic.cache_line),
     stopping: std.atomic.Value(bool),
+    /// The text epoch (DESIGN §9): bumped once per live font-stack swap. A worker that pops a job
+    /// under a newer epoch than it rasterised under closes its FreeType faces before its next
+    /// glyph, so nothing it opened keeps reading the old font bytes.
+    text_epoch: std.atomic.Value(u32) align(std.atomic.cache_line),
+    /// The epoch each worker last reset its faces for; `textResetDone` waits for all to catch up.
+    text_epoch_seen: [limits.workers_max]std.atomic.Value(u32),
     /// One per worker: cmark's tree for the parse that worker runs.
     parse_arenas: [limits.workers_max]core.BoundedArena,
     /// One per worker: its tree-sitter state (M6 task 3), so no mutex serialises highlighting.
@@ -154,6 +160,8 @@ pub const Workers = struct {
             .remote_count = 0,
             .posted = .init(0),
             .stopping = .init(false),
+            .text_epoch = .init(0),
+            .text_epoch_seen = undefined,
             .parse_arenas = undefined,
             .highlighters = undefined,
             .rasterizers = undefined,
@@ -183,6 +191,7 @@ pub const Workers = struct {
         while (workers.count < count) {
             const index = workers.count;
             workers.parse_arenas[index] = try .init(limits.parse_arena_bytes);
+            workers.text_epoch_seen[index] = .init(0);
             workers.highlighters[index] = highlight.Highlighter.init(io, options.grammars, options.cache) catch |err| {
                 workers.parse_arenas[index].deinit();
                 return err;
@@ -335,13 +344,53 @@ pub const Workers = struct {
         return total;
     }
 
+    /// UI thread only: every raster batch is free (no glyph job is on a ring or a worker), so a
+    /// font-stack swap can ask the workers to close their faces without racing a raster job.
+    pub fn rastersIdle(workers: *const Workers) bool {
+        return workers.free_len == limits.raster_batches;
+    }
+
+    /// UI thread only: bumps the text epoch, waking every worker so it closes its FreeType faces
+    /// before its next glyph (`advanceFontReload` then waits for `textResetDone`). The epoch skips
+    /// 0, so a fresh start (worker `raster_epoch == 0` against `text_epoch == 0`) is distinct from
+    /// the first reset.
+    pub fn beginTextReset(workers: *Workers) void {
+        assert(workers.count > 0);
+        var epoch = workers.text_epoch.load(.acquire);
+        epoch +%= 1;
+        if (epoch == 0) epoch = 1;
+        workers.text_epoch.store(epoch, .release);
+        _ = workers.posted.fetchAdd(1, .release);
+        workers.io.futexWake(u32, &workers.posted.raw, workers.count);
+    }
+
+    /// UI thread only: every worker has closed its faces for the current epoch (each stores its
+    /// ack after `resetFaces`, so an equal value means that worker's faces are gone).
+    pub fn textResetDone(workers: *const Workers) bool {
+        const epoch = workers.text_epoch.load(.acquire);
+        for (workers.text_epoch_seen[0..workers.count]) |seen| {
+            if (seen.load(.acquire) != epoch) return false;
+        }
+        return true;
+    }
+
     fn loop(workers: *Workers, index: u32) void {
         const parse_arena = &workers.parse_arenas[index];
+        var raster_epoch: u32 = 0;
         while (true) {
             // Read the word before looking at the rings: a submit after the look changes it, and
             // the futex wait below then returns at once instead of sleeping through the job.
             const seen = workers.posted.load(.acquire);
             while (true) {
+                // A live font-stack swap bumped the text epoch: close this worker's FreeType
+                // faces before its next glyph, so nothing it opened keeps reading the old bytes.
+                const epoch = workers.text_epoch.load(.acquire);
+                if (epoch != raster_epoch) {
+                    raster_epoch = epoch;
+                    workers.rasterizers[index].resetFaces();
+                    workers.text_epoch_seen[index].store(epoch, .release);
+                    workers.waker.wake();
+                }
                 if (workers.jobs.pop()) |job| {
                     workers.run(index, job, parse_arena);
                 } else if (workers.raster_jobs.pop()) |batch| {
@@ -593,4 +642,20 @@ test "raster jobs: a frame's queued misses come back rasterised and are hits aft
     var next: text.glyph_cache.RasterBudget = .{ .cap = .{ .io = io, .deadline_ns = 0, .workers = true } };
     for (0..glyphs) |i| try testing.expect((try cache.get(&faces, .{ .face = face, .glyph = @intCast(3 + i), .size_64 = 20 * 64, .bin = 0 }, 2, &next)) != null);
     try testing.expectEqual(@as(u32, 0), next.rasterised + next.deferred + next.waiting);
+}
+
+test "Workers: beginTextReset is acknowledged by every worker" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = testing.io;
+    const workers = try testing.allocator.create(Workers);
+    defer testing.allocator.destroy(workers);
+    try workers.start(io, try platform.sdl.registerWake(), .{});
+    defer workers.stop();
+    workers.beginTextReset();
+    var attempts: u32 = 0;
+    while (!workers.textResetDone() and attempts < 100_000) : (attempts += 1) {
+        io.sleep(.fromMicroseconds(10), .awake) catch {};
+    }
+    try testing.expect(workers.textResetDone());
 }

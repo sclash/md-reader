@@ -83,7 +83,7 @@ programs.mdr = {
 
 ### Using a config file from your dotfiles
 
-The `home-manager` module can link an existing `config.toml` with `mkOutOfStoreSymlink`; edits apply on the next `mdr` start without rebuilding Home Manager. The path must be absolute and is mutually exclusive with `settings`:
+The `home-manager` module can link an existing `config.toml` with `mkOutOfStoreSymlink`; edits apply live to a running `mdr` without rebuilding Home Manager (the resolved symlink target's directory is watched). A changed `MDR_CONFIG` path or a rebuilt package takes effect on the next launch through stale-instance replacement. The path must be absolute and is mutually exclusive with `settings`:
 
 ```nix
 programs.mdr = {
@@ -111,7 +111,7 @@ Useful targets:
 zig build              # Debug build → zig-out/bin/mdr
 zig build run -- f.md  # build and run
 zig build test         # unit and snapshot tests
-zig build golden       # 150 golden renders (25 fixtures × 2 themes × 3 scales)
+zig build golden       # 156 golden renders (26 fixtures × 2 themes × 3 scales)
 zig build bench        # micro-benchmarks and performance budgets
 zig build size         # stripped ReleaseSmall size against the 3 MB budget
 ```
@@ -174,8 +174,8 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
        mdr --render-png <out.png> --width <css px> [--scale <ratio>] [--theme light|dark] [--] <file.md>
 ```
 
-- A running `mdr` shows `<file.md>` in place of its current document; the second process exits.
-- `--daemon` starts a hidden single instance without a window until the first file arrives.
+- A running `mdr` shows `<file.md>` in place of its current document; the second process exits. If the running instance has a stale identity (a rebuilt binary, different `MDR_CONFIG`, or changed config bytes), the new process replaces it over IPC v2 `QUIT` (closing the old windows/tabs) and then opens the file; see [Troubleshooting](Troubleshooting).
+- `--daemon` starts a hidden single instance without a window until the first file arrives; a second `--daemon` with the same identity exits, and one with a stale identity replaces the old instance.
 - `--version` prints `mdr <version>` and exits.
 - `--write-config` writes the full default TOML config to the effective config path (`$MDR_CONFIG` when set, otherwise `$XDG_CONFIG_HOME/mdr/config.toml` or `$HOME/.config/mdr/config.toml`) and exits; it refuses to overwrite an existing file (exit 1) unless `--force` is passed, and fails if the path is read-only. It takes no file and starts no window/IPC.
 - `--first-frame-and-exit` draws one frame (for cold-start measurements) and exits.
@@ -187,4 +187,4 @@ usage: mdr [--theme system|light|dark] [--] <file.md>
 
 ## Configuration
 
-Windowed runs read `$MDR_CONFIG` (when a non-empty absolute path) or `$XDG_CONFIG_HOME/mdr/config.toml` (else `$HOME/.config/mdr/config.toml`), auto-generating it with the active defaults when missing on the XDG/HOME path; an explicit `MDR_CONFIG` path is never auto-generated (a missing file warns and uses built-in defaults). The TOML file can select or define named light/dark themes, custom font family stacks, page width/padding, and normal-mode keymaps, plus startup theme/zoom/remote-images/wrap options. See [Configuration](Configuration) for the schema and `--write-config` behavior.
+Windowed runs read `$MDR_CONFIG` (when a non-empty absolute path) or `$XDG_CONFIG_HOME/mdr/config.toml` (else `$HOME/.config/mdr/config.toml`), auto-generating it with the active defaults when missing on the XDG/HOME path; an explicit `MDR_CONFIG` path is never auto-generated (a missing file warns and uses built-in defaults). The TOML file can select or define named light/dark themes, custom font family stacks, page width/padding, and normal-mode keymaps, plus startup theme/zoom/remote-images/wrap options. A running instance watches and live-reloads the file (invalid edits keep the last good config); headless renders skip it. See [Configuration](Configuration) for the schema, live-reload policy and `--write-config` behavior.

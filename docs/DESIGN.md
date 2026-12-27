@@ -125,6 +125,7 @@ Change a decision by adding a new ADR that supersedes the old one. Never edit hi
 
 | 097 | **Buffer delete (`:bd`), plugin `:MdrClose`/`:MdrQuit` over IPC v2, and navigable `:ls`** (user request, 2026-12-24; approved defaults) | `:bd` did not exist, `:MdrClose` only detached a buffer (mdr reverted to disk) with no process-quit command, and `:ls` was a static overlay dismissed by any key. | (1) **`:bd`**: `:bd[!]`/`:bdelete[!]` deletes the current buffer, `:bd {n|name}` resolves like `:b`; `!` is equivalent. Every window closes tabs showing it while ≥1 tab remains; a sole-tab view switches to `win.alternate` when it is another live buffer, else the lowest-numbered live buffer, else stays and becomes the bufferless empty page once the slot releases. Release is deferred until no parse/reload job is in flight and both generations have zero image jobs; buffer numbers are never reused (ADR-058); alternate/pending-show/pending-jump/jumplist/marks references clear, streamed-buffer state drops, scheduler pending is cancelled. `:q`/`:qa` unchanged. (2) **IPC v2**: `protocol_version = 2` strict (HELLO must be 2; mismatch gets the existing ERROR); new frames `BDELETE` (0x07, path; server releases the incoming streamed slot) and `QUIT` (0x08, empty payload) forward as `.bdelete`/`.quit`; `CLOSE` still reverts to disk. (3) **Neovim plugin**: `:MdrClose` detaches locally and sends `BDELETE`; implicit `BufUnload`/`BufDelete`/`VimLeavePre`/disconnect still send `CLOSE`; new `:MdrQuit` clears attachments/timers and sends `QUIT` on the pipe or connects once without spawning (never starts mdr); auto-follow remains for later BufEnter/`:MdrOpen`. Mirror synced locally, not pushed. (4) **`:ls`**: pure fixed-size `app/buffers_list.zig` + `Mode.listing` reusing the outline key grammar (`j`/`k`, `C-n`/`C-j`/`C-p`/`C-k`, type-to-filter or `/` over buffer number + displayed path, Backspace, Esc step-out/close, Enter switches like `:b`); first row selected, Visual-grey row, status `-- BUFFERS -- {filter}`; snapshot closes when `Buffers.version` changes; `:marks` stays static. §17 `ls_look` updated. | `src/vim/{cmdline,machine}.zig`, `src/app/{docs,scheduler,tabs,frame_state,app,ipc_frame,ipc,status,hints}.zig`, new `src/app/buffers_list.zig`, `editors/nvim/lua/mdr/init.lua`, plugin tests, README/wiki; old plugin and old mdr must be updated together (strict v2); `:bd` never closes a window; no golden changes. |
 | 098 | **Leading YAML frontmatter metadata card: bounded scanner, masked cmark input, `front_matter` IR container and two-column card** (user request, 2026-12-25; Option B approved) | GitHub renders a leading `---…---` block as an `hr` plus setext `h2`; mdr's reader treats it as metadata instead of malformed document content. | (1) **Scanner** (`src/md/frontmatter.zig`): YAML only; `---` opener at byte 0 (optional UTF-8 BOM), closing `---` required, spaces/tabs allowed after both delimiters, LF/CRLF; malformed, unclosed, empty or over-limit blocks return `null` and parse as ordinary Markdown. Limits: `frontmatter_bytes_max` 64 KiB, `frontmatter_lines_max` 512, `frontmatter_entries_max` 128. A small non-executing top-level `key: value` subset preserves order and normalizes continuation/inline/block-list lines into readable values (comments/blank lines dropped, duplicate keys kept in order); no YAML execution, anchors, aliases, tags or type coercion. (2) **Parse** (`src/md/parse.zig`): the single Markdown entry point scans frontmatter, feeds cmark a same-length masked copy (non-newline bytes replaced by spaces, so offsets/line numbers stay exact), and the bridge prepends a `.front_matter` container with `.row` and two `.cell` children per entry; cells carry one plain text run or none. Original source is retained for offsets and `Y`. (3) **Layout** (`src/layout/document.zig`, `src/style/metrics.zig`): top-of-document card with `bg_muted` fill, 1 px `border_default`, 6 px radius, 16×12 px padding, 16 px column gap and 8 px row gap; key column measured from the widest key and capped at 40% of the inner width, value column takes the rest and wraps; keys semibold `fg_muted`, values regular `fg_default`, rows top-aligned. Viewport-first layout estimates the card and refinement converges to the full layout. (4) **Interaction**: card text is searchable/selectable and copied by `y` as `key<TAB>value` rows; `Y` copies the original frontmatter source lines; the outline ignores it (`title:` does not change window/tab titles); cursor lines inside it map to the card block. (5) **Incremental**: edits after the frontmatter splice; edits touching its source span or a window at byte 0 starting with a delimiter force a full parse (`.frontmatter` fallback). (6) **Evidence (2026-12-25)**: `zig build` Debug and ReleaseSmall ok; `zig build test` 99/99 steps; `zig build golden` 156/156 (6 new frontmatter goldens); `zig build nvim-test` 13 requests as expected with no plugin changes; `zig build bench` within every budget (cold start 58.3 ms, open 2.8 ms, edit-to-photon p50 3.04 / p99 4.27 ms, inline math p50 3.02 / p99 5.34 ms, 4K frame CPU p99 ≤ 2.15 ms, 0 frame allocations); ReleaseSmall stripped 3 059 888 B (2.92 MiB, 101 % of the 3 000 000 B budget reported by `size`, +59 888 B over the soft target). | `src/md/frontmatter.zig`, `src/md/parse.zig`, `src/md/{ir,bridge,dump,debug_html,incremental}.zig`, `src/layout/{document,dump}.zig`, `src/style/metrics.zig`, `src/limits.zig`, `src/app/{document_view,outline,cursor_sync}.zig`, `tests/fixtures/frontmatter.md`, `tests/golden/frontmatter.*.png`, `tools/{ir_dump,math_spans}.zig`, `docs/`, `AGENTS.md` |
+| 099 | **Live config reload and stale-instance replacement: lock-file identity, watcher-driven diff/apply, worker text-epoch font barrier and Neovim daemon check** (user request, 2026-12-25; Tasks 1–4) | The config file was read once at startup, so changing zoom/theme/keymaps/fonts/layout required killing or restarting mdr; a `mdr file.md` handed off to any running instance even when the binary had been rebuilt or `MDR_CONFIG` named a different config; the Neovim plugin stayed attached to a stale daemon after an update. | (1) **Identity** (`src/app/ipc.zig`, `src/main.zig`, `src/platform/ipc_socket.zig`): a fixed 115-byte little-endian record in `mdr.lock` (magic `MDRS`, format 1, app version, `/proc/self/exe` inode/mtime ns/size, Wyhash of the effective config path, config fingerprint kind `missing`/`unreadable`/`read` + byte length + Wyhash). Written with `pwrite` at offset 0 then `ftruncate` so a concurrent reader sees an old or new complete record; a write failure warns, the lock still decides. `main.zig` loads the config and computes the fingerprint before the claim so the identity describes what the process serves. An implicit missing `config.toml` is not generated before the claim (a handed-off launch must not rewrite a deleted config); once this process becomes the instance (or standalone), `finishConfigForInstance` generates and loads the default, updating the fingerprint, identity, lock record and startup theme. The identity carries a non-wire `config_clean` flag (read and parsed with zero diagnostics, not implicitly missing). Staleness reasons: `no_state` (legacy/empty/truncated/unknown record; replaces pre-ADR-099 instances), `version`, `executable`, `config_path`, `config`; the byte-level fingerprint means whitespace/comment-only edits also trigger replacement. A **non-clean** newcomer never stale-replaces: on any stale reason it logs, hands off with `HELLO` + `OPEN` (no `QUIT`, lock unchanged), preserving the running instance's last good config; only a clean newcomer replaces on a `.config` mismatch. `render-png`/`first-frame-and-exit` never touch IPC. (2) **Replacement flow**: on a held lock the newcomer checks the peer uid with `SO_PEERCRED` (foreign user refused), reads the peer pid and the lock record (`O_NOFOLLOW`, regular file owned by the user, ≤ `ipc_state_bytes_max` = 256 B), and either hands over (same identity), hands off without QUIT when its config is not clean, or logs the stale reason, sends `HELLO` + `QUIT` on the existing IPC v2 socket, and polls the lock for `ipc_replace_timeout_ms` = 2000 ms. The old instance quits like `:qa` (its windows/tabs close) and releases the lock; if it ignores `QUIT`, the newcomer sends `SIGTERM` to the peer pid and polls `ipc_replace_term_ms` = 500 ms more; if still held it warns and hands the request over as a last resort. Inherent caveat: the pid comes from `SO_PEERCRED` at connect time, so a same-uid peer that exits and whose pid is recycled before the signal can in principle be signalled instead; the same-uid check and fallback bound this best-effort path. (3) **Live config reload** (`src/app/{app,watcher,document_view}.zig`): watches the effective config path's directory and, when it resolves elsewhere, the resolved target's directory too (Home Manager `mkOutOfStoreSymlink`), skipping `/nix/store/` paths; `config_watches_max` = 2, `watches_max` = `docs_max × 33 + 2`. Watch refresh happens after every attempt so rename-then-create saves are seen; a watch failure warns. Creation events reach the UI (`Action.created`): a config path that is a symlink (resolves elsewhere) reloads immediately and refreshes the watch to the new target's directory, while a regular file create waits for `close_write` (document and image entries ignore created); a watch failure warns. Reload uses the same bounded read and TOML parse; unchanged byte fingerprint is a no-op; **any** parse diagnostic (including unknown key/bad line), a missing, unreadable or > 64 KiB file logs and keeps the last good config — unlike startup, live reload does not partially apply valid entries of a diagnosed file. Changed groups apply on the UI thread: palettes and `[keymap]` always re-synced; `theme` changes the mode unless `--theme` was given and calls `refreshImageScheme` so `<picture>`/theme-conditional images re-plan for the new scheme; `remote_images`, `zoom`, `wrap` and `[layout]` touch only their affected runtime state (`[layout]` invalidates lane layouts at the same width/scale); unchanged keys preserve runtime `:set` state; runtime values are never written back. A successful reload updates the lock identity record's config fingerprint so successors compare against what is served. Changing `MDR_CONFIG` or replacing the binary takes effect on the next launch via stale replacement, not live. Headless renders still skip the config. (4) **Live font reload** (`src/app/{app,workers,document_view}.zig`, `src/text/glyph_jobs.zig`, `src/image/svg.zig`): `advanceFontReload` waits for no raster job (`rastersIdle`) and no parse in flight, raises the worker text epoch (`beginTextReset`; every worker closes its FreeType faces and acks via `textResetDone`), re-checks parses, then `swapTextSystem` deinits/re-inits the text system from the new `[fonts]` (built-in fallback on failure, double failure sets `quit_requested`), preserves the monotonic layout serial counter, clears every document's lane layouts while keeping IR, and marks windows dirty with prefetch/shortfall cleared. SVG font registration is atomic and remembers the last path in a fixed buffer, skipping an unchanged path; lunasvg/plutovg's face cache is append-only, so each distinct registered path retains one `FontFace` for the process (documented vendor limitation/allocation exception). The reload path allocates through the C text libraries and arena reservations from `onWake`, outside the allocations-asserted region, only when the config changed (documented exception). (5) **Neovim** (`editors/nvim/lua/mdr/init.lua`): `check_daemon_ms` = 5000 (0 disables) runs `config.cmd --daemon` detached with null stdio on show/`BufWritePost`/connect at most once per interval, so a newer mdr replaces a stale daemon; a drop inside the 5 s replacement window triggers a quiet, spawn-free (`allow_spawn = false`), bounded (300 × 10 ms ≈ 3 s) reconnect that resends the current buffer; `:MdrQuit` and `VimLeavePre` clear the window and never reconnect/spawn; normal connects can supersede a quiet retry and duplicates coalesce. (6) **Evidence (2026-12-26)**: Debug and ReleaseSmall builds ok; `zig build test` 99/99 steps (231/231 tests); `zig build golden` 156/156 (0 updated); `zig build nvim-test` exit 0 (13 requests plus reconnect/no-spawn checks); `zig build bench` 0 failed to run, all semantic rows within budget (open 3.1 ms, edit-to-photon p50 3.28 / p99 4.91 ms, inline math p50 3.30 / p99 5.20 ms, scrolling frame CPU p99 ≤ 2.48 ms and 0 frame allocations), but cold start median 108.0 ms vs the 100 ms budget (reported over); `zig build size` ReleaseSmall stripped 3 124 848 B (2.98 MiB, 104 % of the 3 000 000 B soft budget, +124 848 B over). Private Wayland daemon smoke in isolated runtime/config dirs passed: live config reload (direct edit and symlink target edit changed the lock fingerprint), an invalid edit kept the last good config, and a second daemon binary replaced the stale instance (IPC QUIT, old process exited, new one stayed). Visual real-window inspection was not run; nvim-test covers plugin reconnect/no-spawn. | `src/app/{app,ipc,watcher,workers,document_view,frame_state}.zig`, `src/platform/ipc_socket.zig`, `src/{main,limits}.zig`, `src/text/glyph_jobs.zig`, `src/image/svg.zig`, `editors/nvim/lua/mdr/init.lua`, `tools/nvim_plugin_test.{lua,zig}`, `docs/`, `AGENTS.md`, `README.md` |
 
 ---
 
@@ -175,14 +176,15 @@ All limits are comptime constants in `src/limits.zig`. Hitting one produces an e
 | `config_themes_max` / `config_theme_overrides_max` / `config_theme_name_bytes_max` | 8 / 256 / 32 | named custom themes, token overrides per theme variant, and one theme name (`[A-Za-z0-9_-]`) |
 | `font_families_max` / `font_family_bytes_max` | 16 / 128 | configured font families per role (`body`/`mono`/`emoji`/`math`), max bytes per family (ADR-095) |
 | `keymap_entries_max` / `keymap_lhs_keys_max` / `keymap_rhs_keys_max` | 64 / 4 / 32 | configured normal-mode mappings, their lhs keys and rhs keys (ADR-095) |
-| `layout_page_max_width_px_min`/`_max`, `layout_page_min_width_px_min`/`_max`, `layout_page_padding_px_max`, `layout_page_narrow_width_px_max` | 200–16 384 / 64–16 384 / 4 096 / 16 384 | `[layout]` page geometry bounds in CSS px, startup-only (ADR-095) |
+| `layout_page_max_width_px_min`/`_max`, `layout_page_min_width_px_min`/`_max`, `layout_page_padding_px_max`, `layout_page_narrow_width_px_max` | 200–16 384 / 64–16 384 / 4 096 / 16 384 | `[layout]` page geometry bounds in CSS px (ADR-095; applied at startup and live reload, ADR-099) |
 | `layout_viewport_first_bytes_min` / `layout_refine_blocks_max` | 1 MiB / 64 | documents at least this large use viewport-first layout with estimated off-screen heights; one background refinement slice lays out at most this many extra top-level blocks (ADR-090) |
 | `ipc_clients_max` | 16 | one more is told "too many clients" |
 | `ipc_frame_bytes_max` / `ipc_path_bytes_max` | `doc_bytes_max` + 4 KiB / 4095 | a longer frame is refused from its header (ADR-041) |
 | `ipc_requests_ring_capacity` / `ipc_client_retain_bytes` / `ipc_hand_off_timeout_ms` | 64 / 256 KiB / 2000 | full ring → `ERROR` "busy" |
+| `ipc_state_bytes_max` / `ipc_replace_timeout_ms` / `ipc_replace_term_ms` | 256 / 2000 / 500 | lock-file identity record cap (fixed 115 B record); wait after asking a stale instance to quit; wait after SIGTERM (ADR-099) |
 | `job_ring_capacity` / `result_ring_capacity` | 256 / 256 | ≥ `docs_max`: with ≤ 1 job per document neither can fill (ADR-038) |
 | `workers_max` | 4 | min(4, cores − 1) workers, at least 1 |
-| `watches_max` / `image_watches_per_doc_max` / `watch_events_ring_capacity` / `watcher_read_bytes` | `docs_max × 33` / 32 / 1024 / 4 KiB | document and local-image entries; a full event ring sheds and reloads every document and image (ADR-039, ADR-070) |
+| `watches_max` / `image_watches_per_doc_max` / `config_watches_max` / `watch_events_ring_capacity` / `watcher_read_bytes` | `docs_max × 33 + 2` / 32 / 2 / 1024 / 4 KiB | document, local-image and config (effective path + symlink target) entries; a full event ring sheds and reloads every document and image (ADR-039, ADR-070, ADR-099) |
 | `parse_arena_retain_bytes` | 64 MiB | parse-arena pages a worker keeps touched between parses (a 200 KB doc uses ≈ 3.5 MiB) |
 | `glyph_atlas_px` | 2048² R8 (4 MiB) + 2048² RGBA8 (16 MiB) for color emoji | no growth: LRU eviction by shelf |
 | `glyph_atlas_entries` | 32 768 per page | ≈ 21 k 16 px Latin glyphs fill an R8 page; room for small ones |
@@ -539,13 +541,13 @@ tests). Summary (all verified against Chromium computed styles of GitHub's HTML)
   1 px `border_default` border, 6 px radius, 16×12 px padding, 16 px column gap, 8 px row gap; key and
   value columns (`key` semibold `fg_muted`, `value` regular `fg_default`), rows top-aligned
 
-**Page wrapper parameters (ADR-095).** `layout.Page.Params` carries the wrapper geometry
+**Page wrapper parameters (ADR-095, ADR-099).** `layout.Page.Params` carries the wrapper geometry
 (`width_px_max` 980, `padding_px` 45, `padding_narrow_px` 15, `narrow_width_px_max` 767,
-`width_px_min` 200 defaults); the config file's `[layout]` overrides them at startup
-(`style.metrics.page` keeps the GitHub defaults). `Page.initWith` clamps the article width
+`width_px_min` 200 defaults); the config file's `[layout]` overrides them at startup and on a
+live config reload (`style.metrics.page` keeps the GitHub defaults). `Page.initWith` clamps the article width
 between `width_px_min` and `width_px_max`, and switches to the narrow padding at or below
-`narrow_width_px_max` CSS px. The parameters are process-wide and startup-only, so they are not
-layout cache keys.
+`narrow_width_px_max` CSS px. The parameters are process-wide, so they are not layout cache keys;
+a changed page-params value invalidates every lane's layout at the same width and scale.
 
 **Box model:** vertical stacking with simplified CSS margin collapsing (adjacent siblings → max).
 
@@ -821,6 +823,35 @@ window, mapped by the first `OPEN` (used by the nvim plugin). Until M4 task 5d-2
 active tab (ADR-058, ADR-059).
 The bench and headless renders never use IPC.
 
+**Stale-instance replacement (ADR-099).** While holding the lock the instance writes a fixed 115-byte little-endian
+identity record into `mdr.lock` (`MDRS`, format 1): the app version, the executable's `/proc/self/exe` inode, mtime ns
+and size, the Wyhash of the effective config path, and the config fingerprint (kind `missing`/`unreadable`/`read`,
+byte length, Wyhash of the bytes). The record is `pwrite`d at offset 0 and then `ftruncate`d to its length, so a
+concurrent reader sees the old or the new record complete; a write failure only logs a warning (the lock still
+decides). A successful live config reload rewrites the record with the new fingerprint. `main.zig` loads the config
+and computes the fingerprint *before* the claim, so the identity describes what the process will serve; the
+identity also carries a non-wire `config_clean` flag (read with zero diagnostics, not implicitly missing) that
+only the newcomer uses. An implicit missing `config.toml` is not auto-generated before the claim: a launch that
+hands off must not rewrite a deleted implicit config. Once the process owns the instance (or runs standalone), the
+missing implicit default is generated, loaded and its fingerprint/identity/lock record/startup theme updated. On
+a held lock the newcomer connects, checks the peer uid with `SO_PEERCRED` (another user is refused), takes the
+peer pid, and reads the lock record (`O_NOFOLLOW`, regular file owned by the user, at most
+`ipc_state_bytes_max` = 256 B). If the identity matches, it hands over exactly as before (`HELLO` + `OPEN`, or
+just `HELLO` for a second `--daemon`). If it differs — `no_state` (legacy/empty/truncated/unknown record),
+`version`, `executable`, `config_path` or `config` — a **clean** newcomer logs
+`replacing stale instance (<reason>)`, sends `HELLO` + `QUIT` over the existing v2 socket, and polls the lock for
+`ipc_replace_timeout_ms` (2 s); a newcomer whose config is missing, diagnosed or otherwise not clean never
+stale-replaces: it logs and hands off with `HELLO` + `OPEN` (no `QUIT`, lock unchanged), so an invalid or deleted
+config launch keeps the running instance's last good config. The old instance quits like `:qa`, closing its
+windows and tabs and releasing the lock. If it ignores `QUIT` past 2 s the newcomer sends `SIGTERM` to the peer pid
+(same-uid peer checked; `ipc_replace_term_ms` = 500 ms more), and if the lock is still held it falls back with a
+warning to handing the request over as a last resort. Because the pid came from `SO_PEERCRED` at connect time, a
+same-uid peer that exits and whose pid is recycled before the signal can in principle be signalled instead: the
+check limits it to the user's own processes and the wait/fallback keeps this best effort. Pre-ADR-099 instances
+have no identity record (`no_state`) and are replaced the same way when they answer `QUIT`. The config fingerprint
+is over raw bytes, so whitespace or comment-only config edits also replace a running instance (when the newcomer's
+config is clean).
+
 **Wire protocol v2 (ADR-097; adds BDELETE/QUIT, v1 is refused).** Frame = `u32 LE length (type + payload) | u8 type | payload`. Max frame =
 `doc_bytes_max + 4 KiB`. Paths are absolute UTF-8.
 | type | name | payload |
@@ -857,7 +888,13 @@ and timers, send `QUIT` like `:qa` on the pipe or connect once without spawning;
 On markdown buffers: `TextChanged`/`TextChangedI` → `BUFFER`, throttled to one
 per 16 ms (leading edge at once, then one trailing-edge `vim.uv` timer). `CursorMoved`/`CursorMovedI` → `CURSOR` (throttled).
 `BufWritePost` → final `BUFFER`. `BufUnload`/`BufDelete` → `CLOSE` (revert to disk). Transport: `vim.uv.new_pipe()`; if the socket is missing,
-spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`. Protocol v2 (ADR-097, strict: HELLO must be 2). The canonical source is `editors/nvim/lua/mdr/init.lua`; the plugin is also published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094), synced manually.
+spawn `mdr --daemon` and retry. Frames are built with `string.char` + `bit`, because LuaJIT has no `string.pack`. Protocol v2 (ADR-097, strict: HELLO must be 2).
+A stale-daemon check (`check_daemon_ms` = 5000, ADR-099): while connected, a show or `BufWritePost` runs
+`config.cmd --daemon` detached with null stdio at most once per interval (0 disables it); the new `mdr` process
+compares its identity and replaces a stale daemon (which closes the pipe), and the plugin's `on_read` then
+reconnects quietly and spawn-free (10 ms retries for about 3 s, resending the current buffer) instead of showing an
+error or spawning a duplicate. `:MdrQuit` and `VimLeavePre` clear the reconnect window so they never reconnect or
+spawn. The canonical source is `editors/nvim/lua/mdr/init.lua`; the plugin is also published as the installable mirror repo `sclash/md-reader.nvim` (ADR-094), synced manually.
 
 ---
 
@@ -929,11 +966,12 @@ navigable buffer list (same keys as `gO`; Enter switches buffers, Esc closes; AD
 
 **Config file (ADR-095; supersedes ADR-089's `mdr/config` Vim-line syntax):**
 `$XDG_CONFIG_HOME/mdr/config.toml` (when absolute), else `$HOME/.config/mdr/config.toml`,
-read once at windowed startup and `--daemon` (`--render-png` and `--first-frame-and-exit` skip it
-so renders stay hermetic). The legacy `mdr/config` is never parsed; if it exists while
-`config.toml` is missing, one deprecation warning is logged. A missing `config.toml` is generated
-from the active defaults on windowed startup (dirs `0700`, atomic, never overwrites; failure
-warns and startup continues). `mdr --write-config` writes the same full snapshot without IPC/SDL
+loaded at windowed startup and `--daemon` and watched live (ADR-099; `--render-png` and
+`--first-frame-and-exit` skip it so renders stay hermetic). The legacy `mdr/config` is never parsed; if it exists while
+`config.toml` is missing, one deprecation warning is logged. A missing implicit `config.toml` is
+generated from the active defaults only once the launching process becomes the instance (or runs
+standalone), never before the single-instance handoff (dirs `0700`, atomic, never overwrites;
+failure warns and startup continues). `mdr --write-config` writes the same full snapshot without IPC/SDL
 and exits 1 when a file exists; `--force` replaces it atomically. Syntax is a bounded TOML subset
 (`src/vim/toml.zig`): `#` comments, `[a.b]` headers up to 8 segments, bare or quoted keys,
 single-line basic/literal strings, booleans, signed integers/finite floats, and single-line
@@ -955,12 +993,55 @@ pair. `[keymap]` retains ADR-089's semantics: lhs 1–`keymap_lhs_keys_max` keys
 digit, prefix-free across the table, `keymap_entries_max` mappings), rhs 0–32 keys (`""` or
 `<Nop>` = nothing), generated keys run through the machine in order without re-mapping, a typed
 count carries into them, and a dead-ending lhs replays through the built-ins. `[layout]` and
-root option keys are startup-only (`min_width_px > max_width_px` diagnoses the later line and
-resets min to its default). A bad entry is logged with its 1-based line and skipped (first 8
-details, then a count); duplicates warn and the later value wins; unknown tables/keys, bad types,
-invalid colours/keys and out-of-range values warn and leave defaults; an unreadable or > 64 KiB
-file is ignored wholesale; a line > 1 KiB is skipped. A valid partial file still applies its
-valid entries; startup never crashes on config bytes.
+root option keys apply at startup and live reload; at startup `min_width_px > max_width_px`
+diagnoses the later line and resets min to its default, while on live reload any diagnostic keeps
+the last good config. At startup a bad entry is logged with its 1-based
+line and skipped (first 8 details, then a count); duplicates warn and the later value wins;
+unknown tables/keys, bad types, invalid colours/keys and out-of-range values warn and leave
+defaults; an unreadable or > 64 KiB file is ignored wholesale; a line > 1 KiB is skipped. A
+valid partial file still applies its valid entries; startup never crashes on config bytes.
+
+**Live config reload (ADR-099).** A running windowed or `--daemon` instance watches the
+effective config path's directory and, when the path resolves elsewhere (a symlink such as
+Home Manager's `mkOutOfStoreSymlink`), the resolved target's directory too; `/nix/store/` paths
+are immutable and never watched, at most `config_watches_max` = 2 watcher entries. A save or
+moved-to event calls `Session.reloadConfig` through the same bounded read and TOML parse; each
+attempt refreshes the watch so rename-then-create saves are seen, and a watch failure logs a
+warning (changes then need a restart). Creation events reach the UI as `created`: a config
+symlink created (or recreated with `rm` + `ln -s`) reloads immediately and refreshes the watch
+so the new target's directory is watched, while a regular file create waits for `close_write`
+(an editor creating an empty file must not reload before its save finishes). Reload compares a
+byte-level config fingerprint (kind,
+length, Wyhash); an unchanged fingerprint is a no-op. A missing, unreadable, > 64 KiB or
+*diagnosed* file — any parse diagnostic at all, including an unknown key or a bad line — logs
+the diagnostics and keeps the last good config; unlike startup, live reload never partially
+applies the valid entries of a diagnosed file. A changed config is diffed per key group and
+applied on the UI thread: the palette pair and `[keymap]` are whole-file settings and are always
+re-synced; `theme` changes the mode unless `--theme` was given and calls `refreshImageScheme`
+so `<picture>` / theme-conditional images re-plan for the new scheme; `remote_images`, `zoom`,
+`wrap` and `[layout]` touch only their affected runtime state (`[layout]` invalidates each lane's
+layout); `[fonts]` starts the font-stack reload below. Runtime `:set` changes to keys the file
+did not change (theme mode, zoom, wrap, remote images) survive the reload, and nothing is
+written back to the file. After a successful reload the instance updates its identity record in
+`mdr.lock`, so a later launch compares against what it is actually serving.
+
+**Live font-stack reload (ADR-099).** A changed `[fonts]` list sets a pending reload that
+`advanceFontReload` drives from `onWake`. With workers running it waits until no raster job is
+in flight and no parse is in flight (`anyParseInFlight`), bumps the workers' text epoch so every
+worker closes its FreeType faces and acks (`Workers.beginTextReset` / `textResetDone`), re-checks
+that no parse started meanwhile, and only then tears down and re-inits the text system on the UI
+thread from the new families (falling back to the built-in stacks on failure; a double failure
+quits). Layout serials stay monotonic across the swap, every document drops its lane layouts
+while keeping its IR, and windows are marked dirty with prefetch/shortfall state cleared. The
+SVG fallback face is re-registered atomically only when its path changed and the last registered
+path is remembered in a fixed buffer; the vendored lunasvg/plutovg face cache is append-only, so
+each distinct registered path keeps one `FontFace` for the process (the documented vendor
+allocation/lifetime exception; repeating an unchanged path is skipped). This reload path is an
+allocation exception too: it allocates through the text C libraries and arena reservations,
+from the control-plane wake path, only when the config file changed. `MDR_CONFIG` path changes
+and binary updates are not live: a new `MDR_CONFIG` value resolves only at the next launch, and
+a replaced binary is picked up because the next `mdr` sees a stale identity and replaces the
+running instance (stale-instance replacement in §8). Headless renders still skip the file.
 
 **Nix config path and generated config (ADR-096):** `MDR_CONFIG`, when set to a non-empty absolute
 path, replaces the XDG/HOME path: precedence `MDR_CONFIG` > `$XDG_CONFIG_HOME/mdr/config.toml` >
@@ -969,7 +1050,11 @@ An explicit `MDR_CONFIG` path is never auto-generated: if missing, startup logs 
 and uses built-in defaults; `--write-config` targets the effective path (failing if it is
 read-only). The Nix package's `mdr.override { settings }` and the home-manager module generate a
 minimal `config.toml` from typed Nix options via `nix/config.nix`; `programs.mdr.configFile` links
-an external file with `mkOutOfStoreSymlink` instead (ADR-096).
+an external file with `mkOutOfStoreSymlink` instead (ADR-096). Edits through that symlink or its
+target reload live (the resolved target directory is watched; a `/nix/store/` target is
+immutable and not watched, so a rebuilt package's new path needs the next launch). Changing
+which path `MDR_CONFIG` names also takes effect on the next launch, when the new process's
+identity replaces the old instance.
 
 **Links:** `#anchor` → jump (pushes the jumplist). A relative `.md` → opens in the same view with a jumplist push
 (like `gf`; `C-o` goes back); `F` opens it in a new tab; `other.md#frag` lands on the heading once laid out; a
@@ -1016,9 +1101,9 @@ translucent). Colours are applied at draw time only.
 `focus_outline`, 4 checkbox controls, the 30 syntax colours and 62 Mermaid diagram tokens. The config's
 `[themes.<name>.light|dark]` (and `.syntax`/`.diagram`) tables override any subset with strict
 `#rrggbb`/`#rrggbbaa` values; `theme = "<name>"` selects a `PalettePair` (both schemes, shared by every
-window, startup-only) and omitted slots inherit the built-in GitHub scheme. Mode switching stays the
+window; re-synced on a live config reload, ADR-099) and omitted slots inherit the built-in GitHub scheme. Mode switching stays the
 light/dark/system axis: `:set bg=` and `<leader>t` select which configured variant is drawn (a custom theme
-follows the desktop at startup; `theme = "light"`/`"dark"` pins the mode; `--theme` overrides the file).
+follows the desktop, and follows `theme` changes on a live reload unless `--theme` was given; `theme = "light"`/`"dark"` pins the mode; `--theme` overrides the file).
 No runtime palette switch and no separate background key; §17-pinned search/hint/selection/scrollbar/
 tab-underline looks are not overridable.
 Theme-conditional content (`#gh-dark-mode-only`, `#gh-light-mode-only`,

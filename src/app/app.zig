@@ -10,6 +10,8 @@ const platform = @import("platform");
 const style = @import("style");
 const fonts = @import("fonts");
 const vim = @import("vim");
+/// The parsed config file (DESIGN §9, ADR-095), public so `main` can load it before the claim.
+pub const Config = vim.config.Config;
 const render = @import("render");
 const image = @import("image");
 /// Public for `zig build bench` (frame CPU), which drives a view without a window.
@@ -96,6 +98,9 @@ pub const Options = struct {
     /// This process is the single instance: serve IPC on its socket (window mode only). Null:
     /// standalone (headless, the cold-start bench, or no socket could be set up).
     instance: ?*const ipc.Instance = null,
+    /// This process's identity (version, executable, config), built in `main` before the claim so
+    /// a stale instance can be replaced. Kept so `run` can record it in the `Session`.
+    identity: ?*ipc.Identity = null,
     /// `$HOME`: the status line shows a path inside it from `~`.
     home: ?[]const u8 = null,
     /// `$XDG_CACHE_HOME/mdr/img` (or `$HOME/.cache/mdr/img`): the remote images' disk cache
@@ -190,23 +195,79 @@ pub fn startupThemeMode(options: Options, config: *const vim.config.Config) them
     };
 }
 
+/// What changed between two configs, for a live reload (DESIGN §9): which key groups the new
+/// file changed, so `applyConfig` disturbs only the per-window runtime state that needs it. The
+/// whole-file settings (palettes, keymap) are always re-synced; the `?T` fields carry the new
+/// value when that group changed, null when it did not.
+pub const ConfigDiff = struct {
+    theme_choice: bool = false,
+    remote_images: ?bool = null,
+    zoom: ?f32 = null,
+    wrap: ?bool = null,
+    layout: bool = false,
+    fonts: bool = false,
+    keymap: bool = false,
+};
+
+/// Which key groups differ between `old` and `new`.
+pub fn diffConfig(old: *const Config, new: *const Config) ConfigDiff {
+    return .{
+        .theme_choice = !std.meta.eql(old.theme_choice, new.theme_choice),
+        .remote_images = if (old.remote_images != new.remote_images) new.remote_images else null,
+        .zoom = if (old.zoom != new.zoom) new.zoom else null,
+        .wrap = if (old.wrap != new.wrap) new.wrap else null,
+        .layout = !std.meta.eql(old.layout, new.layout),
+        .fonts = !sameFonts(&old.fonts, &new.fonts),
+        .keymap = !sameKeymap(&old.keymap, &new.keymap),
+    };
+}
+
+/// Whether two font stacks name the same families in the same order, by content (a `FontList`'s
+/// byte arrays carry unused bytes after each NUL that must not compare).
+pub fn sameFonts(a: *const vim.config.FontsConfig, b: *const vim.config.FontsConfig) bool {
+    return sameFontList(&a.body, &b.body) and sameFontList(&a.mono, &b.mono) and
+        sameFontList(&a.emoji, &b.emoji) and sameFontList(&a.math, &b.math);
+}
+
+fn sameFontList(a: *const vim.config.FontList, b: *const vim.config.FontList) bool {
+    if (a.len != b.len) return false;
+    for (0..@as(usize, a.len)) |index| {
+        if (!std.mem.eql(u8, a.slice(index), b.slice(index))) return false;
+    }
+    return true;
+}
+
+fn sameKeymap(a: *const vim.keymap.Keymap, b: *const vim.keymap.Keymap) bool {
+    if (a.len != b.len) return false;
+    for (0..a.len) |index| {
+        if (!sameEntry(a.entries[index], b.entries[index])) return false;
+    }
+    return true;
+}
+
+fn sameEntry(a: vim.keymap.Entry, b: vim.keymap.Entry) bool {
+    if (a.lhs_len != b.lhs_len or a.rhs_len != b.rhs_len) return false;
+    for (0..@as(usize, a.lhs_len)) |index| if (!a.lhs[index].eql(b.lhs[index])) return false;
+    for (0..@as(usize, a.rhs_len)) |index| if (!a.rhs[index].eql(b.rhs[index])) return false;
+    return true;
+}
+
+/// Whether `path` names a file inside the Nix store (immutable, so it never needs a watch).
+fn isNixStorePath(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "/nix/store/");
+}
+
 /// Runs until the user quits, or renders one PNG. `start` is when the process began work.
-/// `gpa` is used only for startup allocations (document bytes, draw list, PNG scratch).
-pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_in: Options) Error!void {
-    var options = options_in;
+/// `gpa` is used only for startup allocations (document bytes, draw list, PNG scratch). `config`
+/// and `config_fp` come from `main` (loaded before the claim, so the identity hashes the same
+/// bytes this instance serves with).
+pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_in: Options, config: *Config, config_fp: ipc.ConfigFingerprint) Error!void {
+    const options = options_in;
     var phases: Phases = .{ .io = io, .start = start };
     // Argument checks first: a bad argument costs microseconds, not an SDL and GPU startup.
     if (options.path) |path| try checkDocument(io, path);
     assert(options.path != null or (options.render_png == null and !options.first_frame_and_exit));
     if (options.render_png) |render_png| try checkRenderSize(render_png);
-    // The config file (DESIGN §9, ADR-095): windowed runs and --daemon only, so headless
-    // renders and the golden corpus stay reproducible whatever `~/.config/mdr/config.toml`
-    // holds. `--theme` wins over the file's theme choice for the startup mode.
-    var config: vim.config.Config = .{};
-    if (loadsConfig(options)) {
-        if (options.config_path) |path| loadConfig(io, path, !options.config_explicit, &config);
-    }
-    if (!options.theme_given) options.theme_mode = startupThemeMode(options, &config);
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
     var narrowing = platform.vulkan_drivers.narrowToBootGpu(io);
     phases.mark("gpu select");
@@ -219,7 +280,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
         const gpu = try createGpu(io, &narrowing, null);
         defer gpu.destroy();
         // Headless has no budget: the startup job runs on this thread.
-        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null, .config = &config };
+        var startup: Startup = .{ .io = io, .counting = &counting, .path = options.path, .cache_dir = options.cache_dir, .svg_font = options.svg_font, .grammars = options.grammars, .session = &session, .layout_at = null, .config = config };
         startup.run();
         defer startup.deinit();
         try startup.result;
@@ -247,7 +308,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
             .grammars = options.grammars,
             .session = &session,
             .layout_at = .{ .size = try window.sizePx(), .scale = window.displayScale() },
-            .config = &config,
+            .config = config,
         };
         var worker: Worker = .{ .thread = std.Thread.spawn(.{}, Startup.run, .{&startup}) catch |err| blk: {
             log.warn("no startup thread ({t}): setting up text on the main thread", .{err});
@@ -275,6 +336,13 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
         try startup.result;
         session.gpu = gpu;
         startup.notePhases(&phases);
+        // The identity and config the process serves with (DESIGN §8/§9): a later config reload
+        // re-writes the lock state from these, so a successor can tell this instance is stale.
+        session.config_path = options.config_path;
+        session.config_fp = config_fp;
+        session.theme_given = options.theme_given;
+        session.identity = options.identity;
+        session.instance = options.instance;
         // After the first frame's work: the workers serve reloads, the watcher saves, IPC opens.
         try session.startLive(io, options.instance);
         window_handed = true;
@@ -557,6 +625,10 @@ fn familySlices(list: *const vim.config.FontList, out: *[limits.font_families_ma
     return list.fillSlices(out);
 }
 
+/// Where a font-stack reload stands (DESIGN §9). Task 2 only flags the pending swap; Task 3 owns
+/// `advanceFontReload`/`swapTextSystem`, which move `.wait_idle` on to the swap and back to idle.
+const FontReloadPhase = enum { idle, wait_idle, wait_reset };
+
 /// Everything the windows and their documents need, created at startup.
 const Session = struct {
     counting: *core.CountingAllocator,
@@ -639,13 +711,39 @@ const Session = struct {
     /// A `:win` for the loop to open (it holds the GPU), and a `:qa`.
     window_request: ?WindowRequest = null,
     quit_requested: bool = false,
+    /// The config file's parsed contents (DESIGN §9), owned by `run`'s stack for the process.
+    config: *Config,
+    /// The config path this process loaded (DESIGN §9); null when none was usable.
+    config_path: ?[]const u8 = null,
+    /// The fingerprint of the config bytes (DESIGN §8): what the lock state records.
+    config_fp: ipc.ConfigFingerprint = .{},
+    /// `--theme` was passed: the startup mode wins over the config file's choice.
+    theme_given: bool = false,
+    /// This process's identity (DESIGN §8), from `main`; a later config reload re-writes the lock
+    /// state from it.
+    identity: ?*ipc.Identity = null,
+    /// The single-instance record (DESIGN §8), null in headless and standalone runs.
+    instance: ?*const ipc.Instance = null,
+    /// `$MDR_SVG_FONT` (ADR-013): the face lunasvg renders SVG text with.
+    svg_font: ?[]const u8 = null,
+    /// The last face path registered with lunasvg (fixed buffer, no allocation): a reload that
+    /// leaves the face path unchanged skips re-registering it, since lunasvg's face cache is
+    /// append-only (`image/svg.zig`).
+    svg_font_registered: [std.fs.max_path_bytes]u8 = undefined,
+    svg_font_registered_len: usize = 0,
+    /// `text` is an initialized `TextSystem`. False before `init` and after a failed live swap, so
+    /// `deinit` never tears down undefined fields.
+    text_ready: bool = false,
+    /// A font-stack change was applied but the text system hasn't been swapped yet (Task 3).
+    font_reload_pending: bool = false,
+    font_reload_phase: FontReloadPhase = .idle,
 
     /// `path` null: the daemon's empty document. Either goes in slot 0. `cache_dir`: the remote
     /// images' disk cache (null disables it). `svg_font`: `$MDR_SVG_FONT`, read in `main` before
     /// any thread existed. `grammars`: DESIGN §11's search roots, likewise read in `main`.
     /// `config`: the config file (DESIGN §9, ADR-095), parsed before the worker: its keymap,
     /// zoom, wrap and remote-images switch are the startup defaults.
-    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths, config: *const vim.config.Config) Error!void {
+    fn init(session: *Session, io: std.Io, counting: *core.CountingAllocator, path: ?[]const u8, cache_dir: ?[]const u8, svg_font: ?[]const u8, grammars: GrammarPaths, config: *Config) Error!void {
         session.* = .{
             .counting = counting,
             .io = io,
@@ -653,6 +751,8 @@ const Session = struct {
             .table = undefined,
             .list = undefined,
             .windows = undefined,
+            .config = config,
+            .svg_font = svg_font,
             .keymap = config.keymap,
             .startup_zoom = config.zoom,
             .startup_wrap = config.wrap,
@@ -691,11 +791,15 @@ const Session = struct {
             log.err("cannot set up fonts: {t}", .{err});
             return error.FontsInit;
         };
-        errdefer session.text.deinit();
+        session.text_ready = true;
+        errdefer {
+            session.text.deinit();
+            session.text_ready = false;
+        }
         // SVG text (ADR-013): register one face before any worker can decode an SVG. The dev
         // shell pins DejaVu Sans in MDR_SVG_FONT; the text stack's body face is the fallback.
         const face_path = svg_font orelse session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
-        if (!image.svg.registerFont(face_path)) log.warn("cannot register the SVG font {s}", .{face_path});
+        _ = session.registerSvgFont(face_path);
         // Startup allocation: every slot reserved now (0.52 ms for 64, measured), none later.
         session.table = gpa.create(Table) catch return error.OutOfMemory;
         errdefer gpa.destroy(session.table);
@@ -775,7 +879,7 @@ const Session = struct {
         gpa.destroy(session.table);
         session.highlighter.deinit();
         session.images.deinit();
-        session.text.deinit();
+        if (session.text_ready) session.text.deinit();
         session.* = undefined;
     }
 
@@ -972,6 +1076,7 @@ const Session = struct {
             session.watchDoc(0);
             session.syncImageWatches(0);
         }
+        session.refreshConfigWatch();
     }
 
     fn watchDoc(session: *Session, id: DocId) void {
@@ -1039,6 +1144,9 @@ const Session = struct {
             wake.redraw = wake.redraw or view.scroll_64 != was.scroll_64 or view.doc != was.doc or session.tabsGone(win) != was.gone;
             wake.status = view.doc != was.doc or !std.meta.eql(was.notes, session.statusNotes(win, view.doc));
         }
+        // A font-stack reload advances after the finished raster jobs were accepted, so the
+        // pending swap sees `rastersIdle` and any new parse that started during the wake.
+        session.advanceFontReload();
     }
 
     /// Cursor sync (`cursor_sync.zig`): moves the window's view so nvim's cursor line in the
@@ -1789,7 +1897,7 @@ const Session = struct {
         if (!session.table.buffers.isUsed(id)) return log.debug("a file event for a closed document: ignored", .{});
         const target = session.slot(id);
         switch (action) {
-            .ignore => {},
+            .ignore, .created => {},
             .reload, .reload_all => session.requestReload(id),
             .gone => if (!target.gone) {
                 target.gone = true;
@@ -1804,8 +1912,11 @@ const Session = struct {
     /// (`missing` when the file was removed), and let the next `onWake` queue the re-decode.
     pub fn onImageAction(session: *Session, id: watcher_mod.DocId, key: u64, action: watcher_mod.Action) void {
         if (!session.table.buffers.isUsed(id)) return log.debug("an image event for a closed document: ignored", .{});
+        switch (action) {
+            .ignore, .created => return,
+            .gone, .reload, .reload_all => {},
+        }
         const gone = action == .gone;
-        if (!gone and action != .reload and action != .reload_all) return;
         const generation = session.slot(id).content.shown();
         if (!generation.filled) return;
         // An event can still be in the ring after a plan dropped the watch (a theme switch, a
@@ -1829,6 +1940,246 @@ const Session = struct {
             const win = &session.windows[lane];
             if (win.state.view.doc == id) win.wake.redraw = true;
         }
+    }
+
+    /// The watcher's verdict on one event for the config file (`Watcher.drain`, Task 2): a save
+    /// (`reload`), a lost event (`reload_all`), the file going away (`gone`, still worth a reload
+    /// in case it comes back) and a newly created symlink (`created`) reload the config; a regular
+    /// file create waits for its `close_write`, and `ignore` does nothing. The watch is refreshed
+    /// as usual so a newly created symlink's target directory becomes watched.
+    pub fn onConfigAction(session: *Session, action: watcher_mod.Action) void {
+        switch (action) {
+            .ignore => {},
+            .reload, .reload_all, .gone => session.reloadConfig(),
+            .created => if (session.configPathResolvesElsewhere()) session.reloadConfig() else session.refreshConfigWatch(),
+        }
+    }
+
+    /// Whether the effective config path resolves through a symlink (or elsewhere): a newly
+    /// created symlink needs an immediate reload; a regular file create waits for close_write.
+    fn configPathResolvesElsewhere(session: *const Session) bool {
+        const path = session.config_path orelse return false;
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved_len = std.Io.Dir.cwd().realPathFile(session.io, path, &resolved_buffer) catch return false;
+        return !std.mem.eql(u8, resolved_buffer[0..resolved_len], path);
+    }
+
+    /// Re-reads the config file and applies what changed, keeping the last good config when the
+    /// new file is missing, unreadable, oversized or malformed. Runs on the watcher's say-so
+    /// (`onConfigAction`); the watch is refreshed after every attempt, so an editor's rename-then-
+    /// create cycle is still seen.
+    fn reloadConfig(session: *Session) void {
+        const path = session.config_path orelse return;
+        var next: Config = .{};
+        const fp = readExistingConfig(session.io, path, &next) orelse {
+            session.refreshConfigWatch();
+            return;
+        };
+        if (fp.eql(session.config_fp)) {
+            session.refreshConfigWatch();
+            return;
+        }
+        const diff = diffConfig(session.config, &next);
+        session.applyConfig(&diff, &next);
+        session.config.* = next;
+        session.config_fp = fp;
+        if (session.identity) |identity| {
+            identity.config = fp;
+            identity.config_clean = true; // A successful reload is a clean read and parse.
+            if (session.instance) |instance| instance.writeState(identity);
+        }
+        session.refreshConfigWatch();
+    }
+
+    /// Applies `new` to the session. Palettes and the keymap are whole-file settings (windows point
+    /// at `&session.keymap` / `&session.palettes`), so they are always re-synced; the per-window
+    /// runtime state (theme mode, remote images, zoom, wrap, page geometry, fonts) is touched only
+    /// when `diff` says the file changed it, so a `:set` the user made at runtime survives a reload
+    /// that doesn't change that key.
+    fn applyConfig(session: *Session, diff: *const ConfigDiff, new: *const Config) void {
+        const theme_palettes = new.themePalettes();
+        session.palettes = .init(&theme_palettes);
+        var open = session.slots.iterator();
+        while (open.next()) |lane| session.windows[lane].state.dirty = true;
+        session.keymap = new.keymap;
+        if (diff.theme_choice and !session.theme_given) {
+            session.mode = startupThemeMode(.{ .path = null, .theme_given = false }, new);
+            open = session.slots.iterator();
+            while (open.next()) |lane| session.windows[lane].state.setMode(session.mode);
+            // Re-resolve `<picture>` / theme-conditional image sources for the new scheme now:
+            // this wake's later refreshImageScheme runs before onWake's config reload (ADR-099).
+            session.refreshImageScheme();
+        }
+        if (diff.remote_images) |on| session.setRemoteImages(on);
+        if (diff.zoom) |zoom| {
+            session.startup_zoom = zoom;
+            open = session.slots.iterator();
+            while (open.next()) |lane| session.windows[lane].state.setZoom(zoom);
+        }
+        if (diff.wrap) |wrap| {
+            session.startup_wrap = wrap;
+            open = session.slots.iterator();
+            while (open.next()) |lane| {
+                const state = &session.windows[lane].state;
+                if (state.wrap_code != wrap) {
+                    state.wrap_code = wrap;
+                    state.dirty = true;
+                }
+            }
+        }
+        if (diff.layout) {
+            session.page_params = .{
+                .width_px_max = new.layout.max_width_px,
+                .padding_px = new.layout.padding_px,
+                .padding_narrow_px = new.layout.padding_narrow_px,
+                .narrow_width_px_max = new.layout.narrow_max_width_px,
+                .width_px_min = new.layout.min_width_px,
+            };
+        }
+        if (diff.fonts) {
+            session.font_reload_pending = true;
+            session.font_reload_phase = .wait_idle;
+        }
+    }
+
+    /// Whether any document has a parse job in flight right now (UI thread). A parse worker calls
+    /// `Generation.sizeLane` while filling its back generation, so the font swap must wait for
+    /// this to be false (and re-check after the worker reset) or it races `clearLayouts`.
+    fn anyParseInFlight(session: *const Session) bool {
+        var doc: u32 = 0;
+        while (doc < limits.docs_max) : (doc += 1) {
+            if (session.scheduler.inFlight(@intCast(doc))) return true;
+        }
+        return false;
+    }
+
+    /// The live font-stack swap's state machine (DESIGN §9), advanced at the end of `onWake` after
+    /// the finished raster jobs were accepted. With workers running it first drains every raster
+    /// job and waits out any in-flight parse, then asks the workers to close their FreeType faces
+    /// (`.wait_idle` → `.wait_reset`), waits for every worker's ack, re-checks no parse started
+    /// meanwhile, and only then swaps. Without workers it swaps straight away.
+    fn advanceFontReload(session: *Session) void {
+        if (!session.font_reload_pending) return;
+        if (session.workers_running) {
+            switch (session.font_reload_phase) {
+                .idle => unreachable, // Pending always sets a phase.
+                .wait_idle => {
+                    // No raster job in flight and no parse running: `swapTextSystem` runs
+                    // `clearLayouts`, which a parse worker's `sizeLane` would race.
+                    if (!session.workers.rastersIdle() or session.anyParseInFlight()) return;
+                    session.workers.beginTextReset();
+                    session.font_reload_phase = .wait_reset;
+                    return;
+                },
+                .wait_reset => {
+                    if (!session.workers.textResetDone()) return;
+                    // A parse may have been submitted while the workers reset: defer to the next
+                    // wake rather than racing it.
+                    if (session.anyParseInFlight()) {
+                        session.font_reload_phase = .wait_idle;
+                        return;
+                    }
+                },
+            }
+        }
+        session.swapTextSystem();
+        session.font_reload_pending = false;
+        session.font_reload_phase = .wait_idle;
+    }
+
+    /// Tears the text system down and rebuilds it from `config.fonts`, re-registers the SVG font
+    /// when its face path changed, and invalidates every document's layout and every window's
+    /// frame state so the next frame re-lays the document out with the new faces. The workers have
+    /// already closed their faces (`advanceFontReload`), so no glyph job reads the old font bytes.
+    ///
+    /// Allocation exception (AGENTS.md "Allocate at startup"): this control-plane reload path
+    /// allocates through fontconfig/FreeType/HarfBuzz/libunibreak/lunasvg's C libraries and Arena
+    /// reservations (the new text system, and `clearLayouts`'s releases). It runs from `onWake`,
+    /// outside the `allocations`-asserted frame/input region, only on a changed config file.
+    fn swapTextSystem(session: *Session) void {
+        assert(session.text_ready);
+        // Layout serials are unique across documents, lanes and live swaps (ADR-058): keep the
+        // counter monotonic across the rebuilt text system, so state made on the old layout
+        // (hints, pan/zoom, h-scroll, caret, search) never matches a serial after the swap.
+        const serial_last = session.text.layout_serial_last;
+        session.text.deinit();
+        session.text_ready = false;
+        var body_families: [limits.font_families_max][:0]const u8 = undefined;
+        var mono_families: [limits.font_families_max][:0]const u8 = undefined;
+        var emoji_families: [limits.font_families_max][:0]const u8 = undefined;
+        var math_families: [limits.font_families_max][:0]const u8 = undefined;
+        const families: fonts.Families = .{
+            .body = familySlices(&session.config.fonts.body, &body_families, fonts.default_body_families[0..]),
+            .mono = familySlices(&session.config.fonts.mono, &mono_families, fonts.default_mono_families[0..]),
+            .emoji = familySlices(&session.config.fonts.emoji, &emoji_families, fonts.default_emoji_families[0..]),
+            .math = familySlices(&session.config.fonts.math, &math_families, fonts.default_math_families[0..]),
+        };
+        session.text.initWith(families) catch |err| {
+            log.err("cannot set up fonts after reload: {t}; falling back to the built-in stacks", .{err});
+            session.text.initWith(.{}) catch |fallback| {
+                log.err("cannot set up fonts at all: {t}", .{fallback});
+                session.quit_requested = true;
+                return;
+            };
+        };
+        // Both `initWith` paths reset the counter to 0: restore it before any new layout can ask
+        // for a serial. `text_ready` also gates `Session.deinit` on the double-failure path above.
+        session.text_ready = true;
+        session.text.layout_serial_last = serial_last;
+        // SVG text (ADR-013): re-point lunasvg's fallback face only when the path changed; an
+        // unchanged path is skipped (the vendored face cache is append-only).
+        const face_path = session.svg_font orelse session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+        _ = session.registerSvgFont(face_path);
+        for (&session.table.docs) |*doc| doc.content.clearLayouts();
+        var open = session.slots.iterator();
+        while (open.next()) |lane| {
+            const win = &session.windows[lane];
+            win.state.dirty = true;
+            win.shortfall = .{};
+            win.catching_up = false;
+            win.prefetch = .{};
+        }
+    }
+
+    /// Registers `face_path` as lunasvg's fallback face unless it is the last path registered
+    /// (startup or an earlier reload). The path is kept in a fixed buffer, so this allocates
+    /// nothing; returns whether `image.svg.registerFont` was invoked. Lunasvg's face cache is
+    /// append-only, so skipping an unchanged path keeps reload growth to one face per distinct
+    /// path (`image/svg.zig` documents the vendor limitation).
+    fn registerSvgFont(session: *Session, face_path: []const u8) bool {
+        const registered = session.svg_font_registered[0..session.svg_font_registered_len];
+        if (face_path.len > 0 and std.mem.eql(u8, registered, face_path)) return false;
+        if (!image.svg.registerFont(face_path)) {
+            log.warn("cannot register the SVG font {s}", .{face_path});
+            return false;
+        }
+        if (face_path.len <= session.svg_font_registered.len) {
+            @memcpy(session.svg_font_registered[0..face_path.len], face_path);
+            session.svg_font_registered_len = face_path.len;
+        }
+        return true;
+    }
+
+    /// Rebuilds the config watch from `session.config_path`: the file's own directory, and, when
+    /// it is a symlink (or a path that resolves elsewhere), the resolved target's directory too,
+    /// so an editor writing through either name is seen. Paths under `/nix/store/` are immutable
+    /// and never watched. A no-op when the watcher isn't running (headless and tests).
+    fn refreshConfigWatch(session: *Session) void {
+        if (!session.watcher_running) return;
+        session.watcher.unwatchConfig();
+        const path = session.config_path orelse return;
+        if (!isNixStorePath(path)) {
+            session.watcher.watchConfig(path) catch |err| {
+                log.warn("cannot watch config {s} ({t}): config changes won't reload until `:e`", .{ path, err });
+            };
+        }
+        var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved_len = std.Io.Dir.cwd().realPathFile(session.io, path, &resolved_buffer) catch return;
+        const resolved = resolved_buffer[0..resolved_len];
+        if (std.mem.eql(u8, resolved, path) or isNixStorePath(resolved)) return;
+        session.watcher.watchConfig(resolved) catch |err| {
+            log.warn("cannot watch config target {s} ({t}): config changes won't reload until `:e`", .{ resolved, err });
+        };
     }
 
     /// Registers the local image files of `id`'s shown plan (M5 task 5), resolving each href
@@ -3088,7 +3439,15 @@ const Session = struct {
         if (queued == 0) return;
         assert(session.workers_running); // Only a budget allowing workers queues.
         var sent: u32 = 0;
-        if (shortfall.glyphs_skipped == 0) sent = session.workers.sendMisses(glyphs, .frame) else glyphs.endQueue(0);
+        if (session.font_reload_pending) {
+            // A font swap is pending: the queued glyphs are about to be dropped anyway, and new
+            // raster jobs would race the workers' face teardown. Defer them to after the swap.
+            glyphs.endQueue(0);
+        } else if (shortfall.glyphs_skipped == 0) {
+            sent = session.workers.sendMisses(glyphs, .frame);
+        } else {
+            glyphs.endQueue(0);
+        }
         shortfall.glyphs_waiting -= queued - sent;
         shortfall.glyphs_deferred += queued - sent;
     }
@@ -3098,6 +3457,7 @@ const Session = struct {
     /// passes may reuse it. Allocates nothing, like a frame.
     fn prefetchAround(session: *Session, win: *Window, viewport: document_view.Viewport) void {
         if (!session.workers_running) return;
+        if (session.font_reload_pending) return; // Prefetch is moot and would race the swap.
         const shortfall = win.shortfall;
         const view = session.viewIn(win);
         const frame: Prefetch.Frame = .{
@@ -3504,7 +3864,7 @@ const Startup = struct {
     /// Window mode: lay out and rasterise the first screen at this size. Null: headless.
     layout_at: ?struct { size: sdl.SizePx, scale: f32 },
     /// The parsed config file (DESIGN §9, ADR-095); lives on `run`'s stack until the worker is joined.
-    config: *const vim.config.Config,
+    config: *Config,
     result: Error!void = {},
     /// `session` was set up and must be torn down.
     ready: bool = false,
@@ -3560,22 +3920,49 @@ const Worker = struct {
     }
 };
 
-/// Reads the config file (DESIGN §9, ADR-095) into `config`. A missing `config.toml` is
-/// auto-generated from `default_config.writeFile` (after noting an existing legacy
-/// `mdr/config`) and then read when `allow_generate` is true; an explicit `MDR_CONFIG` path
-/// (ADR-096) skips generation and returns built-in defaults with a warning. A write or read
-/// failure warns and leaves the internal defaults. Oversized or unreadable files are ignored
-/// with a warning; bad lines are logged with their line numbers and skipped. Windowed startup
-/// only; the bytes live in a stack buffer (`limits.config_bytes_max` + 1), so reading the
-/// config allocates nothing.
-fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.config.Config) void {
+/// The result of reading the config before or after the single-instance claim (DESIGN §9,
+/// ADR-099).
+pub const ConfigLoad = struct {
+    fingerprint: ipc.ConfigFingerprint = .{},
+    /// The file was read and parsed with zero diagnostics and was not implicitly missing. Only a
+    /// clean newcomer may replace a running instance on a config mismatch.
+    clean: bool = false,
+};
+
+/// Reads the config file (DESIGN §9, ADR-095) into `config` and returns its fingerprint (the
+/// bytes' hash, or `.missing`/`.unreadable`) and whether it is clean. A missing `config.toml` is
+/// auto-generated from `default_config.writeFile` (after noting an existing legacy `mdr/config`)
+/// and then read when `allow_generate` is true; an explicit `MDR_CONFIG` path (ADR-096) skips
+/// generation and returns built-in defaults with a warning. A write or read failure warns and
+/// leaves the internal defaults. Oversized or unreadable files are ignored with a warning; bad
+/// lines are logged with their line numbers and skipped. Windowed startup only; the bytes live in
+/// a stack buffer (`limits.config_bytes_max` + 1), so reading the config allocates nothing.
+/// `clean` is false for a missing/unreadable/oversized file, any parse diagnostic, or a file that
+/// was implicitly missing before generation.
+pub fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *Config) ConfigLoad {
+    return loadConfigInner(io, path, allow_generate, true, config);
+}
+
+/// Reads an implicit config path for the single-instance claim without generating a missing file
+/// and without warning about it: a launch that hands off to a running instance must not rewrite a
+/// deleted implicit config (ADR-099). `finishConfigForInstance` generates the default after this
+/// process actually becomes the instance.
+pub fn loadConfigDeferred(io: std.Io, path: []const u8, config: *Config) ConfigLoad {
+    return loadConfigInner(io, path, false, false, config);
+}
+
+fn loadConfigInner(io: std.Io, path: []const u8, allow_generate: bool, warn_missing: bool, config: *Config) ConfigLoad {
     var buffer: [limits.config_bytes_max + 1]u8 = undefined;
     var read = readConfigPath(io, path, &buffer);
+    var was_present = switch (read) {
+        .text, .failed => true,
+        .missing => false,
+    };
     switch (read) {
         .missing => {
             if (!allow_generate) {
-                log.warn("cannot read config {s}: file not found", .{path});
-                return;
+                if (warn_missing) log.warn("cannot read config {s}: file not found", .{path});
+                return .{ .fingerprint = .{ .kind = .missing }, .clean = false };
             }
             noteLegacyConfig(io, path);
             default_config.writeFile(io, path, false) catch |err| {
@@ -3583,9 +3970,10 @@ fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.c
                     error.PathAlreadyExists, error.ConfigTooLong => log.warn("cannot generate config {s}: {t}", .{ path, err }),
                     else => {}, // `writeFile` already logged the failing syscall.
                 }
-                return;
+                return .{ .fingerprint = .{ .kind = .missing }, .clean = false };
             };
             read = readConfigPath(io, path, &buffer);
+            was_present = false; // Generated: an implicitly missing config is not clean.
         },
         .text, .failed => {},
     }
@@ -3593,19 +3981,89 @@ fn loadConfig(io: std.Io, path: []const u8, allow_generate: bool, config: *vim.c
         .text => |bytes| bytes,
         .missing => {
             log.warn("cannot read config {s}: file not found", .{path});
-            return;
+            return .{ .fingerprint = .{ .kind = .missing }, .clean = false };
         },
-        .failed => return,
+        .failed => return .{ .fingerprint = .{ .kind = .unreadable }, .clean = false },
     };
     if (text.len > limits.config_bytes_max) {
         log.warn("config {s} is larger than {d} bytes: ignored", .{ path, limits.config_bytes_max });
-        return;
+        return .{ .fingerprint = .{ .kind = .unreadable }, .clean = false };
     }
     const diagnostics = vim.config.parse(text, config);
     for (diagnostics.slice()) |diagnostic| {
         log.warn("{s}:{d}: {s}", .{ path, diagnostic.line, diagnostic.problem.message() });
     }
     if (diagnostics.dropped() > 0) log.warn("{s}: and {d} more config problem(s)", .{ path, diagnostics.dropped() });
+    return .{
+        .fingerprint = ipc.ConfigFingerprint.ofText(text),
+        .clean = was_present and diagnostics.total == 0,
+    };
+}
+
+/// The config loaded before the single-instance claim (DESIGN §8/§9, ADR-099): the parsed config,
+/// its fingerprint and whether it is clean. A missing implicit file is not generated here; a
+/// launch that hands off must not rewrite a deleted implicit config.
+pub const ConfigState = struct {
+    config: Config = .{},
+    fingerprint: ipc.ConfigFingerprint = .{},
+    clean: bool = false,
+};
+
+/// Loads the config for the single-instance claim without generating an implicit missing file.
+pub fn loadConfigForClaim(io: std.Io, options: Options, state: *ConfigState) void {
+    if (!loadsConfig(options)) return;
+    const path = options.config_path orelse return;
+    const loaded = if (options.config_explicit)
+        loadConfig(io, path, false, &state.config) // Explicit MDR_CONFIG: never generated.
+    else
+        loadConfigDeferred(io, path, &state.config);
+    state.fingerprint = loaded.fingerprint;
+    state.clean = loaded.clean;
+}
+
+/// Runs once this process owns the instance (or runs standalone): generates an implicit missing
+/// config and reloads it, updating the fingerprint, identity, lock record and startup theme.
+pub fn finishConfigForInstance(io: std.Io, options: *Options, state: *ConfigState, identity: *ipc.Identity, instance: ?*const ipc.Instance) void {
+    if (!loadsConfig(options.*)) return;
+    const path = options.config_path orelse return;
+    if (options.config_explicit or state.fingerprint.kind != .missing) return;
+    const loaded = loadConfig(io, path, true, &state.config);
+    state.fingerprint = loaded.fingerprint;
+    state.clean = loaded.clean;
+    if (!options.theme_given) options.theme_mode = startupThemeMode(options.*, &state.config);
+    identity.config = loaded.fingerprint;
+    identity.config_clean = loaded.clean;
+    if (instance) |serving| serving.writeState(identity);
+}
+
+/// Reads the config file at `path` for a live reload: the same bounded read and parse as
+/// `loadConfig`, but it never generates a missing file and returns null when the last good config
+/// should be kept — the file is missing, unreadable, oversized, or reports any parse problem
+/// (a typo mid-edit must not wipe the running settings). The bytes live in a stack buffer, so
+/// reloading allocates nothing.
+pub fn readExistingConfig(io: std.Io, path: []const u8, config: *Config) ?ipc.ConfigFingerprint {
+    var buffer: [limits.config_bytes_max + 1]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(io, path, &buffer) catch |err| switch (err) {
+        error.FileNotFound => {
+            log.warn("cannot reload config {s}: file not found", .{path});
+            return null;
+        },
+        else => {
+            log.warn("cannot reload config {s}: {t}", .{ path, err });
+            return null;
+        },
+    };
+    if (text.len > limits.config_bytes_max) {
+        log.warn("config {s} is larger than {d} bytes: ignored", .{ path, limits.config_bytes_max });
+        return null;
+    }
+    const diagnostics = vim.config.parse(text, config);
+    for (diagnostics.slice()) |diagnostic| {
+        log.warn("{s}:{d}: {s}", .{ path, diagnostic.line, diagnostic.problem.message() });
+    }
+    if (diagnostics.dropped() > 0) log.warn("{s}: and {d} more config problem(s)", .{ path, diagnostics.dropped() });
+    if (diagnostics.total > 0) return null; // Malformed: keep the last good config.
+    return ipc.ConfigFingerprint.ofText(text);
 }
 
 const ConfigRead = union(enum) {
@@ -3660,8 +4118,10 @@ test "loadConfig reads options and keymaps from TOML" {
         .sub_path = path,
         .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\n[keymap]\n\"J\" = \"5j\"\n",
     });
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, true, &config);
+    var config: Config = .{};
+    const loaded = loadConfig(io, path, true, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, loaded.fingerprint.kind);
+    try std.testing.expect(loaded.clean);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.dark, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
     try std.testing.expectEqual(false, config.remote_images);
@@ -3675,8 +4135,10 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/mdr/config.toml", .{tmp.sub_path});
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, true, &config);
+    var config: Config = .{};
+    const loaded = loadConfig(io, path, true, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, loaded.fingerprint.kind);
+    try std.testing.expect(!loaded.clean); // An implicitly missing (generated) config is not clean.
     // The generated snapshot selects `theme = "default"` — custom theme 0, not `.system`.
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
@@ -3688,8 +4150,9 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     try std.testing.expect(std.mem.indexOf(u8, written, "theme = \"default\"") != null);
     // A second load reads the edited file instead of regenerating over it.
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 2.0\n" });
-    var reloaded: vim.config.Config = .{};
-    loadConfig(io, path, true, &reloaded);
+    var reloaded: Config = .{};
+    const reread = loadConfig(io, path, true, &reloaded);
+    try std.testing.expect(reread.clean);
     try std.testing.expectEqual(@as(f32, 2), reloaded.zoom);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, reloaded.theme_choice);
 }
@@ -3707,8 +4170,8 @@ test "loadConfig ignores the legacy mdr/config and generates config.toml" {
     const legacy = try std.fmt.bufPrint(&legacy_buffer, ".zig-cache/tmp/{s}/mdr/config", .{tmp.sub_path});
     try tmp.dir.createDirPath(io, "mdr");
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = legacy, .data = "set bg=dark\n" });
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, true, &config);
+    var config: Config = .{};
+    _ = loadConfig(io, path, true, &config);
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     var read_buffer: [limits.config_bytes_max]u8 = undefined;
     const generated = try std.Io.Dir.cwd().readFile(io, path, &read_buffer);
@@ -3727,13 +4190,185 @@ test "loadConfig with allow_generate=false does not create a missing config" {
     defer tmp.cleanup();
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/explicit/config.toml", .{tmp.sub_path});
-    var config: vim.config.Config = .{};
-    loadConfig(io, path, false, &config);
+    var config: Config = .{};
+    const loaded = loadConfig(io, path, false, &config);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, loaded.fingerprint.kind);
+    try std.testing.expect(!loaded.clean);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
     try std.testing.expect(config.remote_images);
     try std.testing.expectEqual(@as(u32, 0), config.keymap.len);
+}
+
+test "claim: a new launch with a diagnosed config hands off and leaves the lock fingerprint" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = std.testing.io;
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // Expected config diagnostics and hand-off info.
+    defer std.testing.log_level = log_level;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    const root = root_buffer[0..root_len];
+    var run_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const run_dir = try std.fmt.bufPrint(&run_buffer, "{s}/{s}/run", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, run_dir);
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, "{s}/{s}/mdr/config.toml", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, std.fs.path.dirname(config_path).?);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "this is not valid toml\n" });
+
+    // The running instance serves clean config A ("zoom = 1.25\n").
+    const valid_fp = ipc.ConfigFingerprint.ofText("zoom = 1.25\n");
+    var running_identity = ipc.Identity.init(io, "1.0", config_path, valid_fp);
+    running_identity.config_clean = true;
+    var paths = try ipc.Paths.init(run_dir);
+    var first = try ipc.claim(io, paths, null, &running_identity);
+    try std.testing.expect(first == .instance);
+    defer first.instance.release();
+    const server = try std.testing.allocator.create(ipc.Server);
+    defer std.testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    defer server.stop();
+
+    // The newcomer loads the diagnosed file: fingerprint of the invalid bytes, not clean.
+    var state: ConfigState = .{};
+    const options: Options = .{ .path = "/tmp/doc.md", .config_path = config_path };
+    loadConfigForClaim(io, options, &state);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, state.fingerprint.kind);
+    try std.testing.expect(!state.clean);
+    var newcomer = ipc.Identity.init(io, "1.0", config_path, state.fingerprint);
+    newcomer.config_clean = state.clean;
+    // A short replace timeout with no SIGTERM keeps a regression from signalling this test process.
+    const result = try ipc.claimWithTimeouts(io, paths, .{ .path = "/tmp/doc.md", .flags = .{ .focus = true } }, &newcomer, .{
+        .hand_off_ms = 500,
+        .replace_ms = 50,
+        .term_ms = 0,
+        .signal = false,
+    });
+    try std.testing.expectEqual(ipc.Claim.handed_off, result);
+    // The server received the handoff OPEN, never QUIT.
+    var saw_open = false;
+    var saw_quit = false;
+    var guard: u32 = 0;
+    while (!saw_open) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| switch (request.kind) {
+            .open => {
+                saw_open = true;
+                try std.testing.expectEqualStrings("/tmp/doc.md", request.path());
+            },
+            .quit => saw_quit = true,
+            else => {},
+        };
+        try std.testing.expect(guard < 1000);
+    }
+    try std.testing.expect(!saw_quit);
+    // The lock still holds config A.
+    var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored = platform.ipc_socket.readContents(paths.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored, &running_identity));
+    try std.testing.expectEqual(ipc.StaleReason.config, ipc.staleReason(stored, &newcomer));
+}
+
+test "claim: an implicit missing config is not generated on handoff and is generated as instance" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = std.testing.io;
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err; // Expected config diagnostics and hand-off info.
+    defer std.testing.log_level = log_level;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    const root = root_buffer[0..root_len];
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, "{s}/{s}/xdg/mdr/config.toml", .{ root, tmp.sub_path });
+    var run1_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const run1 = try std.fmt.bufPrint(&run1_buffer, "{s}/{s}/run1", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, run1);
+
+    // A running instance serves config A, then the implicit config file is deleted.
+    var running_identity = ipc.Identity.init(io, "1.0", config_path, ipc.ConfigFingerprint.ofText("zoom = 1.25\n"));
+    running_identity.config_clean = true;
+    var paths1 = try ipc.Paths.init(run1);
+    var first = try ipc.claim(io, paths1, null, &running_identity);
+    try std.testing.expect(first == .instance);
+    var first_live = true;
+    defer if (first_live) first.instance.release();
+    const server = try std.testing.allocator.create(ipc.Server);
+    defer std.testing.allocator.destroy(server);
+    try server.start(io, &first.instance, try platform.sdl.registerWake());
+    var server_live = true;
+    defer if (server_live) server.stop();
+
+    var options: Options = .{ .path = "/tmp/doc.md", .config_path = config_path };
+    var state: ConfigState = .{};
+    loadConfigForClaim(io, options, &state);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, state.fingerprint.kind);
+    try std.testing.expect(!state.clean);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, config_path, .{}));
+    var newcomer = ipc.Identity.init(io, "1.0", config_path, state.fingerprint);
+    newcomer.config_clean = state.clean;
+    const result = try ipc.claimWithTimeouts(io, paths1, .{ .path = "/tmp/doc.md", .flags = .{ .focus = true } }, &newcomer, .{
+        .hand_off_ms = 500,
+        .replace_ms = 50,
+        .term_ms = 0,
+        .signal = false,
+    });
+    try std.testing.expectEqual(ipc.Claim.handed_off, result);
+    var saw_open = false;
+    var guard: u32 = 0;
+    while (!saw_open) : (guard += 1) {
+        _ = try platform.sdl.waitEvent();
+        while (server.popRequest()) |request| {
+            if (request.kind == .open) saw_open = true;
+        }
+        try std.testing.expect(guard < 1000);
+    }
+    // A handed-off launch never writes the missing implicit config.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, config_path, .{}));
+    var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored = platform.ipc_socket.readContents(paths1.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored, &running_identity));
+
+    server.stop();
+    server_live = false;
+    first.instance.release();
+    first_live = false;
+
+    // Once this process becomes the instance, the implicit default is generated and loaded, and
+    // the fingerprint, identity, lock record and startup theme are updated.
+    var run2_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const run2 = try std.fmt.bufPrint(&run2_buffer, "{s}/{s}/run2", .{ root, tmp.sub_path });
+    try std.Io.Dir.cwd().createDirPath(io, run2);
+    var paths2 = try ipc.Paths.init(run2);
+    var state2: ConfigState = .{};
+    loadConfigForClaim(io, options, &state2);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.missing, state2.fingerprint.kind);
+    try std.testing.expect(!state2.clean);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, config_path, .{}));
+    var second_identity = ipc.Identity.init(io, "1.0", config_path, state2.fingerprint);
+    second_identity.config_clean = state2.clean;
+    var second = try ipc.claim(io, paths2, null, &second_identity);
+    try std.testing.expect(second == .instance);
+    defer second.instance.release();
+    options.theme_mode = .light; // The pre-claim missing config left the startup mode at system.
+    finishConfigForInstance(io, &options, &state2, &second_identity, &second.instance);
+    const generated = try std.Io.Dir.cwd().statFile(io, config_path, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.file, generated.kind);
+    try std.testing.expectEqual(ipc.ConfigFingerprint.Kind.read, state2.fingerprint.kind);
+    try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, state2.config.theme_choice);
+    try std.testing.expect(!state2.clean); // Generated from an implicitly missing file.
+    try std.testing.expect(ipc.ConfigFingerprint.eql(second_identity.config, state2.fingerprint));
+    try std.testing.expectEqual(theme.Mode.system, options.theme_mode); // default snapshot follows desktop
+    var stored2_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored2 = platform.ipc_socket.readContents(paths2.lockPath(), &stored2_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored2, &second_identity));
 }
 
 test "startupThemeMode maps config choices and keeps the CLI theme" {
@@ -3880,6 +4515,7 @@ fn runWindow(
         first.state.scale,                         first.state.scheme,
     });
     while (true) {
+        if (session.quit_requested) return;
         var open = session.slots.iterator();
         while (open.next()) |lane| {
             if (try session.drawWindow(display, &session.windows[lane], phases, options)) return; // `--first-frame-and-exit`
@@ -3914,10 +4550,10 @@ fn runWindow(
         assert(session.counting.count == allocations);
         session.shareSearchAndMode();
         session.refreshImageScheme();
-        if (session.quit_requested) return;
         session.openRequestedWindow(display); // `:win`
         if (!session.closeRequested(display, options.path == null)) return; // The last window closed.
         if (woken) session.onWake();
+        if (session.quit_requested) return;
         session.openRequestedWindow(display); // An OPEN asking for a new window.
         open = session.slots.iterator();
         while (open.next()) |lane| session.afterEvents(&session.windows[lane], woken);
@@ -4195,6 +4831,455 @@ const Phases = struct {
         return @as(f64, @floatFromInt(from.durationTo(to).toNanoseconds())) / 1e6;
     }
 };
+
+/// A minimal `Session` for the config-reload tests: only the fields `reloadConfig` and
+/// `applyConfig` reach are set. The document table is zeroed (every slot empty, so `setRemoteImages`
+/// walks over no loaded document), no window is open (so the per-window loops do nothing), the
+/// watcher and workers are off (so `refreshConfigWatch` and `fillImageJobs` are no-ops), and the
+/// config pointer lives on the caller's stack. `deinit` releases the store and the table.
+const ReloadSession = struct {
+    session: Session,
+    table: *Table,
+
+    fn init(io: std.Io, config: *Config) !ReloadSession {
+        const table = try std.testing.allocator.create(Table);
+        errdefer std.testing.allocator.destroy(table);
+        table.* = undefined;
+        @memset(std.mem.asBytes(table), 0);
+        return .{
+            .session = .{
+                .counting = undefined,
+                .io = io,
+                .text = undefined,
+                .list = undefined,
+                .windows = undefined,
+                .config = config,
+                .table = table,
+                .images = images_mod.Store.init(io, null),
+                .keymap = .{},
+                .startup_zoom = 1,
+                .startup_wrap = false,
+                .page_params = .{},
+                .mode = .system,
+                .theme_given = false,
+                .workers_running = false,
+                .watcher_running = false,
+                .slots = .{},
+                .font_reload_pending = false,
+                .font_reload_phase = .idle,
+            },
+            .table = table,
+        };
+    }
+
+    fn deinit(self: *ReloadSession) void {
+        self.session.images.deinit();
+        std.testing.allocator.destroy(self.table);
+    }
+};
+
+test "diffConfig reports only changed key groups" {
+    const old: Config = .{};
+    // Each `parse` resets the config to defaults first, so `new` changes exactly one group.
+    var new: Config = .{};
+    _ = vim.config.parse("theme = \"dark\"\n", &new);
+    var diff = diffConfig(&old, &new);
+    try std.testing.expect(diff.theme_choice);
+    try std.testing.expect(diff.remote_images == null and diff.zoom == null and diff.wrap == null and !diff.layout and !diff.fonts and !diff.keymap);
+
+    new = .{};
+    _ = vim.config.parse("remote_images = false\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(!diff.theme_choice and diff.zoom == null and diff.wrap == null and !diff.layout and !diff.fonts and !diff.keymap);
+    try std.testing.expectEqual(@as(?bool, false), diff.remote_images);
+
+    new = .{};
+    _ = vim.config.parse("zoom = 1.25\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.wrap == null and !diff.layout and !diff.fonts and !diff.keymap);
+    try std.testing.expectEqual(@as(?f32, 1.25), diff.zoom);
+
+    new = .{};
+    _ = vim.config.parse("wrap = true\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and !diff.layout and !diff.fonts and !diff.keymap);
+    try std.testing.expectEqual(@as(?bool, true), diff.wrap);
+
+    new = .{};
+    _ = vim.config.parse("[layout]\nmax_width_px = 700\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(diff.layout);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and diff.wrap == null and !diff.fonts and !diff.keymap);
+
+    new = .{};
+    _ = vim.config.parse("[fonts]\nbody = [\"Fira Sans\"]\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(diff.fonts);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and diff.wrap == null and !diff.layout and !diff.keymap);
+
+    new = .{};
+    _ = vim.config.parse("[keymap]\n\"J\" = \"5j\"\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(diff.keymap);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and diff.wrap == null and !diff.layout and !diff.fonts);
+
+    // An unchanged config reports every field false/null.
+    new = .{};
+    diff = diffConfig(&old, &new);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and diff.wrap == null and !diff.layout and !diff.fonts and !diff.keymap);
+}
+
+test "sameFonts compares family lists by content" {
+    var a: vim.config.FontsConfig = .{};
+    var b: vim.config.FontsConfig = .{};
+    try std.testing.expect(sameFonts(&a, &b));
+    const family = "Fira Sans";
+    @memcpy(a.body.bytes[0][0..family.len], family);
+    a.body.bytes[0][family.len] = 0;
+    a.body.lens[0] = @intCast(family.len);
+    a.body.len = 1;
+    // b has the same family, but different bytes in the unused slots after the NUL sentinel.
+    @memcpy(b.body.bytes[0][0..family.len], family);
+    b.body.bytes[0][family.len] = 0;
+    b.body.lens[0] = @intCast(family.len);
+    b.body.len = 1;
+    @memset(b.body.bytes[0][family.len + 1 ..], 0xEE);
+    try std.testing.expect(sameFonts(&a, &b));
+    // Changing one family compares false.
+    const other = "Roboto";
+    @memcpy(b.body.bytes[0][0..other.len], other);
+    b.body.bytes[0][other.len] = 0;
+    b.body.lens[0] = @intCast(other.len);
+    try std.testing.expect(!sameFonts(&a, &b));
+}
+
+test "reloadConfig applies changed keys and keeps runtime toggles" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 1\n" });
+
+    var config: Config = .{};
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+    const defaults = config.themePalettes();
+    session.palettes = document_view.Palettes.init(&defaults);
+    const palettes_before = session.palettes;
+    const page_before = session.page_params;
+
+    // Change zoom, wrap, remote_images, the keymap, the page layout and the palette.
+    const changed =
+        \\theme = "custom"
+        \\zoom = 1.25
+        \\wrap = true
+        \\remote_images = false
+        \\[layout]
+        \\max_width_px = 700
+        \\[keymap]
+        \\"J" = "5j"
+        \\[themes.custom.light]
+        \\bg_default = "#010203"
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = changed });
+    session.reloadConfig();
+    try std.testing.expectEqual(@as(f32, 1.25), session.startup_zoom);
+    try std.testing.expect(session.startup_wrap);
+    try std.testing.expectEqual(@as(u32, 1), session.keymap.len);
+    try std.testing.expect(!session.images.remote.isEnabled());
+    try std.testing.expectEqual(@as(u32, 700), session.page_params.width_px_max);
+    try std.testing.expect(!std.meta.eql(palettes_before, session.palettes));
+    try std.testing.expect(!std.meta.eql(page_before, session.page_params));
+
+    // A later save changing only zoom (everything else re-stated) leaves the other runtime values
+    // as they are: only `diff.zoom` is set, so wrap, remote images and the page geometry survive.
+    const second =
+        \\theme = "custom"
+        \\zoom = 2
+        \\wrap = true
+        \\remote_images = false
+        \\[layout]
+        \\max_width_px = 700
+        \\[keymap]
+        \\"J" = "5j"
+        \\[themes.custom.light]
+        \\bg_default = "#010203"
+    ;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = second });
+    session.reloadConfig();
+    try std.testing.expectEqual(@as(f32, 2), session.startup_zoom);
+    try std.testing.expect(session.startup_wrap);
+    try std.testing.expect(!session.images.remote.isEnabled());
+    try std.testing.expectEqual(@as(u32, 700), session.page_params.width_px_max);
+}
+
+test "reloadConfig theme change refreshes the image scheme unless --theme pinned it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "theme = \"dark\"\nzoom = 1\n" });
+
+    var config: Config = .{};
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+    session.mode = .light;
+    session.image_scheme = .light;
+    session.reloadConfig();
+    try std.testing.expectEqual(theme.Mode.dark, session.mode);
+    try std.testing.expectEqual(theme.Scheme.dark, session.image_scheme);
+
+    // `--theme` pins the mode: a later theme change leaves both the mode and image scheme alone.
+    session.theme_given = true;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "theme = \"light\"\nzoom = 1\n" });
+    session.reloadConfig();
+    try std.testing.expectEqual(theme.Mode.dark, session.mode);
+    try std.testing.expectEqual(theme.Scheme.dark, session.image_scheme);
+}
+
+test "onConfigAction(.created): a symlink reloads and re-watches its target; a regular file waits for close_write" {
+    try platform.sdl.initHeadless();
+    defer platform.sdl.deinit();
+    const io = std.testing.io;
+    const log_level = std.testing.log_level;
+    std.testing.log_level = .err;
+    defer std.testing.log_level = log_level;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    const root = root_buffer[0..root_len];
+    try tmp.dir.createDirPath(io, "target1");
+    try tmp.dir.createDirPath(io, "target2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "target1/config.toml", .data = "zoom = 1.25\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "target2/config.toml", .data = "zoom = 1.5\n" });
+    try tmp.dir.symLink(io, "target1/config.toml", "config.toml", .{});
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, "{s}/{s}/config.toml", .{ root, tmp.sub_path });
+    var target2_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const target2 = try std.fmt.bufPrint(&target2_buffer, "{s}/{s}/target2/config.toml", .{ root, tmp.sub_path });
+
+    var config: Config = .{};
+    const loaded = loadConfig(io, config_path, false, &config);
+    try std.testing.expect(loaded.clean);
+    try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = config_path;
+    session.config_fp = loaded.fingerprint;
+    session.startup_zoom = config.zoom;
+    try session.watcher.start(try platform.sdl.registerWake());
+    defer session.watcher.stop();
+    session.watcher_running = true;
+    session.refreshConfigWatch();
+    try std.testing.expectEqual(@as(u32, 2), session.watcher.table.count); // link + target1
+
+    // Replace the symlink with one to target2 and deliver the create event: `.created` reloads
+    // because the path resolves elsewhere, and the refreshed watch covers target2.
+    try std.Io.Dir.cwd().deleteFile(io, config_path);
+    try tmp.dir.symLink(io, "target2/config.toml", "config.toml", .{});
+    session.onConfigAction(.created);
+    try std.testing.expectEqual(@as(f32, 1.5), session.startup_zoom);
+    try std.testing.expectEqual(@as(u32, 2), session.watcher.table.count); // link + target2
+
+    // Saving the new target reaches reload through the refreshed watch (noise wakes from
+    // re-added watches are tolerated).
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = target2, .data = "zoom = 1.75\n" });
+    var guard: u32 = 0;
+    while (session.startup_zoom != 1.75 and guard < 50) : (guard += 1) {
+        if (platform.sdl.waitEventTimeout(100)) |event| {
+            if (event == .wake) session.watcher.drain(session);
+        }
+    }
+    try std.testing.expectEqual(@as(f32, 1.75), session.startup_zoom);
+}
+
+test "onConfigAction(.created): a regular config file does not reload before close_write" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &root_buffer);
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, "{s}/{s}/config.toml", .{ root_buffer[0..root_len], tmp.sub_path });
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.toml", .data = "zoom = 2.5\n" });
+
+    var config: Config = .{};
+    _ = vim.config.parse("zoom = 1\n", &config);
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+    session.startup_zoom = 1;
+    session.onConfigAction(.created);
+    try std.testing.expectEqual(@as(f32, 1), session.startup_zoom);
+    try std.testing.expect(ipc.ConfigFingerprint.eql(session.config_fp, ipc.ConfigFingerprint.ofText("zoom = 1\n")));
+    session.onConfigAction(.reload);
+    try std.testing.expectEqual(@as(f32, 2.5), session.startup_zoom);
+}
+
+test "reloadConfig keeps the last good config on a malformed or oversized file" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 1.25\n" });
+
+    var config: Config = .{};
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+    session.reloadConfig(); // Applies zoom = 1.25: the last good config.
+    try std.testing.expectEqual(@as(f32, 1.25), session.startup_zoom);
+    const good_fp = session.config_fp;
+
+    // Malformed TOML: keep the last good config and its fingerprint.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "this is not valid\n" });
+    session.reloadConfig();
+    try std.testing.expectEqual(@as(f32, 1.25), session.startup_zoom);
+    try std.testing.expect(ipc.ConfigFingerprint.eql(good_fp, session.config_fp));
+
+    // Oversized: keep the last good config and its fingerprint.
+    var big: [70 * 1024]u8 = undefined;
+    @memset(&big, 'x');
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = &big });
+    session.reloadConfig();
+    try std.testing.expectEqual(@as(f32, 1.25), session.startup_zoom);
+    try std.testing.expect(ipc.ConfigFingerprint.eql(good_fp, session.config_fp));
+
+    // Valid again: it is applied.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = "zoom = 2\n" });
+    session.reloadConfig();
+    try std.testing.expectEqual(@as(f32, 2), session.startup_zoom);
+}
+
+test "reloadConfig updates the instance state fingerprint" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "zoom = 1\n" });
+
+    var config: Config = .{};
+    var rs = try ReloadSession.init(io, &config);
+    defer rs.deinit();
+    const session = &rs.session;
+    session.config_path = config_path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+
+    // No instance: the identity's fingerprint is updated in place.
+    var identity: ipc.Identity = ipc.Identity.init(io, "9.9", config_path, ipc.ConfigFingerprint.ofText("zoom = 1\n"));
+    session.identity = &identity;
+    session.instance = null;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "zoom = 1.25\n" });
+    session.reloadConfig();
+    try std.testing.expectEqual(ipc.ConfigFingerprint.ofText("zoom = 1.25\n"), identity.config);
+
+    // With an instance, the lock file is rewritten to the new fingerprint.
+    var dir_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try std.Io.Dir.cwd().realPathFile(io, ".zig-cache/tmp", &dir_buffer);
+    var runtime_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const runtime_dir = try std.fmt.bufPrint(&runtime_buffer, "{s}/{s}", .{ dir_buffer[0..dir_len], tmp.sub_path });
+    var paths = try ipc.Paths.init(runtime_dir);
+    var claim = try ipc.claim(io, paths, null, &identity);
+    try std.testing.expect(claim == .instance);
+    defer claim.instance.release();
+    session.instance = &claim.instance;
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "zoom = 2\n" });
+    session.reloadConfig();
+    var stored_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    const stored = platform.ipc_socket.readContents(paths.lockPath(), &stored_buffer) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?ipc.StaleReason, null), ipc.staleReason(stored, &identity));
+}
+
+test "reloadConfig with changed fonts swaps the text system and re-lays out documents" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var doc_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const doc_path = try std.fmt.bufPrint(&doc_buffer, ".zig-cache/tmp/{s}/doc.md", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = doc_path, .data = "# Title\n\none paragraph\n" });
+    var config_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const config_path = try std.fmt.bufPrint(&config_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "zoom = 1\n" });
+
+    var config: Config = .{};
+    var counting: core.CountingAllocator = .init(std.testing.allocator);
+    var session: Session = undefined;
+    try session.init(io, &counting, doc_path, null, null, .{}, &config);
+    defer session.deinit();
+    session.config_path = config_path;
+    session.config_fp = ipc.ConfigFingerprint.ofText("zoom = 1\n");
+
+    // Doc 0 laid out before the swap, so `clearLayouts` has something to drop.
+    _ = try session.layout(0, 0, 900, 1, null, false);
+    try std.testing.expectEqual(@as(u32, 900), session.content(0).laid_width_px);
+    const serial_before = session.content(0).layout_serial;
+    try std.testing.expect(serial_before > 0);
+    // The face path lives only as long as the FontSet that returned it: copy it before the swap.
+    var before_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const before_src = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    const before = before_buffer[0..before_src.len];
+    @memcpy(before, before_src);
+    // Startup registered (and remembered) the initial face path; the same path is skipped.
+    try std.testing.expectEqual(before.len, session.svg_font_registered_len);
+    try std.testing.expectEqualStrings(before, session.svg_font_registered[0..session.svg_font_registered_len]);
+    try std.testing.expect(!session.registerSvgFont(before));
+
+    // Change the body stack; the reload flags a pending font swap but does not swap yet.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "[fonts]\nbody = [\"Liberation Sans\"]\n" });
+    session.reloadConfig();
+    try std.testing.expect(session.font_reload_pending);
+    try std.testing.expectEqual(@as(u32, 900), session.content(0).laid_width_px);
+
+    session.advanceFontReload();
+    try std.testing.expect(!session.font_reload_pending);
+    var after_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const after_src = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    const after = after_buffer[0..after_src.len];
+    @memcpy(after, after_src);
+    try std.testing.expect(!std.mem.eql(u8, before, after));
+    try std.testing.expectEqual(@as(u32, 0), session.content(0).laid_width_px);
+    try std.testing.expectEqual(@as(u32, 0), session.content(0).layout_serial);
+    // The changed face was registered and remembered; re-registering it is skipped.
+    try std.testing.expectEqual(after.len, session.svg_font_registered_len);
+    try std.testing.expectEqualStrings(after, session.svg_font_registered[0..session.svg_font_registered_len]);
+    try std.testing.expect(!session.registerSvgFont(after));
+
+    // Relayout after the swap: the serial is strictly past the pre-swap one (never reused).
+    _ = try session.layout(0, 0, 900, 1, null, false);
+    const serial_after = session.content(0).layout_serial;
+    try std.testing.expect(serial_after != serial_before);
+    try std.testing.expect(serial_after > serial_before);
+
+    // Another font change that resolves the same body face path: the SVG face is not re-registered
+    // (append-only vendor cache), and the layout serial advances again.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = config_path, .data = "[fonts]\nbody = [\"Liberation Sans\", \"Noto Sans\"]\n" });
+    session.reloadConfig();
+    try std.testing.expect(session.font_reload_pending);
+    session.advanceFontReload();
+    const again = session.text.set.face(fonts.FontSet.primaryId(.body, .regular)).path;
+    try std.testing.expectEqualStrings(after, again);
+    try std.testing.expectEqual(after.len, session.svg_font_registered_len);
+    try std.testing.expectEqualStrings(after, session.svg_font_registered[0..session.svg_font_registered_len]);
+    try std.testing.expect(!session.registerSvgFont(after));
+    _ = try session.layout(0, 0, 900, 1, null, false);
+    try std.testing.expect(session.content(0).layout_serial > serial_after);
+}
 
 test {
     _ = navigate;

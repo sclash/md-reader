@@ -33,7 +33,8 @@ pub fn main(init: std.process.Init) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = doc2_path, .data = "# Two\n\nsecond\n" });
 
     const paths = try ipc.Paths.init(dir_path);
-    var claimed = try ipc.claim(io, paths, null);
+    const identity = ipc.Identity.init(io, "nvim-test", "", .{});
+    var claimed = try ipc.claim(io, paths, null, &identity);
     if (claimed != .instance) fail("another process holds {s}", .{paths.lockPath()});
     defer claimed.instance.release();
     const server = try arena.create(ipc.Server);
@@ -87,13 +88,34 @@ pub fn main(init: std.process.Init) !void {
         if (want.kind == .cursor and request.line != want.line) fail("request {d}: line {d}, expected {d}", .{ count, request.line, want.line });
         if (want.hash) |hash| if (request.ticket.hash != hash) fail("request {d}: the text differs from the expected one", .{count});
     }
-    var spawned_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const spawned_path = try std.fmt.bufPrint(&spawned_buffer, "{s}/spawned", .{dir_path});
-    if (std.Io.Dir.cwd().access(io, spawned_path, .{})) |_| {
-        fail("the plugin spawned mdr (`:MdrQuit` must not start a daemon)", .{});
-    } else |_| {}
+    // The Lua script asserts no spawn log exists after the first `:MdrQuit` (before any
+    // connection); after the Markdown flow the daemon check must have run with `--daemon`.
+    var spawn_log_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const spawn_log_path = try std.fmt.bufPrint(&spawn_log_buffer, "{s}/spawned.log", .{dir_path});
+    const spawn_log = std.Io.Dir.cwd().readFileAlloc(io, spawn_log_path, arena, .limited(1 << 20)) catch {
+        fail("the plugin never spawned the daemon check (no spawned.log)", .{});
+    };
+    if (std.mem.indexOf(u8, spawn_log, "--daemon") == null) {
+        fail("the plugin's daemon check did not pass --daemon: {s}", .{spawn_log});
+    }
     if (!std.mem.eql(u8, written, "# Title\n\nfirst\nadded A\nadded B\n")) fail("nvim wrote {s}", .{written});
     std.debug.print("nvim-test: {d} requests as expected; the streamed text matches the written file\n", .{count});
+
+    // Reconnect/no-spawn scenarios: nvim hosts its own fake IPC server (tools/nvim_plugin_test.lua
+    // `--reconnect`), since the Zig server is synchronous here.
+    const reconnect_dir = try std.fmt.allocPrint(arena, "{s}/reconnect", .{dir_path});
+    try std.Io.Dir.cwd().createDirPath(io, reconnect_dir);
+    const reconnect_doc = try std.fmt.allocPrint(arena, "{s}/doc.md", .{reconnect_dir});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = reconnect_doc, .data = "# Reconnect\n\nfirst\n" });
+    var reconnect_environ = try init.environ_map.clone(arena);
+    try reconnect_environ.put("XDG_RUNTIME_DIR", reconnect_dir);
+    const reconnect_run = try std.process.run(arena, io, .{
+        .argv = &.{ "nvim", "--headless", "--clean", "-l", "tools/nvim_plugin_test.lua", "--reconnect", reconnect_doc },
+        .environ_map = &reconnect_environ,
+    });
+    if (!reconnect_run.term.success()) fail("nvim reconnect test failed: {any}\n{s}", .{ reconnect_run.term, reconnect_run.stderr });
+    if (std.mem.indexOf(u8, reconnect_run.stderr, "mdr:") != null) fail("the reconnect test complained:\n{s}", .{reconnect_run.stderr});
+    std.debug.print("nvim-test: reconnect checks passed (resend without duplicate spawn, quiet user-close, VimLeavePre)\n", .{});
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {

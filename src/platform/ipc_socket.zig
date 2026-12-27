@@ -57,6 +57,25 @@ pub const Lock = struct {
         _ = linux.close(lock.fd);
         lock.* = undefined;
     }
+
+    /// Replaces the lock file's contents with `bytes` (the encoded identity). The state is
+    /// fixed-size, so it is written in place with `pwrite` at offset 0 and only then truncated to
+    /// the new length: a concurrent reader (a claim checking for a stale instance) sees either the
+    /// old record or the new one complete, never a truncated-to-zero or half-written record.
+    /// `error.Lock` on any failed syscall (the file still holds the previous contents then, which
+    /// is a warning case).
+    pub fn replaceContents(lock: *const Lock, bytes: []const u8) Error!void {
+        var written: usize = 0;
+        while (written < bytes.len) {
+            const result = linux.pwrite(lock.fd, bytes[written..].ptr, bytes.len - written, @intCast(written));
+            switch (linux.errno(result)) {
+                .SUCCESS => written += result,
+                .INTR => continue,
+                else => return error.Lock,
+            }
+        }
+        if (linux.errno(linux.ftruncate(lock.fd, @intCast(bytes.len))) != .SUCCESS) return error.Lock;
+    }
 };
 
 fn address(path: []const u8) Error!linux.sockaddr.un {
@@ -158,6 +177,58 @@ pub fn peerUid(fd: i32) Error!u32 {
     const got = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&credentials), &len);
     if (linux.errno(got) != .SUCCESS or len != @sizeOf(Ucred)) return error.PeerCredentials;
     return credentials.uid;
+}
+
+/// The process id of the peer, from the same `SO_PEERCRED` record as `peerUid` (the credentials
+/// captured when the peer connected or listened).
+pub fn peerPid(fd: i32) Error!i32 {
+    var credentials: Ucred = undefined;
+    var len: linux.socklen_t = @sizeOf(Ucred);
+    const got = linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, @ptrCast(&credentials), &len);
+    if (linux.errno(got) != .SUCCESS or len != @sizeOf(Ucred)) return error.PeerCredentials;
+    return credentials.pid;
+}
+
+/// Reads the fixed-size state record at `path` into `buffer`. Null when the file is absent, not a
+/// regular file owned by this user, larger than `buffer`, or unreadable: the state is fixed-size,
+/// so a record that does not fit is not a valid one. Returns the bytes read (≤ `buffer.len`).
+pub fn readContents(path: [:0]const u8, buffer: []u8) ?[]const u8 {
+    const opened = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOFOLLOW = true }, 0);
+    if (linux.errno(opened) != .SUCCESS) return null;
+    const fd: i32 = @intCast(opened);
+    defer _ = linux.close(fd);
+    var stat: linux.Statx = undefined;
+    if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .UID = true, .SIZE = true }, &stat)) != .SUCCESS) return null;
+    if (stat.uid != userId() or !linux.S.ISREG(stat.mode)) return null;
+    if (stat.size > buffer.len) return null;
+    var filled: usize = 0;
+    while (filled < buffer.len) {
+        const result = linux.read(fd, buffer[filled..].ptr, buffer.len - filled);
+        switch (linux.errno(result)) {
+            .SUCCESS => {
+                if (result == 0) return buffer[0..filled]; // End of file: the whole record fit.
+                filled += result;
+            },
+            .INTR => continue,
+            else => return null,
+        }
+    }
+    // The buffer filled: one more byte (not end-of-file) means the file is larger than the record
+    // — a newer, longer format, or it grew mid-read — so it is not a valid state record.
+    var probe: [1]u8 = undefined;
+    while (true) {
+        const extra = linux.read(fd, &probe, 1);
+        switch (linux.errno(extra)) {
+            .SUCCESS => return if (extra == 0) buffer else null,
+            .INTR => continue,
+            else => return null,
+        }
+    }
+}
+
+/// Sends SIGTERM to `pid` (best effort: the process may already be gone, which is fine).
+pub fn signalTerm(pid: i32) void {
+    _ = linux.kill(pid, linux.SIG.TERM);
 }
 
 pub const ConnectError = error{
@@ -273,6 +344,36 @@ test "Lock: a symlink in place of the lock file is refused" {
     try testing.expectError(error.Lock, Lock.acquire(try tmpPath(&buffer, tmp, "mdr.lock")));
 }
 
+test "replaceContents: a reader sees the complete new record, no stale tail" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&buffer, tmp, "mdr.lock");
+    var lock = (try Lock.acquire(path)).?;
+    defer lock.release();
+
+    // The state is fixed-size, so it is rewritten in place (pwrite at offset 0), never truncated
+    // to zero first: a reader that opens the file mid-update sees the old record or the new one
+    // complete, not a partial or empty record. Two same-length records read back whole and exact.
+    var record: [115]u8 = @splat('A');
+    try lock.replaceContents(&record);
+    var read_buffer: [limits.ipc_state_bytes_max]u8 = undefined;
+    var got = (readContents(path, &read_buffer)).?;
+    try testing.expectEqual(@as(usize, 115), got.len);
+    try testing.expect(std.mem.eql(u8, got, &record));
+
+    const next: [115]u8 = @splat('B');
+    try lock.replaceContents(&next);
+    got = (readContents(path, &read_buffer)).?;
+    try testing.expectEqual(@as(usize, 115), got.len);
+    try testing.expect(std.mem.eql(u8, got, &next));
+
+    // A shorter record is truncated to its length: nothing of the previous one survives.
+    try lock.replaceContents("MDRS-short");
+    got = (readContents(path, &read_buffer)).?;
+    try testing.expectEqualStrings("MDRS-short", got);
+}
+
 test "Listener: connect, peer uid, bytes both ways, end of file, stop" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -323,4 +424,14 @@ test "connect: a socket file nobody listens on is refused (a dead instance's)" {
     // The next instance binds over it.
     var next: Listener = try .bind(path);
     next.deinit(path);
+}
+
+test "signalTerm ends a child process" {
+    const io = testing.io;
+    const argv = [_][]const u8{ "sleep", "30" };
+    var child = try std.process.spawn(io, .{ .argv = &argv });
+    const pid = child.id orelse return error.TestUnexpectedResult;
+    signalTerm(@intCast(pid));
+    const term = try child.wait(io);
+    try testing.expect(term == .signal);
 }

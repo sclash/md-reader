@@ -451,6 +451,16 @@ pub const Generation = struct {
         const arenas = [_]*core.BoundedArena{ &generation.strings, &generation.ir_arena, &generation.source_arena };
         for (arenas) |arena| arena.reset(if (retain == .used) arena.usedBytes() else 0);
     }
+
+    /// Drops every lane's layout (its arena and touched pages) while keeping the parsed IR, its
+    /// source and their arenas: a live font-stack swap re-lays the document out with the new
+    /// faces. A no-op when `made` is empty.
+    pub fn clearLayout(generation: *Generation) void {
+        var made = generation.made.iterator(.{});
+        while (made.next()) |lane| generation.laneMut(@intCast(lane)).deinit();
+        generation.made = .empty;
+        generation.sized = .empty;
+    }
 };
 
 /// The whole file, in one allocation of its exact size from `arena`. A file that grows between
@@ -500,6 +510,11 @@ pub const DocumentView = struct {
     failed_width_px: u32 = 0,
     failed_scale: f32 = 0,
     failed_wrap_code: bool = false,
+    /// The page geometry (`[layout]`) of the shown layout and of the last failed one. A page-params
+    /// change is a stale layout, like a width or scale change: the wrapper's padding and content
+    /// width change even at the same window width.
+    laid_page_params: layout.Page.Params = .{},
+    failed_page_params: layout.Page.Params = .{},
     /// A new one for every layout shown (a new version, width or scale; `TextSystem.nextLayoutSerial`,
     /// unique across documents and lanes): what was made on the one before (prefetch, hints, the
     /// caret) may not fit this one. 0: never laid out.
@@ -528,6 +543,8 @@ pub const DocumentView = struct {
         failed_width_px: u32 = 0,
         failed_scale: f32 = 0,
         failed_wrap_code: bool = false,
+        laid_page_params: layout.Page.Params = .{},
+        failed_page_params: layout.Page.Params = .{},
         layout_serial: u32 = 0,
     };
 
@@ -616,6 +633,28 @@ pub const DocumentView = struct {
         assert(view.laid_width_px == 0);
     }
 
+    /// Drops every lane's layout of both generations and forgets every laid width/scale/wrap, so
+    /// the next `ensureLayout` re-lays the shown IR out from scratch (a live font-stack swap: the
+    /// old glyph geometry was built with the old faces). Keeps the parsed IR (`shown().filled` and
+    /// `doc.blocks` are untouched) and the lane the view's fields describe. `layout_serial` goes
+    /// back to 0 ("no layout"): `TextSystem.nextLayoutSerial` never returns 0 and preserves its
+    /// counter across a live swap, so the next layout's serial differs from every pre-swap serial
+    /// and stale hint/pan/h-scroll/caret state cannot pass as current.
+    pub fn clearLayouts(view: *DocumentView) void {
+        for (&view.generations) |*generation| generation.clearLayout();
+        view.laid_width_px = 0;
+        view.laid_scale = 0;
+        view.laid_wrap_code = false;
+        view.layout_error = null;
+        view.failed_width_px = 0;
+        view.failed_scale = 0;
+        view.failed_wrap_code = false;
+        view.laid_page_params = .{};
+        view.failed_page_params = .{};
+        view.layout_serial = 0;
+        view.lanes = @splat(.{});
+    }
+
     /// A scroll measured in lane `from`'s layout, in lane `to`'s (M4 task 5d-2: a place left in
     /// one window, shown in another; `:win` copying a view): the same block at the viewport's
     /// top, as far into it in proportion to its height there. Null when either lane has no
@@ -678,6 +717,8 @@ pub const DocumentView = struct {
             .failed_width_px = view.failed_width_px,
             .failed_scale = view.failed_scale,
             .failed_wrap_code = view.failed_wrap_code,
+            .laid_page_params = view.laid_page_params,
+            .failed_page_params = view.failed_page_params,
             .layout_serial = view.layout_serial,
         };
     }
@@ -692,6 +733,8 @@ pub const DocumentView = struct {
         view.failed_width_px = state.failed_width_px;
         view.failed_scale = state.failed_scale;
         view.failed_wrap_code = state.failed_wrap_code;
+        view.laid_page_params = state.laid_page_params;
+        view.failed_page_params = state.failed_page_params;
         view.layout_serial = state.layout_serial;
         view.lane = lane;
     }
@@ -843,8 +886,10 @@ pub const DocumentView = struct {
         assert(view.shownConst().lane == view.lane);
         // A lane with a layout has its arrays carved for the shown version (`showNextAll`).
         assert(view.laid_width_px == 0 or view.shownConst().sized.isSet(view.lane));
-        const same = width_px == view.laid_width_px and scale == view.laid_scale and wrap_code == view.laid_wrap_code;
-        const failed = width_px == view.failed_width_px and scale == view.failed_scale and wrap_code == view.failed_wrap_code;
+        const same = width_px == view.laid_width_px and scale == view.laid_scale and wrap_code == view.laid_wrap_code and
+            std.meta.eql(page_params, view.laid_page_params);
+        const failed = width_px == view.failed_width_px and scale == view.failed_scale and wrap_code == view.failed_wrap_code and
+            std.meta.eql(page_params, view.failed_page_params);
         // A decode finished after the last layout (its texture or size arrived): lay out again at
         // the same width, scale and wrap. `layoutUpTo` sees the new image generation and stops reusing
         // blocks whose image boxes may have changed.
@@ -862,6 +907,7 @@ pub const DocumentView = struct {
                 view.failed_width_px = width_px;
                 view.failed_scale = scale;
                 view.failed_wrap_code = wrap_code;
+                view.failed_page_params = page_params;
             }
         }
         return view.pageHeightPx();
@@ -893,6 +939,7 @@ pub const DocumentView = struct {
         view.laid_width_px = width_px;
         view.laid_scale = scale;
         view.laid_wrap_code = wrap_code;
+        view.laid_page_params = page_params;
         view.layout_serial = system.nextLayoutSerial();
     }
 
@@ -1153,6 +1200,25 @@ test "custom page params: ensureLayoutAt uses the configured wrapper geometry" {
     try std.testing.expectEqual(@as(i32, 45 * 64), defaults.page.padding_64);
 }
 
+test "DocumentView: a page-params change lays out again at the same width and scale" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "one\n\ntwo\n");
+    defer view.deinit();
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, .{});
+    const serial_before = view.layout_serial;
+    const height_before = view.pageHeightPx();
+    const params: layout.Page.Params = .{ .width_px_max = 560, .padding_px = 20 };
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, params);
+    try std.testing.expect(view.layout_serial != serial_before);
+    try std.testing.expect(view.pageHeightPx() != height_before);
+    const serial_custom = view.layout_serial;
+    _ = try view.ensureLayoutAt(&system, 900, 1, null, false, params);
+    try std.testing.expectEqual(serial_custom, view.layout_serial);
+}
+
 /// `count` one-line paragraphs "Paragraph i." from `first`, leaving out `skip`, with `insert`
 /// before paragraph `insert_at` and `append` added to paragraph `append_to`.
 const Paragraphs = struct {
@@ -1268,6 +1334,28 @@ test "each lane keeps its own layout (ADR-060): going back to a lane lays nothin
     try std.testing.expectEqual(wide_px, try view.ensureLayout(&system, 1125, 1.25));
     try std.testing.expectEqual(wide_serial, view.layout_serial);
     try std.testing.expectEqual(@as(f32, 1.25), view.shown().document.scale);
+}
+
+test "clearLayouts drops every lane layout and keeps the IR" {
+    var system: TextSystem = undefined;
+    try system.init();
+    defer system.deinit();
+    var view: DocumentView = undefined;
+    try view.initFromSource(std.testing.io, "one\n\ntwo\n\nthree");
+    defer view.deinit();
+    const blocks_before = view.shown().doc.blocks.len;
+    _ = try view.ensureLayout(&system, 900, 1);
+    view.selectLane(1);
+    _ = try view.ensureLayout(&system, 1125, 1.25);
+    view.selectLane(0);
+    try std.testing.expect(view.shown().filled);
+    view.clearLayouts();
+    try std.testing.expectEqual(@as(u32, 0), view.laid_width_px);
+    for (view.lanes) |state| try std.testing.expectEqual(@as(u32, 0), state.laid_width_px);
+    try std.testing.expect(view.shown().filled);
+    try std.testing.expectEqual(blocks_before, view.shown().doc.blocks.len);
+    _ = try view.ensureLayout(&system, 900, 1);
+    try std.testing.expectEqual(@as(u32, 900), view.laid_width_px);
 }
 
 /// Where paragraph `index` starts in lane `lane` of the shown layout, scrolled `into_px` into it.

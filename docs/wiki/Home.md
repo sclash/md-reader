@@ -7,7 +7,7 @@
 - **GitHub-flavoured Markdown**: CommonMark + GFM tables, task lists, strikethrough, autolinks, footnotes, GitHub alerts, emoji shortcodes, heading anchors, raw HTML subset, and syntax-highlighted code.
 - **Rich content**: LaTeX math (inline, display, and fenced), Mermaid diagrams (flowchart, sequence, pie, class, state, ER, gantt), images (local, repository-relative, remote, data URLs, SVG), and `<details>` folding.
 - **Native GPU rendering**: SDL3 + SDL_GPU (Vulkan on Linux), HarfBuzz/FreeType text layout, own block layout and draw list.
-- **Live update**: inotify file watching plus a Neovim plugin that streams the unsaved buffer and cursor.
+- **Live update**: inotify file watching (documents, local images and live config reload) plus a Neovim plugin that streams the unsaved buffer and cursor and replaces a stale daemon.
 - **Vim everywhere**: scrolling, searching, hints, caret/visual selection, yanking, marks, jumplist, outline, tabs, windows, and command-line options.
 - **Multiple documents**: tabs and separate OS windows in one process, with a single-instance IPC daemon.
 - **Themes**: GitHub light and dark, following the system by default and switchable at runtime; a TOML config (`~/.config/mdr/config.toml`) adds named custom light/dark palettes (all 116 colour tokens overridable), custom font stacks, page width/padding, and normal-mode keymaps.
@@ -58,3 +58,5 @@ M0–M9 are complete (v0.1.0). The implementation includes the six post-M9 §18 
 Feature 5 (ADR-095) is complete: `~/.config/mdr/config.toml` replaces the old Vim-line config with a bounded TOML schema, auto-generation and `mdr --write-config [--force]`, named custom light/dark themes, custom font family stacks, page layout overrides, and normal-mode keymaps. Headless renders skip the config.
 
 Feature 4 (ADR-096) is complete: a release-ready Nix package expression (`nix/package.nix`) callable from a GitHub release source tarball, `mdr.override { settings }` and home-manager/NixOS modules that validate the full `config.toml` schema at evaluation time and generate `$XDG_CONFIG_HOME/mdr/config.toml`, plus the `MDR_CONFIG` env override (absolute paths win over XDG/HOME; explicit paths skip auto-generation). Nix flake checks cover the generated config, token drift and module evaluation.
+
+Post-M9 config reload and stale-instance replacement (ADR-099) is complete: `config.toml` is watched and reloaded live (theme/zoom/wrap/remote-images/layout/keymap/palettes/fonts; invalid edits keep the last good config), and a new `mdr` with a different binary, `MDR_CONFIG` path or config fingerprint replaces a stale running instance over IPC v2 `QUIT` (with SIGTERM escalation). The Neovim plugin checks for and quietly reconnects to a replaced daemon.

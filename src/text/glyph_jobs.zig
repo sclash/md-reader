@@ -137,6 +137,15 @@ pub const Rasterizer = struct {
         rasterizer.* = undefined;
     }
 
+    /// Closes every face the worker opened and forgets which failed, so the next glyph of each
+    /// face opens it again from the bytes the (possibly new) `FaceTable` now maps. Called on a
+    /// worker before its next job when the text epoch moved on (a live font-stack swap).
+    pub fn resetFaces(rasterizer: *Rasterizer) void {
+        for (&rasterizer.faces) |*slot| if (slot.*) |*face| face.close();
+        rasterizer.faces = @splat(null);
+        rasterizer.failed = .empty;
+    }
+
     /// Rasterises the batch's miss `i` into its slab and fills its result.
     pub fn rasterize(rasterizer: *Rasterizer, batch: *Batch, i: u32) void {
         assert(i < batch.len);
