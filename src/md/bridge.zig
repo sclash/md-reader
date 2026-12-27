@@ -304,7 +304,18 @@ const Builder = struct {
         self.front_matter_emitted = true;
         assert(self.block_stack.items.len == 1 and self.block_stack.items[0].index == 0);
         if (self.doc.blocks.len + 1 + 3 * fm.entries.len > @as(usize, limits.ir_blocks_max)) return error.DocumentTooComplex;
-        if (self.doc.runs.len + 2 * fm.entries.len > @as(usize, limits.ir_runs_max)) return error.DocumentTooComplex;
+        var runs_needed: usize = 0;
+        for (fm.entries) |entry| {
+            runs_needed += 1; // key
+            if (entry.value.len > 0) {
+                var lines: usize = 1;
+                for (entry.value) |byte| {
+                    if (byte == '\n') lines += 1;
+                }
+                runs_needed += lines + lines - 1;
+            }
+        }
+        if (self.doc.runs.len + runs_needed > @as(usize, limits.ir_runs_max)) return error.DocumentTooComplex;
         const fm_index: u32 = @intCast(self.doc.blocks.len);
         try self.doc.tops.append(self.gpa, self.doc.mark(fm_index));
         try self.appendBlock(.front_matter, 0, fm.src_start, fm.src_end);
@@ -325,20 +336,37 @@ const Builder = struct {
         const index: u32 = @intCast(self.doc.blocks.len);
         try self.appendBlock(.cell, row, src_start, src_end);
         self.setField(index, .run_start, @as(u32, @intCast(self.doc.runs.len)));
-        if (text.len == 0) {
-            self.setField(index, .run_len, 0);
-            return;
+        var run_count: u32 = 0;
+        if (text.len > 0) {
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            var first = true;
+            while (lines.next()) |line| {
+                if (!first) {
+                    if (self.doc.runs.len >= limits.ir_runs_max) return error.DocumentTooComplex;
+                    try self.doc.runs.append(self.gpa, .{
+                        .kind = .hard_break,
+                        .text_start = 0,
+                        .text_len = 0,
+                        .style = .{},
+                        .link = none,
+                    });
+                    run_count += 1;
+                }
+                first = false;
+                if (line.len == 0) continue;
+                if (self.doc.runs.len >= limits.ir_runs_max) return error.DocumentTooComplex;
+                const ref = try self.copyStrings(line);
+                try self.doc.runs.append(self.gpa, .{
+                    .kind = .text,
+                    .text_start = ref.start,
+                    .text_len = ref.len,
+                    .style = .{},
+                    .link = none,
+                });
+                run_count += 1;
+            }
         }
-        if (self.doc.runs.len >= limits.ir_runs_max) return error.DocumentTooComplex;
-        const ref = try self.copyStrings(text);
-        try self.doc.runs.append(self.gpa, .{
-            .kind = .text,
-            .text_start = ref.start,
-            .text_len = ref.len,
-            .style = .{},
-            .link = none,
-        });
-        self.setField(index, .run_len, 1);
+        self.setField(index, .run_len, run_count);
     }
 
     fn enter(self: *Builder, kind: cmark.Kind, node: cmark.Node) !void {

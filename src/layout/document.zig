@@ -3371,7 +3371,8 @@ const Context = struct {
         const inner_width_64 = @max(width_64 - 2 * (border_64 + pad_x_64), 64);
         const inner_x_64 = x_64 + border_64 + pad_x_64;
         const key_style = frontMatterCellStyle(inherited, true);
-        const value_style = frontMatterCellStyle(inherited, false);
+        var value_style = frontMatterCellStyle(inherited, false);
+        value_style.preserve_spaces = true;
 
         var max_key_64: i32 = 0;
         var row = doc.blocks.items(.first_child)[index];

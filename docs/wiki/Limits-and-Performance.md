@@ -27,7 +27,7 @@ These are enforced by `zig build bench` and `zig build size`; a regression past 
 | `parse_arena_bytes` | 2 GiB | cmark parse arena; exhaustion is a clean "too complex" error |
 | `ir_arena_bytes` / `ir_strings_bytes` | 1 GiB / 64 MiB | IR tables / string copies |
 | `ir_blocks_max` / `ir_runs_max` / `ir_links_max` / `ir_headings_max` | 8 M / 16 M / 2 M / 512 k | Explicit IR count caps |
-| `frontmatter_bytes_max` / `frontmatter_lines_max` / `frontmatter_entries_max` | 64 KiB / 512 / 128 | Leading YAML frontmatter scanner caps; over-limit falls back to ordinary Markdown |
+| `frontmatter_bytes_max` / `frontmatter_lines_max` / `frontmatter_entries_max` / `frontmatter_depth_max` / `frontmatter_nodes_max` / `frontmatter_output_bytes_max` | 64 KiB / 512 / 128 / 16 / 1024 / 256 KiB | Leading YAML frontmatter scanner caps (nested collection depth, total nodes and pretty-printed output); over-limit falls back to ordinary Markdown |
 | `layout_viewport_first_bytes_min` / `layout_refine_blocks_max` | 1 MiB / 64 | Viewport-first layout threshold / blocks refined per background slice |
 | `layout_height_px_max` | 2²⁴ px | Document/paragraph position limit (i32 in 1/64 px) |
 | `layout_nesting_max` | 64 | Deeper containers lay out flat |
