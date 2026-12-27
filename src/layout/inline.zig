@@ -85,6 +85,9 @@ pub const Style = struct {
     /// `white-space: pre` (a code block): spaces, tabs and line feeds kept, no wrapping (the
     /// caller lays it out unbounded), tab stops every `tab-size` spaces.
     preformatted: bool = false,
+    /// Keep text runs' white space verbatim while still wrapping (frontmatter card values with
+    /// pretty-printed indentation after hard breaks).
+    preserve_spaces: bool = false,
     /// CSS `text-align` (a table cell's: `th` centred, or the column's GFM alignment).
     text_align: lines.Align = .start,
     /// An inline-block laid out elsewhere that starts the text (a footnote's bullet list, before
@@ -349,6 +352,8 @@ pub fn assemble(doc: *const ir.Doc, block: ir.Block, block_index: u32, s: Style,
                     collapse.raw(scratch.text, bytes);
                 } else if (run.style.code) {
                     collapse.raw(scratch.text, bytes); // `white-space: break-spaces`
+                } else if (s.preserve_spaces) {
+                    collapse.raw(scratch.text, bytes);
                 } else collapse.append(scratch.text, bytes);
             },
             // An image (M5 task 1b): an atomic inline box from the size table, or a placeholder

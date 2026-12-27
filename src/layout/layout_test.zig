@@ -1664,6 +1664,45 @@ test "frontmatter card: y copies rows with tabs, Y copies full frontmatter sourc
     try testing.expectEqual(@as(usize, 1), parsed.doc.headings.len); // frontmatter title is not a heading
 }
 
+test "frontmatter card: multi-line nested value lays out wrapped lines and yanks newlines" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const source =
+        "---\nmetadata:\n  openclaw:\n    emoji: 🧵\n    os:\n      - darwin\n      - linux\n---\n\nBody.\n";
+    var parsed: Parsed = undefined;
+    var document = try layOut(&f, &parsed, source, 900, 1);
+    defer parsed.deinit();
+    defer document.deinit();
+    var value_text: u32 = md.ir.none;
+    for (0..document.counts.texts) |i| {
+        const index: u32 = @intCast(i);
+        if (std.mem.startsWith(u8, document.textBytes(index), "openclaw:")) value_text = index;
+    }
+    try testing.expect(value_text != md.ir.none);
+    try testing.expect(document.paragraph(value_text).lines.len > 1);
+    var fm_block: u32 = md.ir.none;
+    for (parsed.doc.blocks.items(.kind), 0..) |kind, i| {
+        if (kind == .front_matter) fm_block = @intCast(i);
+    }
+    var card: ?@TypeOf(document.boxes[0]) = null;
+    for (document.boxes[0..document.counts.boxes]) |box| {
+        if (box.block == fm_block) card = box;
+    }
+    try testing.expect(card != null);
+    const value_box = document.boxes[document.texts[value_text].box];
+    try testing.expect(value_box.y_64 >= card.?.y_64);
+    try testing.expect(value_box.y_64 + value_box.height_64 <= card.?.y_64 + card.?.height_64);
+    var out: [256]u8 = undefined;
+    const last: u32 = document.counts.texts - 1;
+    const all: layout.selection.Range = .{
+        .start = .{ .text = 0, .byte = 0 },
+        .end = .{ .text = last, .byte = @intCast(document.textBytes(last).len) },
+    };
+    const yanked = try layout.yank.renderedText(&parsed.doc, &document, all, &out);
+    try testing.expect(std.mem.indexOf(u8, yanked, "metadata\topenclaw:\n  emoji: 🧵") != null);
+}
+
 test "viewport-first layout: frontmatter estimates and refinement converge to the full layout" {
     var f: Fixture = undefined;
     try f.init();

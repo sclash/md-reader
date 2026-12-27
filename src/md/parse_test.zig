@@ -71,3 +71,20 @@ test "md.parse: malformed frontmatter falls back to ordinary Markdown" {
     try testing.expect(std.mem.indexOfScalar(ir.BlockKind, doc.blocks.items(.kind), .front_matter) == null);
     try testing.expect(std.mem.indexOfScalar(ir.BlockKind, doc.blocks.items(.kind), .hr) != null);
 }
+
+test "md.parse: multi-line frontmatter value emits text and hard-break runs" {
+    const source =
+        "---\nmetadata:\n  openclaw:\n    emoji: 🧵\n    os:\n      - darwin\n      - linux\n---\n\nBody\n";
+    var case: Case = undefined;
+    try case.init(source);
+    defer case.deinit();
+    const doc = &case.doc;
+    const value = doc.blocks.get(4);
+    const kinds = doc.runs.items(.kind)[value.run_start..][0..value.run_len];
+    try testing.expectEqualSlices(ir.RunKind, &.{
+        .text, .hard_break, .text, .hard_break, .text, .hard_break, .text, .hard_break, .text,
+    }, kinds);
+    try testing.expectEqualStrings("openclaw:", doc.runText(value.run_start));
+    try testing.expectEqualStrings("  emoji: 🧵", doc.runText(value.run_start + 2));
+    try testing.expectEqualStrings("    - darwin", doc.runText(value.run_start + 6));
+}
