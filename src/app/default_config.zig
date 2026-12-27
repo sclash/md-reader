@@ -73,6 +73,7 @@ fn writeConfig(writer: *std.Io.Writer) std.Io.Writer.Error!void {
         \\zoom = 1.0
         \\remote_images = true
         \\wrap = false
+        \\markdown_only = true
         \\
         \\[layout]
         \\
@@ -174,7 +175,7 @@ test "generated config round-trips to the built-in palette and defaults" {
     try std.testing.expectEqualStrings("default", config.themes[0].nameSlice());
     try std.testing.expectEqual(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
-    try std.testing.expect(config.remote_images and !config.wrap);
+    try std.testing.expect(config.remote_images and !config.wrap and config.markdown_only);
     try std.testing.expectEqual(@as(usize, fonts.default_body_families.len), config.fonts.body.len);
     try std.testing.expectEqualStrings("Segoe UI", config.fonts.body.slice(0));
     try std.testing.expectEqual(@as(usize, fonts.default_mono_families.len), config.fonts.mono.len);

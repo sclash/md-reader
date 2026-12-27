@@ -5,6 +5,7 @@
   zoom = 1.25;
   remote_images = false;
   wrap = true;
+  markdown_only = false;
   layout = {
     max_width_px = 980;
     min_width_px = 200;

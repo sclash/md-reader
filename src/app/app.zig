@@ -204,6 +204,7 @@ pub const ConfigDiff = struct {
     remote_images: ?bool = null,
     zoom: ?f32 = null,
     wrap: ?bool = null,
+    markdown_only: ?bool = null,
     layout: bool = false,
     fonts: bool = false,
     keymap: bool = false,
@@ -216,6 +217,7 @@ pub fn diffConfig(old: *const Config, new: *const Config) ConfigDiff {
         .remote_images = if (old.remote_images != new.remote_images) new.remote_images else null,
         .zoom = if (old.zoom != new.zoom) new.zoom else null,
         .wrap = if (old.wrap != new.wrap) new.wrap else null,
+        .markdown_only = if (old.markdown_only != new.markdown_only) new.markdown_only else null,
         .layout = !std.meta.eql(old.layout, new.layout),
         .fonts = !sameFonts(&old.fonts, &new.fonts),
         .keymap = !sameKeymap(&old.keymap, &new.keymap),
@@ -265,7 +267,7 @@ pub fn run(io: std.Io, gpa: std.mem.Allocator, start: std.Io.Timestamp, options_
     const options = options_in;
     var phases: Phases = .{ .io = io, .start = start };
     // Argument checks first: a bad argument costs microseconds, not an SDL and GPU startup.
-    if (options.path) |path| try checkDocument(io, path);
+    if (options.path) |path| try checkDocument(io, path, config.markdown_only);
     assert(options.path != null or (options.render_png == null and !options.first_frame_and_exit));
     if (options.render_png) |render_png| try checkRenderSize(render_png);
     // Before SDL_Init and before any thread exists (setenv), ADR-016.
@@ -686,6 +688,9 @@ const Session = struct {
     startup_zoom: f32 = 1,
     /// The config file's `wrap` (default false): the initial code-block wrap of every window.
     startup_wrap: bool = false,
+    /// The config file's `markdown_only` (default true): accept only `.md`, `.markdown` and
+    /// `.txt` documents (`checkDocument`); false opens any regular file.
+    markdown_only: bool = true,
     /// The config file's page geometry (DESIGN §9, ADR-095): startup-only, not a layout cache key.
     page_params: layout_page.Params = .{},
     /// The config file's palettes (`[themes]`, DESIGN §9, ADR-095): both schemes, shared by every
@@ -756,6 +761,7 @@ const Session = struct {
             .keymap = config.keymap,
             .startup_zoom = config.zoom,
             .startup_wrap = config.wrap,
+            .markdown_only = config.markdown_only,
         };
         // `PATH` is read once (a few stats), never in the frame a link is followed.
         session.spawner = platform.xdg_open.Spawner.init(io);
@@ -1199,6 +1205,10 @@ const Session = struct {
             return;
         }
         const path = request.path();
+        if (request.kind == .open and session.markdown_only and !allowedMarkdownPath(path)) {
+            log.warn("refused OPEN of {s}: markdown_only accepts .md, .markdown and .txt", .{path});
+            return;
+        }
         const found = session.table.buffers.find(path);
         if (request.kind != .open) {
             const id = found orelse {
@@ -1704,7 +1714,7 @@ const Session = struct {
     /// linked).
     fn resolveExisting(session: *Session, win: *Window, path: []const u8, argument: []const u8, resolved_buffer: *[std.fs.max_path_bytes]u8) ?[]const u8 {
         const resolved = resolved: {
-            checkDocument(session.io, path) catch break :resolved null; // Logs why.
+            checkDocument(session.io, path, session.markdown_only) catch break :resolved null; // Logs why.
             const len = std.Io.Dir.cwd().realPathFile(session.io, path, resolved_buffer) catch |err| {
                 log.warn("cannot resolve {s}: {t}", .{ path, err });
                 break :resolved null;
@@ -1993,9 +2003,9 @@ const Session = struct {
 
     /// Applies `new` to the session. Palettes and the keymap are whole-file settings (windows point
     /// at `&session.keymap` / `&session.palettes`), so they are always re-synced; the per-window
-    /// runtime state (theme mode, remote images, zoom, wrap, page geometry, fonts) is touched only
-    /// when `diff` says the file changed it, so a `:set` the user made at runtime survives a reload
-    /// that doesn't change that key.
+    /// runtime state (theme mode, remote images, zoom, wrap, markdown-only, page geometry, fonts)
+    /// is touched only when `diff` says the file changed it, so a `:set` the user made at runtime
+    /// survives a reload that doesn't change that key.
     fn applyConfig(session: *Session, diff: *const ConfigDiff, new: *const Config) void {
         const theme_palettes = new.themePalettes();
         session.palettes = .init(&theme_palettes);
@@ -2011,6 +2021,7 @@ const Session = struct {
             session.refreshImageScheme();
         }
         if (diff.remote_images) |on| session.setRemoteImages(on);
+        if (diff.markdown_only) |only| session.markdown_only = only;
         if (diff.zoom) |zoom| {
             session.startup_zoom = zoom;
             open = session.slots.iterator();
@@ -4116,7 +4127,7 @@ test "loadConfig reads options and keymaps from TOML" {
     const path = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}/config.toml", .{tmp.sub_path});
     try std.Io.Dir.cwd().writeFile(io, .{
         .sub_path = path,
-        .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\n[keymap]\n\"J\" = \"5j\"\n",
+        .data = "theme = \"dark\"\nzoom = 1.25\nremote_images = false\nwrap = true\nmarkdown_only = false\n[keymap]\n\"J\" = \"5j\"\n",
     });
     var config: Config = .{};
     const loaded = loadConfig(io, path, true, &config);
@@ -4126,6 +4137,7 @@ test "loadConfig reads options and keymaps from TOML" {
     try std.testing.expectEqual(@as(f32, 1.25), config.zoom);
     try std.testing.expectEqual(false, config.remote_images);
     try std.testing.expectEqual(true, config.wrap);
+    try std.testing.expectEqual(false, config.markdown_only);
     try std.testing.expectEqual(@as(u32, 1), config.keymap.len);
 }
 
@@ -4142,7 +4154,7 @@ test "loadConfig generates a missing config.toml once and then reads it" {
     // The generated snapshot selects `theme = "default"` — custom theme 0, not `.system`.
     try std.testing.expectEqualDeep(vim.config.ThemeChoice{ .custom = 0 }, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
-    try std.testing.expect(config.remote_images and !config.wrap and config.keymap.len == 0);
+    try std.testing.expect(config.remote_images and !config.wrap and config.markdown_only and config.keymap.len == 0);
     try std.testing.expectEqual(@as(u8, 1), config.themes_len);
     try std.testing.expectEqualStrings("default", config.themes[0].nameSlice());
     var read_buffer: [limits.config_bytes_max]u8 = undefined;
@@ -4197,7 +4209,7 @@ test "loadConfig with allow_generate=false does not create a missing config" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, path, .{}));
     try std.testing.expectEqualDeep(vim.config.ThemeChoice.system, config.theme_choice);
     try std.testing.expectEqual(@as(f32, 1), config.zoom);
-    try std.testing.expect(config.remote_images);
+    try std.testing.expect(config.remote_images and config.markdown_only);
     try std.testing.expectEqual(@as(u32, 0), config.keymap.len);
 }
 
@@ -4395,9 +4407,24 @@ test "loadsConfig skips headless renders" {
     }));
 }
 
-/// A missing, unreadable or oversized file is reported before any SDL or GPU work (and, from
-/// main.zig, before handing it to a running instance).
-pub fn checkDocument(io: std.Io, path: []const u8) Error!void {
+/// Whether `path` has one of the extensions `markdown_only` accepts: `.md`, `.markdown` or
+/// `.txt`, compared case-insensitively on the file name.
+pub fn allowedMarkdownPath(path: []const u8) bool {
+    const name = std.fs.path.basename(path);
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    const ext = name[dot + 1 ..];
+    return std.ascii.eqlIgnoreCase(ext, "md") or
+        std.ascii.eqlIgnoreCase(ext, "markdown") or
+        std.ascii.eqlIgnoreCase(ext, "txt");
+}
+
+/// A missing, unreadable, non-Markdown (when `markdown_only`) or oversized file is reported
+/// before any SDL or GPU work (and, from main.zig, before handing it to a running instance).
+pub fn checkDocument(io: std.Io, path: []const u8, markdown_only: bool) Error!void {
+    if (markdown_only and !allowedMarkdownPath(path)) {
+        log.warn("{s} is not a Markdown file (markdown_only accepts .md, .markdown and .txt)", .{path});
+        return error.DocumentOpen;
+    }
     const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
         log.err("cannot open {s}: {t}", .{ path, err });
         return error.DocumentOpen;
@@ -4906,6 +4933,11 @@ test "diffConfig reports only changed key groups" {
     try std.testing.expectEqual(@as(?bool, true), diff.wrap);
 
     new = .{};
+    _ = vim.config.parse("markdown_only = false\n", &new);
+    diff = diffConfig(&old, &new);
+    try std.testing.expectEqual(@as(?bool, false), diff.markdown_only);
+
+    new = .{};
     _ = vim.config.parse("[layout]\nmax_width_px = 700\n", &new);
     diff = diffConfig(&old, &new);
     try std.testing.expect(diff.layout);
@@ -4926,7 +4958,32 @@ test "diffConfig reports only changed key groups" {
     // An unchanged config reports every field false/null.
     new = .{};
     diff = diffConfig(&old, &new);
-    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and diff.wrap == null and !diff.layout and !diff.fonts and !diff.keymap);
+    try std.testing.expect(!diff.theme_choice and diff.remote_images == null and diff.zoom == null and diff.wrap == null and diff.markdown_only == null and !diff.layout and !diff.fonts and !diff.keymap);
+}
+
+test "allowedMarkdownPath accepts .md, .markdown and .txt, case-insensitively" {
+    try std.testing.expect(allowedMarkdownPath("/a/b/README.md"));
+    try std.testing.expect(allowedMarkdownPath("notes.MARKDOWN"));
+    try std.testing.expect(allowedMarkdownPath("x.Txt"));
+    try std.testing.expect(!allowedMarkdownPath("README"));
+    try std.testing.expect(!allowedMarkdownPath("image.png"));
+    try std.testing.expect(!allowedMarkdownPath("dir.md/file"));
+    try std.testing.expect(!allowedMarkdownPath("md"));
+}
+
+test "checkDocument enforces the markdown_only extension policy" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var txt_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const txt = try std.fmt.bufPrint(&txt_buffer, ".zig-cache/tmp/{s}/notes.txt", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = txt, .data = "# hi\n" });
+    try checkDocument(io, txt, true);
+    var code_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const code = try std.fmt.bufPrint(&code_buffer, ".zig-cache/tmp/{s}/code.rs", .{tmp.sub_path});
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = code, .data = "fn main() {}\n" });
+    try std.testing.expectError(error.DocumentOpen, checkDocument(io, code, true));
+    try checkDocument(io, code, false);
 }
 
 test "sameFonts compares family lists by content" {
@@ -4978,6 +5035,7 @@ test "reloadConfig applies changed keys and keeps runtime toggles" {
         \\zoom = 1.25
         \\wrap = true
         \\remote_images = false
+        \\markdown_only = false
         \\[layout]
         \\max_width_px = 700
         \\[keymap]
@@ -4989,6 +5047,7 @@ test "reloadConfig applies changed keys and keeps runtime toggles" {
     session.reloadConfig();
     try std.testing.expectEqual(@as(f32, 1.25), session.startup_zoom);
     try std.testing.expect(session.startup_wrap);
+    try std.testing.expect(!session.markdown_only);
     try std.testing.expectEqual(@as(u32, 1), session.keymap.len);
     try std.testing.expect(!session.images.remote.isEnabled());
     try std.testing.expectEqual(@as(u32, 700), session.page_params.width_px_max);
@@ -5002,6 +5061,7 @@ test "reloadConfig applies changed keys and keeps runtime toggles" {
         \\zoom = 2
         \\wrap = true
         \\remote_images = false
+        \\markdown_only = false
         \\[layout]
         \\max_width_px = 700
         \\[keymap]
@@ -5013,6 +5073,7 @@ test "reloadConfig applies changed keys and keeps runtime toggles" {
     session.reloadConfig();
     try std.testing.expectEqual(@as(f32, 2), session.startup_zoom);
     try std.testing.expect(session.startup_wrap);
+    try std.testing.expect(!session.markdown_only);
     try std.testing.expect(!session.images.remote.isEnabled());
     try std.testing.expectEqual(@as(u32, 700), session.page_params.width_px_max);
 }

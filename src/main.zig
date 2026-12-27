@@ -94,7 +94,7 @@ pub fn main(init: std.process.Init) !void {
     var serving = false;
     defer if (serving) instance.release();
     if (single_instance) {
-        if (options.path) |path| options.path = absolutePath(init.io, path, &absolute) catch std.process.exit(1);
+        if (options.path) |path| options.path = absolutePath(init.io, path, config_state.config.markdown_only, &absolute) catch std.process.exit(1);
         switch (claimInstance(init.io, init.environ_map, options, &identity)) {
             .handed_off => return,
             .standalone => {},
@@ -167,8 +167,8 @@ fn dataGrammars(arena: std.mem.Allocator, environ: *const std.process.Environ.Ma
 /// The document's absolute path with symlinks resolved, so that an instance compares the path
 /// a second `mdr` sends with the one it shows. A missing or oversized file is refused here,
 /// before a running instance is bothered with it.
-fn absolutePath(io: std.Io, path: []const u8, buffer: *[std.fs.max_path_bytes]u8) error{DocumentOpen}![]const u8 {
-    app.checkDocument(io, path) catch return error.DocumentOpen;
+fn absolutePath(io: std.Io, path: []const u8, markdown_only: bool, buffer: *[std.fs.max_path_bytes]u8) error{DocumentOpen}![]const u8 {
+    app.checkDocument(io, path, markdown_only) catch return error.DocumentOpen;
     const len = std.Io.Dir.cwd().realPathFile(io, path, buffer) catch |err| {
         log.err("cannot resolve {s}: {t}", .{ path, err });
         return error.DocumentOpen;

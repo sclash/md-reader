@@ -62,6 +62,7 @@ let
       zoom = mkOption { type = types.nullOr numberType; default = null; };
       remote_images = mkOption { type = types.nullOr types.bool; default = null; };
       wrap = mkOption { type = types.nullOr types.bool; default = null; };
+      markdown_only = mkOption { type = types.nullOr types.bool; default = null; };
       layout = mkOption {
         type = types.nullOr (types.submodule { options = layoutOptions; });
         default = null;
@@ -190,7 +191,8 @@ let
         lib.optional (s.theme != null) "theme = ${builtins.toJSON s.theme}"
         ++ lib.optional (s.zoom != null) "zoom = ${formatZoom s.zoom}"
         ++ lib.optional (s.remote_images != null) "remote_images = ${toBool s.remote_images}"
-        ++ lib.optional (s.wrap != null) "wrap = ${toBool s.wrap}";
+        ++ lib.optional (s.wrap != null) "wrap = ${toBool s.wrap}"
+        ++ lib.optional (s.markdown_only != null) "markdown_only = ${toBool s.markdown_only}";
       layoutLines =
         if s.layout == null then [ ]
         else

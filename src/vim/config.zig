@@ -157,6 +157,7 @@ pub const Config = struct {
     zoom: f32 = 1,
     remote_images: bool = true,
     wrap: bool = false,
+    markdown_only: bool = true,
     keymap: keymap_mod.Keymap = .{},
     layout: LayoutConfig = .{},
     fonts: FontsConfig = .{},
@@ -190,6 +191,7 @@ pub fn parse(text: []const u8, config: *Config) Diagnostics {
     config.zoom = 1;
     config.remote_images = true;
     config.wrap = false;
+    config.markdown_only = true;
     config.keymap = .{};
     config.layout = .{};
     config.fonts = .{};
@@ -268,6 +270,7 @@ const root_theme: u8 = 1 << 0;
 const root_zoom: u8 = 1 << 1;
 const root_remote_images: u8 = 1 << 2;
 const root_wrap: u8 = 1 << 3;
+const root_markdown_only: u8 = 1 << 4;
 
 const ParseState = struct {
     config: *Config,
@@ -479,6 +482,11 @@ fn parseRootPair(pair: toml.Pair, line: u32, state: *ParseState) void {
     if (std.mem.eql(u8, key, "wrap")) {
         markRootSeen(state, root_wrap, line);
         applyBool(pair.value, line, state, &config.wrap);
+        return;
+    }
+    if (std.mem.eql(u8, key, "markdown_only")) {
+        markRootSeen(state, root_markdown_only, line);
+        applyBool(pair.value, line, state, &config.markdown_only);
         return;
     }
     state.diags.add(line, .unknown_key);
@@ -799,6 +807,7 @@ test "config: empty file gives the built-in defaults" {
     try testing.expectEqual(@as(f32, 1), config.zoom);
     try testing.expectEqual(true, config.remote_images);
     try testing.expectEqual(false, config.wrap);
+    try testing.expectEqual(true, config.markdown_only);
     try testing.expectEqualDeep(ThemeChoice.system, config.theme_choice);
     const default_layout: LayoutConfig = .{
         .max_width_px = style.metrics.page.width_px_max,
@@ -827,6 +836,7 @@ test "config: parse resets previous values to defaults" {
         \\zoom = 2
         \\remote_images = false
         \\wrap = true
+        \\markdown_only = false
         \\[layout]
         \\padding_px = 10
         \\[fonts]
@@ -839,6 +849,7 @@ test "config: parse resets previous values to defaults" {
     try testing.expectEqual(@as(f32, 2), config.zoom);
     try testing.expectEqual(false, config.remote_images);
     try testing.expectEqual(true, config.wrap);
+    try testing.expectEqual(false, config.markdown_only);
     try testing.expectEqual(@as(u8, 1), config.themes_len);
     try testing.expectEqual(@as(u32, 1), config.keymap.len);
 
@@ -846,6 +857,7 @@ test "config: parse resets previous values to defaults" {
     try testing.expectEqual(@as(f32, 1), config.zoom);
     try testing.expectEqual(true, config.remote_images);
     try testing.expectEqual(false, config.wrap);
+    try testing.expectEqual(true, config.markdown_only);
     try testing.expectEqualDeep(ThemeChoice.system, config.theme_choice);
     try testing.expectEqual(style.metrics.page.padding_px, config.layout.padding_px);
     try testing.expectEqual(@as(u8, 0), config.fonts.body.len);

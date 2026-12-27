@@ -23,7 +23,7 @@ The file is loaded at windowed startup (`mdr file.md`) and by `--daemon`, then w
 
 While a windowed or `--daemon` instance runs, saving the config file re-reads and applies it without restarting:
 
-- **Live-applied keys:** all of them — `theme` (the startup theme mode changes unless `--theme` was given, and `<picture>`/theme-conditional images re-plan for the new scheme), `zoom`, `remote_images`, `wrap`, `[layout]` page geometry (each lane re-lays out), `[keymap]`, the named palettes and `[fonts]` stacks. The palette pair and `[keymap]` are re-synced as whole tables; other keys touch runtime state only when their file value changed.
+- **Live-applied keys:** all of them — `theme` (the startup theme mode changes unless `--theme` was given, and `<picture>`/theme-conditional images re-plan for the new scheme), `zoom`, `remote_images`, `wrap`, `markdown_only`, `[layout]` page geometry (each lane re-lays out), `[keymap]`, the named palettes and `[fonts]` stacks. The palette pair and `[keymap]` are re-synced as whole tables; other keys touch runtime state only when their file value changed.
 - **Runtime `:set` preservation:** `:set bg=`, `:set zoom=`, `:set remoteimages=`, and `:set wrap`/`nowrap`/`wrap!` stay in effect across a reload as long as the config file did not change that key. Runtime changes are never written back to the file.
 - **Invalid reload policy:** any parse diagnostic at all (malformed syntax, unknown key/table, wrong type, bad colour/key, out-of-range value, duplicate) treats the file as malformed: the diagnostics are logged and the **last good config is kept**. Unlike startup, live reload does **not** partially apply the valid entries of a file with any diagnostic. A missing, unreadable, or > 64 KiB file also keeps the last good config. Fix the file and save again to apply it.
 - **Fingerprint:** reload compares the file's bytes (byte length and hash), so a whitespace- or comment-only edit is detected and re-applied. A successful reload updates this instance's identity record in `mdr.lock`, so a later launch sees an identical identity and hands off instead of replacing it. A later launch only replaces the running instance when its own config is **clean** (present, readable, zero diagnostics, not implicitly missing); a launch with a missing or diagnosed config hands off instead, preserving the running instance's last good config.
@@ -74,6 +74,7 @@ At startup a bad config never crashes or aborts; valid parts always apply. On li
 | `zoom` | number 0.5–3.0 | `1.0` | Initial zoom of every new window. Runtime `:set zoom=` and `C-+`/`C--` still work. |
 | `remote_images` | bool | `true` | Enables remote image fetching before the first image plan. Runtime `:set remoteimages=on|off` still works. |
 | `wrap` | bool | `false` | Initial code-block soft wrap for every new window. Runtime `:set wrap`/`nowrap`/`wrap!` still works. |
+| `markdown_only` | bool | `true` | Accept only documents whose file name ends in `.md`, `.markdown` or `.txt` (case-insensitive) for CLI opens, links, `:e`/`:win`/`:tabnew` and IPC `OPEN`. Set `false` to open any regular file, as before. |
 
 The config is watched live after startup. Runtime `:set` changes are not written back to the file; a reload overrides a runtime setting only when the file's value for that key changed, so unchanged keys keep their runtime state.
 
@@ -200,6 +201,7 @@ theme = "default"
 zoom = 1.0
 remote_images = true
 wrap = false
+markdown_only = true
 
 [layout]
 max_width_px = 980
