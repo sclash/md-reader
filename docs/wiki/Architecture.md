@@ -52,7 +52,7 @@ Queues are fixed-capacity MPSC/SPSC rings. Each document has at most one in-flig
 - Blocks carry memo keys. On reparse/re-layout, unchanged top-level blocks are copied rather than laid out again; incremental reparse splices unchanged windows.
 - Layout stores boxes, rects, text fragments, glyphs, runs, lines, fragments, clips, and diagram records. A `Text` is a laid-out paragraph with glyph clusters indexing rendered bytes; `TextPos { text, byte }` maps caret/selection/search/hints.
 - Viewport-first layout for documents ≥ 1 MiB estimates off-screen block heights and refines blocks around the viewport in the background (`layout_refine_blocks_max` = 64 per slice), preserving document text order.
-- Leading YAML frontmatter becomes a `.front_matter` IR container (rows/cells) and a memoized two-column metadata card; the source bytes are masked with spaces for cmark so offsets stay exact, and edits touching the frontmatter force a full parse.
+- Leading YAML frontmatter becomes a `.front_matter` IR container (rows/cells) and a memoized two-column metadata card; nested YAML values are pretty-printed into multi-line cell values, emitted as text runs separated by hard breaks, and the source bytes are masked with spaces for cmark so offsets stay exact. Edits touching the frontmatter force a full parse.
 - Layout positions are physical 1/64 px at the display scale and use Chrome's rounding rules. Fonts are pinned by the dev shell for reproducible goldens.
 
 ## Rendering
