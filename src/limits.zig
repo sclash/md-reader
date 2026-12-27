@@ -43,6 +43,9 @@ pub const config_bytes_max: u32 = 64 * 1024;
 /// or table header. 1 KiB holds every valid line this schema emits; a longer line is refused
 /// with a diagnostic.
 pub const config_line_bytes_max: u32 = 1024;
+/// Longest logical statement after joining a multiline array (a single-line statement is
+/// already bounded by `config_line_bytes_max`); covers `font_families_max` quoted names.
+pub const config_statement_bytes_max: u32 = 4 * 1024;
 /// Segments in one `[a.b.c]` table header, e.g. `themes.default.light`; a deeper header is
 /// refused with a diagnostic, never silently truncated.
 pub const config_table_segments_max: u32 = 8;

@@ -198,12 +198,50 @@ pub fn parse(text: []const u8, config: *Config) Diagnostics {
     var state: ParseState = .{ .config = config };
     var line_start: usize = 0;
     var line_number: u32 = 0;
+    var logical: [limits.config_statement_bytes_max]u8 = undefined;
     while (line_start < text.len) {
         const line_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
         line_number += 1;
-        parseLine(text[line_start..line_end], line_number, &state);
-        if (line_end == text.len) break;
-        line_start = line_end + 1;
+        const raw_line = text[line_start..line_end];
+        line_start = if (line_end == text.len) text.len else line_end + 1;
+        if (raw_line.len > @as(usize, limits.config_line_bytes_max)) {
+            state.diags.add(line_number, .line_too_long);
+            continue;
+        }
+        const statement = toml.statement(raw_line);
+        if (statement.len == 0) continue;
+        if (!toml.arrayUnclosed(statement)) {
+            parseStatement(statement, line_number, &state);
+            continue;
+        }
+        // A multiline array: join its continuation lines (comments/blank lines skipped) until
+        // the closing `]` appears, then parse the single logical statement with the opening
+        // line for diagnostics.
+        const start_line = line_number;
+        var logical_len = statement.len;
+        @memcpy(logical[0..logical_len], statement);
+        while (line_start < text.len and toml.arrayUnclosed(logical[0..logical_len])) {
+            const next_end = std.mem.indexOfScalarPos(u8, text, line_start, '\n') orelse text.len;
+            line_number += 1;
+            const cont_raw = text[line_start..next_end];
+            line_start = if (next_end == text.len) text.len else next_end + 1;
+            if (cont_raw.len > @as(usize, limits.config_line_bytes_max)) {
+                state.diags.add(line_number, .line_too_long);
+                continue;
+            }
+            const cont = toml.statement(cont_raw);
+            if (cont.len == 0) continue;
+            if (logical_len + 1 + cont.len > logical.len) {
+                state.diags.add(start_line, .syntax);
+                logical_len = statement.len; // Re-parse the opening line as malformed.
+                break;
+            }
+            logical[logical_len] = ' ';
+            logical_len += 1;
+            @memcpy(logical[logical_len..][0..cont.len], cont);
+            logical_len += cont.len;
+        }
+        parseStatement(logical[0..logical_len], start_line, &state);
     }
     finish(&state);
     return state.diags;
@@ -246,15 +284,10 @@ const ParseState = struct {
     layout_max_line: u32 = 0,
     layout_min_line: u32 = 0,
     key_scratch: [limits.config_line_bytes_max]u8 = undefined,
-    value_scratch: [limits.config_line_bytes_max]u8 = undefined,
+    value_scratch: [limits.config_statement_bytes_max]u8 = undefined,
 };
 
-fn parseLine(raw_line: []const u8, line: u32, state: *ParseState) void {
-    if (raw_line.len > @as(usize, limits.config_line_bytes_max)) {
-        state.diags.add(line, .line_too_long);
-        return;
-    }
-    const statement = toml.statement(raw_line);
+fn parseStatement(statement: []const u8, line: u32, state: *ParseState) void {
     if (statement.len == 0) return;
     if (statement[0] == '[') {
         parseHeader(statement, line, state);
@@ -1380,6 +1413,33 @@ test "config: font family lists reject too many, too long and NUL entries" {
     try testing.expectEqual(@as(u32, 1), type_diags.total);
     try testing.expectEqual(Problem.invalid_value, type_diags.slice()[0].problem);
     try testing.expectEqual(@as(u8, 0), config.fonts.body.len);
+}
+
+test "config: multiline font arrays parse with comments and trailing commas" {
+    var config: Config = .{};
+    const diags = parse(
+        \\[fonts]
+        \\mono = [
+        \\  "SFMono-Regular", # inline comment
+        \\  "Menlo",
+        \\]
+        \\body = [
+        \\  "Noto Sans",
+        \\]
+    , &config);
+    try testing.expectEqual(@as(u32, 0), diags.total);
+    try testing.expectEqual(@as(u8, 2), config.fonts.mono.len);
+    try testing.expectEqualStrings("SFMono-Regular", config.fonts.mono.slice(0));
+    try testing.expectEqualStrings("Menlo", config.fonts.mono.slice(1));
+    try testing.expectEqual(@as(u8, 1), config.fonts.body.len);
+    try testing.expectEqualStrings("Noto Sans", config.fonts.body.slice(0));
+}
+
+test "config: an unterminated multiline font array is diagnosed" {
+    var config: Config = .{};
+    const diags = parse("[fonts]\nmono = [\n  \"Menlo\",\n", &config);
+    try testing.expect(diags.total > 0);
+    try testing.expectEqual(@as(u8, 0), config.fonts.mono.len);
 }
 
 test "config: duplicate font keys warn and the last valid list wins" {

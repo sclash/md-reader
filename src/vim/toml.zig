@@ -138,6 +138,25 @@ pub fn scalar(raw: []const u8, out: []u8) Error!Scalar {
 /// elements, missing commas, trailing junk or unterminated quotes are `error.Syntax`, more
 /// than `names.len` entries is `error.TooMany`, and decoded bytes past `out` are
 /// `error.TooLong`.
+/// Whether a `key = [...]` statement starts an array whose closing `]` is not on this line
+/// (outside quoted strings). Callers join following lines until this returns false.
+pub fn arrayUnclosed(text: []const u8) bool {
+    const pair = splitPair(text) orelse return false;
+    const value = trimSpace(pair.value);
+    if (value.len == 0 or value[0] != '[') return false;
+    var i: usize = 1;
+    while (i < value.len) {
+        const c = value[i];
+        if (c == '"' or c == '\'') {
+            i = scanQuotedEnd(value, i) orelse return false;
+            continue;
+        }
+        if (c == ']') return false;
+        i += 1;
+    }
+    return true;
+}
+
 pub fn stringArray(raw: []const u8, out: []u8, names: [][]const u8) Error!usize {
     const trimmed = trimSpace(raw);
     if (trimmed.len < 2 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') return error.Syntax;
@@ -474,6 +493,16 @@ test "toml: scalar decodes strings, booleans and numbers" {
 
     var small: [2]u8 = undefined;
     try std.testing.expectError(error.TooLong, scalar("\"abc\"", &small));
+}
+
+test "toml: arrayUnclosed detects an array spanning lines" {
+    const t = std.testing;
+    try t.expect(arrayUnclosed("mono = ["));
+    try t.expect(arrayUnclosed("mono = [\"a\","));
+    try t.expect(!arrayUnclosed("mono = [\"a\"]"));
+    try t.expect(!arrayUnclosed("mono = [\"a]\"]"));
+    try t.expect(!arrayUnclosed("zoom = 1"));
+    try t.expect(!arrayUnclosed("only a key"));
 }
 
 test "toml: stringArray parses quoted lists" {

@@ -50,8 +50,8 @@ The generated file is a **full active snapshot**: the root options, `[layout]`, 
 - `#` starts a comment (outside strings); blank lines are ignored.
 - Table headers `[a.b.c]` with bare (`[A-Za-z0-9_-]+`) or quoted segments, up to 8 segments. Supported tables are `[layout]`, `[fonts]`, `[keymap]`, and `[themes.<name>.light|dark]` with optional `.syntax` / `.diagram` sub-tables.
 - `key = value` pairs with bare or quoted keys.
-- Values: single-line basic strings `"..."` (standard escapes `\" \\ \n \r \t \b \f \uXXXX`), single-line literal strings `'...'` (no escapes), booleans `true`/`false`, signed decimal integers, finite decimal floats, and single-line arrays of quoted strings (`["a", "b"]`; an empty array and a trailing comma are accepted).
-- Not supported: multi-line strings or arrays, inline tables, arrays of non-strings, dates, `nan`/`inf`, or `_` digit separators. Unsupported or malformed entries produce a diagnostic and are skipped.
+- Values: basic strings `"..."` (standard escapes `\" \\ \n \r \t \b \f \uXXXX`), literal strings `'...'` (no escapes), booleans `true`/`false`, signed decimal integers, finite decimal floats, and arrays of quoted strings (`["a", "b"]`; an empty array and a trailing comma are accepted). A string array may span lines (`key = [` followed by quoted entries and `]`), with comments and blank lines between entries.
+- Not supported: multi-line strings, inline tables, arrays of non-strings, dates, `nan`/`inf`, or `_` digit separators. Unsupported or malformed entries produce a diagnostic and are skipped.
 - Limits: file ≤ 64 KiB, line ≤ 1 KiB, table header ≤ 8 segments, ≤ 8 named themes, ≤ 256 overrides per theme variant, theme name ≤ 32 bytes, ≤ 16 font families × 128 bytes per role, keymap ≤ 64 mappings with lhs ≤ 4 keys and rhs ≤ 32 keys.
 
 ## Diagnostics and error policy
